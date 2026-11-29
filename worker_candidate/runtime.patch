@@ -142,7 +142,7 @@ index 3fd7ef2..24d7617 100644
          return _default_for(path)
      data.setdefault("movies", [])
 diff --git a/monitor/checker.py b/monitor/checker.py
-index dbe3551..be18900 100644
+index afe6c0d..66835c3 100644
 --- a/monitor/checker.py
 +++ b/monitor/checker.py
 @@ -34,6 +34,7 @@ Order of operations, and why:
@@ -226,13 +226,14 @@ index dbe3551..be18900 100644
          # The whole list: the JSON store rewrites its file from what it is
          # given, so a subset would drop every other monitor.
          save_monitors(stored, mirror=mirror, changed=screened.clamped)
-@@ -858,8 +880,27 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -863,9 +885,29 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
      # ``state.update_monitor_variants`` — so nothing here writes the tick's
      # stale copy of a monitor back over a stop, an expiry change or a
      # deletion made in the app since the tick began.
 -    if not dry_run:
 +    if not dry_run and execution is None:
-         report.discovery = discover_siblings(monitors, due, state, at=at, mirror=mirror)
+         report.discovery = discover_siblings(monitors, due, state, at=at, mirror=mirror,
+                                              naturally_due=naturally_due)
 +    elif execution is not None and within_deadline():
 +        execution.verify()
 +        # A targeted request cannot issue an unrelated discovery pass.
@@ -240,6 +241,7 @@ index dbe3551..be18900 100644
 +            monitors, due, state, at=at, load_clock=execution.discovery_clock,
 +            save_clock=execution.save_discovery_clock, within_deadline=within_deadline,
 +            store_siblings=False,     # the fenced execution stores them (update_monitor)
++            naturally_due=naturally_due,
 +        )
 +        changed = {m.id for m in screened.clamped} | report.discovery.updated.keys()
 +        for monitor in (m for m in stored if m.id in changed):
@@ -253,9 +255,9 @@ index dbe3551..be18900 100644
 +        running_ids = {m.id for m in running}
 +        due = [m for m in due if m.id in running_ids]
      if report.discovery.withdrawn:
-         # Found stopped, expired or deleted in the store while its new events
-         # were being saved: not checked, emailed or recorded this tick. A
-@@ -891,6 +932,20 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+         # Found deleted, stopped, expired or changed in the store while its
+         # new events were being saved: not checked, emailed or recorded this
+@@ -904,6 +946,20 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
          print(f"[checker] sharing: {report.sharing.summary()}")
  
      for group in groups:
@@ -276,7 +278,7 @@ index dbe3551..be18900 100644
          if group.shared:
              print(f"[checker] one read for {len(group.monitors)} monitors "
                    f"({len(group.subscribers)} account(s)) — {group.key.label}")
-@@ -911,6 +966,16 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -924,6 +980,16 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
              # bookkeeping — is this monitor's problem this tick, and the
              # next monitor is still checked.
              try:
@@ -293,7 +295,7 @@ index dbe3551..be18900 100644
                  if _check_one(monitor, listing, state, report, at=at, mirror=mirror,
                                notifier=notifier, carry=carry, dry_run=dry_run):
                      dirty = True
-@@ -921,7 +986,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -934,7 +1000,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                  print(f"::warning::monitor {short_id(monitor.id)} could not be processed this tick "
                        f"({type(exc).__name__}); the others continue", flush=True)
  
@@ -303,10 +305,10 @@ index dbe3551..be18900 100644
              save_state(state, mirror=mirror)
          except Exception:
 diff --git a/monitor/discovery.py b/monitor/discovery.py
-index deb6fc7..7a8cec8 100644
+index 1ed4030..6368f23 100644
 --- a/monitor/discovery.py
 +++ b/monitor/discovery.py
-@@ -76,7 +76,7 @@ import os
+@@ -80,7 +80,7 @@ import os
  from config.timezone import now_ist, parse_iso, to_iso
  from monitor import policy
  from monitor.models import Availability, Monitor, MovieRef, normalise_format
@@ -315,23 +317,36 @@ index deb6fc7..7a8cec8 100644
  from platforms import get_provider, is_enabled
  from platforms.base import PlatformBlocked, PlatformError
  
-@@ -379,7 +379,9 @@ def _save_clock(clock: dict, *, mirror: bool) -> None:
- 
+@@ -467,6 +467,8 @@ def _save_clock(clock: dict, *, mirror: bool) -> None:
  def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[str, MonitorState],
                        *, at: datetime | None = None, mirror: bool = False,
--                      provider_for: Callable[[str], Any] | None = None) -> DiscoveryReport:
-+                      provider_for: Callable[[str], Any] | None = None,
+                       provider_for: Callable[[str], Any] | None = None,
 +                      load_clock=None, save_clock=None, within_deadline=lambda: True,
-+                      store_siblings: bool = True) -> DiscoveryReport:
-     """Re-list each city a due, unresolved monitor is watching, and merge any
++                      store_siblings: bool = True,
+                       naturally_due: Iterable[str] | None = None) -> DiscoveryReport:
+     """Re-list each city a due, unresolved monitor is watching, and store any
      sibling events the listing names that the monitors don't know yet.
- 
-@@ -410,9 +412,11 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
-     if not reasons:
+@@ -506,7 +508,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
          return report
+     natural = {m.id for m in due} if naturally_due is None else set(naturally_due)
  
 -    clock = _load_clock()
 +    clock = (load_clock or _load_clock)()
+     raw_pending = clock.get(PENDING_KEY)
+     pending: dict[str, Any] = dict(raw_pending) if isinstance(raw_pending, dict) else {}
+     pending_dirty = False
+@@ -530,7 +532,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
+             print(f"[discover] pending sibling event(s) for {monitor_id[:8]} dropped: {why}")
+             continue
+         codes = list(_pairs(record.get("codes")))
+-        outcome = _store_siblings(monitor, codes, codes, report, mirror=mirror, at=at, retry=True)
++        outcome = _store_siblings(monitor, codes, codes, report, mirror=mirror, at=at, retry=True,
++                                  store=store_siblings)
+         if outcome == "failed":
+             blocked.add(monitor_id)
+         else:
+@@ -556,6 +559,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
+ 
      dirty = False
      for region_key, why in reasons.items():
 +        if not within_deadline():
@@ -339,38 +354,56 @@ index deb6fc7..7a8cec8 100644
          platform, _, slug = region_key.partition(":")
          ttl = DISCOVERY_TTL
          if region_key in expedite:
-@@ -457,7 +461,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
- 
-         stored_all = True
-         for monitor in watched:
--            stored_all = _merge_into(monitor, listed, report, mirror=mirror) and stored_all
-+            stored_all = _merge_into(monitor, listed, report, mirror=mirror,
-+                                     store=store_siblings) and stored_all
- 
-         # The listing counts as done only once everything it taught us is
-         # stored. If a new sibling could not be saved, recording the listing
-@@ -473,12 +478,12 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
-                   "listing is not counted, so the next due check lists the city again", flush=True)
- 
-     if dirty:
+@@ -604,7 +609,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
+             if monitor.id in blocked:
+                 stored_all = False          # its pending work stands; not written twice
+                 continue
+-            outcome, new = _merge_into(monitor, listed, report, mirror=mirror, at=at)
++            outcome, new = _merge_into(monitor, listed, report, mirror=mirror, at=at,
++                                        store=store_siblings)
+             if outcome == "failed":
+                 stored_all = False
+                 pending[monitor.id] = {"region": region_key, "codes": [list(p) for p in new],
+@@ -629,12 +635,13 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
+         else:
+             clock.pop(PENDING_KEY, None)
+     if dirty or pending_dirty:
 -        _save_clock(clock, mirror=mirror)
 +        (save_clock or _save_clock)(clock, mirror=mirror)
      return report
  
  
  def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryReport, *,
--                mirror: bool = False) -> bool:
-+                mirror: bool = False, store: bool = True) -> bool:
+-                mirror: bool = False, at: datetime | None = None) -> tuple[str, list[tuple[str, str]]]:
++                mirror: bool = False, at: datetime | None = None,
++                store: bool = True) -> tuple[str, list[tuple[str, str]]]:
      """Store the listing's new siblings on one monitor, then sweep them.
  
-     Returns False only when new siblings could not be stored (the caller then
-@@ -514,7 +519,13 @@ def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryRepor
+     Returns ``(outcome, new)``: ``new`` the events the listing named that this
+@@ -659,11 +666,12 @@ def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryRepor
+               f"({len(known.variant_codes)} known)")
+         return "stored", []
+     return _store_siblings(monitor, list(_pairs(family)), new, report, mirror=mirror,
+-                           at=at or now_ist()), new
++                           at=at or now_ist(), store=store), new
+ 
+ 
+ def _store_siblings(monitor: Monitor, family: list[tuple[str, str]], new: list[tuple[str, str]],
+-                    report: DiscoveryReport, *, mirror: bool, at: datetime, retry: bool = False) -> str:
++                    report: DiscoveryReport, *, mirror: bool, at: datetime, retry: bool = False,
++                    store: bool = True) -> str:
+     """Write ``family``'s events onto one monitor's ``movie.variants``.
+ 
+     The write is :func:`monitor.state.update_monitor_variants`: only
+@@ -684,8 +692,14 @@ def _store_siblings(monitor: Monitor, family: list[tuple[str, str]], new: list[t
          return merge_variants(current, family, own_code=movie.event_code, valid=valid)
  
      try:
--        result = update_monitor_variants(monitor.id, merge, mirror=mirror)
+-        result = update_monitor_variants(monitor.id, merge, mirror=mirror,
+-                                         check=still_the_watch(watch_identity(monitor), at))
 +        if store:
-+            result = update_monitor_variants(monitor.id, merge, mirror=mirror)
++            result = update_monitor_variants(monitor.id, merge, mirror=mirror,
++                                             check=still_the_watch(watch_identity(monitor), at))
 +        else:
 +            # The fenced execution stores the merged monitor itself, in its
 +            # own transaction (``Execution.update_monitor``); merge in memory.
@@ -422,7 +455,7 @@ index cf96638..a919136 100644
  
  
 diff --git a/monitor/state.py b/monitor/state.py
-index da0aa15..85b0536 100644
+index 90f79ec..2ecaf08 100644
 --- a/monitor/state.py
 +++ b/monitor/state.py
 @@ -106,6 +106,7 @@ ScopeProvider = Callable[[], "Scope | None"]
@@ -479,7 +512,7 @@ index da0aa15..85b0536 100644
      if info and project and _scope_provider is not None:
          # The app registered a scope provider, so this is the Streamlit app —
          # and nobody is signed in for this call. The service account reads
-@@ -1155,6 +1176,13 @@ def load_monitors() -> list[Monitor]:
+@@ -1193,6 +1214,13 @@ def load_monitors() -> list[Monitor]:
      return _cached("monitors", lambda: _backend().load_monitors())
  
  
