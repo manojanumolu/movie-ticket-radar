@@ -751,6 +751,19 @@ def test_no_shows_is_an_honest_empty_state(page_env):
     assert "Nothing listed for this date" in body(app)
 
 
+def test_empty_snapshot_does_not_claim_there_are_no_live_showtimes(page_env):
+    from monitor.models import Snapshot
+
+    bms, _ = page_env
+    movie = catalogue.movie_from_entry(ENTRIES[-1])
+    bms.answers[movie.event_code] = 403
+    snap.record("hyderabad", [Snapshot(movie, [], [])], listed_ids={movie.id})
+    app = pick_movie(ok(run(sx_date="20260928")), "Kantara")
+    text = body(app)
+    assert "No showtimes in the saved results" in text
+    assert "BookMyShow lists no shows" not in text
+
+
 def test_reruns_do_not_read_again(page_env):
     bms, rd = page_env
     app = pick_movie(ok(run(sx_date=TOMORROW)))

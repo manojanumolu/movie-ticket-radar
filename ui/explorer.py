@@ -705,6 +705,10 @@ def _results(mode: str, result: dict, window: tuple[int, int], date_code: str,
         elif any(d.missing for d in days):
             _empty("Results may be incomplete",
                    "Some listings could not be read. Try Refresh before relying on these results.", kind="warn")
+        elif not on_date and any(d.origin == S.SNAPSHOT for d in days):
+            _empty("No showtimes in the saved results",
+                   "The catalogue snapshot may cover fewer dates than BookMyShow. Refresh to check live.",
+                   kind="warn")
         elif not on_date and film_at is not None:
             _empty(f"{film_at.title} isn't playing here on this date",
                    f"BookMyShow lists no {film_at.title} shows at {shows_title(result)} on {name} {sub} — "
