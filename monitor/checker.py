@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from config import readonly
 from config.timezone import now_ist
@@ -54,7 +54,7 @@ from monitor.models import (
     TheatreTarget,
 )
 from monitor import policy
-from monitor.sharing import SharingReport, describe, select_for_fetch
+from monitor.sharing import SharingReport, describe, fetch_identity, select_for_fetch
 from monitor.state import (
     MonitorState,
     backend_name,
@@ -67,6 +67,9 @@ from monitor.state import (
 )
 from platforms import get_provider, is_enabled, platform_name
 from platforms.base import PlatformBlocked, PlatformError
+
+
+MAX_ALIGNMENT_WAIT = timedelta(seconds=60)
 
 
 @dataclass
@@ -109,6 +112,8 @@ class RunReport:
     budget_deferred: list = field(default_factory=list)
     #: BookMyShow requests this tick's reads were expected to cost.
     budgeted_requests: int = 0
+    #: One due monitor held until its matching watch is due. Valid for this tick only.
+    alignment_wait: tuple[str, datetime] | None = None
     #: A dry run (``run_once(dry_run=True)``): everything was evaluated and
     #: nothing was sent or written. ``would_send`` is every alert a real run
     #: would have emailed this tick; ``would_expire`` every monitor it would
@@ -127,6 +132,8 @@ class RunReport:
             text += f" fetches={self.fetches}"
         if self.sharing.saved:
             text += f" saved={self.sharing.saved}"
+        if self.alignment_wait:
+            text += f' alignment_wait_until={self.alignment_wait[1].isoformat()}'
         if self.discovery.ran:
             text += f" discovery[{self.discovery.summary()}]"
         if self.dry_run:
@@ -665,6 +672,30 @@ def _within_budget(groups: list, state: dict[str, MonitorState]) -> tuple[list, 
     return sorted(taken, key=lambda g: order[id(g)]), left
 
 
+def _wait_for_matching_watch(running: list[Monitor], due: list[Monitor],
+                             state: dict[str, MonitorState], at: datetime,
+                             align_before: datetime) -> tuple[str, datetime] | None:
+    if len(running) != 2 or len(due) != 1:
+        return None
+    first = due[0]
+    peer = next(m for m in running if m.id != first.id)
+    if ({first.interval_minutes, peer.interval_minutes} != {5, 10}
+            or first.movie.platform != "bookmyshow" or peer.movie.platform != "bookmyshow"):
+        return None
+    first_due = state[first.id].next_check_at(first.interval_minutes)
+    peer_due = state[peer.id].next_check_at(peer.interval_minutes)
+    # Bound the delay from the original deadline, even after a restart.
+    if (first_due is None or peer_due is None or state[first.id].last_email_error
+            or not first_due <= at < peer_due <= first_due + MAX_ALIGNMENT_WAIT
+            or peer_due >= min(first.monitor_until, peer.monitor_until, align_before)):
+        return None
+    first_key = fetch_identity(with_current_variants(first.movie), first.date_codes)
+    peer_key = fetch_identity(with_current_variants(peer.movie), peer.date_codes)
+    if first_key == peer_key:
+        return first.id, peer_due
+    return None
+
+
 def _no_mail_in_a_dry_run(monitor, change):
     raise AssertionError("a dry run must never reach the notifier")
 
@@ -673,8 +704,12 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
              mirror: bool = False, notifier=None,
              known_state: dict[str, MonitorState] | None = None,
              carry: dict[str, MonitorState] | None = None,
-             dry_run: bool = False) -> RunReport:
+             dry_run: bool = False, align_before: datetime | None = None) -> RunReport:
     """Check every monitor that is due (see :func:`_run_once`).
+
+    A segment passes ``align_before`` to use exact due times and allow a
+    bounded hold before that handover cutoff. Forced and targeted runs
+    bypass the hold. The scheduler recalculates it on each tick.
 
     ``dry_run`` evaluates exactly what a real tick would — the same reads,
     the same verdicts, the same change detection — and then sends nothing
@@ -688,7 +723,7 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
     """
     if not dry_run:
         return _run_once(at=at, force=force, monitor_id=monitor_id, mirror=mirror, notifier=notifier,
-                         known_state=known_state, carry=carry, dry_run=False)
+                         known_state=known_state, carry=carry, dry_run=False, align_before=align_before)
     with readonly.read_only():
         return _run_once(at=at, force=force, monitor_id=monitor_id, mirror=False,
                          notifier=_no_mail_in_a_dry_run, known_state=known_state, carry=None,
@@ -697,7 +732,8 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
 
 def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool, notifier,
               known_state: dict[str, MonitorState] | None,
-              carry: dict[str, MonitorState] | None, dry_run: bool) -> RunReport:
+              carry: dict[str, MonitorState] | None, dry_run: bool,
+              align_before: datetime | None = None) -> RunReport:
     """Check every monitor that is due. This is what the workflow calls.
 
     ``mirror`` is False by default because inside Actions the workflow makes
@@ -770,8 +806,14 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         save_monitors(stored, mirror=mirror, changed=screened.clamped)
     monitors = screened.eligible
 
+    def is_due(monitor: Monitor, current: MonitorState) -> bool:
+        if align_before is None:
+            return current.is_due(monitor.interval_minutes, at)
+        deadline = current.next_check_at(monitor.interval_minutes)
+        return deadline is None or deadline <= at
+
     if known_state is not None and not force and not monitor_id and all(
-        m.id in known_state and not known_state[m.id].is_due(m.interval_minutes, at)
+        m.id in known_state and not is_due(m, known_state[m.id])
         for m in monitors if m.is_running(at)
     ):
         state = known_state
@@ -799,8 +841,13 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         running.append(monitor)
         if monitor_id and monitor.id != monitor_id:
             continue
-        if force or ms.is_due(monitor.interval_minutes, at):
+        if force or is_due(monitor, ms):
             due.append(monitor)
+
+    if align_before is not None and not force and not monitor_id:
+        report.alignment_wait = _wait_for_matching_watch(running, due, state, at, align_before)
+        if report.alignment_wait:
+            due.clear()
 
     # A theatre that is "not listed yet" may be listed under a sibling event
     # BookMyShow created after the monitor was saved. Learn of such events
@@ -813,15 +860,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         save_monitors(stored, mirror=mirror,
                       changed=[m for m in stored if m.id in report.discovery.updated])
 
-    # Several people wanting the same seat want the same answer. Collapse the
-    # running monitors into the listing reads they actually need, read every
-    # read that someone is due for once, and hand the same snapshot to every
-    # monitor waiting on it — including the ones whose own clock was a few
-    # minutes behind, which are checked early this once and are due with the
-    # others from now on. The grouping is on what reaches the network only
-    # (``monitor.sharing``); everything below — evaluation, state,
-    # notification, history — stays per monitor and per owner, exactly as
-    # it was.
+    # A listing read serves only monitors that are due now. Each is evaluated
+    # independently against the fresh response from this tick.
     groups = select_for_fetch(running, (m.id for m in due), resolve=with_current_variants)
     groups, report.budget_deferred = _within_budget(groups, state)
     checked_ids = {m.id for g in groups for m in g.monitors}
@@ -829,6 +869,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     for monitor in running:
         if monitor.id in deferred_ids:
             report.skipped.append(f"{short_id(monitor.id)} (waiting for the next tick: request budget)")
+        elif report.alignment_wait and monitor.id == report.alignment_wait[0]:
+            report.skipped.append(f"{short_id(monitor.id)} (waiting for a matching due check)")
         elif monitor.id not in checked_ids and (not monitor_id or monitor.id == monitor_id):
             report.skipped.append(f"{short_id(monitor.id)} (not due)")
     report.sharing = describe(groups)
