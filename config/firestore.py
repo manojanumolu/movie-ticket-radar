@@ -60,6 +60,10 @@ PAIR_FIELDS: dict[str, tuple[str, str]] = {
 #: request's own fault and is the same answer however often it is asked, so
 #: it is raised at once.
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+#: Answers to a *conditional* write (:meth:`FirestoreClient.update_fields`)
+#: that mean "the document changed underneath you" rather than "the request
+#: was wrong". They are never retried blindly: the caller re-reads.
+CONFLICT_REASONS = frozenset({"FAILED_PRECONDITION", "NOT_FOUND", "ABORTED"})
 MAX_ATTEMPTS = 4
 BACKOFF_BASE = 0.5      # seconds: 0.5, 1, 2 between the four attempts…
 BACKOFF_JITTER = 0.25   # …each plus up to this much, so callers don't retry in step
@@ -91,9 +95,25 @@ def _credential_status(exc: BaseException) -> int:
 
 
 class FirestoreError(Exception):
-    def __init__(self, message: str, status: int = 0):
+    def __init__(self, message: str, status: int = 0, reason: str = ""):
         super().__init__(message)
         self.status = status
+        #: Firestore's canonical error name (``error.status`` in the answer),
+        #: e.g. ``FAILED_PRECONDITION`` or ``NOT_FOUND``. Empty when the call
+        #: never got an answer or the answer did not say.
+        self.reason = reason
+
+    @property
+    def conflict(self) -> bool:
+        """Did a conditional write lose to a change made since it was read?
+
+        ``FAILED_PRECONDITION``: the document's ``updateTime`` is no longer
+        the one the write was based on (it was changed, or deleted).
+        ``NOT_FOUND``: the document no longer exists. ``ABORTED``: Firestore
+        resolved a concurrent write in the other writer's favour. In every
+        case the right answer is to read the document again and decide anew.
+        """
+        return self.reason in CONFLICT_REASONS
 
     @property
     def transient(self) -> bool:
@@ -339,9 +359,12 @@ class FirestoreClient:
         """One Firestore call, retried while the failure is one that passes.
 
         Every call this client makes is safe to repeat: a query reads, and a
-        commit here is whole-document sets and deletes with no precondition,
+        :meth:`commit` is whole-document sets and deletes with no precondition,
         so a write that did land before its answer was lost lands the same
-        way again. A permanent refusal is raised on the first answer.
+        way again. The one conditional write, :meth:`update_fields`, is safe
+        in a different way: a repeat of one that landed is refused as a
+        conflict and never applied twice. A permanent refusal is raised on the
+        first answer.
         """
         where = suffix.split("?")[0]
         for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -379,8 +402,9 @@ class FirestoreClient:
         if status >= 400:
             error = (payload or {}).get("error") if isinstance(payload, dict) else None
             message = (error or {}).get("message") or f"HTTP {status}"
+            reason = (error or {}).get("status") if isinstance(error, dict) else ""
             print(f"[firestore] {method} {suffix.split('?')[0]}: HTTP {status} {message[:120]}", flush=True)
-            raise FirestoreError(str(message), status)
+            raise FirestoreError(str(message), status, str(reason or ""))
         return payload
 
     # -- documents ----------------------------------------------------------
@@ -446,6 +470,43 @@ class FirestoreClient:
         # Firestore accepts up to 500 writes per commit; ours are a handful.
         self._call("POST", ":commit", body)
 
+    def get_versioned(self, collection: str, doc: str) -> tuple[dict[str, Any] | None, str]:
+        """``(fields, updateTime)`` for one document, or ``(None, "")`` when it
+        is not there. ``updateTime`` is the version a conditional write in
+        :meth:`update_fields` is based on."""
+        payload = self._call("GET", f"/{collection}/{doc}")
+        if not payload:
+            return None, ""
+        return fields_of(payload), str(payload.get("updateTime") or "")
+
+    def update_fields(self, collection: str, doc: str, fields: dict[str, Any], *,
+                      mask: list[str], update_time: str) -> None:
+        """Write only the field paths in ``mask``, and only if the document is
+        still exactly the version read (``update_time``).
+
+        The update mask means every field outside ``mask`` is left as the
+        store holds it — whatever the caller's copy says. The precondition
+        means the write is refused (``FAILED_PRECONDITION``; see
+        :attr:`FirestoreError.conflict`) if anyone changed or deleted the
+        document since it was read, and a refused conditional write never
+        creates a document. Unlike :meth:`commit`, a repeat of this call is
+        not blindly idempotent: if an earlier attempt landed and its answer
+        was lost, the repeat is refused as a conflict, and the caller must
+        re-read to see that its change is already there.
+        """
+        if not mask or not update_time:
+            raise ValueError("a conditional update needs a field mask and the version it was read at")
+        from config import readonly
+
+        readonly.refuse(f"fields {', '.join(mask)} of 1 Firestore document")
+        body = {"writes": [{
+            "update": {"name": f"{self.root}/{collection}/{doc}",
+                       "fields": {k: encode(v, field=k) for k, v in fields.items()}},
+            "updateMask": {"fieldPaths": list(mask)},
+            "currentDocument": {"updateTime": update_time},
+        }]}
+        self._call("POST", ":commit", body)
+
     def set(self, collection: str, doc: str, fields: dict[str, Any]) -> None:
         self.commit([(collection, doc, fields)])
 
@@ -454,6 +515,7 @@ class FirestoreClient:
 
 
 __all__ = [
+    "CONFLICT_REASONS",
     "MAX_ATTEMPTS",
     "OWNER",
     "PAIR_FIELDS",

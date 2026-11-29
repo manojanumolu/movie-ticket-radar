@@ -41,12 +41,18 @@ CATALOGUE_DETAIL_WARNINGS = [
     "explorer/snapshot.py", "explorer/source.py", "monitor/catalogue.py", "sync_catalogue.py",
     "ui/components.py", "ui/explorer.py", "ui/flow.py",
 ]
+#: Expedited discovery for the ALLU Dolby watch, and storing discovered
+#: siblings with a field-masked, version-conditioned write instead of the
+#: tick's stale whole document. The Firestore client gains that one
+#: conditional write; checker, discovery and state are already listed above.
+EXPEDITED_DISCOVERY = ["config/firestore.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
     changed = git("diff", "--name-only", PRODUCTION, "HEAD", "--", *RUNTIME).split()
     assert changed == sorted(ADMIN_ONLY_CREATION + SINGLE_PASS_MONITOR + OWN_INTERVALS
-                             + SMTP_ACCEPTANCE + CATALOGUE_DETAIL_WARNINGS), changed
+                             + SMTP_ACCEPTANCE + CATALOGUE_DETAIL_WARNINGS
+                             + EXPEDITED_DISCOVERY), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():

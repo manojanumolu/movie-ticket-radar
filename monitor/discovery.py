@@ -44,6 +44,20 @@ So while something is being watched, the worker re-lists the city itself.
   the stored monitor one the worker's screen refuses outright — no checks at all
   — and one its owner could no longer stop under the Phase 5 rules.
 
+* **Expedited for one exact watch.** :data:`EXPEDITED_WATCHES` names the
+  watches whose release must not wait a quarter hour (Avengers: Doomsday ·
+  ALLU Cinemas · Dolby Cinema, every five minutes). While one is due and its
+  target unresolved, a successful listing is trusted for :data:`EXPEDITED_TTL`
+  (4 min 30 s) instead of :data:`DISCOVERY_TTL`; every other watch, and that
+  one once resolved, keeps the quarter hour. Failed listings keep
+  :data:`DISCOVERY_RETRY` either way.
+* **Stored safely, then counted.** New siblings are stored with
+  :func:`monitor.state.update_monitor_variants`, which writes ``movie.variants``
+  and nothing else, merged with the store's current list, and never onto a
+  monitor stopped, expired or deleted meanwhile. Only when every new sibling
+  is stored is the listing recorded as fresh; a failed save leaves it stale
+  so the next due tick retries, and the unsaved events are not swept.
+
 New siblings are merged onto the monitor and persisted, so the very next fetch
 — in the same tick — sweeps them, and the ordinary state-transition rules in
 ``monitor.changes`` decide whether that is worth an email. Nothing here writes
@@ -61,8 +75,8 @@ from config.store import load_discovery, save_discovery
 import os
 from config.timezone import now_ist, parse_iso, to_iso
 from monitor import policy
-from monitor.models import Availability, Monitor, MovieRef
-from monitor.state import MonitorState
+from monitor.models import Availability, Monitor, MovieRef, normalise_format
+from monitor.state import DUE_TOLERANCE_SECONDS, MonitorState, update_monitor_variants
 from platforms import get_provider, is_enabled
 from platforms.base import PlatformBlocked, PlatformError
 
@@ -73,7 +87,54 @@ from platforms.base import PlatformBlocked, PlatformError
 DISCOVERY_TTL = timedelta(minutes=15)
 
 #: Back-off after a failed listing (BookMyShow's bot check is intermittent).
+#: The same for every watch, expedited or not: a refusal is not retried
+#: faster because the watch is urgent.
 DISCOVERY_RETRY = timedelta(minutes=5)
+
+
+@dataclass(frozen=True)
+class ExpeditedWatch:
+    """One exact watch whose release must not wait for the quarter-hour
+    re-listing: this film row, this cinema, this format, at this interval.
+
+    Why it exists: a premium format usually arrives on BookMyShow as a *new*
+    sibling event. Under :data:`DISCOVERY_TTL` a five-minute monitor learns of
+    it only at the next quarter-hour listing, so for up to fifteen minutes it
+    reads only the events it already knew while the new one is on sale.
+    """
+
+    platform: str
+    event_code: str
+    venue_code: str
+    fmt: str               # as normalise_format renders it
+    interval_minutes: int
+
+    def matches(self, monitor: Monitor) -> tuple[bool, list]:
+        """``(is this the monitor, its matching targets)``."""
+        movie = monitor.movie
+        if (movie.platform != self.platform or (movie.event_code or "").strip().upper() != self.event_code
+                or monitor.interval_minutes != self.interval_minutes):
+            return False, []
+        targets = [t for t in monitor.targets
+                   if (t.venue_code or "").strip().upper() == self.venue_code
+                   and normalise_format(t.fmt) == self.fmt]
+        return bool(targets), targets
+
+
+#: The production watch this exists for (Doomsday release, Dec 2026):
+#: Avengers: Doomsday (English row) at ALLU Cinemas, Dolby Cinema, every five
+#: minutes. Deliberately an exact list, not a rule: nothing else changes.
+EXPEDITED_WATCHES: tuple[ExpeditedWatch, ...] = (
+    ExpeditedWatch(platform="bookmyshow", event_code="ET00439706", venue_code="ALUC",
+                   fmt=normalise_format("Dolby Cinema"), interval_minutes=5),
+)
+
+#: How long a *successful* listing is trusted while an expedited watch is due
+#: and unresolved: its interval less the early-check tolerance
+#: (``MonitorState.is_due`` accepts a check up to ``DUE_TOLERANCE_SECONDS``
+#: early), so a five-minute check that lands 30 s early still re-lists — 4 min
+#: 30 s. Failed listings keep :data:`DISCOVERY_RETRY`.
+EXPEDITED_TTL = timedelta(minutes=5) - timedelta(seconds=DUE_TOLERANCE_SECONDS)
 
 #: A target in one of these states has not found its theatre+format yet — the
 #: only situation a newly created sibling event can change.
@@ -94,6 +155,15 @@ class DiscoveryReport:
     listed: list[str] = field(default_factory=list)     # cities re-listed this tick
     skipped: list[str] = field(default_factory=list)    # "hyderabad (listed 6 min ago)"
     failed: list[str] = field(default_factory=list)     # "hyderabad: refused (HTTP 403)"
+    #: cities whose freshness this tick was judged by :data:`EXPEDITED_TTL`
+    expedited: list[str] = field(default_factory=list)
+    #: monitor id -> why its newly discovered events could not be stored. The
+    #: events are not swept (nothing un-stored is ever alerted on) and the
+    #: city's listing is not recorded as fresh, so the next due tick retries.
+    save_failed: dict[str, str] = field(default_factory=dict)
+    #: monitor id -> "missing" (deleted) or "not_running" (stopped/expired),
+    #: found when storing its new events. Not checked this tick.
+    withdrawn: dict[str, str] = field(default_factory=dict)
     #: monitor id -> the sibling events it did not know about until now.
     updated: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     #: monitor id -> new sibling events not stored because the monitor is at
@@ -108,7 +178,15 @@ class DiscoveryReport:
         new = sum(len(v) for v in self.updated.values())
         text = f"listed={len(self.listed)} failed={len(self.failed)} new_siblings={new}"
         over = sum(len(v) for v in self.capped.values())
-        return f"{text} over_limit={over}" if over else text
+        if over:
+            text += f" over_limit={over}"
+        if self.expedited:
+            text += " expedited=1"
+        if self.save_failed:
+            text += f" save_failed={len(self.save_failed)}"
+        if self.withdrawn:
+            text += f" withdrawn={len(self.withdrawn)}"
+        return text
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -121,6 +199,23 @@ def needs_discovery(monitor: Monitor, ms: MonitorState | None) -> str:
         availability = ts.availability if ts is not None else Availability.UNKNOWN
         if availability in UNRESOLVED:
             return f"{target.label} is {availability.value}"
+    return ""
+
+
+def expedited_reason(monitor: Monitor, ms: MonitorState | None) -> str:
+    """Why this monitor's due check calls for :data:`EXPEDITED_TTL` — '' when
+    it does not: it is not one of :data:`EXPEDITED_WATCHES`, or every one of
+    its matching targets has resolved (found its event: bookable, sold out or
+    waiting to open). Its other targets, if any, never qualify it."""
+    for watch in EXPEDITED_WATCHES:
+        matched, targets = watch.matches(monitor)
+        if not matched:
+            continue
+        for target in targets:
+            ts = ms.targets.get(target.key) if ms is not None else None
+            availability = ts.availability if ts is not None else Availability.UNKNOWN
+            if availability in UNRESOLVED:
+                return f"{target.label} is {availability.value} (expedited watch)"
     return ""
 
 
@@ -145,12 +240,19 @@ def last_listed_at(region_key: str, clock: dict[str, Any]) -> tuple[datetime | N
     return when, ok
 
 
-def is_fresh(region_key: str, clock: dict[str, Any], at: datetime) -> tuple[bool, str]:
+def is_fresh(region_key: str, clock: dict[str, Any], at: datetime, *,
+             ttl: timedelta | None = None) -> tuple[bool, str]:
+    """Is the city's last listing still trusted at ``at``?
+
+    ``ttl`` is how long a *successful* listing is trusted (default
+    :data:`DISCOVERY_TTL`); a failed one is always retried after
+    :data:`DISCOVERY_RETRY`, whatever ``ttl`` says.
+    """
     when, ok = last_listed_at(region_key, clock)
     if when is None:
         return False, "never listed by the worker"
     age = at - when
-    limit = DISCOVERY_TTL if ok else DISCOVERY_RETRY
+    limit = (ttl if ttl is not None else DISCOVERY_TTL) if ok else DISCOVERY_RETRY
     minutes = int(age.total_seconds() // 60)
     if age < limit:
         left = max(int((limit - age).total_seconds() // 60), 1)
@@ -290,14 +392,21 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
     provider_for = provider_for or get_provider
     report = DiscoveryReport()
 
-    # Which cities need a fresh listing, and the first reason why.
+    # Which cities need a fresh listing, and the first reason why. A city is
+    # judged by EXPEDITED_TTL only while an expedited watch in it is due *and*
+    # unresolved this tick; any other reason keeps DISCOVERY_TTL.
     reasons: dict[str, str] = {}
+    expedite: dict[str, str] = {}
     for monitor in due:
         if not is_enabled(monitor.movie.platform):
             continue                       # a disabled platform is never read, not even listed
-        why = needs_discovery(monitor, state.get(monitor.id))
+        ms = state.get(monitor.id)
+        why = needs_discovery(monitor, ms)
         if why:
             reasons.setdefault(_region_key(monitor), f"{monitor.movie.title}: {why}")
+        fast = expedited_reason(monitor, ms)
+        if fast:
+            expedite.setdefault(_region_key(monitor), f"{monitor.movie.title}: {fast}")
     if not reasons:
         return report
 
@@ -305,7 +414,11 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
     dirty = False
     for region_key, why in reasons.items():
         platform, _, slug = region_key.partition(":")
-        fresh, age = is_fresh(region_key, clock, at)
+        ttl = DISCOVERY_TTL
+        if region_key in expedite:
+            ttl, why = EXPEDITED_TTL, expedite[region_key]
+            report.expedited.append(slug)
+        fresh, age = is_fresh(region_key, clock, at, ttl=ttl)
         if fresh:
             report.skipped.append(f"{slug} ({age})")
             print(f"[discover] {slug}: {age}; not re-listing ({why})")
@@ -340,19 +453,43 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             continue
 
         report.listed.append(slug)
-        clock[region_key] = {"at": to_iso(at), "ok": True, "message": "", "movies": len(listed)}
-        dirty = True
         print(f"[discover] {slug}: {len(listed)} movie(s) listed")
 
+        stored_all = True
         for monitor in watched:
-            _merge_into(monitor, listed, report)
+            stored_all = _merge_into(monitor, listed, report, mirror=mirror) and stored_all
+
+        # The listing counts as done only once everything it taught us is
+        # stored. If a new sibling could not be saved, recording the listing
+        # as fresh would suppress the very re-listing that retries the save —
+        # for a whole TTL — so the clock is left as it was (already stale, or
+        # this listing would not have been made) and the next due tick lists
+        # the city again.
+        if stored_all:
+            clock[region_key] = {"at": to_iso(at), "ok": True, "message": "", "movies": len(listed)}
+            dirty = True
+        else:
+            print(f"::warning::{slug}: a newly listed sibling event could not be stored; this "
+                  "listing is not counted, so the next due check lists the city again", flush=True)
 
     if dirty:
         _save_clock(clock, mirror=mirror)
     return report
 
 
-def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryReport) -> None:
+def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryReport, *,
+                mirror: bool = False) -> bool:
+    """Store the listing's new siblings on one monitor, then sweep them.
+
+    Returns False only when new siblings could not be stored (the caller then
+    does not count the listing, so the next due tick retries). In that case
+    the monitor's in-memory copy is left as it was, so this tick sweeps only
+    the events it already knew and nothing un-stored is ever alerted on.
+
+    The write is :func:`monitor.state.update_monitor_variants`: only
+    ``movie.variants``, merged with what the store holds *now*, never the
+    tick's stale copy of the whole monitor.
+    """
     from monitor.checker import with_current_variants  # local: checker imports us
 
     movie = monitor.movie
@@ -361,7 +498,7 @@ def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryRepor
     if family is None:
         print(f"[discover]   {label} ({movie.event_code}): not in the listing — keeping "
               f"{len(movie.variant_codes)} known sibling(s)")
-        return
+        return True
 
     known = with_current_variants(movie)  # monitor ∪ catalogue, as the checker sees it
     known_codes = {*known.variant_codes, movie.event_code}
@@ -369,11 +506,31 @@ def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryRepor
     if not new:
         print(f"[discover]   {label} ({movie.event_code}): no new sibling events "
               f"({len(known.variant_codes)} known)")
-        return
+        return True
 
     valid = _code_check(movie.platform)
-    merged = merge_variants(movie.variants, family, own_code=movie.event_code, valid=valid)
-    stored = {code for code, _ in merged}
+
+    def merge(current: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
+        return merge_variants(current, family, own_code=movie.event_code, valid=valid)
+
+    try:
+        result = update_monitor_variants(monitor.id, merge, mirror=mirror)
+    except Exception as exc:  # noqa: BLE001 - a failed save is retried, never a stopped tick
+        report.save_failed[monitor.id] = f"{type(exc).__name__}{f' HTTP {exc.status}' if getattr(exc, 'status', 0) else ''}"
+        print(f"::warning::monitor {monitor.id[:8]}: {len(new)} new sibling event(s) could not be "
+              f"stored ({report.save_failed[monitor.id]}) — not swept this tick; the next due "
+              "check lists the city again and retries", flush=True)
+        return False
+
+    if not result.stored:
+        # Deleted, stopped or expired since this tick read it. Nothing was
+        # written (a deleted monitor is never recreated) and it is not checked.
+        report.withdrawn[monitor.id] = result.outcome
+        print(f"[discover]   monitor {monitor.id[:8]} is {result.outcome.replace('_', ' ')} in the "
+              "store now — nothing written, not checked this tick")
+        return True
+
+    stored = {code for code, _ in result.variants}
     added = [(code, fmt) for code, fmt in new if code in stored]
     over = [(code, fmt) for code, fmt in new
             if code not in stored and (valid is None or valid(code))]
@@ -382,25 +539,30 @@ def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryRepor
         print(f"[discover]   {label} ({movie.event_code}): {len(over)} new sibling event(s) not "
               f"stored — monitor {monitor.id[:8]} is at the {policy.MAX_VARIANTS}-event limit; "
               "they are swept once the catalogue records them")
-    if merged == movie.variants or not added:
+    # Follow the store: its list is this tick's list from here on.
+    monitor.movie = replace(movie, variants=result.variants)
+    if not added:
         if not over:
             print(f"[discover]   {label} ({movie.event_code}): no new sibling events "
                   f"({len(known.variant_codes)} known)")
-        return
-
-    monitor.movie = replace(movie, variants=merged)
+        return True
     report.updated[monitor.id] = added
     print(f"[discover]   {label} ({movie.event_code}): +{len(added)} new sibling event(s) — "
           + ", ".join(f"{code} '{fmt or '?'}'" for code, fmt in added)
           + f" — monitor {monitor.id[:8]} will sweep them from this check on")
+    return True
 
 
 __all__ = [
     "DISCOVERY_RETRY",
     "DISCOVERY_TTL",
+    "EXPEDITED_TTL",
+    "EXPEDITED_WATCHES",
     "DiscoveryReport",
+    "ExpeditedWatch",
     "UNRESOLVED",
     "discover_siblings",
+    "expedited_reason",
     "family_for",
     "is_fresh",
     "last_listed_at",

@@ -854,11 +854,24 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     # *before* fetching, so this tick's sweep is the film as it is now.
     # (Not in a dry run: what it learns has to be stored to be of any use,
     # and a dry run stores nothing. It evaluates on the siblings known now.)
+    # Discovery stores what it learns itself — only ``movie.variants``, via
+    # ``state.update_monitor_variants`` — so nothing here writes the tick's
+    # stale copy of a monitor back over a stop, an expiry change or a
+    # deletion made in the app since the tick began.
     if not dry_run:
         report.discovery = discover_siblings(monitors, due, state, at=at, mirror=mirror)
-    if report.discovery.updated:
-        save_monitors(stored, mirror=mirror,
-                      changed=[m for m in stored if m.id in report.discovery.updated])
+    if report.discovery.withdrawn:
+        # Found stopped, expired or deleted in the store while its new events
+        # were being saved: not checked, emailed or recorded this tick. A
+        # record this tick created for it (never loaded) is dropped so no
+        # state document is written for a monitor that no longer runs.
+        gone = set(report.discovery.withdrawn)
+        running = [m for m in running if m.id not in gone]
+        due = [m for m in due if m.id not in gone]
+        for monitor_id in gone:
+            if state.get(monitor_id) is not None and state[monitor_id].loaded_as is None:
+                state.pop(monitor_id)
+            report.skipped.append(f"{short_id(monitor_id)} ({report.discovery.withdrawn[monitor_id].replace('_', ' ')} in the store)")
 
     # A listing read serves only monitors that are due now. Each is evaluated
     # independently against the fresh response from this tick.

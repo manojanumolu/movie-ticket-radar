@@ -204,6 +204,49 @@ def _backend() -> "_Store":
 # ──────────────────────────────────────────────────────────────────────────
 # The JSON store — the original, unchanged in behaviour
 # ──────────────────────────────────────────────────────────────────────────
+#: ``(code, label)`` sibling events, as ``MovieRef.variants`` holds them.
+Variants = tuple[tuple[str, str], ...]
+#: What :func:`update_monitor_variants` does to the stored list: it is given
+#: the list *as the store holds it now* and returns the list to store.
+VariantMerge = Callable[[Variants], Variants]
+
+
+@dataclass(frozen=True)
+class VariantUpdate:
+    """What :func:`update_monitor_variants` found and did.
+
+    ``outcome`` is one of:
+
+    * ``"updated"`` — the merged list was written; ``variants`` is it.
+    * ``"unchanged"`` — the store already held everything; nothing written.
+    * ``"missing"`` — the monitor no longer exists (deleted since the tick
+      read it). Nothing written, and nothing recreated.
+    * ``"not_running"`` — it exists but is no longer ACTIVE (stopped or
+      expired since the tick read it). Nothing written.
+
+    ``variants`` is always the list the store holds after the call (empty for
+    ``missing``), so the caller's in-memory copy can follow the store rather
+    than its own stale read.
+    """
+
+    outcome: str
+    variants: Variants = ()
+
+    @property
+    def stored(self) -> bool:
+        """Does the store now hold the caller's events (written or already there)?"""
+        return self.outcome in ("updated", "unchanged")
+
+
+def _as_variants(raw: Any) -> Variants:
+    """The stored list as ``((code, label), …)``. Firestore hands back lists."""
+    out = []
+    for item in raw or ():
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            out.append((str(item[0]), str(item[1])))
+    return tuple(out)
+
+
 class _JsonStore:
     name = "json"
 
@@ -265,6 +308,34 @@ class _JsonStore:
             payload = others + [m.to_dict() for m in monitors]
         write_json(MONITORS_FILE, payload, mirror=self._mirror(mirror),
                    message="chore: update monitors")
+
+    def update_monitor_variants(self, monitor_id: str, merge: VariantMerge, *,
+                                mirror: bool = True) -> VariantUpdate:
+        """Re-read the file and change only ``movie.variants`` of one record.
+
+        The file is read now, not taken from the tick's copy, so every other
+        record and every other field of this one is written back exactly as
+        the file holds it at this moment.
+        """
+        raw = read_json(MONITORS_FILE)
+        items = raw if isinstance(raw, list) else []
+        item = next((i for i in items if isinstance(i, dict) and i.get("id") == monitor_id
+                     and self._owns(i)), None)
+        if item is None:
+            return VariantUpdate("missing")
+        movie = item.get("movie")
+        if not isinstance(movie, dict):
+            raise ValueError(f"monitor {monitor_id[:8]} has no readable movie")
+        current = _as_variants(movie.get("variants"))
+        if item.get("status") != MonitorStatus.ACTIVE.value:
+            return VariantUpdate("not_running", current)
+        merged = tuple(merge(current))
+        if merged == current:
+            return VariantUpdate("unchanged", current)
+        movie["variants"] = [list(pair) for pair in merged]
+        write_json(MONITORS_FILE, items, mirror=self._mirror(mirror),
+                   message="chore: update monitors")
+        return VariantUpdate("updated", merged)
 
     def delete_monitor(self, monitor_id: str, *, mirror: bool = True) -> None:
         # Clear state while the monitor is still visible to this UID.  Once the
@@ -485,6 +556,63 @@ class _FirestoreStore:
             _owner_of[monitor.id] = owner
             writes.append((MONITORS, monitor.id, monitor.to_dict()))
         self.client.commit(writes)
+
+    #: Conflicting writers re-read and retry this many times before the
+    #: update is reported as failed (and retried on a later tick).
+    VARIANT_UPDATE_ATTEMPTS = 3
+
+    def update_monitor_variants(self, monitor_id: str, merge: VariantMerge, *,
+                                mirror: bool = True) -> VariantUpdate:
+        """Change only ``movie.variants`` of one monitor document, safely.
+
+        :meth:`save_monitors` writes a whole document from the caller's copy,
+        which for the worker is the copy it read at the start of the tick. A
+        sibling discovered mid-tick used to be saved that way, so a stop, an
+        expiry change or a deletion made in the app in between was undone:
+        the stale copy put the old status and end date back, and recreated a
+        deleted document. This write cannot do any of that:
+
+        * the document is read again *now*, with its version (``updateTime``);
+        * only the field path ``movie.variants`` is written (an update mask),
+          so status, ``monitor_until``, targets, owner, address and every
+          other field keep whatever the store holds;
+        * the write carries the version it was based on as a precondition,
+          so a change or a deletion made between this read and this write
+          makes Firestore refuse it — and a refused write creates nothing.
+
+        A refusal (:attr:`config.firestore.FirestoreError.conflict`) is
+        answered by reading again and deciding again, up to
+        :data:`VARIANT_UPDATE_ATTEMPTS` times. Any other failure is raised.
+        """
+        for attempt in range(1, self.VARIANT_UPDATE_ATTEMPTS + 1):
+            doc, version = self.client.get_versioned(MONITORS, monitor_id)
+            if doc is None or not self._owned(doc):
+                return VariantUpdate("missing")
+            movie = doc.get("movie")
+            if not isinstance(movie, dict):
+                raise ValueError(f"monitor {monitor_id[:8]} has no readable movie")
+            current = _as_variants(movie.get("variants"))
+            if doc.get("status") != MonitorStatus.ACTIVE.value:
+                return VariantUpdate("not_running", current)
+            merged = tuple(merge(current))
+            if merged == current:
+                return VariantUpdate("unchanged", current)
+            try:
+                self.client.update_fields(
+                    MONITORS, monitor_id,
+                    {"movie": {"variants": [list(pair) for pair in merged]}},
+                    mask=["movie.variants"], update_time=version,
+                )
+            except fs.FirestoreError as exc:
+                if not exc.conflict:
+                    raise
+                print(f"[state] monitor {monitor_id[:8]} changed while its events were being "
+                      f"saved ({exc.reason}); reading it again ({attempt}/{self.VARIANT_UPDATE_ATTEMPTS})",
+                      flush=True)
+                continue
+            return VariantUpdate("updated", merged)
+        raise fs.FirestoreError(
+            f"monitor {monitor_id[:8]} kept changing while its events were being saved", 409, "ABORTED")
 
     def delete_monitor(self, monitor_id: str, *, mirror: bool = True) -> None:
         # A direct document read of somebody else's monitor is rightly denied
@@ -1127,6 +1255,22 @@ def expire_due_monitors(monitors: list[Monitor] | None = None, *, at: datetime |
     return monitors, newly_expired
 
 
+def update_monitor_variants(monitor_id: str, merge: VariantMerge, *,
+                            mirror: bool = True) -> VariantUpdate:
+    """Store newly discovered sibling events on one monitor — that field only.
+
+    The worker's way to persist what :mod:`monitor.discovery` learned. Unlike
+    :func:`save_monitors`, it never writes the caller's copy of a monitor:
+    the store's current ``movie.variants`` is handed to ``merge`` and the
+    result written back with nothing else, and a monitor that was stopped,
+    expired or deleted meanwhile is left exactly as it is (see the stores).
+    Raises when the store cannot be written; the caller decides what that
+    means for the tick.
+    """
+    invalidate_cache("monitors")
+    return _backend().update_monitor_variants(monitor_id, merge, mirror=mirror)
+
+
 def stop_monitor(monitor_id: str, *, at: datetime | None = None, mirror: bool = True) -> Monitor | None:
     """Mark a monitor stopped *in the store*.
 
@@ -1468,6 +1612,7 @@ __all__ = [
     "READERS",
     "Scope",
     "TargetState",
+    "VariantUpdate",
     "backend_name",
     "backend_report",
     "clear_monitor_state",
@@ -1499,5 +1644,6 @@ __all__ = [
     "save_state",
     "set_scope_provider",
     "stop_monitor",
+    "update_monitor_variants",
     "upsert_monitor",
 ]

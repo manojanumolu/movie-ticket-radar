@@ -1,0 +1,774 @@
+"""The ALLU Dolby watch learns of a new BookMyShow event at its next check,
+and storing what discovery learns can never undo a change made in the app.
+
+The production case (Doomsday release, Dec 2026)
+------------------------------------------------
+Avengers: Doomsday (English, ET00439706) · ALLU Cinemas · Dolby Cinema is
+watched every five minutes. No Dolby sibling event exists yet; BookMyShow
+usually publishes a premium format as a *new* sibling event. Discovery
+re-listed the city at most every :data:`DISCOVERY_TTL` (15 min), so a Dolby
+event published just after a listing went unread for up to fifteen minutes —
+two or three five-minute checks — while it was on sale.
+
+Two defects sat on the same path and are fixed with it:
+
+* a discovered sibling was saved by writing the tick's whole (stale) copy of
+  the monitor, so a stop, an expiry change or a deletion made in the app
+  during the tick was undone — a deleted monitor was even recreated;
+* the listing was recorded as fresh *before* that save, so a failed save
+  suppressed the retry for a whole TTL.
+
+Every tick here is the real worker tick (``checker.run_once``) with
+BookMyShow faked per event code underneath the real provider and parser, and
+— where it matters — Firestore faked at the REST level with document
+versions, update masks and preconditions.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import timedelta
+from typing import Any, Callable
+
+import pytest
+
+from config import firestore as fs
+from config import store
+from monitor import checker, discovery, sharing
+from monitor import state as state_mod
+from monitor.discovery import (
+    DISCOVERY_RETRY,
+    DISCOVERY_TTL,
+    EXPEDITED_TTL,
+    EXPEDITED_WATCHES,
+    discover_siblings,
+    expedited_reason,
+    is_fresh,
+    merge_variants,
+)
+from monitor.models import Availability, Monitor, MonitorStatus, MovieRef, TheatreTarget
+from monitor.state import (
+    DUE_TOLERANCE_SECONDS,
+    MonitorState,
+    TargetState,
+    load_history,
+    load_monitors,
+    load_state,
+    upsert_monitor,
+)
+from platforms.base import PlatformBlocked
+from tests.conftest import FakeResponse, build_payload, build_quickbook
+
+# ── The film as BookMyShow lists it in production (29 Nov 2026) ──────────
+DOOMSDAY = "ET00439706"
+KNOWN = (("ET00526306", "Infinity Vision 3D"), ("ET00526287", "Infinity Vision 2D"),
+         ("ET00526396", "HDR By Barco"), ("ET00526320", "Ms - Inf Vsn 4DX 3D"))
+DOLBY = "ET00599901"                 # the Dolby Cinema event BookMyShow has yet to publish
+SHOW_DATE = "20261217"
+
+ALLU_DOLBY = TheatreTarget("ALUC", "ALLU Cinemas", "Kokapet", "Dolby Cinema")
+PRASADS_PCX = TheatreTarget("PRHY", "Prasads Multiplex", "Hyderabad", "PCX")
+
+
+def doomsday() -> MovieRef:
+    return MovieRef(
+        platform="bookmyshow", event_code=DOOMSDAY, title="Avengers: Doomsday",
+        region_code="HYD", region_slug="hyderabad", language="English",
+        source_url=f"https://in.bookmyshow.com/movies/hyderabad/avengers-doomsday/buytickets/{DOOMSDAY}",
+        variants=KNOWN,
+    )
+
+
+def listing(*, dolby: bool, extra: tuple[tuple[str, str], ...] = (), drop: tuple[str, ...] = ()) -> dict:
+    """The city QUICKBOOK answer: the Doomsday English family (+ Dolby)."""
+    children = [{"code": DOOMSDAY, "language": "English", "dimension": "2D"}]
+    children += [{"code": c, "language": "English", "dimension": d} for c, d in KNOWN if c not in drop]
+    if dolby:
+        children.append({"code": DOLBY, "language": "English", "dimension": "DOLBY CINEMA"})
+    children += [{"code": c, "language": "English", "dimension": d} for c, d in extra]
+    return build_quickbook([{"title": "Avengers: Doomsday", "url": "avengers-doomsday", "children": children}])
+
+
+def show(venue: TheatreTarget, fmt: str, status: str = "3") -> dict:
+    return {"venue_code": venue.venue_code, "venue_name": venue.venue_name, "area": venue.area,
+            "time": "07:00 PM", "time_code": "1900", "fmt": fmt, "status": status, "date": SHOW_DATE}
+
+
+#: What each event's showtimes page holds once Dolby is on sale. As in
+#: production (29 Nov), ALLU already lists Laser 4K Atmos under the base
+#: event, so before Dolby it reads SHOW_NOT_AVAILABLE; its Dolby shows are
+#: listed under the Dolby event only — exactly the blind spot.
+LIVE = {DOOMSDAY: [show(TheatreTarget("AMBH", "AMB Cinemas", "Gachibowli", "2D"), "2D"),
+                   show(replace(ALLU_DOLBY, fmt="Laser 4K Atmos"), "LASER 4K ATMOS")],
+        DOLBY: [show(ALLU_DOLBY, "DOLBY CINEMA")]}
+
+
+class BookMyShow:
+    """The real :class:`BookMyShowProvider` and parser over a fake session
+    that answers each showtimes request by its ``eventCode`` (so a test can
+    never pass by a lucky response order), plus a fake city listing."""
+
+    def __init__(self, monkeypatch):
+        from platforms.bookmyshow import BookMyShowProvider
+
+        self.dolby_published = False
+        self.dolby_on_sale = False
+        self.listing_error: Exception | None = None
+        self.listings = 0
+        self.requests: list[str] = []
+        outer = self
+
+        class Session:
+            def get(self, url, headers=None, params=None, timeout=None):
+                code = (params or {}).get("eventCode", "")
+                outer.requests.append(code)
+                shows = LIVE.get(code, []) if (code != DOLBY or outer.dolby_on_sale) else []
+                return FakeResponse(200, build_payload(shows))
+
+        class Listing:
+            slug = "bookmyshow"
+
+            def list_movies(self, region_slug):
+                outer.listings += 1
+                if outer.listing_error is not None:
+                    raise outer.listing_error
+                session = type("S", (), {"get": lambda s, *a, **k: FakeResponse(
+                    200, listing(dolby=outer.dolby_published))})()
+                return BookMyShowProvider(session=session, sleeper=lambda _s: None).list_movies(region_slug)
+
+        self.provider = BookMyShowProvider(session=Session(), sleeper=lambda _s: None)
+        monkeypatch.setattr(checker, "get_provider", lambda slug: self.provider)
+        monkeypatch.setattr(discovery, "get_provider", lambda slug: Listing())
+
+    def publish_dolby(self) -> None:
+        self.dolby_published = self.dolby_on_sale = True
+
+    def tick_counts(self) -> tuple[int, list[str]]:
+        """Listings and showtimes requests since the last call."""
+        counts = (self.listings, list(self.requests))
+        self.listings, self.requests = 0, []
+        return counts
+
+
+def watch(at, target: TheatreTarget = ALLU_DOLBY, *, interval: int = 5, movie: MovieRef | None = None,
+          owner: str = "") -> Monitor:
+    monitor = Monitor(movie=movie or doomsday(), targets=[target], interval_minutes=interval,
+                      monitor_until=at + timedelta(days=3), notify_email="watcher@example.com",
+                      date_codes=[SHOW_DATE])
+    if owner:
+        monitor.owner_uid = owner
+    return monitor
+
+
+def tick(at, sent: list | None = None, **kw):
+    sink = sent if sent is not None else []
+    return checker.run_once(at=at, mirror=False, notifier=lambda m, c: sink.append((at, m.id, c)), **kw)
+
+
+def allu_state(monitor_id: str) -> Availability | None:
+    target = load_state().get(monitor_id, MonitorState()).targets.get(ALLU_DOLBY.key)
+    return target.availability if target else None
+
+
+def minutes(at, when) -> float:
+    return (when - at).total_seconds() / 60
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Scope: exactly one watch, and only while it is unresolved
+# ══════════════════════════════════════════════════════════════════════════
+def test_the_expedited_ttl_is_the_five_minute_interval_less_the_early_check_tolerance():
+    assert DUE_TOLERANCE_SECONDS == 30                     # what is_due still allows early
+    assert EXPEDITED_TTL == timedelta(minutes=4, seconds=30)
+    assert DISCOVERY_TTL == timedelta(minutes=15)          # unchanged for everyone else
+    assert DISCOVERY_RETRY == timedelta(minutes=5)         # unchanged for everyone
+    assert [(w.event_code, w.venue_code, w.fmt, w.interval_minutes) for w in EXPEDITED_WATCHES] == [
+        (DOOMSDAY, "ALUC", "dolbycinema", 5)]
+
+
+def test_1_the_exact_allu_dolby_watch_gets_the_expedited_policy(at):
+    allu = watch(at)
+    assert expedited_reason(allu, None)                                  # never checked: unresolved
+    for unresolved in (Availability.SHOW_NOT_AVAILABLE, Availability.THEATRE_NOT_AVAILABLE,
+                       Availability.UNKNOWN, Availability.NOT_FOUND):
+        ms = MonitorState(targets={ALLU_DOLBY.key: TargetState(availability=unresolved)})
+        assert "expedited" in expedited_reason(allu, ms)
+
+
+@pytest.mark.parametrize("change", [
+    "interval-10", "other-cinema", "other-format", "dolby-2d-label", "other-movie", "other-platform",
+])
+def test_2_any_other_unresolved_watch_keeps_the_fifteen_minute_policy(at, change):
+    allu = watch(at)
+    other = {
+        "interval-10": lambda: watch(at, interval=10),
+        "other-cinema": lambda: watch(at, TheatreTarget("AMBH", "AMB Cinemas", "Gachibowli", "Dolby Cinema")),
+        "other-format": lambda: watch(at, PRASADS_PCX),
+        "dolby-2d-label": lambda: watch(at, replace(ALLU_DOLBY, fmt="Dolby Cinema 2D")),
+        "other-movie": lambda: watch(at, movie=replace(doomsday(), event_code="ET00514163")),
+        "other-platform": lambda: watch(at, movie=replace(doomsday(), platform="pvr")),
+    }[change]()
+    assert expedited_reason(allu, None) and not expedited_reason(other, None)
+    if change == "other-platform":
+        return                     # a different platform's city is a different clock entirely
+    # And through discovery itself: listed 6 minutes ago, the other watch is
+    # due and unresolved, so the city is fresh under the quarter hour.
+    clock = {"bookmyshow:hyderabad": {"at": (at - timedelta(minutes=6)).isoformat(), "ok": True}}
+    store.save_discovery(clock, mirror=False)
+    report = discover_siblings([other], [other], {}, at=at)
+    assert not report.listed and not report.expedited and report.skipped
+
+
+def test_3_a_resolved_allu_dolby_watch_no_longer_expedites_and_others_keep_their_policy(at):
+    allu, prasads = watch(at), watch(at, PRASADS_PCX, interval=10)
+    for resolved in (Availability.AVAILABLE, Availability.SOLD_OUT, Availability.NOT_BOOKABLE):
+        ms = MonitorState(targets={ALLU_DOLBY.key: TargetState(availability=resolved)})
+        assert expedited_reason(allu, ms) == ""
+    resolved = {allu.id: MonitorState(targets={ALLU_DOLBY.key: TargetState(availability=Availability.AVAILABLE)})}
+    clock = {"bookmyshow:hyderabad": {"at": (at - timedelta(minutes=6)).isoformat(), "ok": True}}
+    store.save_discovery(clock, mirror=False)
+    # Both due; ALLU resolved, Prasads unresolved: Prasads' own reason stands
+    # and is judged by the quarter hour, so 6 minutes is still fresh.
+    report = discover_siblings([allu, prasads], [allu, prasads], resolved, at=at)
+    assert report.expedited == [] and report.listed == [] and "next re-list in 9 min" in report.skipped[0]
+    # Only ALLU due and resolved: no reason to list at all.
+    report = discover_siblings([allu, prasads], [allu], resolved, at=at + timedelta(minutes=20))
+    assert not report.ran and not report.skipped
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Timing: the release is seen at the next five-minute check
+# ══════════════════════════════════════════════════════════════════════════
+def test_4_9_17_a_dolby_event_published_just_after_a_sweep_is_found_and_alerted_at_the_next_check(
+        monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    upsert_monitor(allu, mirror=False)
+    sent: list = []
+    timeline = []
+    for step in range(5):                                   # 0, 5, 10, 15, 20 min
+        now = at + timedelta(minutes=5 * step)
+        if step == 0:
+            report = tick(now, sent)
+            bms.publish_dolby()                             # published seconds after the sweep
+        else:
+            report = tick(now, sent)
+        listings, requests = bms.tick_counts()
+        timeline.append((minutes(at, now), listings, DOLBY in requests, allu_state(allu.id)))
+        if step == 1:
+            # Stored on the monitor *and* swept in the very same tick (9).
+            assert report.discovery.updated == {allu.id: [(DOLBY, "Dolby Cinema")]}
+            assert DOLBY in load_monitors()[0].movie.variant_codes
+    assert timeline == [
+        (0, 1, False, Availability.SHOW_NOT_AVAILABLE),
+        (5, 1, True, Availability.AVAILABLE),       # 5 min, not 15: the next check
+        (10, 0, True, Availability.AVAILABLE),      # resolved: no more listings
+        (15, 0, True, Availability.AVAILABLE),
+        (20, 0, True, Availability.AVAILABLE),
+    ]
+    # Exactly one alert for one genuine transition (17).
+    assert [(minutes(at, when), c.kind.value, c.fmt) for when, _, c in sent] == [
+        (5, "TICKETS_LIVE", "Dolby Cinema")]
+
+
+def test_before_the_fix_the_same_release_waited_for_the_quarter_hour(monkeypatch, at):
+    """The same timeline with the watch outside EXPEDITED_WATCHES: what
+    production did before this change, and what every other watch still does."""
+    monkeypatch.setattr(discovery, "EXPEDITED_WATCHES", ())
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    upsert_monitor(allu, mirror=False)
+    sent: list = []
+    seen = []
+    for step in range(5):
+        tick(at + timedelta(minutes=5 * step), sent)
+        if step == 0:
+            bms.publish_dolby()
+        listings, requests = bms.tick_counts()
+        seen.append((5 * step, listings, DOLBY in requests))
+    assert seen == [(0, 1, False), (5, 0, False), (10, 0, False), (15, 1, True), (20, 0, True)]
+    assert [minutes(at, when) for when, _, _ in sent] == [15]
+
+
+def test_5_a_check_thirty_seconds_early_still_relists_and_finds_the_event(monkeypatch, at):
+    """``is_due`` accepts a check up to DUE_TOLERANCE_SECONDS early (single
+    passes); a 5:00 TTL would call the city fresh at 4:30 and skip it."""
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    upsert_monitor(allu, mirror=False)
+    sent: list = []
+    tick(at, sent)
+    bms.publish_dolby()
+    bms.tick_counts()
+    early = at + timedelta(minutes=5) - timedelta(seconds=DUE_TOLERANCE_SECONDS)
+    report = tick(early, sent)
+    listings, requests = bms.tick_counts()
+    assert report.checked == [allu.id]                     # it is due at 4:30 …
+    assert listings == 1 and DOLBY in requests             # … and the city is re-listed
+    assert [minutes(at, w) for w, _, _ in sent] == [4.5]
+
+
+def test_6_a_failed_listing_keeps_the_five_minute_backoff_for_the_expedited_watch(monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    upsert_monitor(allu, mirror=False)
+    bms.listing_error = PlatformBlocked("HTTP 403 (refused)")
+    report = tick(at)
+    assert report.discovery.failed and report.checked == [allu.id]   # the check still ran
+    bms.listing_error = None
+    bms.tick_counts()
+    # 4:30 later the expedited watch is due, but a *failed* listing is retried
+    # after DISCOVERY_RETRY (5 min), exactly as before.
+    report = tick(at + EXPEDITED_TTL)
+    assert bms.tick_counts()[0] == 0 and "retry in" in report.discovery.skipped[0]
+    report = tick(at + DISCOVERY_RETRY + EXPEDITED_TTL)
+    assert bms.tick_counts()[0] == 1 and report.discovery.listed == ["hyderabad"]
+    fresh, _ = is_fresh("bookmyshow:hyderabad",
+                        {"bookmyshow:hyderabad": {"at": at.isoformat(), "ok": False}},
+                        at + timedelta(minutes=4, seconds=59), ttl=EXPEDITED_TTL)
+    assert fresh                                           # failure timing is not the TTL
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Merging: deduplicated, never destructive
+# ══════════════════════════════════════════════════════════════════════════
+def test_7_8_frequent_discovery_deduplicates_and_never_removes_an_event(monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    upsert_monitor(allu, mirror=False)
+    tick(at)
+    bms.publish_dolby()
+    # A listing that repeats Dolby and omits a known sibling.
+    monkeypatch.setattr(discovery, "family_for", lambda movie, listed: (
+        (DOLBY, "Dolby Cinema"), (DOLBY, "Dolby Cinema"), KNOWN[0], KNOWN[2]))
+    for step in range(1, 13):                              # an hour of five-minute checks
+        tick(at + timedelta(minutes=5 * step))
+    codes = load_monitors()[0].movie.variant_codes
+    assert codes.count(DOLBY) == 1 and len(codes) == len(set(codes))
+    assert set(c for c, _ in KNOWN) <= set(codes)          # none removed
+    assert merge_variants(KNOWN, [(DOLBY, "x"), (DOLBY, "y"), KNOWN[1]], own_code=DOOMSDAY) == (
+        *KNOWN, (DOLBY, "x"))
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# PR #12: intervals, shared reads and per-monitor alerts are unchanged
+# ══════════════════════════════════════════════════════════════════════════
+def test_16_both_production_watches_keep_their_intervals_and_share_reads(monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu, prasads = watch(at), watch(at, PRASADS_PCX, interval=10)
+    upsert_monitor(allu, mirror=False)
+    upsert_monitor(prasads, mirror=False)
+    sent: list = []
+    rows = []
+    for step in range(7):                                  # 0 … 30 min
+        now = at + timedelta(minutes=5 * step)
+        report = tick(now, sent)
+        if step == 0:
+            bms.publish_dolby()
+        listings, requests = bms.tick_counts()
+        rows.append((5 * step, sorted(report.checked) == sorted([allu.id, prasads.id]),
+                     allu.id in report.checked, report.fetches, report.sharing.shared_fetches,
+                     len(requests), listings))
+    assert [r[0] for r in rows if r[2]] == [0, 5, 10, 15, 20, 25, 30]       # ALLU every 5
+    assert [r[0] for r in rows if r[1]] == [0, 10, 20, 30]                  # Prasads every 10
+    assert all(r[3] == 1 for r in rows)                                     # one read per tick
+    assert [r[0] for r in rows if r[4]] == [0, 10, 20, 30]                  # shared at the boundary
+    # One read sweeps base + 4 known (+ Dolby once stored): 5 then 6 requests
+    # — no duplicate provider fetch for the second monitor.
+    assert [r[5] for r in rows] == [5, 6, 6, 6, 6, 6, 6]
+    # Listings: 0 (both unresolved) and 5 (expedited); then ALLU is resolved
+    # and only Prasads' quarter-hour rule applies (due at 10, 20, 30; listed
+    # at 20 — 15 min after 5).
+    assert [r[0] for r in rows if r[6]] == [0, 5, 20]
+    stored = {m.id: m for m in load_monitors()}
+    key = lambda m: sharing.fetch_identity(checker.with_current_variants(m.movie), m.date_codes)  # noqa: E731
+    assert key(stored[allu.id]) == key(stored[prasads.id])                  # still one read
+    assert DOLBY in stored[prasads.id].movie.variant_codes                  # both learned it
+    assert [(m, minutes(at, w)) for w, m, _ in sent] == [(allu.id, 5)]      # ALLU's alert only
+
+
+def test_16_the_alignment_hold_and_expedited_discovery_work_together(monkeypatch, at):
+    """PR #12's bounded hold: ALLU due 40 s before Prasads waits for it; the
+    released tick lists the city (expedited) and makes one shared read."""
+    bms = BookMyShow(monkeypatch)
+    allu, prasads = watch(at), watch(at, PRASADS_PCX, interval=10)
+    state_mod.save_monitors([allu, prasads], mirror=False)
+    unresolved = lambda target: {target.key: TargetState(availability=Availability.SHOW_NOT_AVAILABLE)}  # noqa: E731
+    state_mod.save_state({
+        allu.id: MonitorState(last_check_at=at - timedelta(minutes=5), targets=unresolved(ALLU_DOLBY)),
+        prasads.id: MonitorState(last_check_at=at - timedelta(minutes=10) + timedelta(seconds=40),
+                                 targets=unresolved(PRASADS_PCX)),
+    }, mirror=False)
+    bms.publish_dolby()
+    horizon = at + timedelta(minutes=45)
+    held = tick(at, align_before=horizon)
+    assert held.alignment_wait and held.checked == [] and bms.tick_counts() == (0, [])
+    released = tick(at + timedelta(seconds=40), align_before=horizon)
+    listings, requests = bms.tick_counts()
+    assert sorted(released.checked) == sorted([allu.id, prasads.id])
+    assert released.fetches == 1 and released.sharing.shared_fetches == 1
+    assert listings == 1 and released.discovery.expedited == ["hyderabad"]
+    assert requests.count(DOLBY) == 1 and len(requests) == 6
+    assert allu_state(allu.id) is Availability.AVAILABLE
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# A failed save is retried, and nothing unsaved is alerted on
+# ══════════════════════════════════════════════════════════════════════════
+def test_10_11_a_failed_sibling_save_keeps_known_checks_and_is_retried_next_check(monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    upsert_monitor(allu, mirror=False)
+    sent: list = []
+    tick(at, sent)
+    bms.publish_dolby()
+    bms.tick_counts()
+    clock_before = store.load_discovery()
+
+    def refuse(*_a, **_k):
+        raise fs.FirestoreError("Firestore unreachable (ConnectionError)")
+
+    real = discovery.update_monitor_variants
+    monkeypatch.setattr(discovery, "update_monitor_variants", refuse)
+    report = tick(at + timedelta(minutes=5), sent)
+    listings, requests = bms.tick_counts()
+    assert report.discovery.listed == ["hyderabad"] and report.discovery.save_failed
+    assert report.checked == [allu.id] and not report.failed          # known events still checked (11)
+    assert DOLBY not in requests and sent == []                        # never swept, never alerted
+    assert allu_state(allu.id) is Availability.SHOW_NOT_AVAILABLE
+    assert store.load_discovery() == clock_before                      # listing not counted (10)
+    assert DOLBY not in load_monitors()[0].movie.variant_codes
+
+    monkeypatch.setattr(discovery, "update_monitor_variants", real)
+    report = tick(at + timedelta(minutes=10), sent)
+    listings, requests = bms.tick_counts()
+    assert listings == 1 and report.discovery.updated == {allu.id: [(DOLBY, "Dolby Cinema")]}
+    assert DOLBY in requests and allu_state(allu.id) is Availability.AVAILABLE
+    assert [minutes(at, w) for w, _, _ in sent] == [10]
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Firestore: the write touches movie.variants only, and loses every race
+# ══════════════════════════════════════════════════════════════════════════
+ROOT = "projects/p/databases/(default)/documents"
+
+
+class VersionedFirestore:
+    """Firestore's REST surface as the worker uses it, with the behaviour this
+    fix depends on modelled the way the service documents it:
+
+    * every document has an ``updateTime``, bumped on each write;
+    * ``update`` with ``updateMask`` writes only those field paths, merging
+      into what is stored; without one it replaces the document;
+    * ``currentDocument.updateTime`` refuses the write with
+      FAILED_PRECONDITION (400) unless the stored version matches, and a
+      write refused that way never creates a document; ``exists: true`` on a
+      missing document is NOT_FOUND (404);
+    * a commit is atomic; an array inside an array is INVALID_ARGUMENT.
+
+    ``before_conditional`` runs once, just before the first conditional
+    write is judged — the window in which someone else's change lands.
+    ``fail_conditional`` makes conditional writes answer with that status.
+    """
+
+    def __init__(self):
+        self.docs: dict[tuple[str, str], dict[str, Any]] = {}
+        self.versions: dict[tuple[str, str], str] = {}
+        self._clock = 0
+        self.calls: list[tuple[str, dict | None]] = []
+        self.before_conditional: Callable[[], None] | None = None
+        self.fail_conditional = 0
+
+    def _bump(self, key) -> None:
+        self._clock += 1
+        self.versions[key] = f"2026-12-01T00:00:{self._clock:02d}.000000Z"
+
+    def write_raw(self, collection: str, doc: str, fields: dict[str, Any] | None) -> None:
+        """Somebody else's write (the app): replace or delete a document."""
+        key = (collection, doc)
+        if fields is None:
+            self.docs.pop(key, None)
+            self.versions.pop(key, None)
+        else:
+            self.docs[key] = fields
+            self._bump(key)
+
+    def __call__(self, method, url, token, body):
+        path = url.split("/documents", 1)[1]
+        self.calls.append((f"{method} {path}", body))
+        if method == "GET":
+            key = tuple(path.strip("/").split("/"))
+            if key not in self.docs:
+                return 404, {"error": {"code": 404, "message": "not found", "status": "NOT_FOUND"}}
+            return 200, {"name": f"{ROOT}{path}", "updateTime": self.versions[key],
+                         "fields": {k: fs.encode(v, field=k) for k, v in self.docs[key].items()}}
+        if path == ":runQuery":
+            q = body["structuredQuery"]
+            where = q.get("where") or {}
+            filters = ([where["fieldFilter"]] if "fieldFilter" in where else
+                       [f["fieldFilter"] for f in where.get("compositeFilter", {}).get("filters", [])])
+            equals = {f["field"]["fieldPath"]: fs.decode(f["value"]) for f in filters}
+            collection = q["from"][0]["collectionId"]
+            return 200, [{"document": {"name": f"{ROOT}/{c}/{d}",
+                                       "fields": {k: fs.encode(v, field=k) for k, v in fields.items()}}}
+                         for (c, d), fields in self.docs.items()
+                         if c == collection and all(fields.get(k) == v for k, v in equals.items())]
+        if path == ":commit":
+            return self._commit(body)
+        raise AssertionError(f"unexpected {method} {path}")
+
+    def _commit(self, body):
+        staged = []
+        for write in body["writes"]:
+            if "delete" in write:
+                staged.append((tuple(write["delete"].split("/")[-2:]), None, None))
+                continue
+            key = tuple(write["update"]["name"].split("/")[-2:])
+            self._reject_nested_arrays(write["update"]["fields"])
+            pre = write.get("currentDocument")
+            if pre is not None:
+                if self.before_conditional is not None:
+                    hook, self.before_conditional = self.before_conditional, None
+                    hook()
+                if self.fail_conditional:
+                    return self.fail_conditional, {"error": {"code": self.fail_conditional,
+                                                             "message": "unavailable", "status": "UNAVAILABLE"}}
+                if "updateTime" in pre and self.versions.get(key) != pre["updateTime"]:
+                    return 400, {"error": {"code": 400, "status": "FAILED_PRECONDITION",
+                                           "message": "the stored version does not match the required base version"}}
+                if pre.get("exists") is True and key not in self.docs:
+                    return 404, {"error": {"code": 404, "status": "NOT_FOUND", "message": "no entity"}}
+            fields = {k: fs.decode(v, field=k) for k, v in write["update"]["fields"].items()}
+            mask = (write.get("updateMask") or {}).get("fieldPaths")
+            staged.append((key, fields, mask))
+        for key, fields, mask in staged:
+            if fields is None:
+                self.write_raw(*key, None)
+            elif mask is None:
+                self.write_raw(*key, fields)
+            else:
+                doc = _deep_copy(self.docs.get(key, {}))
+                for field_path in mask:
+                    parts = field_path.split(".")
+                    source: Any = fields
+                    for part in parts:
+                        source = source.get(part) if isinstance(source, dict) else None
+                    target = doc
+                    for part in parts[:-1]:
+                        target = target.setdefault(part, {})
+                    if source is None:
+                        target.pop(parts[-1], None)
+                    else:
+                        target[parts[-1]] = source
+                self.write_raw(*key, doc)
+        return 200, {"writeResults": [{} for _ in staged]}
+
+    @staticmethod
+    def _reject_nested_arrays(fields):
+        def walk(value, inside_array=False):
+            if "arrayValue" in value:
+                if inside_array:
+                    raise AssertionError("INVALID_ARGUMENT: array inside an array")
+                for item in value["arrayValue"].get("values") or []:
+                    walk(item, True)
+            elif "mapValue" in value:
+                for item in (value["mapValue"].get("fields") or {}).values():
+                    walk(item, False)
+        for item in fields.values():
+            walk(item)
+
+
+def _deep_copy(value):
+    import copy
+    return copy.deepcopy(value)
+
+
+@pytest.fixture
+def firestore(monkeypatch):
+    """The worker's own Firestore store (service account: no rules) over the
+    versioned fake, installed as the backend every module reads and writes."""
+    service = VersionedFirestore()
+    client = fs.FirestoreClient("p", lambda: "worker-token", transport=service)
+    worker_store = state_mod._FirestoreStore(client, uid=None)
+    monkeypatch.setattr(state_mod, "_backend", lambda: worker_store)
+    monkeypatch.setattr(state_mod, "_owner_of", {})
+    monkeypatch.setattr(fs, "_sleep", lambda _s: None)
+    service.store = worker_store
+    return service
+
+
+def _seed(firestore, *monitors: Monitor) -> None:
+    firestore.store.save_monitors(list(monitors), mirror=False)
+
+
+def _doc(firestore, monitor: Monitor) -> dict | None:
+    return _deep_copy(firestore.docs.get(("monitors", monitor.id)))
+
+
+def _found_dolby(firestore, monitor: Monitor, at) -> discovery.DiscoveryReport:
+    """One discovery pass in which the listing names the new Dolby event."""
+    def listing_provider(slug):
+        class Listing:
+            def list_movies(self, region_slug):
+                from platforms.bookmyshow import BookMyShowProvider
+                session = type("S", (), {"get": lambda s, *a, **k: FakeResponse(200, listing(dolby=True))})()
+                return BookMyShowProvider(session=session, sleeper=lambda _s: None).list_movies(region_slug)
+        return Listing()
+    return discover_siblings([monitor], [monitor], {}, at=at, provider_for=listing_provider)
+
+
+def test_firestore_discovery_writes_only_movie_variants_with_a_version_precondition(firestore, at):
+    allu = watch(at, owner="uid-a")
+    _seed(firestore, allu)
+    before = _doc(firestore, allu)
+    firestore.calls.clear()
+    report = _found_dolby(firestore, allu, at)
+    assert report.updated == {allu.id: [(DOLBY, "Dolby Cinema")]}
+    commits = [body for call, body in firestore.calls if call == "POST :commit"]
+    assert len(commits) == 1
+    write = commits[0]["writes"][0]
+    assert write["updateMask"] == {"fieldPaths": ["movie.variants"]}
+    assert set(write["currentDocument"]) == {"updateTime"}
+    assert set(write["update"]["fields"]) == {"movie"}
+    assert set(write["update"]["fields"]["movie"]["mapValue"]["fields"]) == {"variants"}
+    after = _doc(firestore, allu)
+    assert after["movie"]["variants"] == [list(p) for p in (*KNOWN, (DOLBY, "Dolby Cinema"))]
+    after["movie"]["variants"] = before["movie"]["variants"]
+    assert after == before                                   # every other field byte-identical
+    assert allu.movie.variant_codes[-1] == DOLBY             # this tick sweeps it
+
+
+def test_12_a_concurrent_stop_is_preserved(firestore, at):
+    allu = watch(at, owner="uid-a")
+    _seed(firestore, allu)
+    stale = Monitor.from_dict(allu.to_dict())                # what the tick read: ACTIVE
+
+    def app_stops():
+        doc = _doc(firestore, allu)
+        doc["status"], doc["stopped_at"] = MonitorStatus.STOPPED.value, at.isoformat()
+        firestore.write_raw("monitors", allu.id, doc)
+
+    firestore.before_conditional = app_stops
+    report = _found_dolby(firestore, stale, at)
+    doc = _doc(firestore, allu)
+    assert doc["status"] == "STOPPED"                        # the stop stands
+    assert DOLBY not in [c for c, _ in doc["movie"]["variants"]]   # nothing written to it
+    assert report.withdrawn == {allu.id: "not_running"} and report.updated == {}
+
+
+def test_12_without_the_fix_the_stale_whole_document_write_undid_the_stop(firestore, at):
+    """Evidence for the root cause: the old path (``save_monitors`` with the
+    tick's copy) puts ACTIVE back over a stop made during the tick."""
+    allu = watch(at, owner="uid-a")
+    _seed(firestore, allu)
+    stale = Monitor.from_dict(allu.to_dict())
+    doc = _doc(firestore, allu)
+    doc["status"] = MonitorStatus.STOPPED.value
+    firestore.write_raw("monitors", allu.id, doc)            # the app stops it
+    stale.movie = replace(stale.movie, variants=(*stale.movie.variants, (DOLBY, "Dolby Cinema")))
+    firestore.store.save_monitors([stale], mirror=False, changed=[stale])
+    assert _doc(firestore, allu)["status"] == "ACTIVE"       # the bug this change removes
+
+
+def test_13_a_concurrent_expiry_change_is_preserved_and_the_event_still_stored(firestore, at):
+    allu = watch(at, owner="uid-a")
+    _seed(firestore, allu)
+    stale = Monitor.from_dict(allu.to_dict())
+    extended = (at + timedelta(days=5)).isoformat()
+
+    def app_extends():
+        doc = _doc(firestore, allu)
+        doc["monitor_until"] = extended
+        firestore.write_raw("monitors", allu.id, doc)
+
+    firestore.before_conditional = app_extends
+    report = _found_dolby(firestore, stale, at)
+    doc = _doc(firestore, allu)
+    assert doc["monitor_until"] == extended                  # the extension stands
+    assert DOLBY in [c for c, _ in doc["movie"]["variants"]]  # re-read, re-merged, stored
+    assert report.updated == {allu.id: [(DOLBY, "Dolby Cinema")]}
+    conditional = [b for c, b in firestore.calls if c == "POST :commit" and "currentDocument" in b["writes"][0]]
+    assert len(conditional) == 2                             # refused once, then based on the new version
+
+
+@pytest.mark.parametrize("when", ["before-read", "between-read-and-write"])
+def test_14_a_concurrent_deletion_is_not_undone(firestore, at, when):
+    allu = watch(at, owner="uid-a")
+    _seed(firestore, allu)
+    stale = Monitor.from_dict(allu.to_dict())
+    if when == "before-read":
+        firestore.write_raw("monitors", allu.id, None)
+    else:
+        firestore.before_conditional = lambda: firestore.write_raw("monitors", allu.id, None)
+    report = _found_dolby(firestore, stale, at)
+    assert ("monitors", allu.id) not in firestore.docs       # never recreated
+    assert report.withdrawn == {allu.id: "missing"}
+
+
+def test_14_a_deleted_monitor_is_not_checked_or_recorded_in_the_same_tick(firestore, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at, owner="uid-a")
+    _seed(firestore, allu)
+    firestore.before_conditional = lambda: firestore.write_raw("monitors", allu.id, None)
+    sent: list = []
+    report = tick(at, sent)
+    assert report.discovery.withdrawn == {allu.id: "missing"}
+    assert report.checked == [] and sent == []
+    assert not [k for k in firestore.docs if k[1] == allu.id]   # no monitor, no state document
+
+
+def test_15_alert_history_state_and_unrelated_fields_are_untouched(firestore, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu, prasads = watch(at, owner="uid-a"), watch(at, PRASADS_PCX, interval=10, owner="uid-b")
+    _seed(firestore, allu, prasads)
+    tick(at)                                                  # state documents exist now
+    firestore.write_raw("history", "h-earlier", {"owner_uid": "uid-a", "monitor_id": allu.id,
+                                                 "kind": "TICKETS_LIVE", "message": "an earlier alert"})
+    snapshot = {k: _deep_copy(v) for k, v in firestore.docs.items()}
+    bms.publish_dolby()
+    stale = [Monitor.from_dict(m.to_dict()) for m in (allu, prasads)]
+    report = discover_siblings(stale, stale, load_state(), at=at + timedelta(minutes=5))
+    assert set(report.updated) == {allu.id, prasads.id}
+    for key, before in snapshot.items():
+        after = _deep_copy(firestore.docs[key])
+        if key[0] == "monitors":
+            assert [c for c, _ in after["movie"]["variants"]][-1] == DOLBY
+            after["movie"]["variants"] = before["movie"]["variants"]
+        assert after == before, key                           # history, state, everything else
+
+
+def test_10_firestore_save_failure_leaves_discovery_retryable(firestore, monkeypatch, at):
+    allu = watch(at, owner="uid-a")
+    _seed(firestore, allu)
+    stale_clock = {"bookmyshow:hyderabad": {"at": (at - timedelta(minutes=20)).isoformat(), "ok": True}}
+    store.save_discovery(stale_clock, mirror=False)
+    firestore.fail_conditional = 503                         # retried by the client, then raised
+    report = _found_dolby(firestore, Monitor.from_dict(allu.to_dict()), at)
+    assert report.listed == ["hyderabad"] and allu.id in report.save_failed
+    assert store.load_discovery() == stale_clock             # not counted as a fresh listing
+    assert DOLBY not in [c for c, _ in _doc(firestore, allu)["movie"]["variants"]]
+    fresh, _ = is_fresh("bookmyshow:hyderabad", store.load_discovery(), at + timedelta(minutes=5),
+                        ttl=EXPEDITED_TTL)
+    assert not fresh                                         # the next due check lists again
+    firestore.fail_conditional = 0
+    report = _found_dolby(firestore, Monitor.from_dict(allu.to_dict()), at + timedelta(minutes=5))
+    assert report.updated == {allu.id: [(DOLBY, "Dolby Cinema")]}
+    assert store.load_discovery()["bookmyshow:hyderabad"]["ok"] is True
+
+
+def test_firestore_end_to_end_one_alert_and_one_history_row(firestore, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu, prasads = watch(at, owner="uid-a"), watch(at, PRASADS_PCX, interval=10, owner="uid-b")
+    _seed(firestore, allu, prasads)
+    sent: list = []
+    for step in range(5):
+        tick(at + timedelta(minutes=5 * step), sent)
+        if step == 0:
+            bms.publish_dolby()
+    assert [(m, minutes(at, w)) for w, m, _ in sent] == [(allu.id, 5)]
+    live = [d for (c, _), d in firestore.docs.items() if c == "history" and d.get("kind") == "TICKETS_LIVE"]
+    assert len(live) == 1 and live[0].get("monitor_id") == allu.id
+    doc = _doc(firestore, allu)
+    assert doc["status"] == "ACTIVE" and doc["interval_minutes"] == 5
+    assert load_history()                                    # readable through the store
