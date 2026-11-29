@@ -37,12 +37,13 @@ SINGLE_PASS_MONITOR = ["monitor/checker.py", "monitor/discovery.py",
 #: checked early because another monitor shares its listing read.
 OWN_INTERVALS = ["monitor/sharing.py"]
 SMTP_ACCEPTANCE = ["notifications/email.py"]
+CATALOGUE_DETAIL_WARNINGS = ["sync_catalogue.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
     changed = git("diff", "--name-only", PRODUCTION, "HEAD", "--", *RUNTIME).split()
     assert changed == sorted(ADMIN_ONLY_CREATION + SINGLE_PASS_MONITOR + OWN_INTERVALS
-                             + SMTP_ACCEPTANCE), changed
+                             + SMTP_ACCEPTANCE + CATALOGUE_DETAIL_WARNINGS), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():

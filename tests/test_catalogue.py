@@ -386,3 +386,21 @@ def test_stale_detail_is_re_read_on_the_next_sync(provider_factory, monkeypatch)
                  if catalogue.movie_from_entry(e).language == "Hindi")
     assert catalogue.venues_from_entry(hindi) == []          # today's read, not the old one
     assert not catalogue.is_stale(hindi)
+
+@pytest.mark.parametrize("failed", [0, 42])
+def test_catalogue_cli_reports_detail_failures_without_failing_the_sync(monkeypatch, capsys, failed):
+    import sync_catalogue
+
+    def sync(*args, **kwargs):
+        return {"status": catalogue.SyncStatus.OK, "ok": True, "movies": 45,
+                "detailed": 45 - failed, "failed": failed}
+
+    monkeypatch.setattr(sync_catalogue, "sync_region", sync)
+    assert sync_catalogue.main(["--city", "hyderabad"]) == 0
+    output = capsys.readouterr().out
+    assert f"{failed} failed" in output
+    warning = f"::warning::Hyderabad catalogue details could not be refreshed for {failed} movie(s)."
+    if failed:
+        assert warning in output
+    else:
+        assert "::warning::" not in output

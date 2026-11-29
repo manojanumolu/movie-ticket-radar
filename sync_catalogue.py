@@ -87,8 +87,12 @@ def main(argv: list[str] | None = None) -> int:
     for city, result in results:
         status = result["status"]
         if status is SyncStatus.OK:
+            failed = result.get("failed", 0)
             print(f"  {city.name}: {result['movies']} movie(s), "
-                  f"{result.get('detailed', 0)} detailed, {result.get('failed', 0)} failed")
+                  f"{result.get('detailed', 0)} detailed, {failed} failed")
+            if failed:
+                print(f"::warning::{city.name} catalogue details could not be refreshed "
+                      f"for {failed} movie(s). See the log for per-movie errors.")
         else:
             print(f"  {city.name}: {status.value} — {result.get('message', '')}")
 
