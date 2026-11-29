@@ -37,7 +37,10 @@ SINGLE_PASS_MONITOR = ["monitor/checker.py", "monitor/discovery.py",
 #: checked early because another monitor shares its listing read.
 OWN_INTERVALS = ["monitor/sharing.py"]
 SMTP_ACCEPTANCE = ["notifications/email.py"]
-CATALOGUE_DETAIL_WARNINGS = ["sync_catalogue.py"]
+CATALOGUE_DETAIL_WARNINGS = [
+    "explorer/snapshot.py", "explorer/source.py", "monitor/catalogue.py", "sync_catalogue.py",
+    "ui/components.py", "ui/explorer.py", "ui/flow.py",
+]
 
 
 def test_production_runtime_files_match_the_baseline():

@@ -518,6 +518,20 @@ def test_when_live_fails_the_snapshot_is_offered_and_labelled():
     assert kind == "snap" and "catalogue sync" in head and "Not live" in detail and "7:00 PM" in head
 
 
+@pytest.mark.parametrize("failed_date", [TOMORROW, ""])
+def test_snapshot_fallback_preserves_missing_listing_dates(failed_date):
+    from monitor.models import ReadFailure, Snapshot
+
+    movie = ramayana(variants=())
+    partial = Snapshot(movie, [], [], failures=[ReadFailure(movie.event_code, failed_date)])
+    snap.record("hyderabad", [partial], listed_ids={movie.id})
+    wanted = S.Wanted(movie, movie.id)
+    read = S.read_one(wanted, TOMORROW, live=False)
+    assert read.origin == S.SNAPSHOT and read.missing
+    assert "Some shows may be missing" in ux_freshness([read])[2]
+    assert bool(S.read_one(wanted, TODAY, live=False).missing) == (failed_date == "")
+
+
 def test_freshness_labels():
     now = datetime(2026, 9, 25, 22, 20, tzinfo=IST)
     live = S.MovieDay("m", TOMORROW, [], S.LIVE, now)

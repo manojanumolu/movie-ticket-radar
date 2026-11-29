@@ -64,6 +64,8 @@ def record_of(snapshot: Snapshot) -> dict[str, Any]:
         "read_at": to_iso(snapshot.fetched_at or now_ist()),
         "venues": venues,
         "shows": shows,
+        **({"missing_dates": sorted({failure.date_code for failure in snapshot.failures})}
+           if not snapshot.complete else {}),
     }
 
 

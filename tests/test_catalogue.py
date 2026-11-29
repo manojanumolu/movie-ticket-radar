@@ -117,6 +117,69 @@ def _patch_provider(monkeypatch, provider):
     monkeypatch.setattr(catalogue, "get_provider", lambda slug: provider)
 
 
+def test_detail_merge_keeps_failed_reads_from_each_response(make_monitor):
+    from monitor.models import ReadFailure, Snapshot
+
+    movie = make_monitor().movie
+    first = ReadFailure("ET01234567", "20260925")
+    second = ReadFailure("ET01234567", "20260927")
+
+    class Provider:
+        def fetch(self, movie, dates=None):
+            if dates is None:
+                return Snapshot(movie, [], [], bookable_dates=["20260925", "20260927"], failures=[first])
+            assert dates == ["20260925", "20260927"]
+            return Snapshot(movie, [], [], failures=[second])
+
+    result = catalogue.read_detail(Provider(), movie)
+    assert result.failures == [first, second]
+    assert not result.complete
+
+
+def test_detail_throttling_keeps_the_city_and_flags_failed_and_partial_movies(make_monitor, monkeypatch):
+    from dataclasses import replace
+
+    from explorer import snapshot as explorer_snapshot
+    from monitor.models import Snapshot, Venue
+
+    movie = make_monitor().movie
+    failed_movie = replace(movie, event_code="ET01234567")
+    calls = []
+
+    class Provider:
+        def list_movies(self, slug):
+            assert slug == "hyderabad"
+            return [movie, failed_movie]
+
+        def fetch(self, film, dates=None):
+            calls.append((film.id, dates))
+            if dates or film.id == failed_movie.id:
+                raise PlatformError("HTTP 429 (rate limited)")
+            return Snapshot(film, [Venue("ALLU", "ALLU Cinemas")], [], bookable_dates=["20260926"])
+
+    _patch_provider(monkeypatch, Provider())
+    result = catalogue.sync_region("hyderabad")
+    assert result == {"ok": True, "status": SyncStatus.PARTIAL, "movies": 2, "detailed": 0,
+                      "failed": 1, "partial": 1}
+    assert calls == [(movie.id, None), (movie.id, ["20260926"]), (failed_movie.id, None)]
+    state = catalogue.sync_state("hyderabad")
+    assert state["status"] is SyncStatus.PARTIAL and "2 movie(s)" in state["message"]
+
+    entry = catalogue.find_entry(movie.id)
+    assert entry["detail_incomplete"] is True
+    assert catalogue.venues_from_entry(entry)[0].code == "ALLU"
+    assert catalogue.find_entry(failed_movie.id)["resolved_at"] is None
+    rows = explorer_snapshot.load()["movies"]
+    assert rows[movie.id]["missing_dates"] == ["20260926"]
+    assert failed_movie.id not in rows
+
+    result = catalogue.sync_region("hyderabad")
+    assert result["failed"] == 1 and result["partial"] == 0
+    assert calls[-1] == (failed_movie.id, None) and len(calls) == 4
+    entry = catalogue.store_snapshot(Snapshot(movie, [], []), mirror=False)
+    assert "detail_incomplete" not in entry
+
+
 def test_sync_stores_movies_and_records_success(provider_factory, monkeypatch):
     provider = provider_factory([QUICKBOOK_HYD])
     _patch_provider(monkeypatch, provider)
@@ -317,7 +380,7 @@ def test_a_refused_sibling_keeps_the_base_answer(provider_factory):
 
 def test_sync_shows_every_theatre_of_the_film_not_one_format_of_it(provider_factory, monkeypatch):
     provider = provider_factory([ENCORE, build_payload(ENCORE_2D), build_payload(ENCORE_4DX),
-                                 build_payload(ENCORE_MS), build_payload([])])
+                                 build_payload(ENCORE_MS), build_payload([]), build_payload([])])
     _patch_provider(monkeypatch, provider)
     result = catalogue.sync_region("hyderabad", mirror=False, detail=True)
     assert result["detailed"] == 2 and result["failed"] == 0
@@ -344,7 +407,7 @@ def test_detail_is_re_read_when_the_listing_gains_a_sibling(provider_factory, mo
 
     _patch_provider(monkeypatch, provider_factory([ENCORE, build_payload(ENCORE_2D),
                                                    build_payload(ENCORE_4DX), build_payload(ENCORE_MS),
-                                                   build_payload([])]))
+                                                   build_payload([]), build_payload([])]))
     result = catalogue.sync_region("hyderabad", mirror=False, detail=True)
     assert result["detailed"] == 2
     english = next(e for e in catalogue.list_entries("hyderabad")
@@ -379,7 +442,7 @@ def test_stale_detail_is_re_read_on_the_next_sync(provider_factory, monkeypatch)
     save_catalogue(data, mirror=False)
     assert catalogue.is_stale(row)
 
-    _patch_provider(monkeypatch, provider_factory([QUICKBOOK_HYD, build_payload([])]))
+    _patch_provider(monkeypatch, provider_factory([QUICKBOOK_HYD, build_payload([]), build_payload([])]))
     result = catalogue.sync_region("hyderabad", mirror=False, detail=True)
     assert result["detailed"] == 1 and result["failed"] == 0
     hindi = next(e for e in catalogue.list_entries("hyderabad")
@@ -387,20 +450,22 @@ def test_stale_detail_is_re_read_on_the_next_sync(provider_factory, monkeypatch)
     assert catalogue.venues_from_entry(hindi) == []          # today's read, not the old one
     assert not catalogue.is_stale(hindi)
 
-@pytest.mark.parametrize("failed", [0, 42])
-def test_catalogue_cli_reports_detail_failures_without_failing_the_sync(monkeypatch, capsys, failed):
+@pytest.mark.parametrize(("failed", "partial"), [(0, 0), (42, 0), (2, 1)])
+def test_catalogue_cli_reports_detail_failures_without_failing_the_sync(monkeypatch, capsys, failed, partial):
     import sync_catalogue
 
     def sync(*args, **kwargs):
-        return {"status": catalogue.SyncStatus.OK, "ok": True, "movies": 45,
-                "detailed": 45 - failed, "failed": failed}
+        return {"status": SyncStatus.PARTIAL if failed or partial else SyncStatus.OK,
+                "ok": True, "movies": 45, "detailed": 45 - failed - partial,
+                "failed": failed, "partial": partial}
 
     monkeypatch.setattr(sync_catalogue, "sync_region", sync)
     assert sync_catalogue.main(["--city", "hyderabad"]) == 0
     output = capsys.readouterr().out
     assert f"{failed} failed" in output
-    warning = f"::warning::Hyderabad catalogue details could not be refreshed for {failed} movie(s)."
-    if failed:
+    assert f"{partial} partial" in output
+    warning = f"::warning::Hyderabad catalogue details could not be fully refreshed for {failed + partial} movie(s)."
+    if failed or partial:
         assert warning in output
     else:
         assert "::warning::" not in output
