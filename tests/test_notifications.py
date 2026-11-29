@@ -119,6 +119,48 @@ def test_send_without_a_recipient_raises(monkeypatch):
         mail.send_email("", "subject", "<p>x</p>", "x")
 
 
+@pytest.mark.parametrize("accepted", [True, False])
+def test_smtp_cleanup_does_not_change_whether_the_message_was_accepted(monkeypatch, capsys, accepted):
+    import smtplib
+
+    monkeypatch.setenv("GMAIL_ADDRESS", "me@gmail.com")
+    monkeypatch.setenv("GMAIL_APP_PASSWORD", "fake password")
+
+    class SMTP(smtplib.SMTP):
+        def __init__(self):
+            self.sent = 0
+            self.closed = False
+
+        def login(self, address, password):
+            pass
+
+        def send_message(self, message):
+            if not accepted:
+                raise smtplib.SMTPDataError(451, b"Temporary delivery failure")
+            self.sent += 1
+            return {}
+
+        def docmd(self, cmd):
+            assert cmd == "QUIT"
+            if accepted:
+                return 421, b"Connection closing"
+            return 221, b"Bye"
+
+        def close(self):
+            self.closed = True
+
+    server = SMTP()
+    monkeypatch.setattr(smtplib, "SMTP_SSL", lambda *args, **kwargs: server)
+    if accepted:
+        mail.send_email("you@example.com", "subject", "<p>x</p>", "x")
+        assert "SMTP cleanup failed after acceptance" in capsys.readouterr().out
+    else:
+        with pytest.raises(mail.NotificationError, match="SMTPDataError"):
+            mail.send_email("you@example.com", "subject", "<p>x</p>", "x")
+    assert server.closed
+    assert server.sent == int(accepted)
+
+
 def test_auth_failure_message_does_not_leak_the_credential(monkeypatch):
     import smtplib
 

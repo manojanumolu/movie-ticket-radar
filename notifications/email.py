@@ -109,18 +109,25 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
     msg.set_content(text)
     msg.add_alternative(html, subtype="html")
 
+    accepted = False
     try:
         with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=SMTP_TIMEOUT) as server:
             server.login(address, password)
             server.send_message(msg)
-    except smtplib.SMTPAuthenticationError:
-        # Never echo the exception body — it can contain the credential.
-        raise NotificationError(
-            "Gmail rejected the login. Check GMAIL_ADDRESS and that "
-            "GMAIL_APP_PASSWORD is a 16-character app password."
-        ) from None
-    except (smtplib.SMTPException, OSError) as exc:
-        raise NotificationError(f"Could not send mail: {type(exc).__name__}") from None
+            accepted = True
+    except OSError as exc:
+        # The context manager sends QUIT after DATA was accepted. A failed
+        # teardown must not re-arm an alert that Gmail already accepted.
+        if accepted:
+            print(f"[email] SMTP cleanup failed after acceptance ({type(exc).__name__})")
+        elif isinstance(exc, smtplib.SMTPAuthenticationError):
+            # Never echo the exception body because it can contain the credential.
+            raise NotificationError(
+                "Gmail rejected the login. Check GMAIL_ADDRESS and that "
+                "GMAIL_APP_PASSWORD is a 16-character app password."
+            ) from None
+        else:
+            raise NotificationError(f"Could not send mail: {type(exc).__name__}") from None
 
     print(f"[email] sent '{subject}' to {_mask(to)}")
 
