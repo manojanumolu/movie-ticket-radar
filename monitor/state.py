@@ -209,6 +209,32 @@ Variants = tuple[tuple[str, str], ...]
 #: What :func:`update_monitor_variants` does to the stored list: it is given
 #: the list *as the store holds it now* and returns the list to store.
 VariantMerge = Callable[[Variants], Variants]
+#: Asked about the monitor *as the store holds it now*, on every read
+#: (including each re-read after a conflict): '' when it is still the watch,
+#: in a state, the caller's change was computed for; otherwise why not.
+VariantCheck = Callable[[Monitor], str]
+
+
+def _judge(raw: dict[str, Any], monitor_id: str, check: "VariantCheck | None") -> "VariantUpdate | None":
+    """The early answer for a freshly read document, or None to go on."""
+    movie = raw.get("movie")
+    if not isinstance(movie, dict):
+        raise ValueError(f"monitor {monitor_id[:8]} has no readable movie")
+    current = _as_variants(movie.get("variants"))
+    if raw.get("status") != MonitorStatus.ACTIVE.value:
+        return VariantUpdate("not_running", current)
+    if policy.unknown_fields(raw):
+        # Not a document this application wrote: never written to, never checked.
+        return VariantUpdate("ineligible", current, "the stored document carries unknown fields")
+    if check is not None:
+        try:
+            fresh = Monitor.from_dict({**raw, "id": monitor_id})
+        except (KeyError, TypeError, ValueError) as exc:
+            return VariantUpdate("ineligible", current, f"unreadable ({type(exc).__name__})")
+        reason = check(fresh)
+        if reason:
+            return VariantUpdate("ineligible", current, reason)
+    return None
 
 
 @dataclass(frozen=True)
@@ -223,6 +249,10 @@ class VariantUpdate:
       read it). Nothing written, and nothing recreated.
     * ``"not_running"`` — it exists but is no longer ACTIVE (stopped or
       expired since the tick read it). Nothing written.
+    * ``"ineligible"`` — it exists and is ACTIVE, but the caller's ``check``
+      refused the definition the store holds *now* (it expired, or it is no
+      longer the watch the discovery was made for). Nothing written;
+      ``reason`` says why.
 
     ``variants`` is always the list the store holds after the call (empty for
     ``missing``), so the caller's in-memory copy can follow the store rather
@@ -231,6 +261,7 @@ class VariantUpdate:
 
     outcome: str
     variants: Variants = ()
+    reason: str = ""
 
     @property
     def stored(self) -> bool:
@@ -310,12 +341,13 @@ class _JsonStore:
                    message="chore: update monitors")
 
     def update_monitor_variants(self, monitor_id: str, merge: VariantMerge, *,
-                                mirror: bool = True) -> VariantUpdate:
+                                mirror: bool = True, check: VariantCheck | None = None) -> VariantUpdate:
         """Re-read the file and change only ``movie.variants`` of one record.
 
         The file is read now, not taken from the tick's copy, so every other
         record and every other field of this one is written back exactly as
-        the file holds it at this moment.
+        the file holds it at this moment — and ``check`` judges that record,
+        not the tick's copy.
         """
         raw = read_json(MONITORS_FILE)
         items = raw if isinstance(raw, list) else []
@@ -323,12 +355,11 @@ class _JsonStore:
                      and self._owns(i)), None)
         if item is None:
             return VariantUpdate("missing")
-        movie = item.get("movie")
-        if not isinstance(movie, dict):
-            raise ValueError(f"monitor {monitor_id[:8]} has no readable movie")
+        early = _judge(item, monitor_id, check)
+        if early is not None:
+            return early
+        movie = item["movie"]
         current = _as_variants(movie.get("variants"))
-        if item.get("status") != MonitorStatus.ACTIVE.value:
-            return VariantUpdate("not_running", current)
         merged = tuple(merge(current))
         if merged == current:
             return VariantUpdate("unchanged", current)
@@ -562,7 +593,7 @@ class _FirestoreStore:
     VARIANT_UPDATE_ATTEMPTS = 3
 
     def update_monitor_variants(self, monitor_id: str, merge: VariantMerge, *,
-                                mirror: bool = True) -> VariantUpdate:
+                                mirror: bool = True, check: VariantCheck | None = None) -> VariantUpdate:
         """Change only ``movie.variants`` of one monitor document, safely.
 
         :meth:`save_monitors` writes a whole document from the caller's copy,
@@ -580,6 +611,15 @@ class _FirestoreStore:
           so a change or a deletion made between this read and this write
           makes Firestore refuse it — and a refused write creates nothing.
 
+        Every read — the first and each re-read after a conflict — is judged
+        afresh: a document that is gone, no longer ACTIVE, carries fields this
+        application never writes, or that ``check`` refuses (expired since,
+        or no longer the watch the discovery was made for) is left untouched
+        and reported. A change computed for one definition is therefore never
+        applied to another under the same ID, and because the write is
+        conditioned on the version that was judged, what was judged is
+        exactly what the write lands on.
+
         A refusal (:attr:`config.firestore.FirestoreError.conflict`) is
         answered by reading again and deciding again, up to
         :data:`VARIANT_UPDATE_ATTEMPTS` times. Any other failure is raised.
@@ -588,12 +628,10 @@ class _FirestoreStore:
             doc, version = self.client.get_versioned(MONITORS, monitor_id)
             if doc is None or not self._owned(doc):
                 return VariantUpdate("missing")
-            movie = doc.get("movie")
-            if not isinstance(movie, dict):
-                raise ValueError(f"monitor {monitor_id[:8]} has no readable movie")
-            current = _as_variants(movie.get("variants"))
-            if doc.get("status") != MonitorStatus.ACTIVE.value:
-                return VariantUpdate("not_running", current)
+            early = _judge(doc, monitor_id, check)
+            if early is not None:
+                return early
+            current = _as_variants(doc["movie"].get("variants"))
             merged = tuple(merge(current))
             if merged == current:
                 return VariantUpdate("unchanged", current)
@@ -1256,7 +1294,7 @@ def expire_due_monitors(monitors: list[Monitor] | None = None, *, at: datetime |
 
 
 def update_monitor_variants(monitor_id: str, merge: VariantMerge, *,
-                            mirror: bool = True) -> VariantUpdate:
+                            mirror: bool = True, check: VariantCheck | None = None) -> VariantUpdate:
     """Store newly discovered sibling events on one monitor — that field only.
 
     The worker's way to persist what :mod:`monitor.discovery` learned. Unlike
@@ -1268,7 +1306,7 @@ def update_monitor_variants(monitor_id: str, merge: VariantMerge, *,
     means for the tick.
     """
     invalidate_cache("monitors")
-    return _backend().update_monitor_variants(monitor_id, merge, mirror=mirror)
+    return _backend().update_monitor_variants(monitor_id, merge, mirror=mirror, check=check)
 
 
 def stop_monitor(monitor_id: str, *, at: datetime | None = None, mirror: bool = True) -> Monitor | None:

@@ -832,6 +832,9 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
 
     running: list[Monitor] = []
     due: list[Monitor] = []
+    #: Due on their own interval — as opposed to checked now only because the
+    #: run was forced ("Check now"). Discovery's expedited policy uses this.
+    naturally_due: set[str] = set()
     for monitor in monitors:
         if not monitor.is_running(at):
             if not monitor_id or monitor.id == monitor_id:
@@ -841,7 +844,9 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         running.append(monitor)
         if monitor_id and monitor.id != monitor_id:
             continue
-        if force or is_due(monitor, ms):
+        if is_due(monitor, ms):
+            naturally_due.add(monitor.id)
+        if force or monitor.id in naturally_due:
             due.append(monitor)
 
     if align_before is not None and not force and not monitor_id:
@@ -859,19 +864,27 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     # stale copy of a monitor back over a stop, an expiry change or a
     # deletion made in the app since the tick began.
     if not dry_run:
-        report.discovery = discover_siblings(monitors, due, state, at=at, mirror=mirror)
+        report.discovery = discover_siblings(monitors, due, state, at=at, mirror=mirror,
+                                             naturally_due=naturally_due)
     if report.discovery.withdrawn:
-        # Found stopped, expired or deleted in the store while its new events
-        # were being saved: not checked, emailed or recorded this tick. A
-        # record this tick created for it (never loaded) is dropped so no
-        # state document is written for a monitor that no longer runs.
-        gone = set(report.discovery.withdrawn)
-        running = [m for m in running if m.id not in gone]
-        due = [m for m in due if m.id not in gone]
-        for monitor_id in gone:
-            if state.get(monitor_id) is not None and state[monitor_id].loaded_as is None:
-                state.pop(monitor_id)
-            report.skipped.append(f"{short_id(monitor_id)} ({report.discovery.withdrawn[monitor_id].replace('_', ' ')} in the store)")
+        # Found deleted, stopped, expired or changed in the store while its
+        # new events were being saved: not checked, emailed or recorded this
+        # tick. A deleted monitor's record is dropped from this tick's state
+        # *and* from ``carry`` — the segment's memory of unsaved records, laid
+        # over the state above — or the end-of-tick save (or a later tick's)
+        # would write a state document for a monitor that no longer exists.
+        # A monitor that still exists keeps its carried record; only one this
+        # tick created for it (never loaded) is dropped.
+        for withdrawn_id, why in report.discovery.withdrawn.items():
+            running = [m for m in running if m.id != withdrawn_id]
+            due = [m for m in due if m.id != withdrawn_id]
+            if why == "missing":
+                state.pop(withdrawn_id, None)
+                if carry is not None:
+                    carry.pop(withdrawn_id, None)
+            elif state.get(withdrawn_id) is not None and state[withdrawn_id].loaded_as is None:
+                state.pop(withdrawn_id)
+            report.skipped.append(f"{short_id(withdrawn_id)} ({why.replace('_', ' ')} in the store)")
 
     # A listing read serves only monitors that are due now. Each is evaluated
     # independently against the fresh response from this tick.
