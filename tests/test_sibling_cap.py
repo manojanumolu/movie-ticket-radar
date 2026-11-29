@@ -30,6 +30,18 @@ OWN = "ET00000001"
 LIMIT = policy.MAX_VARIANTS
 
 
+@pytest.fixture(autouse=True)
+def worker_view():
+    """Discovery runs in the worker, which sees every owner's monitors — not
+    in a signed-in page (an app test earlier in the run may have left the
+    app's scope provider registered). Same as ``test_sharing_alignment``."""
+    state.set_scope_provider(None)
+    state.invalidate_cache()
+    yield
+    state.set_scope_provider(None)
+    state.invalidate_cache()
+
+
 def code(i: int) -> str:
     return f"ET9{i:07d}"
 

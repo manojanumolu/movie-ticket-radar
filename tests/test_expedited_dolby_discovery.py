@@ -70,6 +70,17 @@ ALLU_DOLBY = TheatreTarget("ALUC", "ALLU Cinemas", "Kokapet", "Dolby Cinema")
 PRASADS_PCX = TheatreTarget("PRHY", "Prasads Multiplex", "Hyderabad", "PCX")
 
 
+@pytest.fixture(autouse=True)
+def worker_view():
+    """Every tick here is the worker's: no signed-in page scope, whatever an
+    app test earlier in the run left registered (as in test_sharing_alignment)."""
+    state_mod.set_scope_provider(None)
+    state_mod.invalidate_cache()
+    yield
+    state_mod.set_scope_provider(None)
+    state_mod.invalidate_cache()
+
+
 def doomsday() -> MovieRef:
     return MovieRef(
         platform="bookmyshow", event_code=DOOMSDAY, title="Avengers: Doomsday",
