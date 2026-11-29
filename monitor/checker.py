@@ -890,11 +890,10 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
     """Evaluate one monitor against a listing already read, alert on what
     changed and record it. Returns True when its state record changed.
 
-    The order is the guarantee: the alert is marked as sent and that mark is
-    written to the store, *then* the email goes out. A mark the store cannot
-    take holds the alert back (it is still owed, and the next check sends
-    it); a send that fails takes the mark back (retried next check). So a
-    store failure can delay an alert but never makes it go out twice.
+    Reserve the alert in the store before contacting SMTP. A definitive
+    failure allows a later eligible check to retry. Process loss before
+    SMTP acceptance can leave an unsent alert reserved, and losing the
+    SMTP reply can leave acceptance unknown.
     """
     ms = state[monitor.id]
     print(f"[checker] {short_id(monitor.id)} — {monitor.movie.title} "
@@ -928,23 +927,21 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             report.would_send.append(change)
             print(f"    [dry-run] would email: {change.headline} ({change.venue_name} · {change.fmt})")
             continue
-        # Write-ahead: "this was announced" reaches the store *before* the
-        # email goes out. A store that cannot take it holds the alert back
-        # (still owed, sent by the next check that can record it) instead of
-        # sending one the store will not remember — which, in a single-pass
-        # run with no memory between runs, would be sent again next run.
+        # Persist the reservation before sending. A restart can then avoid
+        # repeating an accepted alert, but cannot tell whether SMTP accepted
+        # a reserved alert when the previous process died.
         previous = copy.deepcopy(ms.targets.get(change.target_key))
         mark_notified(change, ms, at)
         if not _persist_now(state, carry, monitor.id, mirror=mirror, park=False):
             _unmark(ms, change.target_key, previous)
             report.email_errors.append(f"{short_id(monitor.id)}: held back — the store could not "
-                                       "record it before sending; sent on the next check")
-            print("    alert held back: the store could not record it first — sent on the next check")
+                                       "record it before sending; eligible to retry on the next check")
+            print("    alert held back: the store could not record it first. Will retry if still eligible.")
             continue
         try:
             notifier(monitor, change)
         except Exception as exc:  # noqa: BLE001 - retried on the next tick
-            # Not sent: take the mark back so the next check sends it.
+            # Rearm for the next eligible check. A lost SMTP reply can leave acceptance ambiguous.
             _unmark(ms, change.target_key, previous)
             report.email_errors.append(f"{short_id(monitor.id)}: {exc}")
             ms.last_email_error = f"{type(exc).__name__}: {exc}"[:300]
