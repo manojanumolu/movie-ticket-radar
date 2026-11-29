@@ -12,14 +12,14 @@ Pinned here, layer by layer:
 
 1. ``FirestoreClient`` retries what passes (network, 429, 5xx) a bounded
    number of times with growing, jittered waits — and nothing else.
-2. ``run_once`` isolates each monitor, saves state as soon as an alert has
-   gone out, and never lets the activity log cost a check.
+2. ``run_once`` isolates each monitor, reserves alerts before SMTP, and
+   handles the activity log independently of the check.
 3. ``run_loop`` survives a tick that raises, backs off, remembers what it
    could not save, stops on a refusal no retry will fix, and attempts the
    handover on every ending that is not "nothing left to do".
 
-Delivery is at-least-once, and the tests say so: a segment that dies with
-unsaved state can still repeat an alert.
+The write-ahead reservation reduces retries after acceptance. A crash can
+leave the same stored state before or after SMTP acceptance.
 """
 
 from __future__ import annotations
@@ -303,6 +303,29 @@ def test_an_email_that_fails_is_not_marked_sent_and_goes_out_once_when_it_can(li
         run_once(at=live.now + timedelta(minutes=minutes), force=True, notifier=notify)
     assert live.inbox == [(m.id, "TICKETS_LIVE")], "retried until sent, then never again"
     assert live.stored(m).last_email_error == ""
+
+
+@pytest.mark.parametrize("smtp_accepted", [False, True])
+def test_process_loss_leaves_the_same_alert_reservation_before_or_after_smtp(live, smtp_accepted):
+    monitor = live.seed(_monitor("ET1", live.now), checked=False)
+
+    def interrupted_notifier(item, change):
+        if smtp_accepted:
+            live.notify(item, change)
+        raise SystemExit("simulated worker termination")
+
+    with pytest.raises(SystemExit, match="simulated worker termination"):
+        run_once(at=live.now, force=True, notifier=interrupted_notifier)
+
+    # The next worker sees the same reservation and no send history in either case.
+    stored = live.stored(monitor)
+    assert _target(stored).notified_at == live.now
+    assert not live.docs.get("history")
+
+    report = run_once(at=live.now + timedelta(minutes=10), notifier=live.notify)
+    assert report.checked == [monitor.id]
+    assert report.emails_sent == 0
+    assert live.inbox == ([(monitor.id, "TICKETS_LIVE")] if smtp_accepted else [])
 
 
 def test_the_sent_mark_reaches_the_store_before_anything_else_can_fail(live):

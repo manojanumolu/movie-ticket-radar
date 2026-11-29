@@ -532,6 +532,12 @@ def step_theatres() -> list[Venue]:
         st.caption("Pick a movie first.")
         return []
 
+    catalogue_view = cv.view(slug)
+    entry = catalogue_view.by_id.get(movie.id, {})
+    incomplete = entry.get("detail_incomplete") or (
+        not entry.get("resolved_at") and catalogue_view.sync["status"].value == "PARTIAL"
+    )
+
     # Every theatre the catalogue holds for *this* movie — the whole film,
     # every format, nothing added and nothing left out. When show dates were
     # chosen (a return from the last step), "listed" means listed on them.
@@ -539,7 +545,7 @@ def step_theatres() -> list[Venue]:
     venues = cv.venues(movie.id, slug)
     not_on_dates = cv.coming_soon_codes(movie.id, slug, [v.code for v in venues], dates) if dates else set()
     venues = [v for v in venues if v.code not in not_on_dates]
-    directory = cv.view(slug).directory
+    directory = catalogue_view.directory
 
     head, action = st.columns([3.2, 1], vertical_alignment="center")
     with head:
@@ -550,11 +556,13 @@ def step_theatres() -> list[Venue]:
         st.button("Select all", key="select_all", use_container_width=True,
                   icon=":material/done_all:", on_click=_select_all, args=(venues,),
                   help="Select every theatre showing this movie (again to clear)")
+    if incomplete:
+        st.warning("The latest theatre details are incomplete. Some theatres or formats may be missing.")
     if not venues and not directory:
         problem = st.session_state.get("detail_problem", "")
         if problem:
             C.catalogue_banner("BLOCKED", problem, "", 0)
-        else:
+        elif not incomplete:
             C.catalogue_banner("EMPTY", "", ago(cv.view(movie.region_slug).sync["at"]), 0)
             st.caption(
                 f"{platform_name(movie.platform)} lists **{movie.title}** but hasn't published any theatres for "

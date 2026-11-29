@@ -518,6 +518,20 @@ def test_when_live_fails_the_snapshot_is_offered_and_labelled():
     assert kind == "snap" and "catalogue sync" in head and "Not live" in detail and "7:00 PM" in head
 
 
+@pytest.mark.parametrize("failed_date", [TOMORROW, ""])
+def test_snapshot_fallback_preserves_missing_listing_dates(failed_date):
+    from monitor.models import ReadFailure, Snapshot
+
+    movie = ramayana(variants=())
+    partial = Snapshot(movie, [], [], failures=[ReadFailure(movie.event_code, failed_date)])
+    snap.record("hyderabad", [partial], listed_ids={movie.id})
+    wanted = S.Wanted(movie, movie.id)
+    read = S.read_one(wanted, TOMORROW, live=False)
+    assert read.origin == S.SNAPSHOT and read.missing
+    assert "Some shows may be missing" in ux_freshness([read])[2]
+    assert bool(S.read_one(wanted, TODAY, live=False).missing) == (failed_date == "")
+
+
 def test_freshness_labels():
     now = datetime(2026, 9, 25, 22, 20, tzinfo=IST)
     live = S.MovieDay("m", TOMORROW, [], S.LIVE, now)
@@ -735,6 +749,19 @@ def test_no_shows_is_an_honest_empty_state(page_env):
     app = ok(run(sx_date="20260928"))
     app = pick_movie(app, "Kantara")
     assert "Nothing listed for this date" in body(app)
+
+
+def test_empty_snapshot_does_not_claim_there_are_no_live_showtimes(page_env):
+    from monitor.models import Snapshot
+
+    bms, _ = page_env
+    movie = catalogue.movie_from_entry(ENTRIES[-1])
+    bms.answers[movie.event_code] = 403
+    snap.record("hyderabad", [Snapshot(movie, [], [])], listed_ids={movie.id})
+    app = pick_movie(ok(run(sx_date="20260928")), "Kantara")
+    text = body(app)
+    assert "No showtimes in the saved results" in text
+    assert "BookMyShow lists no shows" not in text
 
 
 def test_reruns_do_not_read_again(page_env):

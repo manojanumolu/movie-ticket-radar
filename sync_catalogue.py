@@ -86,9 +86,13 @@ def main(argv: list[str] | None = None) -> int:
     ok = [r for _, r in results if r["ok"]]
     for city, result in results:
         status = result["status"]
-        if status is SyncStatus.OK:
+        if status in (SyncStatus.OK, SyncStatus.PARTIAL):
+            failed, partial = result.get("failed", 0), result.get("partial", 0)
             print(f"  {city.name}: {result['movies']} movie(s), "
-                  f"{result.get('detailed', 0)} detailed, {result.get('failed', 0)} failed")
+                  f"{result.get('detailed', 0)} detailed, {partial} partial, {failed} failed")
+            if failed or partial:
+                print(f"::warning::{city.name} catalogue details could not be fully refreshed "
+                      f"for {failed + partial} movie(s). See the log for per-movie errors.")
         else:
             print(f"  {city.name}: {status.value} — {result.get('message', '')}")
 

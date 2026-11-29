@@ -440,7 +440,10 @@ def _snapshot_day(w: Wanted, date_code: str, error: str, data: dict | Callable[[
         return MovieDay(w.movie_id, date_code, [], FAILED, None, error=error)
     shows = shows_from_snapshot(rec, w.movie, w.movie_id, title=w.title, poster=w.poster,
                                 base_format=w.base_format)
-    return MovieDay(w.movie_id, date_code, shows, SNAPSHOT, parse_iso(rec.get("read_at")), error=error)
+    missing_dates = rec.get("missing_dates", [])
+    incomplete = isinstance(missing_dates, list) and ("" in missing_dates or date_code in missing_dates)
+    return MovieDay(w.movie_id, date_code, shows, SNAPSHOT, parse_iso(rec.get("read_at")), error=error,
+                    missing=["The catalogue sync could not read all listings"] if incomplete else [])
 
 
 def read_one(w: Wanted, date_code: str, *, force: bool = False, live: bool = True,

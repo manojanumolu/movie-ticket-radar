@@ -20,7 +20,7 @@ catalogue untouched rather than replacing it with an empty one.
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Callable
@@ -30,6 +30,7 @@ from config.timezone import now_ist, parse_iso, to_iso
 from monitor.models import (
     Availability,
     MovieRef,
+    ReadFailure,
     SeatCategory,
     Snapshot,
     Venue,
@@ -71,6 +72,7 @@ class SyncStatus(str, Enum):
     """
 
     OK = "OK"                # synced, movies found
+    PARTIAL = "PARTIAL"      # city listing answered, some attempted detail was incomplete
     EMPTY = "EMPTY"          # synced, the city really has nothing listed
     BLOCKED = "BLOCKED"      # bot check / WAF refused us
     ERROR = "ERROR"          # network or parse failure
@@ -111,6 +113,7 @@ def entry_from_snapshot(snapshot: Snapshot) -> dict[str, Any]:
         "closed_dates": list(snapshot.closed_dates),
         "showtime_count": len(snapshot.showtimes),
         "resolved_at": to_iso(snapshot.fetched_at or now_ist()),
+        **({"detail_incomplete": True} if not snapshot.complete else {}),
     }
 
 
@@ -212,7 +215,9 @@ def read_detail(provider, movie: MovieRef) -> Snapshot:
     except Exception as exc:  # noqa: BLE001 - the extra dates are a bonus; the default date's read stands
         print(f"[catalogue]   {snapshot.movie.title or snapshot.movie.event_code}: "
               f"further dates {extra} not read ({type(exc).__name__}); keeping the default date")
-        return snapshot
+        failures = [ReadFailure(snapshot.movie.event_code, date, type(exc).__name__,
+                                blocked=isinstance(exc, PlatformBlocked)) for date in extra]
+        return replace(snapshot, failures=[*snapshot.failures, *failures])
     return merge_snapshots(snapshot, more)
 
 
@@ -239,11 +244,12 @@ def merge_snapshots(first: Snapshot, second: Snapshot) -> Snapshot:
         closed_dates=[d for d in dedupe([*first.closed_dates, *second.closed_dates])
                       if d not in set(first.bookable_dates) | set(second.bookable_dates)],
         fetched_at=first.fetched_at,
+        failures=[*first.failures, *second.failures],
     )
 
 
 def is_detailed(entry: dict[str, Any]) -> bool:
-    """Has this movie's theatre/format detail been read yet?"""
+    """Has a detail snapshot been stored for the movie? It can be incomplete."""
     return entry.get("resolved_at") is not None
 
 
@@ -477,7 +483,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
 
     _upsert(entries, region_slug=region_slug, mirror=mirror, platform=platform)
 
-    detailed = failed = 0
+    detailed = failed = partial = 0
     #: This sync's reads, kept for the Showtime Explorer's snapshot (below).
     read: list[Snapshot] = []
     city_read = getattr(provider, "city_snapshots", None)
@@ -495,7 +501,8 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
             for snapshot in snapshots:
                 if snapshot.movie.id in listed:
                     store_snapshot(snapshot, mirror=False)
-                    detailed += 1
+                    detailed += int(snapshot.complete)
+                    partial += int(not snapshot.complete)
     elif detail:
         # Never-detailed rows first, then the stalest, up to the limit.
         pending = sorted(
@@ -519,7 +526,10 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 continue
             store_snapshot(snapshot, mirror=False)
             read.append(snapshot)
-            detailed += 1
+            detailed += int(snapshot.complete)
+            partial += int(not snapshot.complete)
+            if not snapshot.complete:
+                say(f"  {snapshot.movie.title}: {len(snapshot.failures)} listing read(s) incomplete")
             say(
                 f"  {snapshot.movie.title}: {len(snapshot.venues)} theatre(s), "
                 f"{len(snapshot.showtimes)} showtime(s)"
@@ -528,13 +538,20 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     if detail and platform == "bookmyshow":
         record_explorer_snapshot(region_slug, read, entries, mirror=mirror, say=say)
 
-    _record_sync(region_slug, SyncStatus.OK, "", movie_count=len(entries), mirror=mirror, platform=platform)
+    incomplete = failed + partial
+    status = SyncStatus.PARTIAL if incomplete else SyncStatus.OK
+    message = (
+        f"Showtime details could not be fully refreshed for {incomplete} movie(s). "
+        "Some theatres, formats or showtimes may be missing."
+    ) if incomplete else ""
+    _record_sync(region_slug, status, message, movie_count=len(entries), mirror=mirror, platform=platform)
     return {
         "ok": True,
-        "status": SyncStatus.OK,
+        "status": status,
         "movies": len(entries),
         "detailed": detailed,
         "failed": failed,
+        "partial": partial,
     }
 
 

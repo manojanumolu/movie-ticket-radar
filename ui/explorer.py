@@ -455,6 +455,8 @@ def freshness(days: list[S.MovieDay], at: datetime | None = None) -> tuple[str, 
         detail = "Not live — the scheduled catalogue sync's read. Refresh to try BookMyShow now."
         if reason:
             detail = f"Not live — BookMyShow couldn't be read just now ({reason}). Showing the scheduled sync's read."
+        if any(d.missing for d in snap):
+            detail += " The catalogue read was incomplete. Some shows may be missing."
         return "snap", f"From the catalogue sync · {when}", detail
     age = (at - oldest).total_seconds() if oldest else 0
     parts = []
@@ -462,9 +464,10 @@ def freshness(days: list[S.MovieDay], at: datetime | None = None) -> tuple[str, 
         parts.append(f"{len(snap)} film{'s' if len(snap) != 1 else ''} from the catalogue sync (not live)")
     if failed:
         parts.append(f"{len(failed)} film{'s' if len(failed) != 1 else ''} couldn't be read")
-    partial = [d for d in days if d.missing]
-    if partial:
+    if any(d.missing for d in live):
         parts.append("some premium-format listings couldn't be read, so their shows are missing")
+    if any(d.missing for d in snap):
+        parts.append("the catalogue read was incomplete, so some shows may be missing")
     detail = "; ".join(parts).capitalize() + "." if parts else ""
     if age < S.FRESH_FOR:
         return ("warn" if parts else "ok"), f"Live from BookMyShow · {when}", detail
@@ -699,6 +702,13 @@ def _results(mode: str, result: dict, window: tuple[int, int], date_code: str,
                    f"BookMyShow couldn't be read for {len(failed)} of {len(days)} film"
                    f"{'s' if len(days) != 1 else ''} ({failed[0].error}). None of the ones it did read has a "
                    "show matching this selection — try Refresh before relying on that.", kind="warn")
+        elif any(d.missing for d in days):
+            _empty("Results may be incomplete",
+                   "Some listings could not be read. Try Refresh before relying on these results.", kind="warn")
+        elif not on_date and any(d.origin == S.SNAPSHOT for d in days):
+            _empty("No showtimes in the saved results",
+                   "The catalogue snapshot may cover fewer dates than BookMyShow. Refresh to check live.",
+                   kind="warn")
         elif not on_date and film_at is not None:
             _empty(f"{film_at.title} isn't playing here on this date",
                    f"BookMyShow lists no {film_at.title} shows at {shows_title(result)} on {name} {sub} — "
@@ -741,8 +751,10 @@ def _notes(out: Q.FilterResult, days: list[S.MovieDay]) -> None:
     if failed and len(failed) < len(days):
         notes.append(f"BookMyShow couldn't be read for {len(failed)} film{'s' if len(failed) != 1 else ''} "
                      f"({failed[0].error}), so shows may be missing — try Refresh.")
-    if any(d.missing for d in days):
-        notes.append("Some premium-format listings (3D, IMAX, 4DX…) couldn't be read, so their shows may be missing.")
+    if any(d.missing for d in days if d.origin != S.SNAPSHOT):
+        notes.append("Some premium-format listings could not be read, so their shows may be missing.")
+    if any(d.missing for d in days if d.origin == S.SNAPSHOT):
+        notes.append("The catalogue read was incomplete. Some shows may be missing.")
     skipped = [d for d in days if d.skipped]
     if skipped:
         notes.append(f"{len(skipped)} more film{'s' if len(skipped) != 1 else ''} weren't read live, to keep "
@@ -1040,7 +1052,14 @@ def _page_body() -> None:
         return
     if window is None:
         return
+    incomplete_catalogue = mode == "theatre" and (
+        view.sync["status"].value == "PARTIAL" or any(row.get("detail_incomplete") for row in view.entries)
+    )
+    if incomplete_catalogue:
+        st.warning("The catalogue could not read all theatre details. Some films or showtimes may be missing.")
     if not wanted:
+        if incomplete_catalogue:
+            return
         name, sub = date_label(date_code)
         what = film.title if film is not None else "film"
         _empty("Nothing listed here", f"The catalogue has no {what} listed at {target.title} for {name} {sub}"

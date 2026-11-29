@@ -14,14 +14,15 @@ uses.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
 
 from config.timezone import IST
-from monitor import checker
+from monitor import checker, worker
 from monitor.models import Availability, Showtime, TheatreTarget
-from monitor.state import MonitorState, load_state, save_monitors, save_state
+from monitor.state import MonitorState, load_history, load_state, save_monitors, save_state
 from tests.test_sharing import ALLU_DOLBY, AMB_HDR, RecordingProvider, users  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("signed_in")
@@ -60,10 +61,10 @@ def seed(monitors, last_checks: dict[str, datetime | None]) -> None:
                mirror=False)
 
 
-def tick(at, notifier=None):
+def tick(at, notifier=None, **options):
     """One *scheduled* tick — no force: only what is due is checked."""
     return checker.run_once(at=at, force=False, mirror=False,
-                            notifier=notifier or (lambda m, c: None))
+                            notifier=notifier or (lambda m, c: None), **options)
 
 
 def _available(venue="ALLU", name="Allu Cinemas", fmt="Dolby Cinema 2D", date_code="20260925"):
@@ -284,3 +285,236 @@ def test_a_new_monitor_is_checked_at_once_without_waiting_for_another(users, rec
     assert report.checked == [slow.id], "the new monitor alone; the other is not due"
     assert load_state()[fast.id].check_count == 1
 
+def test_booking_that_opens_between_due_times_is_seen_by_the_later_watch(users, recording):
+    fast = users("uid-a", ALLU_DOLBY)
+    fast.interval_minutes = 5
+    prasads = TheatreTarget("PRHN", "Prasads Multiplex", "Hyderabad", "HDR By Barco")
+    slow = users("uid-b", prasads)
+    seed([fast, slow], {fast.id: t(-5), slow.id: t(-10, 40)})
+    sent = []
+
+    def notify(monitor, change):
+        sent.append((monitor.id, change.venue_name))
+
+    recording._shows = [_available()]
+    assert tick(t(0), notifier=notify).checked == [fast.id]
+    assert tick(t(0, 9), notifier=notify).checked == []
+    assert load_state()[slow.id].check_count == 0
+
+    # Prasads opens during the 40 seconds between these two due slots.
+    recording._shows.append(_available(venue="PRHN", name="Prasads Multiplex", fmt="HDR By Barco"))
+    assert tick(t(0, 40), notifier=notify).checked == [slow.id]
+    assert recording.count == 2
+    assert load_state()[slow.id].last_check_at == t(0, 40)
+
+    # The same availability at later checks must not trigger another alert.
+    assert tick(t(5), notifier=notify).checked == [fast.id]
+    assert tick(t(10), notifier=notify).checked == [fast.id]
+    assert tick(t(10, 40), notifier=notify).checked == [slow.id]
+    assert sent == [(fast.id, ALLU_DOLBY.venue_name), (slow.id, prasads.venue_name)]
+    assert {(item["monitor_id"], item["owner_uid"], item["kind"]) for item in load_history()} == {
+        (fast.id, fast.owner_uid, "TICKETS_LIVE"),
+        (slow.id, slow.owner_uid, "TICKETS_LIVE"),
+    }
+
+
+def _offset_pair(users, offset=40):
+    fast, slow = _five_and_ten(users)
+    slow.targets = [TheatreTarget("PRHN", "Prasads Multiplex", "Hyderabad", "HDR By Barco")]
+    seed([fast, slow], {fast.id: t(-5), slow.id: t(-10, offset)})
+    return fast, slow
+
+
+@pytest.mark.parametrize(("offset", "expect_wait"), [(40, True), (60, True), (61, False)])
+def test_worker_wait_is_bounded_by_the_original_due_time(users, recording, offset, expect_wait):
+    fast, slow = _offset_pair(users, offset)
+    align_before = t(10)
+    assert tick(t(-1, 59), align_before=align_before).checked == []
+    report = tick(t(0), align_before=align_before)
+    if not expect_wait:
+        assert report.checked == [fast.id] and recording.count == 1
+        return
+
+    partner_due = t(0, offset)
+    assert report.alignment_wait == (fast.id, partner_due)
+    assert report.checked == [] and recording.count == 0
+    assert load_state()[fast.id].last_check_at == t(-5)
+    assert tick(partner_due - timedelta(seconds=1), align_before=align_before).checked == []
+
+    # A restarted worker recomputes from the same durable deadlines.
+    shared = tick(partner_due, align_before=align_before)
+    assert shared.checked == [fast.id, slow.id] and recording.count == 1
+    assert tick(partner_due, align_before=align_before).checked == []
+    assert tick(partner_due + timedelta(minutes=5), align_before=align_before).checked == [fast.id]
+    assert tick(partner_due + timedelta(minutes=10), align_before=align_before).checked == [fast.id, slow.id]
+
+
+@pytest.mark.parametrize("reason", ["different key", "expiry", "no partner", "email retry", "named check"])
+def test_worker_fetches_individually_when_a_peer_cannot_share(users, recording, reason):
+    fast, slow = _offset_pair(users)
+    options = {"align_before": t(10)}
+    if reason == "different key":
+        slow.movie = replace(slow.movie, variants=(("ET00000001", "IMAX"),))
+        save_monitors([fast, slow], mirror=False)
+    elif reason == "expiry":
+        fast.monitor_until = t(0, 30)
+        save_monitors([fast, slow], mirror=False)
+    elif reason == "no partner":
+        save_monitors([fast], mirror=False)
+    elif reason == "email retry":
+        state = load_state()
+        state[fast.id].last_email_error = "Previous email failed"
+        save_state(state, mirror=False)
+    elif reason == "named check":
+        options["monitor_id"] = fast.id
+
+    report = tick(t(0), **options)
+    assert report.checked == [fast.id]
+    assert report.alignment_wait is None and recording.count == 1
+
+
+def test_wait_rechecks_active_monitors_and_falls_back_if_peer_stops(users, recording):
+    fast, slow = _offset_pair(users)
+    held = tick(t(0), align_before=t(10))
+    assert held.alignment_wait == (fast.id, t(0, 40))
+    assert worker.seconds_until_next_due(t(0), 30, monitors=held.monitors, state=held.state,
+                                         alignment_wait=held.alignment_wait) == 30
+    slow.stop(t(0, 20))
+    save_monitors([fast, slow], mirror=False)
+    result = tick(t(0, 30), align_before=t(10))
+    assert result.checked == [fast.id] and recording.count == 1
+    assert load_state()[slow.id].check_count == 0
+
+
+def test_segment_polls_during_a_hold_then_fetches_once_at_the_matching_deadline(users, recording):
+    from tests.test_scheduling import Clock
+
+    fast, slow = _offset_pair(users)
+    clock = Clock(t(0))
+    loop = worker.run_loop(max_minutes=16, poll_seconds=30, use_git=False, chain=False,
+                           clock=clock, sleeper=clock.sleep)
+    holds = [report.started_at for report in loop.reports if report.alignment_wait]
+    reads = [(report.started_at, report.checked) for report in loop.reports if report.checked]
+    assert holds == [t(0), t(0, 30)]
+    assert reads == [
+        (t(0, 40), [fast.id, slow.id]), (t(5, 40), [fast.id]),
+        (t(10, 40), [fast.id, slow.id]), (t(15, 40), [fast.id]),
+    ]
+    assert recording.count == 4
+
+
+def test_worker_checks_individually_near_handover_and_resumes_from_persisted_state(users, recording,
+                                                                                   monkeypatch):
+    from tests.test_scheduling import Clock
+
+    fast, slow = _offset_pair(users)
+    clock = Clock(t(0))
+    handovers = []
+    monkeypatch.setattr(worker, "hand_over", lambda: handovers.append(clock()) or True)
+    first = worker.run_loop(max_minutes=1, poll_seconds=30, use_git=False, chain=True,
+                            clock=clock, sleeper=clock.sleep)
+    assert first.handed_over and len(handovers) == 1
+    assert [report.checked for report in first.reports if report.checked] == [[fast.id], [slow.id]]
+    assert all(report.alignment_wait is None for report in first.reports)
+    assert recording.count == 2
+
+    clock.now = t(1)
+    worker.run_loop(max_minutes=1, poll_seconds=30, use_git=False, chain=False,
+                    clock=clock, sleeper=clock.sleep)
+    assert recording.count == 2
+
+
+def test_failed_shared_fetch_records_both_monitors_and_retry_is_fresh(users, recording, monkeypatch):
+    from platforms.base import PlatformError
+
+    fast, slow = _offset_pair(users)
+    calls = []
+
+    def refuse(movie, dates):
+        calls.append((movie.event_code, dates))
+        raise PlatformError("synthetic provider failure")
+
+    tick(t(0), align_before=t(60))
+    with monkeypatch.context() as stub:
+        stub.setattr(recording, "fetch", refuse)
+        report = tick(t(0, 40), align_before=t(60))
+    assert report.failed == [fast.id, slow.id]
+    assert report.fetches == len(calls) == 1 and report.emails_sent == 0
+    assert all(load_state()[m.id].consecutive_errors == 1 for m in (fast, slow))
+
+    assert tick(t(5, 40), align_before=t(60)).checked == [fast.id]
+    assert tick(t(10, 40), align_before=t(60)).checked == [fast.id, slow.id]
+    assert recording.count == 2
+
+
+def test_shared_read_uses_fresh_availability_and_sends_each_alert_once(users, recording):
+    fast, slow = _offset_pair(users)
+    sent = []
+
+    def notify(monitor, change):
+        sent.append((monitor.id, change.venue_name))
+
+    assert tick(t(0), align_before=t(60), notifier=notify).alignment_wait
+    result = tick(t(0, 39), align_before=t(60), notifier=notify)
+    assert result.checked == [] and recording.count == 0
+    # A short opening at the shared deadline would be absent from an earlier snapshot.
+    recording._shows = [_available(), _available(venue="PRHN", name="Prasads Multiplex",
+                                                  fmt="HDR By Barco")]
+    result = tick(t(0, 40), align_before=t(60), notifier=notify)
+    assert result.checked == [fast.id, slow.id] and result.emails_sent == 2
+    assert recording.count == 1
+    assert tick(t(5, 40), align_before=t(60), notifier=notify).emails_sent == 0
+    assert tick(t(10, 40), align_before=t(60), notifier=notify).emails_sent == 0
+    assert sent == [(fast.id, ALLU_DOLBY.venue_name), (slow.id, "Prasads Multiplex")]
+    assert len([entry for entry in load_history() if entry["kind"] == "TICKETS_LIVE"]) == 2
+
+
+def test_brief_availability_entirely_inside_the_wait_can_be_missed(users, recording):
+    fast, slow = _offset_pair(users)
+    recording._shows = [_available()]
+    assert tick(t(0), align_before=t(60)).alignment_wait
+    assert recording.count == 0
+
+    recording._shows = []
+    result = tick(t(0, 40), align_before=t(60))
+    assert result.checked == [fast.id, slow.id] and result.emails_sent == 0
+    assert recording.count == 1
+
+
+@pytest.mark.parametrize(("align", "expected_fetches"), [(False, 432), (True, 288)])
+def test_offset_replay_counts_actual_showtime_requests_with_a_fake_transport(
+        users, provider_factory, monkeypatch, align, expected_fetches):
+    from tests.conftest import build_payload
+
+    fast, slow = _offset_pair(users)
+    variants = tuple((f"ET0000000{i}", f"Variant {i}") for i in range(1, 5))
+    fast.movie = slow.movie = replace(fast.movie, variants=variants)
+    save_monitors([fast, slow], mirror=False)
+    listing_response = build_payload([], bookable_dates=())
+    provider = provider_factory([listing_response] * (expected_fetches * 5))
+    monkeypatch.setattr(checker, "get_provider", lambda slug: provider)
+    monkeypatch.setattr(checker, "with_current_variants", lambda movie: movie)
+    monkeypatch.setattr(checker, "discover_siblings", lambda *args, **kwargs: checker.DiscoveryReport())
+
+    next_tick, end = t(0), t(24 * 60)
+    evaluations = {fast.id: [], slow.id: []}
+    fetches, waits = 0, []
+    while next_tick < end:
+        report = tick(next_tick, align_before=end if align else None)
+        assert not report.failed
+        fetches += report.fetches
+        for monitor_id in report.checked:
+            evaluations[monitor_id].append(next_tick)
+
+        if report.alignment_wait:
+            next_tick = report.alignment_wait[1]
+            waits.append(next_tick - report.started_at)
+        else:
+            next_tick = min(report.state[m.id].next_check_at(m.interval_minutes) for m in (fast, slow))
+
+    assert waits == ([timedelta(seconds=40)] if align else [])
+    assert evaluations[fast.id] == [t(minute, 40 if align else 0) for minute in range(0, 24 * 60, 5)]
+    assert evaluations[slow.id] == [t(minute, 40) for minute in range(0, 24 * 60, 10)]
+    assert fetches == expected_fetches
+    assert len(provider.session.calls) == expected_fetches * 5
+    assert all(call["params"]["dateCode"] == "20260925" for call in provider.session.calls)

@@ -140,6 +140,30 @@ def test_movie_step_lists_the_synced_catalogue(seeded):
     assert any(b.key.startswith("movie_bookmyshow:") for b in app.button)
 
 
+def test_catalogue_detail_failures_are_visible_to_browsers(make_monitor, monkeypatch):
+    from monitor.models import ReadFailure, Snapshot
+
+    movie = make_monitor().movie
+
+    class Provider:
+        def list_movies(self, region):
+            return [movie]
+
+        def fetch(self, film):
+            return Snapshot(film, [], [], failures=[ReadFailure("ET01234567")])
+
+    monkeypatch.setattr(catalogue, "get_provider", lambda platform: Provider())
+    catalogue.sync_region("hyderabad")
+    body = text(run(step=2, location="hyderabad"))
+    assert "Catalogue details incomplete" in body
+    assert movie.title in body
+
+    app = run(step=3, location="hyderabad", movie_id=movie.id)
+    assert not app.exception
+    assert "incomplete" in app.warning[0].value
+    assert "hasn't published any theatres" not in text(app)
+
+
 def test_movie_search_filters(seeded):
     app = run(step=2, location="hyderabad", movie_query="hanuman")
     body = text(app)

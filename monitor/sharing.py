@@ -36,20 +36,10 @@ change what a person is told.
 
 When the clocks differ
 ----------------------
-Grouping only what is *due in the same tick* is not enough. Two 10-minute
-monitors on one listing, one created six minutes after the other, are due
-at :01 and :07 and never meet — in production (21 Sep 2026) that was two
-reads of the same page every ten minutes, one each. :func:`select_for_fetch`
-therefore groups every *running* monitor on a listing, and a group is read
-as soon as any member is due; the members that were not due yet are
-evaluated against the same read and their ``last_check_at`` moves to now.
-They were checked a few minutes early, once. From then on the group is due
-together and stays that way. This is not a cache: no listing outlives the
-tick it was read in, so nobody is ever handed an answer older than their
-own interval promised, and no gap between two checks of a monitor can grow
-— it can only shorten, once, when it joins. A 30-minute monitor sharing a
-read with a 10-minute one is evaluated every ten minutes, at no extra cost
-to anyone.
+Monitors due in the same tick share a fresh response. The segment may hold
+an eligible 5- and 10-minute BookMyShow pair for up to 60 seconds from the
+earlier deadline so both are due when the request starts. No snapshot lives
+beyond its tick. Checks that cannot share within that window run individually.
 
 What stays private
 ------------------

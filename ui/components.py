@@ -563,6 +563,8 @@ def catalogue_banner(status, message: str, when: str, count: int) -> None:
     kinds = {
         "OK": ("ok", "✓", "Catalogue loaded",
                f"{count} movie(s) from BookMyShow · catalogue last synced {when}"),
+        "PARTIAL": ("warn", "!", "Catalogue details incomplete",
+                    f"{count} movie(s) from BookMyShow. Last sync {when}."),
         "EMPTY": ("warn", "◎", "No movies listed right now",
                   f"BookMyShow answered, and had nothing on for this city · checked {when}"),
         "BLOCKED": ("bad", "!", "Couldn&rsquo;t reach BookMyShow",
@@ -576,7 +578,7 @@ def catalogue_banner(status, message: str, when: str, count: int) -> None:
     cls, glyph, title, default_sub = kinds.get(str(status), kinds["NEVER"])
     # `title` and `default_sub` are our own copy and are written as HTML;
     # `message` comes from an exception, so only that gets escaped.
-    sub = f"{default_sub} {e(message)}" if (message and str(status) in ("BLOCKED", "ERROR")) \
+    sub = f"{default_sub} {e(message)}" if (message and str(status) in ("PARTIAL", "BLOCKED", "ERROR")) \
         else default_sub
     html(
         f"""<div class="tr-banner {cls}">
