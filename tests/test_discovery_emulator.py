@@ -62,6 +62,7 @@ class Emulator:
         self.session.trust_env = False            # never a proxy, never a redirect
         self.before_conditional: Callable[[], None] | None = None
         self.fail_for: set[str] = set()
+        self.fail_state_writes = False
         self.conditional_writes = 0
 
     def raw(self, method, url, _token, body):
@@ -73,6 +74,9 @@ class Emulator:
 
     def __call__(self, method, url, token, body):
         writes = (body or {}).get("writes") or []
+        if self.fail_state_writes and any("/monitor_state/" in (w.get("update") or {}).get("name", "")
+                                          for w in writes):
+            return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "injected outage"}}
         conditional = [w for w in writes if "currentDocument" in w]
         if conditional:
             self.conditional_writes += 1
@@ -230,6 +234,30 @@ def test_b2_a_deleted_monitor_s_dirty_carry_never_recreates_its_documents(emulat
     assert doc(emulator, prasads.id, "monitor_state")["check_count"] == expected
     tick(at + timedelta(minutes=5), carry=carry)
     assert doc(emulator, allu.id, "monitor_state") is None
+
+
+def test_b2_a_failed_state_save_never_parks_the_deleted_monitor_in_carry(emulator, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu, prasads = watch(at), watch(at, PRASADS_PCX, interval=10, owner="uid-b")
+    emulator.store.save_monitors([allu, prasads], mirror=False)
+    unresolved = lambda t: {t.key: TargetState(availability=Availability.SHOW_NOT_AVAILABLE)}  # noqa: E731
+    state_mod.save_state({
+        allu.id: MonitorState(last_check_at=at - timedelta(minutes=5), targets=unresolved(ALLU_DOLBY)),
+        prasads.id: MonitorState(last_check_at=at - timedelta(minutes=10), targets=unresolved(PRASADS_PCX)),
+    }, mirror=False)
+    carry = dict(load_state())
+    for ms in carry.values():
+        ms.check_count += 7
+    emulator.before_conditional = lambda: app_edit(emulator, allu, "delete", at)
+    emulator.fail_state_writes = True
+    with pytest.raises(fs.FirestoreError):
+        tick(at, carry=carry)
+    assert allu.id not in carry and prasads.id in carry
+    emulator.fail_state_writes = False
+    tick(at + timedelta(minutes=5), carry=carry)
+    assert doc(emulator, allu.id, "monitor_state") is None and doc(emulator, allu.id) is None
+    assert doc(emulator, prasads.id, "monitor_state") is not None
 
 
 # ── Blocker 3 ─────────────────────────────────────────────────────────────

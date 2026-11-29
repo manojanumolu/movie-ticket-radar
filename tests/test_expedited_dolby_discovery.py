@@ -541,6 +541,8 @@ class VersionedFirestore:
         self.fail_for: set[str] = set()
         #: apply the next conditional write, then answer 503 — the answer is lost
         self.land_then_fail = False
+        #: answer 503 to every commit that writes a monitor_state document
+        self.fail_state_writes = False
 
     def _bump(self, key) -> None:
         self._clock += 1
@@ -581,6 +583,9 @@ class VersionedFirestore:
         raise AssertionError(f"unexpected {method} {path}")
 
     def _commit(self, body):
+        if self.fail_state_writes and any("/monitor_state/" in (w.get("update") or {}).get("name", "")
+                                          for w in body["writes"]):
+            return 503, {"error": {"code": 503, "message": "unavailable", "status": "UNAVAILABLE"}}
         staged = []
         for write in body["writes"]:
             if "delete" in write:
@@ -1167,3 +1172,30 @@ def test_b4_a_second_identical_watch_by_id_or_owner_is_not_expedited(monkeypatch
     bms.publish_dolby()
     report = tick(at + timedelta(minutes=5))
     assert report.discovery.expedited == [] and not report.discovery.listed      # quarter hour
+
+
+def test_b2_when_the_tick_s_state_save_fails_the_deleted_id_is_not_parked_in_carry(firestore, monkeypatch, at):
+    """The end-of-tick save fails, so the tick parks its unsaved records in
+    ``carry`` for the next tick. The deleted monitor's record must not be
+    among them; the other monitor's must."""
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu, prasads = watch(at), watch(at, PRASADS_PCX, interval=10, owner="uid-b")
+    _seed(firestore, allu, prasads)
+    unresolved = lambda t: {t.key: TargetState(availability=Availability.SHOW_NOT_AVAILABLE)}  # noqa: E731
+    state_mod.save_state({
+        allu.id: MonitorState(last_check_at=at - timedelta(minutes=5), targets=unresolved(ALLU_DOLBY)),
+        prasads.id: MonitorState(last_check_at=at - timedelta(minutes=10), targets=unresolved(PRASADS_PCX)),
+    }, mirror=False)
+    carry = dict(load_state())
+    for ms in carry.values():
+        ms.check_count += 7
+    firestore.before_conditional = lambda: _edit(firestore, allu, "delete", at)
+    firestore.fail_state_writes = True
+    with pytest.raises(fs.FirestoreError):
+        tick(at, carry=carry)
+    assert allu.id not in carry and prasads.id in carry                     # parked: only the live one
+    firestore.fail_state_writes = False
+    tick(at + timedelta(minutes=5), carry=carry)
+    assert ("monitor_state", allu.id) not in firestore.docs
+    assert ("monitor_state", prasads.id) in firestore.docs
