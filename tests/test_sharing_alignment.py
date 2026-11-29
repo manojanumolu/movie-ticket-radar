@@ -14,6 +14,7 @@ uses.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -21,7 +22,7 @@ import pytest
 from config.timezone import IST
 from monitor import checker
 from monitor.models import Availability, Showtime, TheatreTarget
-from monitor.state import MonitorState, load_state, save_monitors, save_state
+from monitor.state import MonitorState, load_history, load_state, save_monitors, save_state
 from tests.test_sharing import ALLU_DOLBY, AMB_HDR, RecordingProvider, users  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("signed_in")
@@ -284,3 +285,59 @@ def test_a_new_monitor_is_checked_at_once_without_waiting_for_another(users, rec
     assert report.checked == [slow.id], "the new monitor alone; the other is not due"
     assert load_state()[fast.id].check_count == 1
 
+@pytest.mark.parametrize(("offset", "expected_fetches"), [(0, 288), (40, 432)])
+def test_daily_fetches_follow_the_monitors_existing_due_times(users, recording, monkeypatch,
+                                                            offset, expected_fetches):
+    fast, slow = _five_and_ten(users)
+    variants = tuple((f"ET0000000{i}", f"Variant {i}") for i in range(1, 5))
+    fast.movie = slow.movie = replace(fast.movie, variants=variants)
+    seed([fast, slow], {fast.id: t(-5), slow.id: t(-10, offset)})
+    monkeypatch.setattr(checker, "discover_siblings", lambda *args, **kwargs: checker.DiscoveryReport())
+
+    fast_slots = [t(minute) for minute in range(0, 24 * 60, 5)]
+    slow_slots = [t(minute, offset) for minute in range(0, 24 * 60, 10)]
+    evaluated = {fast.id: [], slow.id: []}
+    showtime_requests = 0
+    for slot in sorted(set(fast_slots + slow_slots)):
+        report = tick(slot)
+        assert not report.failed
+        showtime_requests += report.budgeted_requests
+        for monitor_id in report.checked:
+            evaluated[monitor_id].append(slot)
+
+    assert evaluated == {fast.id: fast_slots, slow.id: slow_slots}
+    assert recording.count == expected_fetches
+    assert showtime_requests == expected_fetches * 5
+
+
+def test_booking_that_opens_between_due_times_is_seen_by_the_later_watch(users, recording):
+    fast = users("uid-a", ALLU_DOLBY)
+    fast.interval_minutes = 5
+    prasads = TheatreTarget("PRHN", "Prasads Multiplex", "Hyderabad", "HDR By Barco")
+    slow = users("uid-b", prasads)
+    seed([fast, slow], {fast.id: t(-5), slow.id: t(-10, 40)})
+    sent = []
+
+    def notify(monitor, change):
+        sent.append((monitor.id, change.venue_name))
+
+    recording._shows = [_available()]
+    assert tick(t(0), notifier=notify).checked == [fast.id]
+    assert tick(t(0, 9), notifier=notify).checked == []
+    assert load_state()[slow.id].check_count == 0
+
+    # Prasads opens during the 40 seconds between these two due slots.
+    recording._shows.append(_available(venue="PRHN", name="Prasads Multiplex", fmt="HDR By Barco"))
+    assert tick(t(0, 40), notifier=notify).checked == [slow.id]
+    assert recording.count == 2
+    assert load_state()[slow.id].last_check_at == t(0, 40)
+
+    # The same availability at later checks must not trigger another alert.
+    assert tick(t(5), notifier=notify).checked == [fast.id]
+    assert tick(t(10), notifier=notify).checked == [fast.id]
+    assert tick(t(10, 40), notifier=notify).checked == [slow.id]
+    assert sent == [(fast.id, ALLU_DOLBY.venue_name), (slow.id, prasads.venue_name)]
+    assert {(item["monitor_id"], item["owner_uid"], item["kind"]) for item in load_history()} == {
+        (fast.id, fast.owner_uid, "TICKETS_LIVE"),
+        (slow.id, slow.owner_uid, "TICKETS_LIVE"),
+    }
