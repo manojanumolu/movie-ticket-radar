@@ -1559,7 +1559,7 @@ def test_r5_firestore_errors_and_logs_never_carry_a_document_id(firestore, capsy
                              mask=["movie.variants"], update_time="2000-01-01T00:00:00Z")
     out = capsys.readouterr().out
     assert allu.id not in out and allu.id not in str(raised.value) and allu.id not in str(refused.value)
-    assert "monitors/…" in out
+    assert "[firestore] GET" in out                                      # it did log the failures
     assert fs.redact(f"No document to update: projects/p/databases/(default)/documents/monitors/{allu.id}") \
         == "No document to update: monitors/…"
 

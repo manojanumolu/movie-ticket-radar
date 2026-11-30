@@ -262,8 +262,8 @@ index a3f4e75..9b38978 100644
 +            merged = tuple(merge(current))
 +            if merged == current:
 +                return VariantUpdate("unchanged", current)
-+            updated = deepcopy(original)
-+            updated.movie = replace(updated.movie, variants=merged)
++            updated = replace(deepcopy(original),
++                              movie=replace(original.movie, variants=merged))
 +            reason = check(updated)
 +            if reason:
 +                return VariantUpdate("ineligible", current, reason)
