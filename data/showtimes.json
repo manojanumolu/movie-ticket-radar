@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-11-30T02:50:01.616690+05:30",
+  "updated_at": "2026-11-30T15:19:12.421924+05:30",
   "movies": {
     "bookmyshow:ET00516269": {
       "region": "hyderabad",
@@ -13412,118 +13412,197 @@
     },
     "bookmyshow:ET00526417": {
       "region": "hyderabad",
-      "read_at": "2026-11-27T15:07:42.412234+05:30",
+      "read_at": "2026-11-30T15:13:42.923239+05:30",
       "venues": {
-        "ACAS": [
-          "AAA Cinemas",
-          "Ameerpet"
-        ],
-        "AMBH": [
-          "AMB Cinemas",
-          "Gachibowli"
-        ],
-        "AACN": [
-          "Aparna Cinemas",
-          "Nallagandla"
-        ],
-        "APNS": [
-          "Aparna Cinemas",
-          "Shamshabad"
-        ],
-        "ACEV": [
-          "ART CINEMAS",
-          "Vanasthalipuram"
-        ],
         "ASHN": [
           "Asian Cinemart",
           "RC Puram"
-        ],
-        "ACPM": [
-          "Asian Lakshmikala Cinepride",
-          "Moosapet"
         ],
         "CTNR": [
           "Cinepolis",
           "TNR North City, Suchitra, Hyderabad"
         ],
-        "STHD": [
-          "Cinepolis",
-          "Sudha Cinemas, Hyderabad"
-        ],
-        "CMMA": [
-          "Cinepolis",
-          "Mantra Mall, Attapur"
-        ],
-        "CVMU": [
-          "Cineverse Multiplex",
-          "Uppal"
-        ],
         "GPRH": [
           "GPR Multiplex",
           "Nizampet, Hyderabad"
-        ],
-        "ISTN": [
-          "INOX",
-          "Sattva Necklace Mall, Kavadiguda"
-        ],
-        "IOMH": [
-          "INOX",
-          "Odeon 4K, LASER, ATMOS, DTS-X: RTC X Roads"
-        ],
-        "IGMH": [
-          "INOX",
-          "GSM Mall, Hyderabad"
-        ],
-        "AKYJ": [
-          "INOX",
-          "Ashoka One, 4K LASER Dolby ATMOS: Kukatpally"
-        ],
-        "JJPP": [
-          "JP Cinemas",
-          "Chandanagar"
-        ],
-        "MRAA": [
-          "Miraj Cinemas",
-          "A2A Central Mall, Balanagar"
-        ],
-        "PSMJ": [
-          "Movietime Cinemas",
-          "SKY Mall, Erragadda X Road"
-        ],
-        "MTHY": [
-          "Platinum Movietime Cinema",
-          "Gachibowli SLN Terminus"
-        ],
-        "PVFS": [
-          "PVR",
-          "Nexus Mall Kukatpally, Hyderabad"
-        ],
-        "PIMH": [
-          "PVR",
-          "Irrum Manzil, Hyderabad"
-        ],
-        "PNNG": [
-          "PVR",
-          "Next Galleria Mall, Panjagutta"
-        ],
-        "PVTS": [
-          "PVR",
-          "Atrium Gachibowli, Hyderabad"
-        ],
-        "ILKS": [
-          "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
-          ""
-        ],
-        "PIIC": [
-          "PVR Superplex Inorbit",
-          "LUXE, PXL, 4DX: Cyberabad"
         ],
         "SART": [
           "Saptagiri 70MM 4K & Dolby Digital",
           "RTC X Roads"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "CTNR",
+          "20261130",
+          "1920",
+          "07:20 PM",
+          "",
+          "",
+          "18780",
+          0
+        ],
+        [
+          "SART",
+          "20261130",
+          "1800",
+          "06:00 PM",
+          "",
+          "",
+          "24482",
+          0
+        ],
+        [
+          "SART",
+          "20261130",
+          "2100",
+          "09:00 PM",
+          "",
+          "",
+          "24489",
+          0
+        ],
+        [
+          "CTNR",
+          "20261201",
+          "1920",
+          "07:20 PM",
+          "",
+          "",
+          "18781",
+          0
+        ],
+        [
+          "GPRH",
+          "20261201",
+          "1345",
+          "01:45 PM",
+          "",
+          "",
+          "36659",
+          0
+        ],
+        [
+          "SART",
+          "20261201",
+          "1100",
+          "11:00 AM",
+          "",
+          "",
+          "24504",
+          0
+        ],
+        [
+          "SART",
+          "20261201",
+          "1400",
+          "02:00 PM",
+          "",
+          "",
+          "24497",
+          0
+        ],
+        [
+          "SART",
+          "20261201",
+          "1800",
+          "06:00 PM",
+          "",
+          "",
+          "24483",
+          0
+        ],
+        [
+          "SART",
+          "20261201",
+          "2100",
+          "09:00 PM",
+          "",
+          "",
+          "24490",
+          0
+        ],
+        [
+          "ASHN",
+          "20261201",
+          "1320",
+          "01:20 PM",
+          "4K Dolby 7.1",
+          "",
+          "34446",
+          0
+        ],
+        [
+          "CTNR",
+          "20261202",
+          "1920",
+          "07:20 PM",
+          "",
+          "",
+          "18782",
+          0
+        ],
+        [
+          "GPRH",
+          "20261202",
+          "1345",
+          "01:45 PM",
+          "",
+          "",
+          "36679",
+          0
+        ],
+        [
+          "SART",
+          "20261202",
+          "1100",
+          "11:00 AM",
+          "",
+          "",
+          "24505",
+          0
+        ],
+        [
+          "SART",
+          "20261202",
+          "1400",
+          "02:00 PM",
+          "",
+          "",
+          "24498",
+          0
+        ],
+        [
+          "SART",
+          "20261202",
+          "1800",
+          "06:00 PM",
+          "",
+          "",
+          "24484",
+          0
+        ],
+        [
+          "SART",
+          "20261202",
+          "2100",
+          "09:00 PM",
+          "",
+          "",
+          "24491",
+          0
+        ],
+        [
+          "ASHN",
+          "20261202",
+          "1320",
+          "01:20 PM",
+          "4K Dolby 7.1",
+          "",
+          "34468",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00526232": {
       "region": "hyderabad",
@@ -13586,117 +13665,139 @@
     },
     "bookmyshow:ET00526431": {
       "region": "hyderabad",
-      "read_at": "2026-11-27T15:07:35.757465+05:30",
+      "read_at": "2026-11-30T15:13:37.854430+05:30",
       "venues": {
-        "ASHN": [
-          "Asian Cinemart",
-          "RC Puram"
-        ],
-        "ACPM": [
-          "Asian Lakshmikala Cinepride",
-          "Moosapet"
-        ],
-        "CTNR": [
-          "Cinepolis",
-          "TNR North City, Suchitra, Hyderabad"
-        ],
         "IOMH": [
           "INOX",
           "Odeon 4K, LASER, ATMOS, DTS-X: RTC X Roads"
         ],
-        "JJPP": [
-          "JP Cinemas",
-          "Chandanagar"
-        ],
         "PNNG": [
           "PVR",
           "Next Galleria Mall, Panjagutta"
-        ],
-        "PVFS": [
-          "PVR",
-          "Nexus Mall Kukatpally, Hyderabad"
         ],
         "ILKS": [
           "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
           ""
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "PNNG",
+          "20261130",
+          "2230",
+          "10:30 PM",
+          "Playhouse",
+          "",
+          "43699",
+          0
+        ],
+        [
+          "IOMH",
+          "20261130",
+          "1940",
+          "07:40 PM",
+          "",
+          "",
+          "12666",
+          0
+        ],
+        [
+          "ILKS",
+          "20261201",
+          "1340",
+          "01:40 PM",
+          "Playhouse",
+          "",
+          "14757",
+          0
+        ],
+        [
+          "PNNG",
+          "20261201",
+          "2230",
+          "10:30 PM",
+          "Playhouse",
+          "",
+          "43754",
+          0
+        ],
+        [
+          "ILKS",
+          "20261202",
+          "1340",
+          "01:40 PM",
+          "Playhouse",
+          "",
+          "14762",
+          0
+        ],
+        [
+          "PNNG",
+          "20261202",
+          "2230",
+          "10:30 PM",
+          "Playhouse",
+          "",
+          "43714",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00524564": {
       "region": "hyderabad",
-      "read_at": "2026-11-27T15:07:39.389533+05:30",
+      "read_at": "2026-11-30T15:13:41.046753+05:30",
       "venues": {
-        "ACAS": [
-          "AAA Cinemas",
-          "Ameerpet"
-        ],
-        "AMBH": [
-          "AMB Cinemas",
-          "Gachibowli"
-        ],
-        "CTNR": [
-          "Cinepolis",
-          "TNR North City, Suchitra, Hyderabad"
-        ],
-        "ABCS": [
-          "Cinepolis",
-          "DSL Virtue Mall Uppal, Hyderabad"
-        ],
-        "CVMU": [
-          "Cineverse Multiplex",
-          "Uppal"
-        ],
         "GPRH": [
           "GPR Multiplex",
           "Nizampet, Hyderabad"
         ],
-        "IOMH": [
-          "INOX",
-          "Odeon 4K, LASER, ATMOS, DTS-X: RTC X Roads"
-        ],
-        "IGMH": [
-          "INOX",
-          "GSM Mall, Hyderabad"
-        ],
-        "AKYJ": [
-          "INOX",
-          "Ashoka One, 4K LASER Dolby ATMOS: Kukatpally"
-        ],
         "MRAD": [
           "Miraj Cinemas",
           "Anand Mall and Movies, Narsingi"
-        ],
-        "PVFS": [
-          "PVR",
-          "Nexus Mall Kukatpally, Hyderabad"
-        ],
-        "PNNG": [
-          "PVR",
-          "Next Galleria Mall, Panjagutta"
-        ],
-        "PVTP": [
-          "PVR",
-          "Preston, Gachibowli Hyderabad"
-        ],
-        "PIMH": [
-          "PVR",
-          "Irrum Manzil, Hyderabad"
-        ],
-        "PVHM": [
-          "PVR ICON",
-          "Hitech, Madhapur, Hyderabad"
-        ],
-        "ILKS": [
-          "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
-          ""
-        ],
-        "PIIC": [
-          "PVR Superplex Inorbit",
-          "LUXE, PXL, 4DX: Cyberabad"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "GPRH",
+          "20261201",
+          "1315",
+          "01:15 PM",
+          "",
+          "",
+          "36657",
+          0
+        ],
+        [
+          "MRAD",
+          "20261201",
+          "1000",
+          "10:00 AM",
+          "",
+          "",
+          "9414",
+          0
+        ],
+        [
+          "GPRH",
+          "20261202",
+          "1315",
+          "01:15 PM",
+          "",
+          "",
+          "36677",
+          0
+        ],
+        [
+          "MRAD",
+          "20261202",
+          "1000",
+          "10:00 AM",
+          "",
+          "",
+          "9434",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00489093": {
       "region": "hyderabad",
@@ -17115,6 +17216,876 @@
           "4K Rgb Laser Large Screen Dolby 7.1",
           "Ms Infvsn 2D",
           "5540",
+          0
+        ]
+      ]
+    },
+    "bookmyshow:ET00472260": {
+      "region": "hyderabad",
+      "read_at": "2026-11-30T15:13:25.938980+05:30",
+      "venues": {
+        "ACAS": [
+          "AAA Cinemas",
+          "Ameerpet"
+        ],
+        "AMBH": [
+          "AMB Cinemas",
+          "Gachibowli"
+        ],
+        "AACN": [
+          "Aparna Cinemas",
+          "Nallagandla"
+        ],
+        "ACEV": [
+          "ART CINEMAS",
+          "Vanasthalipuram"
+        ],
+        "PRHN": [
+          "Prasads Multiplex",
+          "Hyderabad"
+        ],
+        "SNDY": [
+          "Sandhya 35mm 4k Laser & Dolby Atmos",
+          "RTC X Roads"
+        ],
+        "SSRM": [
+          "Sri Sai Ram 70mm A/C 4k Laser Dolby 7.1",
+          "Malkajgiri"
+        ]
+      },
+      "shows": [
+        [
+          "AMBH",
+          "20261204",
+          "0950",
+          "09:50 AM",
+          "Barco Flagship Laser Dolby Atmos",
+          "",
+          "123461",
+          0
+        ],
+        [
+          "AMBH",
+          "20261204",
+          "1305",
+          "01:05 PM",
+          "Barco Flagship Laser Dolby Atmos",
+          "",
+          "123431",
+          0
+        ],
+        [
+          "AMBH",
+          "20261204",
+          "1620",
+          "04:20 PM",
+          "Barco Flagship Laser Dolby Atmos",
+          "",
+          "123462",
+          0
+        ],
+        [
+          "AMBH",
+          "20261204",
+          "1940",
+          "07:40 PM",
+          "Barco Flagship Laser Dolby Atmos",
+          "",
+          "123463",
+          0
+        ],
+        [
+          "AMBH",
+          "20261204",
+          "2255",
+          "10:55 PM",
+          "Barco Flagship Laser Dolby Atmos",
+          "",
+          "123464",
+          0
+        ],
+        [
+          "PRHN",
+          "20261204",
+          "0800",
+          "08:00 AM",
+          "",
+          "",
+          "259814",
+          0
+        ],
+        [
+          "PRHN",
+          "20261204",
+          "1040",
+          "10:40 AM",
+          "Barco 4K Smart Laser",
+          "",
+          "259807",
+          0
+        ],
+        [
+          "PRHN",
+          "20261204",
+          "1350",
+          "01:50 PM",
+          "Barco 4K Smart Laser",
+          "",
+          "259808",
+          0
+        ],
+        [
+          "PRHN",
+          "20261204",
+          "1700",
+          "05:00 PM",
+          "Barco 4K Smart Laser",
+          "",
+          "259809",
+          0
+        ],
+        [
+          "PRHN",
+          "20261204",
+          "2010",
+          "08:10 PM",
+          "Barco 4K Smart Laser",
+          "",
+          "259810",
+          0
+        ],
+        [
+          "PRHN",
+          "20261204",
+          "2320",
+          "11:20 PM",
+          "Barco 4K Smart Laser",
+          "",
+          "259811",
+          0
+        ],
+        [
+          "ACAS",
+          "20261204",
+          "0955",
+          "09:55 AM",
+          "Laser Dolby Atmos",
+          "",
+          "40742",
+          0
+        ],
+        [
+          "ACAS",
+          "20261204",
+          "1305",
+          "01:05 PM",
+          "Laser Dolby Atmos",
+          "",
+          "40743",
+          0
+        ],
+        [
+          "ACAS",
+          "20261204",
+          "1615",
+          "04:15 PM",
+          "Laser Dolby Atmos",
+          "",
+          "40744",
+          0
+        ],
+        [
+          "ACAS",
+          "20261204",
+          "1925",
+          "07:25 PM",
+          "Laser Dolby Atmos",
+          "",
+          "40745",
+          0
+        ],
+        [
+          "ACAS",
+          "20261204",
+          "2235",
+          "10:35 PM",
+          "Laser Dolby Atmos",
+          "",
+          "40746",
+          0
+        ],
+        [
+          "AACN",
+          "20261204",
+          "1000",
+          "10:00 AM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35702",
+          0
+        ],
+        [
+          "AACN",
+          "20261204",
+          "1315",
+          "01:15 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35703",
+          0
+        ],
+        [
+          "AACN",
+          "20261204",
+          "1635",
+          "04:35 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35704",
+          0
+        ],
+        [
+          "AACN",
+          "20261204",
+          "1955",
+          "07:55 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35705",
+          0
+        ],
+        [
+          "AACN",
+          "20261204",
+          "2315",
+          "11:15 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35706",
+          0
+        ],
+        [
+          "SSRM",
+          "20261204",
+          "0730",
+          "07:30 AM",
+          "4K Laser Dolby 7.1",
+          "",
+          "6997",
+          0
+        ],
+        [
+          "SSRM",
+          "20261204",
+          "1430",
+          "02:30 PM",
+          "4K Laser Dolby 7.1",
+          "",
+          "6998",
+          0
+        ],
+        [
+          "SSRM",
+          "20261204",
+          "2200",
+          "10:00 PM",
+          "4K Laser Dolby 7.1",
+          "",
+          "6999",
+          0
+        ],
+        [
+          "SNDY",
+          "20261204",
+          "1100",
+          "11:00 AM",
+          "Dolby Atmos",
+          "",
+          "6212",
+          0
+        ],
+        [
+          "SNDY",
+          "20261204",
+          "1430",
+          "02:30 PM",
+          "Dolby Atmos",
+          "",
+          "6213",
+          0
+        ],
+        [
+          "SNDY",
+          "20261204",
+          "1800",
+          "06:00 PM",
+          "Dolby Atmos",
+          "",
+          "6214",
+          0
+        ],
+        [
+          "SNDY",
+          "20261204",
+          "2130",
+          "09:30 PM",
+          "Dolby Atmos",
+          "",
+          "6215",
+          0
+        ],
+        [
+          "ACEV",
+          "20261204",
+          "0930",
+          "09:30 AM",
+          "EPIQ",
+          "EPIQ",
+          "27079",
+          0
+        ],
+        [
+          "ACEV",
+          "20261204",
+          "1250",
+          "12:50 PM",
+          "EPIQ",
+          "EPIQ",
+          "27080",
+          0
+        ],
+        [
+          "ACEV",
+          "20261204",
+          "1615",
+          "04:15 PM",
+          "EPIQ",
+          "EPIQ",
+          "27081",
+          0
+        ],
+        [
+          "ACEV",
+          "20261204",
+          "1940",
+          "07:40 PM",
+          "EPIQ",
+          "EPIQ",
+          "27082",
+          0
+        ],
+        [
+          "ACEV",
+          "20261204",
+          "2300",
+          "11:00 PM",
+          "EPIQ",
+          "EPIQ",
+          "27083",
+          0
+        ],
+        [
+          "AACN",
+          "20261205",
+          "1000",
+          "10:00 AM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35707",
+          0
+        ],
+        [
+          "AACN",
+          "20261205",
+          "1315",
+          "01:15 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35708",
+          0
+        ],
+        [
+          "AACN",
+          "20261205",
+          "1635",
+          "04:35 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35709",
+          0
+        ],
+        [
+          "AACN",
+          "20261205",
+          "1955",
+          "07:55 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35710",
+          0
+        ],
+        [
+          "AACN",
+          "20261205",
+          "2315",
+          "11:15 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35711",
+          0
+        ],
+        [
+          "ACAS",
+          "20261205",
+          "0955",
+          "09:55 AM",
+          "Laser Dolby Atmos",
+          "",
+          "40770",
+          0
+        ],
+        [
+          "ACAS",
+          "20261205",
+          "1305",
+          "01:05 PM",
+          "Laser Dolby Atmos",
+          "",
+          "40771",
+          0
+        ],
+        [
+          "ACAS",
+          "20261205",
+          "1615",
+          "04:15 PM",
+          "Laser Dolby Atmos",
+          "",
+          "40772",
+          0
+        ],
+        [
+          "ACAS",
+          "20261205",
+          "1925",
+          "07:25 PM",
+          "Laser Dolby Atmos",
+          "",
+          "40773",
+          0
+        ],
+        [
+          "ACAS",
+          "20261205",
+          "2235",
+          "10:35 PM",
+          "Laser Dolby Atmos",
+          "",
+          "40774",
+          0
+        ],
+        [
+          "SSRM",
+          "20261205",
+          "1430",
+          "02:30 PM",
+          "4K Laser Dolby 7.1",
+          "",
+          "7002",
+          0
+        ],
+        [
+          "SSRM",
+          "20261205",
+          "2200",
+          "10:00 PM",
+          "4K Laser Dolby 7.1",
+          "",
+          "7003",
+          0
+        ],
+        [
+          "SNDY",
+          "20261205",
+          "1100",
+          "11:00 AM",
+          "Dolby Atmos",
+          "",
+          "6216",
+          0
+        ],
+        [
+          "SNDY",
+          "20261205",
+          "1430",
+          "02:30 PM",
+          "Dolby Atmos",
+          "",
+          "6217",
+          0
+        ],
+        [
+          "SNDY",
+          "20261205",
+          "1800",
+          "06:00 PM",
+          "Dolby Atmos",
+          "",
+          "6218",
+          0
+        ],
+        [
+          "SNDY",
+          "20261205",
+          "2130",
+          "09:30 PM",
+          "Dolby Atmos",
+          "",
+          "6219",
+          0
+        ],
+        [
+          "AACN",
+          "20261206",
+          "1000",
+          "10:00 AM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35712",
+          0
+        ],
+        [
+          "AACN",
+          "20261206",
+          "1315",
+          "01:15 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35713",
+          0
+        ],
+        [
+          "AACN",
+          "20261206",
+          "1635",
+          "04:35 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35714",
+          0
+        ],
+        [
+          "AACN",
+          "20261206",
+          "1955",
+          "07:55 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35715",
+          0
+        ],
+        [
+          "AACN",
+          "20261206",
+          "2315",
+          "11:15 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35716",
+          0
+        ],
+        [
+          "ACAS",
+          "20261206",
+          "0955",
+          "09:55 AM",
+          "Laser Dolby Atmos",
+          "",
+          "40794",
+          0
+        ],
+        [
+          "ACAS",
+          "20261206",
+          "1305",
+          "01:05 PM",
+          "Laser Dolby Atmos",
+          "",
+          "40795",
+          0
+        ],
+        [
+          "ACAS",
+          "20261206",
+          "1615",
+          "04:15 PM",
+          "Laser Dolby Atmos",
+          "",
+          "40796",
+          0
+        ],
+        [
+          "ACAS",
+          "20261206",
+          "1925",
+          "07:25 PM",
+          "Laser Dolby Atmos",
+          "",
+          "40797",
+          0
+        ],
+        [
+          "ACAS",
+          "20261206",
+          "2235",
+          "10:35 PM",
+          "Laser Dolby Atmos",
+          "",
+          "40798",
+          0
+        ],
+        [
+          "SSRM",
+          "20261206",
+          "1430",
+          "02:30 PM",
+          "4K Laser Dolby 7.1",
+          "",
+          "7004",
+          0
+        ],
+        [
+          "SSRM",
+          "20261206",
+          "2200",
+          "10:00 PM",
+          "4K Laser Dolby 7.1",
+          "",
+          "7005",
+          0
+        ],
+        [
+          "SNDY",
+          "20261206",
+          "1100",
+          "11:00 AM",
+          "Dolby Atmos",
+          "",
+          "6220",
+          0
+        ],
+        [
+          "SNDY",
+          "20261206",
+          "1430",
+          "02:30 PM",
+          "Dolby Atmos",
+          "",
+          "6221",
+          0
+        ],
+        [
+          "SNDY",
+          "20261206",
+          "1800",
+          "06:00 PM",
+          "Dolby Atmos",
+          "",
+          "6222",
+          0
+        ],
+        [
+          "SNDY",
+          "20261206",
+          "2130",
+          "09:30 PM",
+          "Dolby Atmos",
+          "",
+          "6223",
+          0
+        ],
+        [
+          "ACEV",
+          "20261205",
+          "0930",
+          "09:30 AM",
+          "EPIQ",
+          "EPIQ",
+          "27074",
+          0
+        ],
+        [
+          "ACEV",
+          "20261205",
+          "1250",
+          "12:50 PM",
+          "EPIQ",
+          "EPIQ",
+          "27075",
+          0
+        ],
+        [
+          "ACEV",
+          "20261205",
+          "1615",
+          "04:15 PM",
+          "EPIQ",
+          "EPIQ",
+          "27076",
+          0
+        ],
+        [
+          "ACEV",
+          "20261205",
+          "1940",
+          "07:40 PM",
+          "EPIQ",
+          "EPIQ",
+          "27077",
+          0
+        ],
+        [
+          "ACEV",
+          "20261205",
+          "2300",
+          "11:00 PM",
+          "EPIQ",
+          "EPIQ",
+          "27078",
+          0
+        ],
+        [
+          "ACEV",
+          "20261206",
+          "0930",
+          "09:30 AM",
+          "EPIQ",
+          "EPIQ",
+          "27069",
+          0
+        ],
+        [
+          "ACEV",
+          "20261206",
+          "1250",
+          "12:50 PM",
+          "EPIQ",
+          "EPIQ",
+          "27070",
+          0
+        ],
+        [
+          "ACEV",
+          "20261206",
+          "1615",
+          "04:15 PM",
+          "EPIQ",
+          "EPIQ",
+          "27071",
+          0
+        ],
+        [
+          "ACEV",
+          "20261206",
+          "1940",
+          "07:40 PM",
+          "EPIQ",
+          "EPIQ",
+          "27072",
+          0
+        ],
+        [
+          "ACEV",
+          "20261206",
+          "2300",
+          "11:00 PM",
+          "EPIQ",
+          "EPIQ",
+          "27073",
+          0
+        ]
+      ]
+    },
+    "bookmyshow:ET00331567": {
+      "region": "hyderabad",
+      "read_at": "2026-11-30T15:13:31.696162+05:30",
+      "venues": {
+        "PRHN": [
+          "Prasads Multiplex",
+          "Hyderabad"
+        ]
+      },
+      "shows": [
+        [
+          "PRHN",
+          "20261204",
+          "2345",
+          "11:45 PM",
+          "PCX Screen",
+          "",
+          "259717",
+          0
+        ],
+        [
+          "PRHN",
+          "20261205",
+          "1315",
+          "01:15 PM",
+          "PCX Screen",
+          "",
+          "259822",
+          0
+        ],
+        [
+          "PRHN",
+          "20261206",
+          "1315",
+          "01:15 PM",
+          "PCX Screen",
+          "",
+          "259839",
+          0
+        ]
+      ]
+    },
+    "bookmyshow:ET00122526": {
+      "region": "hyderabad",
+      "read_at": "2026-11-30T15:13:34.768282+05:30",
+      "venues": {
+        "PRHN": [
+          "Prasads Multiplex",
+          "Hyderabad"
+        ]
+      },
+      "shows": [
+        [
+          "PRHN",
+          "20261204",
+          "2030",
+          "08:30 PM",
+          "PCX Screen",
+          "",
+          "259716",
+          0
+        ],
+        [
+          "PRHN",
+          "20261205",
+          "1000",
+          "10:00 AM",
+          "PCX Screen",
+          "",
+          "259821",
+          0
+        ],
+        [
+          "PRHN",
+          "20261206",
+          "1000",
+          "10:00 AM",
+          "PCX Screen",
+          "",
+          "259838",
           0
         ]
       ]
