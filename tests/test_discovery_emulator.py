@@ -551,9 +551,14 @@ def test_q1_a_stop_or_edit_before_the_reservation_stops_the_alert(emulator, monk
     emulator.store.save_monitors([allu], mirror=False)
     _store_dolby(emulator, allu)
     emulator.before_transaction = lambda: app_edit(emulator, allu, edit, at)
+    marked: list = []                                                    # notified_at in the first state commit
+    emulator.after_state_commit = lambda: marked.append(
+        (((doc(emulator, allu.id, "monitor_state") or {}).get("targets") or {}).get(ALLU_DOLBY.key) or {})
+        .get("notified_at"))
     sent: list = []
     report = tick(at, sent)
     assert sent == [] and report.withheld_alerts
+    assert marked and not any(marked)                                    # the reservation itself was refused
 
 
 @pytest.mark.parametrize("edit", ["delete", "stop"])
@@ -646,6 +651,7 @@ def test_q3_a_new_worker_whose_pending_read_recovers_merges_and_never_overwrites
         "region": "bookmyshow:hyderabad", "codes": [older],
         "identity": discovery.watch_identity(allu), "at": to_iso(at)}}})
     bms.publish_dolby()
-    _new_worker(at + timedelta(minutes=5), isolated_data,
-                fail_get_times={"discovery_pending": 1}, fail_for=[allu.id])
+    result = _new_worker(at + timedelta(minutes=5), isolated_data,
+                         fail_get_times={"discovery_pending": fs.MAX_ATTEMPTS}, fail_for=[allu.id])
+    assert result["unused_get_failures"] == {"discovery_pending": 0}     # the failed-read path was taken
     assert pending(emulator)[allu.id]["codes"] == [older, {"code": DOLBY, "label": "Dolby Cinema"}]

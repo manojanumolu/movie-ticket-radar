@@ -71,6 +71,7 @@ def main() -> int:
         "listed": report.discovery.listed,
         "retried": {k: [list(p) for p in v] for k, v in report.discovery.retried.items()},
         "sent": sent,
+        "unused_get_failures": service.fail_get_times,
     }))
     return 0
 

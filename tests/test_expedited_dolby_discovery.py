@@ -1655,11 +1655,16 @@ def test_q1_a_stop_or_edit_after_the_re_read_is_caught_by_the_reservation(firest
     _seed(firestore, allu)
     _dolby_already_stored(firestore, allu)
     firestore.before_transaction = lambda: _edit(firestore, allu, edit, at)
+    marked: list = []                                                    # notified_at in the first state commit
+    firestore.after_state_commit = lambda: marked.append(
+        ((firestore.docs[("monitor_state", allu.id)].get("targets") or {}).get(ALLU_DOLBY.key) or {})
+        .get("notified_at"))
     sent: list = []
     report = tick(at, sent)
     assert sent == [] and report.emails_sent == 0
     assert report.withheld_alerts == [f"{allu.id[:8]}: {'changed' if edit == 'other-venue' else 'not_running'}"]
-    stored = firestore.docs.get(("monitor_state", allu.id)) or {}
+    assert marked and not any(marked)                                    # the reservation itself was refused:
+    stored = firestore.docs.get(("monitor_state", allu.id)) or {}       # no alert mark ever committed
     target = (stored.get("targets") or {}).get(ALLU_DOLBY.key) or {}
     assert not target.get("notified_at")                                 # no reservation stands
 
@@ -1800,10 +1805,12 @@ def test_q3_a_pending_read_that_recovers_before_the_save_merges_never_overwrites
     firestore.write_raw("worker_runtime", "discovery_pending", {"records": {allu.id: {
         "region": "bookmyshow:hyderabad", "codes": [older],
         "identity": discovery.watch_identity(allu), "at": to_iso(at)}}})
-    firestore.fail_get_times = {"discovery_pending": 1}                  # unreadable at tick start only
+    # unreadable at tick start only: every attempt of the client's first read fails
+    firestore.fail_get_times = {"discovery_pending": fs.MAX_ATTEMPTS}
     bms.publish_dolby()
     firestore.fail_conditional = 503                                     # the new sibling cannot be stored
     tick(at + timedelta(minutes=5))
+    assert firestore.fail_get_times == {"discovery_pending": 0}          # the failed-read path was taken
     codes = firestore.docs[("worker_runtime", "discovery_pending")]["records"][allu.id]["codes"]
     assert codes == [older, {"code": DOLBY, "label": "Dolby Cinema"}]    # merged, older first
 
