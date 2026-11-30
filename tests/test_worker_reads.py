@@ -55,7 +55,7 @@ def firestore_worker(monkeypatch):
     """The Actions worker against the rules-enforcing fake, with a tally of
     what each request cost: documents returned per query, GETs, writes."""
     store = MemoryFirestore()
-    tally = {"queries": [], "gets": 0, "writes": 0}
+    tally = {"queries": [], "gets": 0, "writes": 0, "get_paths": []}
 
     def counting(method, url, token, body):
         status, payload = store(method, url, token, body)
@@ -65,6 +65,7 @@ def firestore_worker(monkeypatch):
             tally["queries"].append((collection, docs, body["structuredQuery"].get("where")))
         elif method == "GET":
             tally["gets"] += 1
+            tally["get_paths"].append(url.split("/documents", 1)[1])
         elif url.endswith(":commit"):
             tally["writes"] += len(body["writes"])
         return status, payload
@@ -132,6 +133,7 @@ def firestore_worker(monkeypatch):
             tally["queries"].clear()
             tally["gets"] = 0
             tally["writes"] = 0
+            tally["get_paths"].clear()
 
         @staticmethod
         def docs_read(collection: str) -> int:
@@ -148,6 +150,10 @@ def firestore_worker(monkeypatch):
         @staticmethod
         def gets() -> int:
             return tally["gets"]
+
+        @staticmethod
+        def get_paths() -> list[str]:
+            return list(tally["get_paths"])
 
     yield Worker
     state_mod.set_scope_provider(None)
@@ -251,7 +257,10 @@ def test_one_tick_reads_each_collection_once(firestore_worker):
     assert wait is not None
     assert [c for c, _, _ in w.queries()] == ["monitors", "monitor_state"]
     assert w.docs_read("monitors") == 1
-    assert w.gets() == 0
+    # One document GET: the checked monitor, re-read just before its result
+    # is accepted (deleted, stopped or changed meanwhile → not accepted).
+    # Never one per stored or finished monitor.
+    assert w.get_paths() == [f"/monitors/{active.id}"]
 
 
 def test_the_wake_up_decision_uses_the_state_the_tick_just_wrote(firestore_worker):
@@ -293,7 +302,9 @@ def test_monitors_are_read_every_tick_and_state_only_when_something_can_be_due(f
     assert len(w.queries("monitor_state")) == 1
     assert [r.state_read_skipped for r in loop.reports] == [False, True]
     assert [len(r.checked) for r in loop.reports] == [1, 0]
-    assert w.gets() == 0
+    # One GET across both ticks: the first tick's check, re-read before its
+    # result was accepted. The second checks nothing and reads no document.
+    assert w.gets() == 1 and w.get_paths()[0].startswith("/monitors/")
 
 
 def test_the_state_hint_never_outlives_its_segment(firestore_worker):
@@ -503,7 +514,10 @@ def test_finished_monitors_state_keeps_its_owner_without_a_second_read(firestore
     w.reset()
     checker.run_once(at=w.now, force=True, mirror=False, notifier=lambda m, c: None)
 
-    assert w.gets() == 0
+    # The one GET is the checked monitor's re-read before its result is
+    # accepted — never an owner lookup (the guarded save takes the owner
+    # from the monitor document it reads in its own transaction).
+    assert w.get_paths() == [f"/monitors/{active.id}"]
     assert w.writes() == 1                             # the checked monitor's record, nothing else
     assert {m.id: dict(w.docs["monitor_state"][m.id]) for m in finished} == docs_before
     assert {m.id: w.docs["monitor_state"][m.id][fs.OWNER] for m in finished} == owners_before

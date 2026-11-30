@@ -22,6 +22,36 @@ def load(name):
 
 
 # ── the workflow ──────────────────────────────────────────────────────────
+MONITOR_ID_IN_ENV_BASELINE = b"""          # Dispatch inputs reach the shell as variables, never spliced into
+          # the command. On a push or schedule run they are simply empty.
+          DISPATCHED: ${{ github.event_name == 'workflow_dispatch' }}
+          INPUT_FORCE: ${{ inputs.force }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_MONITOR_ID: ${{ inputs.monitor_id }}
+        run: |
+          args=()
+          if [ "$DISPATCHED" = "true" ]; then
+            [ "$INPUT_FORCE" = "true" ] && args+=(--force)
+            [ "$INPUT_DRY_RUN" = "true" ] && args+=(--dry-run)
+            [ -n "$INPUT_MONITOR_ID" ] && args+=(--monitor "$INPUT_MONITOR_ID")
+          fi"""
+MONITOR_ID_FROM_EVENT = b"""          # Dispatch inputs reach the shell as variables, never spliced into
+          # the command. On a push or schedule run they are simply empty.
+          # The monitor ID is not one of them: a step's env is printed in the
+          # public log. run_monitor.py reads it from the event file, masks it
+          # and validates it (--monitor-from-event).
+          DISPATCHED: ${{ github.event_name == 'workflow_dispatch' }}
+          INPUT_FORCE: ${{ inputs.force }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=()
+          if [ "$DISPATCHED" = "true" ]; then
+            [ "$INPUT_FORCE" = "true" ] && args+=(--force)
+            [ "$INPUT_DRY_RUN" = "true" ] && args+=(--dry-run)
+            args+=(--monitor-from-event)
+          fi"""
+
+
 def test_the_monitor_workflow_is_the_proven_baseline_segment_loop():
     """The five-minute cadence comes from the baseline's self-handing-over
     segment (``run_monitor.py --loop``), not from GitHub's schedule, which
@@ -31,7 +61,12 @@ def test_the_monitor_workflow_is_the_proven_baseline_segment_loop():
     baseline = subprocess.check_output(
         ["git", "show", "1f4650104bc153a8bab794ddd82d55da8cb86e70:.github/workflows/bookmyshow-monitor.yml"],
         cwd=ROOT)
-    assert (WORKFLOWS / "bookmyshow-monitor.yml").read_bytes() == baseline
+    # The one deliberate change since: the dispatched monitor ID no longer
+    # passes through the step's env (printed in the public log); the worker
+    # reads, masks and validates it from the event file. Everything else is
+    # the baseline, byte for byte.
+    assert (WORKFLOWS / "bookmyshow-monitor.yml").read_bytes() == baseline.replace(
+        MONITOR_ID_IN_ENV_BASELINE, MONITOR_ID_FROM_EVENT)
     wf = load("bookmyshow-monitor.yml")
     assert wf["concurrency"] == {"group": "bookmyshow-monitor", "cancel-in-progress": False}
     assert wf["permissions"] == {"contents": "write", "actions": "write"}

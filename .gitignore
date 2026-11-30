@@ -50,3 +50,7 @@ tools/ui_audit_shots/
 tests/firestore_rules/node_modules/
 tests/firestore_rules/.npm-cache/
 tests/firestore_rules/.firebase/
+
+# Worker-only state kept on a developer machine by the JSON store (the
+# production worker keeps it in Firestore worker_runtime/*). Never committed.
+data/*.local.json

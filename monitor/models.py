@@ -602,6 +602,18 @@ def is_infinity_vision(fmt: str) -> bool:
     return normalise_format(fmt) in ("infinityvision2d", "infinityvision3d")
 
 
+_HEX = frozenset("0123456789abcdef")
+
+
+def is_monitor_id(value: object) -> bool:
+    """Exactly the shape of an ID the app generates (``uuid4().hex[:12]``):
+    twelve lowercase hexadecimal characters, the whole string — no
+    whitespace, no newline, no prefix or suffix. Checked character by
+    character, not with an anchored regex (``$`` also matches before a
+    final newline)."""
+    return isinstance(value, str) and len(value) == 12 and all(ch in _HEX for ch in value)
+
+
 def normalise_format(value: str) -> str:
     """Loose comparison key for format strings.
 

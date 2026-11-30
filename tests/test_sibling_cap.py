@@ -22,12 +22,24 @@ from pathlib import Path
 import pytest
 
 from config.timezone import now_ist
-from monitor import discovery, policy
+from monitor import discovery, policy, state
 from monitor.discovery import DiscoveryReport, merge_variants
 from monitor.models import ANY_FORMAT, Monitor, MovieRef, TheatreTarget
 
 OWN = "ET00000001"
 LIMIT = policy.MAX_VARIANTS
+
+
+@pytest.fixture(autouse=True)
+def worker_view():
+    """Discovery runs in the worker, which sees every owner's monitors — not
+    in a signed-in page (an app test earlier in the run may have left the
+    app's scope provider registered). Same as ``test_sharing_alignment``."""
+    state.set_scope_provider(None)
+    state.invalidate_cache()
+    yield
+    state.set_scope_provider(None)
+    state.invalidate_cache()
 
 
 def code(i: int) -> str:
@@ -50,7 +62,13 @@ def monitor(variants=()) -> Monitor:
 
 
 def merge_from_listing(m: Monitor, family) -> DiscoveryReport:
-    """Run discovery's merge step for one monitor against a listing row."""
+    """Run discovery's merge step for one monitor against a listing row.
+
+    The merge step stores what it learns itself, on the monitor *as the store
+    holds it* (``state.update_monitor_variants``), and never on one the store
+    does not have — so the monitor is stored first, as a running one always is.
+    """
+    state.save_monitors([m], mirror=False)
     report = DiscoveryReport()
     listed = [MovieRef(platform="bookmyshow", event_code=OWN, title="Film", region_code="HYD",
                        region_slug="hyderabad", city="Hyderabad", language="Telugu", variants=tuple(family))]
@@ -131,13 +149,19 @@ def test_discovery_stores_new_siblings_up_to_the_limit_and_reports_the_rest(caps
     assert "not stored" in capsys.readouterr().out
 
 
-def test_discovery_leaves_a_monitor_at_the_limit_unchanged_and_unwritten():
+def test_discovery_leaves_a_monitor_at_the_limit_unchanged_and_unwritten(monkeypatch):
     before = sibs(100, LIMIT)
     m = monitor(before)
-    report = merge_from_listing(m, sibs(0, 4))
+    state.save_monitors([m], mirror=False)
+    writes = []
+    monkeypatch.setattr(state, "write_json", lambda *a, **k: writes.append(a))
+    report = DiscoveryReport()
+    discovery._merge_into(m, [movie(sibs(0, 4))], report)
     assert m.movie.variants == before
     assert m.id not in report.updated                 # nothing to persist
     assert report.capped[m.id] == list(sibs(0, 4))
+    assert writes == []                               # and nothing was written
+    assert state.load_monitors()[0].movie.variants == before
 
 
 def test_repeated_discovery_never_grows_a_monitor_past_the_limit():

@@ -125,11 +125,31 @@ class MemoryFirestore:
                 return self._query(who, body)
             if path == ":commit":
                 return self._commit(who, body)
+            if path in (":beginTransaction", ":batchGet", ":rollback"):
+                return self._transaction(who, path, body)
         except Denied as exc:
             return 403, {"error": {"message": f"PERMISSION_DENIED: {exc}"}}
         except Invalid as exc:
             return 400, {"error": {"message": f"INVALID_ARGUMENT: {exc}"}}
         raise AssertionError(f"unexpected {method} {path}")
+
+    def _transaction(self, who, path, body):
+        """The worker's read-write transactions (its guarded state save).
+        Clients never use one: the rules would deny their reads anyway."""
+        if who is not None:
+            raise Denied("transactions are the worker's")
+        if path == ":beginTransaction":
+            self.transactions = getattr(self, "transactions", 0) + 1
+            return 200, {"transaction": f"tx-{self.transactions}"}
+        if path == ":rollback":
+            return 200, {}
+        rows = []
+        for name in body["documents"]:
+            collection, doc = name.split("/documents/", 1)[1].split("/")
+            fields = self.docs.get(collection, {}).get(doc)
+            rows.append({"found": {"name": name, "fields": {k: fs.encode(v, field=k) for k, v in fields.items()}}}
+                        if fields is not None else {"missing": name})
+        return 200, rows
 
     def _get(self, who, path):
         collection, doc = path.strip("/").split("/")

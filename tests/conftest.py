@@ -30,6 +30,29 @@ APP_SCRIPT = str(Path(__file__).resolve().parent.parent / "app.py")
 # Isolated data directory
 # ──────────────────────────────────────────────────────────────────────────
 @pytest.fixture(autouse=True)
+def fresh_relist_memory():
+    """Discovery remembers, per process, cities to re-list (``_RELIST``);
+    each test starts as a new worker process would."""
+    from monitor import discovery
+
+    discovery._RELIST.clear()
+    yield
+    discovery._RELIST.clear()
+
+
+@pytest.fixture(autouse=True)
+def fresh_orphan_sweep_clock():
+    """The checker sweeps orphaned state at most once per interval per
+    process; each test starts as a new worker process would (its first tick
+    sweeps)."""
+    from monitor import checker
+
+    checker._orphan_swept_at = None
+    yield
+    checker._orphan_swept_at = None
+
+
+@pytest.fixture(autouse=True)
 def isolated_data(tmp_path, monkeypatch):
     """Point every persistence path at a throwaway directory."""
     from config import store
@@ -330,7 +353,7 @@ def no_smtp(monkeypatch):
     def explode(*args, **kwargs):
         raise AssertionError("a test tried to open a real SMTP connection")
 
-    monkeypatch.setattr(smtplib, "SMTP_SSL", explode)
+    monkeypatch.setattr(smtplib.SMTP_SSL, "_get_socket", explode)
 
 
 # ──────────────────────────────────────────────────────────────────────────
