@@ -244,8 +244,32 @@ _IDENTITY_FIELDS = ("id", "owner_uid", "targets", "date_codes", "interval_minute
                     "categories", "show_time")
 
 
+#: Where :func:`pin_stored_identity` keeps the identity of the document as it
+#: was read, on the tick's own monitor object (not a dataclass field: never
+#: serialised, never compared).
+_PINNED = "_stored_watch_identity"
+
+
+def pin_stored_identity(monitors: Iterable[Monitor]) -> None:
+    """Remember each monitor's identity *as stored*, before the worker's
+    policy normalizes it in memory (``policy.screen`` turns a demoted
+    owner's 5-minute category watch into an ordinary 10-minute one). Every
+    comparison with the store — the re-read before accepting a result, the
+    alert's reservation, the last look, discovery's writes and pending work —
+    then compares stored document with stored document, so a normalized
+    watch is not mistaken for a changed one, and its normalized interval
+    is still what schedules and evaluates it."""
+    for monitor in monitors:
+        monitor.__dict__.pop(_PINNED, None)
+        monitor.__dict__[_PINNED] = watch_identity(monitor)
+
+
 def watch_identity(monitor: Monitor) -> str:
-    """A stable fingerprint of :data:`_IDENTITY_FIELDS` for one monitor."""
+    """A stable fingerprint of :data:`_IDENTITY_FIELDS` for one monitor — of
+    the document as stored, for a monitor :func:`pin_stored_identity` pinned."""
+    pinned = monitor.__dict__.get(_PINNED)
+    if pinned:
+        return pinned
     import hashlib
     import json
 
@@ -259,14 +283,16 @@ def watch_identity(monitor: Monitor) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:20]
 
 
-def still_the_watch(identity: str, at: datetime) -> Callable[[Monitor], str]:
+def still_the_watch(identity: str, at: datetime,
+                    decide: Callable[[datetime], datetime] | None = None) -> Callable[[Monitor], str]:
     """The check :func:`monitor.state.update_monitor_variants` applies to the
     monitor as the store holds it at the moment of writing: still running at
-    ``at`` (not expired since), and still exactly the watch ``identity`` was
-    taken from — not a different film, city, cinema, format, interval or
-    owner under the same ID."""
+    the decision time (``decide(at)``, judged when the check runs — not the
+    tick's start), and still exactly the watch ``identity`` was taken from —
+    not a different film, city, cinema, format, interval or owner under the
+    same ID."""
     def check(fresh: Monitor) -> str:
-        if not fresh.is_running(at):
+        if not fresh.is_running(decide(at) if decide is not None else at):
             return "it has expired"
         if watch_identity(fresh) != identity:
             return "it is no longer the same watch"
@@ -383,6 +409,11 @@ def last_listed_at(region_key: str, clock: dict[str, Any]) -> tuple[datetime | N
 #: itself cannot be written, the process still re-lists. Cleared by a fully
 #: stored listing.
 _RELIST: set[str] = set()
+
+
+def _relist_marked(region_key: str, clock: dict[str, Any]) -> bool:
+    own = clock.get(region_key)
+    return bool(isinstance(own, dict) and own.get("relist")) or region_key in _RELIST
 
 
 def is_fresh(region_key: str, clock: dict[str, Any], at: datetime, *,
@@ -544,7 +575,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                       naturally_due: Iterable[str] | None = None,
                       persist: "Persist | None" = None,
                       load_pending: Callable[[], dict[str, Any]] | None = None,
-                      save_pending: Callable[[dict[str, Any]], None] | None = None) -> DiscoveryReport:
+                      save_pending: Callable[[dict[str, Any]], None] | None = None,
+                      decide: Callable[[datetime], datetime] | None = None) -> DiscoveryReport:
     """Re-list each city a due, unresolved monitor is watching, and store any
     sibling events the listing names that the monitors don't know yet.
 
@@ -581,6 +613,15 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
     store did (default: :func:`monitor.state.update_monitor_variants`); the
     fenced worker candidate passes its own transactional write, so the clock
     and pending work follow what was *actually* stored.
+
+    ``decide(at)`` is the decision time: each write judges expiry at the
+    moment it is made (the checker passes its tick clock), not at ``at``.
+
+    A city marked ``relist`` (its last listing's events could be stored
+    neither on their monitors nor as pending work) is listed again on the next
+    tick with anything due there — whether or not a due watch is unresolved —
+    subject to the failure back-off; the mark is cleared once the listing's
+    events are stored or durably pending.
     Never raises.
     """
     at = at or now_ist()
@@ -628,7 +669,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             print(f"[discover] pending sibling event(s) for {monitor_id[:8]} dropped: {why}")
             continue
         codes = _decode_codes(record.get("codes"))
-        outcome = _store_siblings(monitor, codes, codes, report, persist=persist, at=at, retry=True)
+        outcome = _store_siblings(monitor, codes, codes, report, persist=persist, at=at, retry=True,
+                                  decide=decide)
         if outcome == "failed":
             blocked.add(monitor_id)
         else:
@@ -656,6 +698,12 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
         fast = expedited_reason(monitor, ms, watches) if monitor.id in natural else ""
         if fast:
             expedite.setdefault(_region_key(monitor), f"{monitor.movie.title}: {fast}")
+        # A durable recovery mark enqueues its city on its own: the events
+        # its last listing named were never stored, and a watch that resolved
+        # from the events it already knows is no reason to forget them.
+        if _relist_marked(_region_key(monitor), clock):
+            reasons.setdefault(_region_key(monitor),
+                               f"{monitor.movie.title}: events from an earlier listing are still to be stored")
 
     dirty = False
     #: cities whose listing's events were not all stored this tick
@@ -719,7 +767,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                     pending = _merge_pending(pending, {monitor.id: _pending_record(monitor, region_key, extra, at)})
                     pending_dirty = True
                 continue
-            outcome, new = _merge_into(monitor, listed, report, persist=persist, at=at)
+            outcome, new = _merge_into(monitor, listed, report, persist=persist, at=at, decide=decide)
             if outcome == "failed":
                 stored_all = False
                 pending = _merge_pending(pending, {monitor.id: _pending_record(monitor, region_key, new, at)})
@@ -739,7 +787,9 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             print(f"::warning::{slug}: a newly listed sibling event could not be stored; it is kept "
                   "as pending work for that monitor and retried on the next tick", flush=True)
 
-    if pending_dirty and not _keep_pending(pending, pending_known, load_pending, save_pending):
+    durable = (_keep_pending(pending, pending_known, load_pending, save_pending) if pending_dirty
+               else pending_known)
+    if not durable:
         # The events could be stored neither on their monitors nor as pending
         # work. Mark the cities (in the clock and in this process) so that
         # nothing — a catalogue sync included — makes them look fresh until a
@@ -749,6 +799,17 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             clock[region_key] = {**(clock.get(region_key) or {}), "relist": True}
             _RELIST.add(region_key)
             dirty = True
+    else:
+        # What this listing could not store on its monitors is durably
+        # pending work now (retried first, every tick): an earlier mark has
+        # done its job.
+        for region_key in unstored:
+            if _relist_marked(region_key, clock):
+                record = dict(clock.get(region_key) or {})
+                if record.pop("relist", None) is not None:
+                    clock[region_key] = record
+                    dirty = True
+                _RELIST.discard(region_key)
     if dirty:
         _save_clock(clock, mirror=mirror)
     return report
@@ -860,7 +921,8 @@ def _decode_codes(raw: Any) -> list[tuple[str, str]]:
 
 def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryReport, *,
                 persist: Persist | None = None, at: datetime | None = None,
-                mirror: bool = False) -> tuple[str, list[tuple[str, str]]]:
+                mirror: bool = False,
+                decide: Callable[[datetime], datetime] | None = None) -> tuple[str, list[tuple[str, str]]]:
     """Store the listing's new siblings on one monitor, then sweep them.
 
     Returns ``(outcome, new)``: ``new`` the events the listing named that this
@@ -880,7 +942,8 @@ def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryRepor
         print(f"[discover]   {label} ({movie.event_code}): no new sibling events")
         return "stored", []
     return _store_siblings(monitor, list(_pairs(family)), new, report,
-                           persist=persist or _persist_to_store(mirror), at=at or now_ist()), new
+                           persist=persist or _persist_to_store(mirror), at=at or now_ist(),
+                           decide=decide), new
 
 
 def _new_codes(monitor: Monitor, listed: list[MovieRef]) -> list[tuple[str, str]]:
@@ -897,7 +960,8 @@ def _new_codes(monitor: Monitor, listed: list[MovieRef]) -> list[tuple[str, str]
 
 
 def _store_siblings(monitor: Monitor, family: list[tuple[str, str]], new: list[tuple[str, str]],
-                    report: DiscoveryReport, *, persist: Persist, at: datetime, retry: bool = False) -> str:
+                    report: DiscoveryReport, *, persist: Persist, at: datetime, retry: bool = False,
+                    decide: Callable[[datetime], datetime] | None = None) -> str:
     """Write ``family``'s events onto one monitor's ``movie.variants``.
 
     The write is :func:`monitor.state.update_monitor_variants`: only
@@ -918,7 +982,7 @@ def _store_siblings(monitor: Monitor, family: list[tuple[str, str]], new: list[t
         return merge_variants(current, family, own_code=movie.event_code, valid=valid)
 
     try:
-        result = persist(monitor, merge, still_the_watch(watch_identity(monitor), at))
+        result = persist(monitor, merge, still_the_watch(watch_identity(monitor), at, decide))
     except Exception as exc:  # noqa: BLE001 - a failed save is retried, never a stopped tick
         report.save_failed[monitor.id] = f"{type(exc).__name__}{f' HTTP {exc.status}' if getattr(exc, 'status', 0) else ''}"
         print(f"::warning::monitor {monitor.id[:8]}: {len(new)} new sibling event(s) could not be "
@@ -975,6 +1039,7 @@ __all__ = [
     "discover_siblings",
     "expedited_reason",
     "expedited_watches",
+    "pin_stored_identity",
     "still_the_watch",
     "watch_identity",
     "family_for",

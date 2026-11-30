@@ -414,30 +414,57 @@ class _JsonStore:
         # file is written whole from ``state`` whatever it names. ``require``
         # (an alert's reservation) is checked against the file as it is now;
         # a refused check writes nothing.
+        refused: dict[str, str] = {}
         if require:
-            refused = {}
             for monitor_id, check in require.items():
                 reason = check(self.fetch_monitor(monitor_id))
                 if reason:
                     refused[monitor_id] = reason
             if missing is not None:
                 missing.update(mid for mid, why in refused.items() if why == "missing")
-            if refused:
+            if refused and only is not None:
                 return refused
         if self.uid is None:
             payload = {k: v.to_dict() for k, v in state.items()}
+            if refused:
+                # A refused record keeps exactly what the file holds for it.
+                raw = read_json(STATE_FILE)
+                held = raw if isinstance(raw, dict) else {}
+                for monitor_id in refused:
+                    if monitor_id in held:
+                        payload[monitor_id] = held[monitor_id]
+                    else:
+                        payload.pop(monitor_id, None)
         else:
             raw = read_json(STATE_FILE)
             payload = raw if isinstance(raw, dict) else {}
             owned_ids = {m.id for m in self.load_monitors()}
             payload = {k: v for k, v in payload.items() if k not in owned_ids}
             payload.update({k: v.to_dict() for k, v in state.items() if k in owned_ids})
+            for monitor_id in refused:
+                if isinstance(raw, dict) and monitor_id in raw:
+                    payload[monitor_id] = raw[monitor_id]
+                else:
+                    payload.pop(monitor_id, None)
         write_json(STATE_FILE, payload, mirror=self._mirror(mirror),
                    message="chore: update monitoring state")
-        return {}
+        return refused
 
     def fetch_monitor(self, monitor_id: str) -> Monitor | None:
         return next((m for m in self.load_monitors() if m.id == monitor_id), None)
+
+    def sweep_orphan_states(self, candidates: list[str]) -> list[str]:
+        """The worker's view: drop state entries whose monitor is gone."""
+        if self.uid is not None:
+            raise PermissionError("the orphan sweep is the worker's")
+        existing = {m.id for m in self.load_monitors()}
+        raw = read_json(STATE_FILE)
+        held = raw if isinstance(raw, dict) else {}
+        doomed = [mid for mid in candidates if mid not in existing and mid in held]
+        if doomed:
+            write_json(STATE_FILE, {k: v for k, v in held.items() if k not in doomed},
+                       mirror=False, message="chore: update monitoring state")
+        return doomed
 
     @staticmethod
     def _worker_file(name: str):
@@ -714,7 +741,13 @@ class _FirestoreStore:
         # instead of surfacing a permission error.
         try:
             doc = self.client.get(MONITORS, monitor_id, absent_if_denied=self.uid is not None)
-            if doc is None or not self._owned(doc):
+            if doc is None:
+                # Already deleted (an earlier Delete whose state sweep failed,
+                # or another tab): deleting again retries that cleanup. The
+                # rules only let this account remove its *own* state record.
+                self._sweep_states([monitor_id])
+                return
+            if not self._owned(doc):
                 return
             writes: list[tuple[str, str, dict[str, Any] | None]] = [(MONITORS, monitor_id, None)]
             # Only delete the state document if there *is* one. ``allow
@@ -748,8 +781,9 @@ class _FirestoreStore:
                 if self.client.get(STATES, monitor_id, absent_if_denied=self.uid is not None) is not None:
                     self.client.commit([(STATES, monitor_id, None)])
             except fs.FirestoreError:
-                print("[state] a deleted monitor's state document could not be swept and may remain "
-                      "(it is never written again: the monitor is gone)", flush=True)
+                print("[state] a deleted monitor's state document could not be swept now; it is never "
+                      "written again (the monitor is gone), and deleting again or the worker's orphan "
+                      "sweep removes it", flush=True)
 
     def delete_all_monitors(self, *, mirror: bool = True) -> int:
         """Every monitor this UID owns, with its state document, in one
@@ -891,6 +925,44 @@ class _FirestoreStore:
                       + ", ".join(sorted(set(refused.values()))), flush=True)
             return refused
         raise AssertionError("unreachable")  # pragma: no cover
+
+    #: Monitors proven absent per orphan-sweep transaction.
+    ORPHAN_SWEEP_BATCH = 100
+
+    def sweep_orphan_states(self, candidates: list[str]) -> list[str]:
+        """Delete the state documents among ``candidates`` whose monitor
+        document does not exist — each proven absent *in the same read-write
+        transaction* that deletes its state, so a monitor (re)written
+        meanwhile aborts the commit instead of losing its state. Worker only.
+        Returns the IDs whose state was deleted; raises when the store fails."""
+        if self.uid is not None:
+            raise PermissionError("the orphan sweep is the worker's")
+        swept: list[str] = []
+        ids = list(dict.fromkeys(candidates))
+        for start in range(0, len(ids), self.ORPHAN_SWEEP_BATCH):
+            chunk = ids[start:start + self.ORPHAN_SWEEP_BATCH]
+            for attempt in range(1, self.STATE_SAVE_ATTEMPTS + 1):
+                tx = self.client.begin_transaction()
+                try:
+                    monitors = self.client.get_many_in(tx, MONITORS, chunk)
+                    absent = [mid for mid in chunk if monitors.get(mid) is None]
+                    states = self.client.get_many_in(tx, STATES, absent) if absent else {}
+                    doomed = [mid for mid in absent if states.get(mid) is not None]
+                    if doomed:
+                        self.client.commit_in(tx, [(STATES, mid, None) for mid in doomed])
+                    else:
+                        self.client.rollback(tx)
+                except fs.FirestoreError as exc:
+                    self.client.rollback(tx)
+                    if attempt < self.STATE_SAVE_ATTEMPTS and (exc.conflict or exc.transient):
+                        fs._sleep(fs.backoff_delay(attempt))
+                        continue
+                    raise
+                swept.extend(doomed)
+                for mid in doomed:
+                    _owner_of.pop(mid, None)
+                break
+        return swept
 
     def fetch_monitor(self, monitor_id: str) -> Monitor | None:
         """The monitor as the store holds it right now — None when it is
@@ -1744,6 +1816,14 @@ def save_state(state: dict[str, MonitorState], *, mirror: bool = True,
                                  require=require) or {}
 
 
+def sweep_orphan_states(candidates: list[str]) -> list[str]:
+    """Worker only: delete the state records among ``candidates`` whose
+    monitor no longer exists (proven absent in the deleting transaction).
+    Returns the swept IDs."""
+    invalidate_cache("state")
+    return _backend().sweep_orphan_states(candidates)
+
+
 def fetch_monitor(monitor_id: str) -> Monitor | None:
     """The monitor as the store holds it at this moment (None: gone). The
     worker reads it again before it accepts a check's result. Raises when
@@ -1874,6 +1954,7 @@ __all__ = [
     "stop_monitor",
     "update_monitor_variants",
     "fetch_monitor",
+    "sweep_orphan_states",
     "load_worker_doc",
     "save_worker_doc",
     "upsert_monitor",

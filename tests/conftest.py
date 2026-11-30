@@ -41,6 +41,18 @@ def fresh_relist_memory():
 
 
 @pytest.fixture(autouse=True)
+def fresh_orphan_sweep_clock():
+    """The checker sweeps orphaned state at most once per interval per
+    process; each test starts as a new worker process would (its first tick
+    sweeps)."""
+    from monitor import checker
+
+    checker._orphan_swept_at = None
+    yield
+    checker._orphan_swept_at = None
+
+
+@pytest.fixture(autouse=True)
 def isolated_data(tmp_path, monkeypatch):
     """Point every persistence path at a throwaway directory."""
     from config import store

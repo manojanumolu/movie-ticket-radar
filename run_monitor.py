@@ -26,33 +26,57 @@ from monitor.models import is_monitor_id
 from monitor.worker import DEFAULT_MAX_MINUTES, DEFAULT_POLL_SECONDS, run_loop
 
 
+#: A targeted request that named no usable monitor (see :func:`targeted_request`).
+MALFORMED = object()
+
+
 def monitor_from_event(event_path: str) -> str:
-    """The dispatched ``monitor_id`` input, read from the event file.
+    """The dispatched ``monitor_id`` input, read from the event file —
+    "" when none was given or it is malformed (see :func:`targeted_request`,
+    which tells the two apart).
 
     It is never passed through a step's environment (GitHub prints a step's
     env in the public log); it is masked (``::add-mask::``) before anything
     else is printed, so no later line can show it whole; and it is used only
     if it is exactly an ID the app generates — 12 lowercase hexadecimal
     characters (``uuid4().hex[:12]``), the whole string, no whitespace. A
-    malformed value is ignored: the run serves every due monitor as usual.
+    malformed value is never used.
+    """
+    found = targeted_request(event_path)
+    return "" if found is MALFORMED else found
+
+
+def targeted_request(event_path: str):
+    """``""`` when the dispatch named no monitor (an intentionally untargeted
+    run), the monitor ID when it named a valid one, and :data:`MALFORMED`
+    when it named something that is not an ID — or the event could not be
+    read. A malformed request is never widened into an untargeted one: the
+    caller drops ``--force`` too, so it checks only what is naturally due.
     """
     if not event_path:
         return ""
     try:
         with open(event_path, encoding="utf-8") as handle:
-            value = (json.load(handle).get("inputs") or {}).get("monitor_id", "")
+            event = json.load(handle)
+        value = (event.get("inputs") or {}).get("monitor_id", "")
     except (OSError, ValueError, AttributeError):
+        print("::warning::the dispatch event could not be read; no forced or targeted pass", flush=True)
+        return MALFORMED
+    if value is None or value == "":
         return ""
-    if not isinstance(value, str) or not value:
-        return ""
+    if not isinstance(value, str):
+        print("::warning::the dispatched monitor_id is not a monitor ID; no forced or targeted pass",
+              flush=True)
+        return MALFORMED
     # Mask every line of it separately: a newline inside the value must not
     # be able to start a workflow command of its own after "::add-mask::".
     for part in value.splitlines() or [value]:
         if part.strip():
             print(f"::add-mask::{part}", flush=True)
     if not is_monitor_id(value):
-        print("::warning::the dispatched monitor_id is not a monitor ID; ignored", flush=True)
-        return ""
+        print("::warning::the dispatched monitor_id is not a monitor ID; no forced or targeted "
+              "pass — only naturally due monitors are checked", flush=True)
+        return MALFORMED
     return value
 
 
@@ -78,7 +102,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="don't pull/commit/push between ticks")
     args = parser.parse_args(argv)
     if args.monitor_from_event:
-        args.monitor = monitor_from_event(os.environ.get("GITHUB_EVENT_PATH", ""))
+        args.monitor = targeted_request(os.environ.get("GITHUB_EVENT_PATH", ""))
+    if args.monitor is MALFORMED:
+        # A targeted request that names no usable monitor is not a request to
+        # force every monitor: it falls back to the naturally due checks.
+        args.monitor, args.force = "", False
 
     started = now_ist()
     print(f"Movie Ticket Radar — worker run at {fmt_datetime(started)} IST")

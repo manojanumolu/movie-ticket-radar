@@ -64,6 +64,8 @@ class Emulator:
         self.fail_get: set[str] = set()
         self.fail_get_times: dict[str, int] = {}
         self.fail_pending_writes = False
+        #: answer 503 to every commit that deletes a monitor_state document
+        self.fail_state_deletes = False
         self.before_transaction: Callable[[], None] | None = None
         self.after_state_commit: Callable[[], None] | None = None
         self.conditional_writes = 0
@@ -90,6 +92,8 @@ class Emulator:
             return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "injected outage"}}
         if self.fail_pending_writes and any("/discovery_pending" in (w.get("update") or {}).get("name", "")
                                             for w in writes):
+            return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "injected outage"}}
+        if self.fail_state_deletes and any("/monitor_state/" in w.get("delete", "") for w in writes):
             return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "injected outage"}}
         if self.after_state_commit is not None and any(
                 "/monitor_state/" in (w.get("update") or {}).get("name", "") for w in writes):
@@ -558,7 +562,9 @@ def test_q1_a_stop_or_edit_before_the_reservation_stops_the_alert(emulator, monk
     sent: list = []
     report = tick(at, sent)
     assert sent == [] and report.withheld_alerts
-    assert marked and not any(marked)                                    # the reservation itself was refused
+    assert not any(marked)                                               # the reservation itself was refused
+    assert doc(emulator, allu.id, "monitor_state") is None              # and the stale observation discarded
+    assert report.discarded == {allu.id: "changed" if edit == "other-venue" else "not_running"}
 
 
 @pytest.mark.parametrize("edit", ["delete", "stop"])
@@ -655,3 +661,146 @@ def test_q3_a_new_worker_whose_pending_read_recovers_merges_and_never_overwrites
                          fail_get_times={"discovery_pending": fs.MAX_ATTEMPTS}, fail_for=[allu.id])
     assert result["unused_get_failures"] == {"discovery_pending": 0}     # the failed-read path was taken
     assert pending(emulator)[allu.id]["codes"] == [older, {"code": DOLBY, "label": "Dolby Cinema"}]
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 4 — the six reproduced defects, against the real emulator
+# ══════════════════════════════════════════════════════════════════════════
+def _remove_dolby(emulator, monitor):
+    fields = doc(emulator, monitor.id)
+    fields["movie"]["variants"] = [p for p in fields["movie"].get("variants", []) if p[0] != DOLBY]
+    emulator.app.set("monitors", monitor.id, fields)
+
+
+@pytest.mark.parametrize("when", ["during-the-fetch", "before-the-reservation", "before-delivery"])
+def test_t1_a_removed_sibling_event_never_alerts(emulator, monkeypatch, at, when):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    _store_dolby(emulator, allu)
+    remove = lambda: _remove_dolby(emulator, allu)  # noqa: E731
+    if when == "during-the-fetch":
+        bms.on_request = remove
+    elif when == "before-the-reservation":
+        emulator.before_transaction = remove
+    else:
+        emulator.after_state_commit = remove
+    sent: list = []
+    report = tick(at, sent)
+    assert sent == [] and report.emails_sent == 0
+    assert "event_removed" in {*report.withheld.values(), *report.discarded.values()}
+    target = ((doc(emulator, allu.id, "monitor_state") or {}).get("targets") or {}).get(ALLU_DOLBY.key) or {}
+    assert not target.get("notified_at") and target.get("availability") in (None, "UNKNOWN")
+
+
+@pytest.mark.parametrize("window", ["before-the-reservation", "before-the-final-look"])
+def test_t2_a_rejected_stale_observation_leaves_the_previous_record(emulator, monkeypatch, at, window):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    _store_dolby(emulator, allu)
+    state_mod.save_state({allu.id: MonitorState(
+        last_check_at=at - timedelta(minutes=5), check_count=3,
+        targets={ALLU_DOLBY.key: TargetState(availability=Availability.SHOW_NOT_AVAILABLE)})}, mirror=False)
+    prior = doc(emulator, allu.id, "monitor_state")
+    edit = lambda: app_edit(emulator, allu, "other-venue", at)  # noqa: E731
+    if window == "before-the-reservation":
+        emulator.before_transaction = edit
+    else:
+        emulator.after_state_commit = edit
+    sent: list = []
+    report = tick(at, sent)
+    assert sent == [] and report.discarded == {allu.id: "changed"}
+    assert doc(emulator, allu.id, "monitor_state") == prior
+
+
+def test_t3_a_demoted_owner_s_normalized_watch_keeps_being_checked(emulator, monkeypatch, at):
+    from monitor import policy
+    from monitor.models import TheatreTarget
+
+    amb = TheatreTarget("AMBH", "AMB Cinemas", "Gachibowli", "2D")
+    demoted = watch(at, amb, interval=5, owner="uid-demoted")
+    demoted.categories = ["GOLD"]
+    emulator.store.save_monitors([demoted], mirror=False)
+    policy.set_identity_resolver(lambda uids: {
+        uid: policy.OwnerIdentity(email="member@example.com", email_verified=True, admin=False) for uid in uids})
+    BookMyShow(monkeypatch)
+    checked = [minute for minute in range(0, 31, 5)
+               if demoted.id in tick(at + timedelta(minutes=minute)).checked]
+    assert checked == [0, 10, 20, 30]
+    assert doc(emulator, demoted.id)["interval_minutes"] == 5            # the store is never rewritten
+
+
+def test_t4_a_terminal_503_on_the_app_s_sweep_is_cleaned_up_by_delete_again_or_the_worker(
+        emulator, monkeypatch, at):
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    raced = []
+
+    def app_transport(method, url, token, body):
+        if method == "POST" and url.endswith(":commit") and emulator.fail_state_deletes and any(
+                "/monitor_state/" in w.get("delete", "") for w in (body or {}).get("writes") or []):
+            return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "injected outage"}}
+        status, payload = emulator.raw(method, url, token, body)
+        if method == "GET" and url.endswith(f"/monitor_state/{allu.id}") and status == 404 and not raced:
+            raced.append(True)
+            assert state_mod.save_state({allu.id: MonitorState(check_count=1)}, mirror=False) == {}
+        return status, payload
+
+    app = state_mod._FirestoreStore(fs.FirestoreClient(PROJECT, lambda: "owner", transport=app_transport),
+                                    uid=ALLU_OWNER)
+    emulator.fail_state_deletes = True
+    app.delete_monitor(allu.id)
+    emulator.fail_state_deletes = False
+    assert doc(emulator, allu.id) is None and doc(emulator, allu.id, "monitor_state") is not None
+    # A stopped monitor's state is not an orphan and must survive the sweep.
+    stopped = watch(at, PRASADS_PCX, interval=10, owner="uid-b")
+    stopped.status = MonitorStatus.STOPPED
+    emulator.store.save_monitors([stopped], mirror=False)
+    state_mod.save_state({stopped.id: MonitorState(check_count=9)}, mirror=False)
+    BookMyShow(monkeypatch)
+    report = tick(at)                                                    # the worker's next invocation
+    assert report.orphans_swept == [allu.id]
+    assert doc(emulator, allu.id, "monitor_state") is None
+    assert doc(emulator, stopped.id, "monitor_state")["check_count"] == 9
+
+
+def test_t4_deleting_again_retries_the_cleanup(emulator, at):
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    state_mod.save_state({allu.id: MonitorState(check_count=1)}, mirror=False)
+    emulator.app.commit([("monitors", allu.id, None)])                   # deleted; its sweep never ran
+    app = state_mod._FirestoreStore(fs.FirestoreClient(PROJECT, lambda: "owner", transport=emulator.raw),
+                                    uid=ALLU_OWNER)
+    app.delete_monitor(allu.id)
+    assert doc(emulator, allu.id, "monitor_state") is None
+
+
+def test_t5_a_relist_mark_lists_the_city_in_a_new_worker_for_a_resolved_watch(
+        emulator, monkeypatch, at, isolated_data):
+    from monitor import catalogue
+
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    tick(at)
+    bms.publish_dolby()
+    emulator.fail_for = {allu.id}                     # the sibling write fails …
+    emulator.fail_pending_writes = True               # … and so does the pending write
+    tick(at + timedelta(minutes=5))
+    assert pending(emulator) == {}
+    assert store.load_discovery()["bookmyshow:hyderabad"]["relist"] is True
+    # The watch has since resolved from the events it already knew.
+    state_mod.save_state({allu.id: MonitorState(
+        last_check_at=at + timedelta(minutes=5), check_count=2,
+        targets={ALLU_DOLBY.key: TargetState(availability=Availability.AVAILABLE,
+                                             notified_availability=Availability.AVAILABLE)})}, mirror=False)
+    monkeypatch.setattr(catalogue, "now_ist", lambda: at + timedelta(minutes=6))
+    catalogue._record_sync("hyderabad", catalogue.SyncStatus.OK, "", 44, mirror=False)   # newer timestamp
+    emulator.fail_for, emulator.fail_pending_writes = set(), False
+    result = _new_worker(at + timedelta(minutes=10), isolated_data)
+    assert result["listed"] == ["hyderabad"]                             # the mark enqueued the city
+    assert DOLBY in variants(emulator, allu.id)
+    assert "relist" not in store.load_discovery()["bookmyshow:hyderabad"]

@@ -42,7 +42,7 @@ from typing import Callable
 from config import readonly
 from config.timezone import now_ist
 from monitor.changes import Change, apply_outcome, detect_changes, mark_notified
-from monitor.discovery import DiscoveryReport, discover_siblings, watch_identity
+from monitor.discovery import DiscoveryReport, discover_siblings, pin_stored_identity, watch_identity
 from monitor.models import (
     Availability,
     CheckOutcome,
@@ -135,6 +135,13 @@ class RunReport:
     #: reservation or at the last look before SMTP, the monitor was no longer
     #: the running watch that was checked (or could not be read).
     withheld_alerts: list[str] = field(default_factory=list)
+    #: Monitor id → why a checked monitor's observation was thrown away
+    #: (its watch changed, stopped, lost an event the read used… after the
+    #: result was accepted). Nothing of that check — availability,
+    #: ``last_check_at``, alert marks — is kept or written.
+    discarded: dict[str, str] = field(default_factory=dict)
+    #: State documents of deleted monitors removed by the orphan sweep.
+    orphans_swept: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
         text = (
@@ -695,19 +702,60 @@ def _decision_time(at: datetime) -> datetime:
     return at + timedelta(seconds=max(0.0, _monotonic() - origin[1]))
 
 
-def _ineligible(fresh: Monitor | None, monitor: Monitor, when: datetime) -> str:
+def _event_codes(movie: MovieRef) -> frozenset[str]:
+    """The film's own event and its sibling events, normalised as a fetch key
+    normalises them (``sharing.fetch_identity``)."""
+    return frozenset(c.strip().upper() for c in (movie.event_code, *movie.variant_codes) if c and c.strip())
+
+
+def read_codes(movie: MovieRef) -> frozenset[str]:
+    """Every event a listing read for ``movie`` (already resolved through the
+    catalogue) asked for — the events that can support its results."""
+    return _event_codes(movie)
+
+
+def _removed_events(fresh: Monitor, monitor: Monitor, read: frozenset[str]) -> frozenset[str]:
+    """Events the listing was read with that ``fresh`` no longer watches:
+    removed from the stored document since the tick read it, or no longer
+    among the events the monitor resolves to now (its own and the
+    catalogue's). Showtimes do not say which event carried them, so a read
+    that used *any* removed event is not trusted for that monitor."""
+    removed = _event_codes(monitor.movie) - _event_codes(fresh.movie)
+    current = _event_codes(with_current_variants(fresh.movie))
+    return (read & removed) | (read - current)
+
+
+def _ineligible(fresh: Monitor | None, monitor: Monitor, when: datetime,
+                read: frozenset[str] = frozenset()) -> str:
     """'' when ``fresh`` (the monitor as stored now) is still the running
-    watch ``monitor`` was checked as; otherwise why not."""
+    watch ``monitor`` was checked as, and still watches every event of the
+    listing read (``read``) behind the result; otherwise why not."""
     if fresh is None:
         return "missing"
     if not fresh.is_running(when):
         return "not_running"
     if watch_identity(fresh) != watch_identity(monitor):
         return "changed"
+    if read and _removed_events(fresh, monitor, read):
+        return "event_removed"
     return ""
 
 
-def _revalidate(monitor: Monitor, at: datetime) -> str:
+def _discard_observation(monitor_id: str, state: dict[str, MonitorState],
+                         carry: dict[str, MonitorState] | None, report: "RunReport", why: str) -> None:
+    """A stale observation is thrown away whole: the record leaves this
+    tick's memory (and the segment's carry), so neither the end-of-tick save
+    nor a later tick writes its availability, ``last_check_at`` or alert
+    marks. The store keeps what it held; the monitor is still due."""
+    state.pop(monitor_id, None)
+    if carry is not None:
+        carry.pop(monitor_id, None)
+    report.discarded[monitor_id] = why
+    if monitor_id in report.checked:
+        report.checked.remove(monitor_id)
+
+
+def _revalidate(monitor: Monitor, at: datetime, read: frozenset[str] = frozenset()) -> str:
     """Re-read the monitor and judge it at the decision time. '' when it is
     still there, running and the same watch; otherwise why not. A store that
     cannot be read answers "unverified": an unverified monitor is not
@@ -720,7 +768,7 @@ def _revalidate(monitor: Monitor, at: datetime) -> str:
         print(f"::warning::monitor {short_id(monitor.id)} could not be re-read before its result was "
               f"accepted ({type(exc).__name__}); not accepted this tick", flush=True)
         return "unverified"
-    return _ineligible(fresh, monitor, _decision_time(at))
+    return _ineligible(fresh, monitor, _decision_time(at), read)
 
 
 def _within_budget(groups: list, state: dict[str, MonitorState]) -> tuple[list, list]:
@@ -883,6 +931,10 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     # owner's verified account address, enforces the intervals, the end-date
     # cap, admin-only features and the active-monitor limit, and refuses
     # anything malformed — whatever the document, the rules or the app said.
+    # Pin each watch's identity as stored *before* the policy normalizes it in
+    # memory: the store is compared with what it held, never with the
+    # normalized copy (which would look "changed" on every attempt).
+    pin_stored_identity(stored)
     screened = policy.screen(stored, at=at, resolver=policy.worker_resolver(backend_name()))
     report.rejected = dict(screened.rejected)
     report.deferred = [m.id for m in screened.deferred]
@@ -919,6 +971,12 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             carry.pop(stale)
         state.update(carry)
     dirty = bool(newly_expired) or bool(carry)
+    if not dry_run and not report.state_read_skipped:
+        _sweep_orphans(state, {m.id for m in stored}, carry, report)
+    #: monitor id → (the monitor as checked, the events its read used, when
+    #: its result was accepted): the end-of-tick save writes its observation
+    #: only if it is still that watch.
+    observed: dict[str, tuple[Monitor, frozenset[str], datetime]] = {}
 
     running: list[Monitor] = []
     due: list[Monitor] = []
@@ -955,7 +1013,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     # deletion made in the app since the tick began.
     if not dry_run:
         report.discovery = discover_siblings(monitors, due, state, at=at, mirror=mirror,
-                                             naturally_due=naturally_due)
+                                             naturally_due=naturally_due, decide=_decision_time)
     if report.discovery.withdrawn:
         # Found deleted, stopped, expired or changed in the store while its
         # new events were being saved: not checked, emailed or recorded this
@@ -1006,12 +1064,14 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         report.budgeted_requests += group.key.request_count
         _warn_if_listing_vanished(group, listing, state)
 
+        read = read_codes(group.movie)
         for monitor in group.monitors:
             # The listing was read with this tick's copy of the monitor; the
-            # app may have deleted, stopped, shortened or changed it while the
-            # request was in flight. Nothing is accepted about a monitor that
-            # is not, right now, still the watch the request was made for.
-            withheld = _revalidate(monitor, at)
+            # app may have deleted, stopped, shortened or changed it — or
+            # removed an event the read used — while the request was in
+            # flight. Nothing is accepted about a monitor that is not, right
+            # now, still the watch the request was made for.
+            withheld = _revalidate(monitor, at, read)
             if withheld:
                 report.withheld[monitor.id] = withheld
                 if withheld == "missing":
@@ -1026,10 +1086,12 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             # it — a parser surprise in its evaluation, its alert, its
             # bookkeeping — is this monitor's problem this tick, and the
             # next monitor is still checked.
+            accepted_at = _decision_time(at)
             try:
                 if _check_one(monitor, listing, state, report, at=at, mirror=mirror,
-                              notifier=notifier, carry=carry, dry_run=dry_run):
+                              notifier=notifier, carry=carry, dry_run=dry_run, read=read):
                     dirty = True
+                    observed[monitor.id] = (monitor, read, accepted_at)
             except Exception as exc:  # noqa: BLE001 - isolate, report, move on
                 dirty = True
                 if monitor.id not in report.failed:
@@ -1039,7 +1101,15 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
 
     if dirty and not dry_run:
         try:
-            refused = save_state(state, mirror=mirror, missing=report.gone)
+            # Each observation is written only while its monitor is still the
+            # watch it was checked as (running when its result was accepted,
+            # same identity, same events): checked in the save's own
+            # transaction, so a change landing after the checks cannot bring
+            # a stale observation back.
+            guard = {mid: (lambda fresh, _m=m, _r=r, _w=w: _ineligible(fresh, _m, _w, _r))
+                     for mid, (m, r, w) in observed.items()
+                     if state.get(mid) is not None and state[mid].is_dirty()}
+            refused = save_state(state, mirror=mirror, missing=report.gone, require=guard or None)
         except Exception:
             # Nothing this tick learned reached the store. Park it for the
             # next tick (so nobody is emailed or checked twice meanwhile) —
@@ -1054,6 +1124,10 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         for monitor_id, why in (refused or {}).items():
             if why == "missing":
                 _forget(monitor_id, state, carry, report.gone)
+            else:
+                _discard_observation(monitor_id, state, carry, report, why)
+                print(f"    {short_id(monitor_id)}: observation not saved — the monitor is "
+                      f"{why.replace('_', ' ')} now", flush=True)
         if carry is not None:
             carry.clear()
 
@@ -1065,7 +1139,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
 
 def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState],
                report: RunReport, *, at: datetime, mirror: bool, notifier,
-               carry: dict[str, MonitorState] | None, dry_run: bool = False) -> bool:
+               carry: dict[str, MonitorState] | None, dry_run: bool = False,
+               read: frozenset[str] = frozenset()) -> bool:
     """Evaluate one monitor against a listing already read, alert on what
     changed and record it. Returns True when its state record changed.
 
@@ -1075,6 +1150,9 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
     SMTP reply can leave acceptance unknown.
     """
     ms = state[monitor.id]
+    #: The record as it was before this check: what a refused alert's
+    #: reservation is taken back to.
+    before = copy.deepcopy(ms)
     print(f"[checker] {short_id(monitor.id)} — {monitor.movie.title} "
           f"({len(monitor.targets)} target(s))")
     outcome = outcome_for(monitor, listing, at=at)
@@ -1123,7 +1201,7 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
         mark_notified(change, ms, at)
         reserved = _persist_now(
             state, carry, monitor.id, mirror=mirror, park=False, gone=report.gone,
-            require=lambda fresh, _m=monitor: _ineligible(fresh, _m, _decision_time(at)))
+            require=lambda fresh, _m=monitor: _ineligible(fresh, _m, _decision_time(at), read))
         if reserved != "stored":
             if monitor.id in report.gone:
                 # Deleted since the re-read: nothing more is sent or recorded.
@@ -1132,24 +1210,39 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
                 return False
             _unmark(ms, change.target_key, previous)
             if reserved != "failed":
+                # Not the watch that was checked any more: the whole
+                # observation is stale, not just its alert. Nothing was
+                # written (the reservation was refused) and nothing will be.
                 report.withheld_alerts.append(f"{short_id(monitor.id)}: {reserved}")
-                print(f"    alert not sent: the monitor is {reserved.replace('_', ' ')} now")
-                continue
+                print(f"    alert not sent: the monitor is {reserved.replace('_', ' ')} now; "
+                      "this check's observation is discarded")
+                _discard_observation(monitor.id, state, carry, report, reserved)
+                return False
             report.email_errors.append(f"{short_id(monitor.id)}: held back — the store could not "
                                        "record it before sending; eligible to retry on the next check")
             print("    alert held back: the store could not record it first. Will retry if still eligible.")
             continue
-        last_look = _revalidate(monitor, at)
+        last_look = _revalidate(monitor, at, read)
         if last_look:
             report.withheld_alerts.append(f"{short_id(monitor.id)}: {last_look}")
-            print(f"    alert not sent: the monitor is {last_look.replace('_', ' ')} just before sending")
-            _unmark(ms, change.target_key, previous)
+            print(f"    alert not sent: the monitor is {last_look.replace('_', ' ')} just before "
+                  "sending; this check's observation is discarded")
             if last_look == "missing":
                 _forget(monitor.id, state, carry, report.gone)
                 return False
-            # Take the reservation back (best effort): nothing was announced.
+            # The reservation stored this check's observation with its mark.
+            # Take it back to the record as it was before the check (existence
+            # is still proven; the watch's identity is not required — it is
+            # exactly what changed). If that write fails, the record is
+            # parked and the segment's next save retries it.
+            restored = copy.deepcopy(before)
+            restored.loaded_as = ms.loaded_as        # what the store holds now
+            state[monitor.id] = restored
             _persist_now(state, carry, monitor.id, mirror=mirror, gone=report.gone)
-            continue
+            report.discarded[monitor.id] = last_look
+            if monitor.id in report.checked:
+                report.checked.remove(monitor.id)
+            return False
         try:
             notifier(monitor, change)
         except Exception as exc:  # noqa: BLE001 - retried on the next tick
@@ -1172,6 +1265,54 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             extra={"booking_url": change.booking_url},
         )
     return True
+
+
+#: How often a process looks for state documents whose monitor is gone.
+ORPHAN_SWEEP_EVERY = timedelta(minutes=30)
+#: Monotonic time of this process's last orphan sweep (None: not yet).
+_orphan_swept_at: float | None = None
+
+
+def _sweep_orphans(state: dict[str, MonitorState], live_ids: set[str],
+                   carry: dict[str, MonitorState] | None, report: RunReport) -> None:
+    """Remove state documents of monitors that no longer exist — the ones the
+    app's post-delete sweep could not (a terminal failure, a closed tab).
+
+    Candidates are the state records this tick read whose monitor is not
+    among the ACTIVE ones (stopped and expired monitors keep their state and
+    are candidates too); :func:`monitor.state.sweep_orphan_states` deletes a
+    record only after proving, in the same transaction, that its monitor
+    document is absent, so a monitor that exists never loses its state.
+    At most once every :data:`ORPHAN_SWEEP_EVERY` per process (each segment
+    and each single pass sweeps once at its start). Never raises.
+    """
+    global _orphan_swept_at
+    now = _monotonic()
+    if _orphan_swept_at is not None and now - _orphan_swept_at < ORPHAN_SWEEP_EVERY.total_seconds():
+        return
+    candidates = sorted(mid for mid, ms in state.items()
+                        if mid not in live_ids and ms.loaded_as is not None)
+    _orphan_swept_at = now
+    if not candidates:
+        return
+    from monitor.state import sweep_orphan_states
+
+    try:
+        swept = sweep_orphan_states(candidates)
+    except Exception as exc:  # noqa: BLE001 - retried by the next sweep
+        # Retried by the next sweep (this process's next interval, or the
+        # next segment): the records are inert meanwhile — nothing writes a
+        # deleted monitor's state again.
+        print(f"::warning::orphaned state could not be swept ({type(exc).__name__}); retried by "
+              "the next sweep", flush=True)
+        return
+    for monitor_id in swept:
+        state.pop(monitor_id, None)
+        if carry is not None:
+            carry.pop(monitor_id, None)
+    report.orphans_swept = list(swept)
+    if swept:
+        print(f"[checker] removed {len(swept)} state record(s) of deleted monitors", flush=True)
 
 
 __all__ = ["Listing", "RunReport", "check_monitor", "describe_failures", "evaluate_target",

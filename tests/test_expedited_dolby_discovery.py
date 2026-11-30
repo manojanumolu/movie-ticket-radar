@@ -161,6 +161,8 @@ class BookMyShow:
         self.on_request: Callable[[], None] | None = None
         self.listings = 0
         self.requests: list[str] = []
+        #: called once, during the next city listing request
+        self.on_listing: Callable[[], None] | None = None
         outer = self
 
         class Session:
@@ -178,6 +180,9 @@ class BookMyShow:
 
             def list_movies(self, region_slug):
                 outer.listings += 1
+                if outer.on_listing is not None:
+                    hook, outer.on_listing = outer.on_listing, None
+                    hook()
                 if outer.listing_error is not None:
                     raise outer.listing_error
                 session = type("S", (), {"get": lambda s, *a, **k: FakeResponse(
@@ -566,6 +571,8 @@ class VersionedFirestore:
         self.land_then_fail = False
         #: answer 503 to every commit that writes a monitor_state document
         self.fail_state_writes = False
+        #: answer 503 to every commit that deletes a monitor_state document
+        self.fail_state_deletes = False
         #: read-write transactions: id -> {document key: version read}
         self.transactions: dict[str, dict] = {}
         self.before_transaction: Callable[[], None] | None = None
@@ -655,6 +662,8 @@ class VersionedFirestore:
     def _commit(self, body):
         if self.fail_state_writes and any("/monitor_state/" in (w.get("update") or {}).get("name", "")
                                           for w in body["writes"]):
+            return 503, {"error": {"code": 503, "message": "unavailable", "status": "UNAVAILABLE"}}
+        if self.fail_state_deletes and any("/monitor_state/" in w.get("delete", "") for w in body["writes"]):
             return 503, {"error": {"code": 503, "message": "unavailable", "status": "UNAVAILABLE"}}
         staged = []
         for write in body["writes"]:
@@ -1663,10 +1672,14 @@ def test_q1_a_stop_or_edit_after_the_re_read_is_caught_by_the_reservation(firest
     report = tick(at, sent)
     assert sent == [] and report.emails_sent == 0
     assert report.withheld_alerts == [f"{allu.id[:8]}: {'changed' if edit == 'other-venue' else 'not_running'}"]
-    assert marked and not any(marked)                                    # the reservation itself was refused:
+    assert not any(marked)                                               # the reservation itself was refused:
     stored = firestore.docs.get(("monitor_state", allu.id)) or {}       # no alert mark ever committed
     target = (stored.get("targets") or {}).get(ALLU_DOLBY.key) or {}
     assert not target.get("notified_at")                                 # no reservation stands
+    # … and the stale observation itself is discarded whole: no availability,
+    # no last_check_at (this watch never had a state record; it still has none)
+    assert ("monitor_state", allu.id) not in firestore.docs
+    assert report.discarded == {allu.id: 'changed' if edit == 'other-venue' else 'not_running'}
 
 
 @pytest.mark.parametrize("edit", ["delete", "stop"])
@@ -1686,8 +1699,11 @@ def test_q1_a_deletion_or_stop_after_the_reservation_stops_the_email(firestore, 
     if edit == "delete":
         assert allu.id in report.gone
     else:
-        target = firestore.docs[("monitor_state", allu.id)]["targets"][ALLU_DOLBY.key]
-        assert not target.get("notified_at")                             # the reservation was taken back
+        stored = firestore.docs[("monitor_state", allu.id)]
+        target = (stored.get("targets") or {}).get(ALLU_DOLBY.key) or {}
+        assert not target.get("notified_at")                             # the reservation was taken back,
+        assert not target.get("availability") or target["availability"] == "UNKNOWN"   # with the observation
+        assert not stored.get("last_check_at")
 
 
 def test_q1_an_eligible_alert_still_goes_out_exactly_once(firestore, monkeypatch, at):
@@ -1896,3 +1912,422 @@ def test_q4_the_monitor_workflow_never_puts_the_monitor_id_in_a_step_env():
     [run] = [s for job in workflow["jobs"].values() for s in job["steps"] if "run_monitor.py" in s.get("run", "")]
     assert "--monitor-from-event" in run["run"]
     assert workflow[True]["workflow_dispatch"]["inputs"]["monitor_id"]["type"] == "string"   # dispatch kept
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 4 · 1 — a removed sibling event never triggers an alert
+# ══════════════════════════════════════════════════════════════════════════
+def _remove_dolby(firestore, monitor: Monitor) -> None:
+    """The app removes the Dolby sibling from the stored watch."""
+    doc = _doc(firestore, monitor)
+    doc["movie"]["variants"] = [pair for pair in doc["movie"]["variants"] if pair[0] != DOLBY]
+    firestore.write_raw("monitors", monitor.id, doc)
+
+
+def _stored_target(firestore, monitor: Monitor, target: TheatreTarget = ALLU_DOLBY) -> dict:
+    stored = firestore.docs.get(("monitor_state", monitor.id)) or {}
+    return (stored.get("targets") or {}).get(target.key) or {}
+
+
+@pytest.mark.parametrize("when", ["during-the-fetch", "before-the-reservation", "before-delivery"])
+def test_t1_an_event_removed_after_the_read_used_it_never_alerts(firestore, monkeypatch, at, when):
+    """The AVAILABLE result comes from the Dolby event; the app removes that
+    event from the watch while the showtimes request is in flight, just
+    before the reservation, or just before SMTP. watch_identity ignores
+    variants, so only the event check stops the stale result."""
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    _seed(firestore, allu)
+    _dolby_already_stored(firestore, allu)
+    remove = lambda: _remove_dolby(firestore, allu)  # noqa: E731
+    if when == "during-the-fetch":
+        bms.on_request = remove
+    elif when == "before-the-reservation":
+        firestore.before_transaction = remove
+    else:
+        firestore.after_state_commit = remove
+    sent: list = []
+    report = tick(at, sent)
+    assert sent == [] and report.emails_sent == 0
+    if when == "during-the-fetch":
+        assert report.withheld == {allu.id: "event_removed"}
+    else:
+        assert report.withheld_alerts == [f"{allu.id[:8]}: event_removed"]
+        assert report.discarded == {allu.id: "event_removed"}
+    target = _stored_target(firestore, allu)
+    assert not target.get("notified_at")                                 # no alert reserved …
+    assert target.get("availability") in (None, "UNKNOWN")               # … and no stale AVAILABLE kept
+    assert allu.id not in report.checked
+
+
+def test_t1_an_event_removed_while_another_event_stays_still_alerts_after_the_next_read(
+        firestore, monkeypatch, at):
+    """The watch is not broken by the check: once the event is gone from the
+    store, the next due tick reads the events it still watches."""
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    _seed(firestore, allu)
+    _dolby_already_stored(firestore, allu)
+    bms.on_request = lambda: _remove_dolby(firestore, allu)
+    sent: list = []
+    tick(at, sent)
+    bms.tick_counts()
+    report = tick(at + timedelta(seconds=30), sent)                      # still due: nothing was recorded
+    assert report.withheld == {} and allu.id in report.checked
+
+
+def test_t1_discovery_writes_judge_expiry_at_the_decision_time(firestore, monkeypatch, at):
+    """The watch expires 10 s into the tick; the city listing takes 30 s.
+    Storing the newly listed sibling afterwards is judged then — not at the
+    tick's start — so nothing is written onto an expired watch."""
+    elapsed = Elapsed()
+    monkeypatch.setattr(checker, "_monotonic", elapsed)
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    allu.monitor_until = at + timedelta(seconds=10)
+    _seed(firestore, allu)
+    bms.on_listing = lambda: elapsed.advance(30)
+    sent: list = []
+    report = tick(at, sent)
+    assert allu.id in report.discovery.withdrawn
+    assert DOLBY not in [code for code, _ in _doc(firestore, allu)["movie"]["variants"]]
+    assert sent == []
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 4 · 2 — a rejected stale observation is never persisted
+# ══════════════════════════════════════════════════════════════════════════
+def _allu_with_prior_state(firestore, at):
+    allu = watch(at)
+    _seed(firestore, allu)
+    _dolby_already_stored(firestore, allu)
+    state_mod.save_state({allu.id: MonitorState(
+        last_check_at=at - timedelta(minutes=5), check_count=3,
+        targets={ALLU_DOLBY.key: TargetState(availability=Availability.SHOW_NOT_AVAILABLE)})}, mirror=False)
+    return allu, _deep_copy(firestore.docs[("monitor_state", allu.id)])
+
+
+@pytest.mark.parametrize("window", ["before-the-reservation", "before-the-final-look"])
+def test_t2_a_watch_changed_in_either_window_keeps_its_previous_record(firestore, monkeypatch, at, window):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu, prior = _allu_with_prior_state(firestore, at)
+    edit = lambda: _edit(firestore, allu, "other-venue", at)  # noqa: E731
+    if window == "before-the-reservation":
+        firestore.before_transaction = edit
+    else:
+        firestore.after_state_commit = edit
+    carry: dict = {}
+    sent: list = []
+    report = tick(at, sent, carry=carry)
+    assert sent == [] and report.discarded == {allu.id: "changed"}
+    stored = firestore.docs[("monitor_state", allu.id)]
+    assert stored == prior                                               # no AVAILABLE, no last_check_at,
+    assert stored["last_check_at"] == to_iso(at - timedelta(minutes=5))  # no notified_at, no check_count
+    assert allu.id not in carry
+    kept = report.state.get(allu.id)                                     # in memory: gone, or exactly
+    assert kept is None or (not kept.is_dirty() and kept.target(ALLU_DOLBY.key).availability
+                            is Availability.SHOW_NOT_AVAILABLE)          # the record the store holds
+    # and no later save (a loop's next tick) brings the stale observation back
+    tick(at + timedelta(seconds=30), sent, carry=carry, known_state=report.state)
+    after = firestore.docs[("monitor_state", allu.id)]
+    assert ((after.get("targets") or {}).get(ALLU_DOLBY.key) or {}).get("availability") != "AVAILABLE"
+
+
+def test_t2_the_end_of_tick_save_refuses_an_observation_whose_watch_changed(firestore, monkeypatch, at):
+    """No alert this tick (nothing changed for anyone): the app edits ALLU
+    after its result was accepted. The end-of-tick save checks every
+    observation in its own transaction: ALLU's is dropped, Prasads' kept."""
+    BookMyShow(monkeypatch)
+    allu, prasads = _two_with_state(firestore, at)
+    prior = _deep_copy(firestore.docs[("monitor_state", allu.id)])
+    firestore.before_transaction = lambda: _edit(firestore, allu, "other-venue", at)
+    report = tick(at)
+    assert report.discarded == {allu.id: "changed"}
+    assert firestore.docs[("monitor_state", allu.id)] == prior
+    assert firestore.docs[("monitor_state", prasads.id)]["last_check_at"] == to_iso(at)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 4 · 3 — a policy-normalized watch keeps being checked
+# ══════════════════════════════════════════════════════════════════════════
+def test_t3_a_demoted_owner_s_five_minute_category_watch_is_checked_every_ten_minutes(firestore, monkeypatch, at):
+    """Stored: 5 min, category watch (made while the owner was an admin).
+    The owner is no longer an admin, so the policy watches it as an ordinary
+    10-minute monitor. Comparing the store with the normalized copy said
+    "changed" on every attempt and the watch was never checked again."""
+    from monitor import policy
+
+    amb = TheatreTarget("AMBH", "AMB Cinemas", "Gachibowli", "2D")
+    demoted = watch(at, amb, interval=5, owner="uid-demoted")
+    demoted.categories = ["GOLD"]
+    _seed(firestore, demoted)
+    stored_before = _doc(firestore, demoted)
+    policy.set_identity_resolver(lambda uids: {
+        uid: policy.OwnerIdentity(email="member@example.com", email_verified=True, admin=False) for uid in uids})
+    BookMyShow(monkeypatch)
+    checked_at = []
+    for minute in range(0, 31, 5):
+        report = tick(at + timedelta(minutes=minute))
+        assert report.withheld == {} and report.discarded == {}
+        if demoted.id in report.checked:
+            checked_at.append(minute)
+    assert checked_at == [0, 10, 20, 30]                                 # the normalized 10-minute interval
+    assert _doc(firestore, demoted) == stored_before                     # the policy never rewrites it
+    assert firestore.docs[("monitor_state", demoted.id)]["check_count"] == 4
+
+
+def test_t3_a_genuinely_changed_watch_is_still_refused(firestore, monkeypatch, at):
+    from monitor import policy
+
+    amb = TheatreTarget("AMBH", "AMB Cinemas", "Gachibowli", "2D")
+    demoted = watch(at, amb, interval=5, owner="uid-demoted")
+    _seed(firestore, demoted)
+    policy.set_identity_resolver(lambda uids: {
+        uid: policy.OwnerIdentity(email="member@example.com", email_verified=True, admin=False) for uid in uids})
+    bms = BookMyShow(monkeypatch)
+    bms.on_request = lambda: _edit(firestore, demoted, "other-format", at)
+    report = tick(at)
+    assert report.withheld == {demoted.id: "changed"}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 4 · 4 — orphan state is cleaned up after a terminal sweep failure
+# ══════════════════════════════════════════════════════════════════════════
+def _orphan_after_a_failed_sweep(firestore, at):
+    """App reads "no state" → worker writes the first record → app deletes
+    the monitor → the app's post-delete sweep fails for good (503)."""
+    allu = watch(at)
+    _seed(firestore, allu)
+    app_store = state_mod._FirestoreStore(
+        fs.FirestoreClient("p", lambda: "app-token", transport=lambda *a: _app_view(firestore, allu, at, *a)),
+        uid=ALLU_OWNER)
+    firestore.fail_state_deletes = True
+    app_store.delete_monitor(allu.id)
+    firestore.fail_state_deletes = False
+    assert ("monitors", allu.id) not in firestore.docs
+    assert ("monitor_state", allu.id) in firestore.docs                  # the orphan
+    return allu, app_store
+
+
+def test_t4_deleting_again_retries_the_cleanup(firestore, at):
+    allu, app_store = _orphan_after_a_failed_sweep(firestore, at)
+    app_store.delete_monitor(allu.id)                                    # Delete, again
+    assert ("monitor_state", allu.id) not in firestore.docs
+
+
+def test_t4_the_worker_sweeps_the_orphan_and_never_another_monitor_s_state(firestore, monkeypatch, at):
+    allu, _ = _orphan_after_a_failed_sweep(firestore, at)
+    stopped = watch(at, PRASADS_PCX, interval=10, owner="uid-b")
+    stopped.status = MonitorStatus.STOPPED
+    _seed(firestore, stopped)
+    state_mod.save_state({stopped.id: MonitorState(check_count=9)}, mirror=False)
+    BookMyShow(monkeypatch)
+    report = tick(at)
+    assert report.orphans_swept == [allu.id]
+    assert ("monitor_state", allu.id) not in firestore.docs
+    assert firestore.docs[("monitor_state", stopped.id)]["check_count"] == 9   # its monitor exists
+
+
+def test_t4_the_worker_sweep_proves_absence_in_its_own_transaction(firestore, at):
+    allu, _ = _orphan_after_a_failed_sweep(firestore, at)
+    restored = _deep_copy(firestore.docs.get(("monitor_state", allu.id)))
+    # The monitor document reappears between the sweep's reads and its commit:
+    # the commit is refused (ABORTED), the retry sees it, and nothing is deleted.
+    firestore.during_transaction = lambda: firestore.write_raw("monitors", allu.id, {
+        "owner_uid": ALLU_OWNER, "status": "ACTIVE"})
+    assert state_mod.sweep_orphan_states([allu.id]) == []
+    assert firestore.docs[("monitor_state", allu.id)] == restored
+
+
+def test_t4_a_failing_worker_sweep_is_retried_by_a_later_invocation(firestore, monkeypatch, at):
+    allu, _ = _orphan_after_a_failed_sweep(firestore, at)
+    BookMyShow(monkeypatch)
+    firestore.fail_state_deletes = True
+    report = tick(at)
+    assert report.orphans_swept == [] and ("monitor_state", allu.id) in firestore.docs
+    firestore.fail_state_deletes = False
+    checker._orphan_swept_at = None                                      # a later segment / single pass
+    report = tick(at + timedelta(minutes=1))
+    assert report.orphans_swept == [allu.id] and ("monitor_state", allu.id) not in firestore.docs
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 4 · 5 — a durable relist mark enqueues its city on its own
+# ══════════════════════════════════════════════════════════════════════════
+def _resolve_from_known_events(monitor: Monitor, at) -> None:
+    """The watch resolved from the events it already knows (here: recorded
+    AVAILABLE and announced) — no unresolved target to call for a listing."""
+    state = load_state()
+    ms = state.setdefault(monitor.id, MonitorState())
+    ms.last_check_at = at
+    ms.targets[ALLU_DOLBY.key] = TargetState(availability=Availability.AVAILABLE,
+                                             notified_availability=Availability.AVAILABLE)
+    state_mod.save_state(state, mirror=False)
+
+
+def test_t5_a_relist_mark_lists_the_city_for_a_watch_already_resolved(firestore, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    _seed(firestore, allu)
+    tick(at)
+    bms.publish_dolby()
+    firestore.fail_conditional = 503                                     # the sibling write fails …
+
+    def unwritable(_pending):
+        raise fs.FirestoreError("unavailable", 503, "UNAVAILABLE")
+
+    real_save = discovery._save_pending
+    monkeypatch.setattr(discovery, "_save_pending", unwritable)          # … and so does the pending write
+    tick(at + timedelta(minutes=5))
+    monkeypatch.setattr(discovery, "_save_pending", real_save)
+    assert store.load_discovery()["bookmyshow:hyderabad"]["relist"] is True
+    _resolve_from_known_events(allu, at + timedelta(minutes=5))
+    _catalogue_sync_at(monkeypatch, at + timedelta(minutes=6))           # a newer catalogue timestamp
+    firestore.fail_conditional = 0
+    discovery._RELIST.clear()                                            # as a new process starts
+    bms.tick_counts()
+    report = tick(at + timedelta(minutes=10))
+    assert report.discovery.listed == ["hyderabad"]
+    assert DOLBY in [code for code, _ in _doc(firestore, allu)["movie"]["variants"]]
+    assert "relist" not in store.load_discovery()["bookmyshow:hyderabad"]
+
+
+def test_t5_the_relist_mark_keeps_the_failure_backoff(firestore, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    _seed(firestore, allu)
+    store.save_discovery({"bookmyshow:hyderabad": {"at": to_iso(at - timedelta(minutes=30)), "ok": True,
+                                                   "relist": True}}, mirror=False)
+    _resolve_from_known_events(allu, at - timedelta(minutes=5))
+    bms.listing_error = PlatformBlocked("refused (HTTP 403)")
+    tick(at)
+    assert bms.tick_counts()[0] == 1
+    assert store.load_discovery()["bookmyshow:hyderabad"]["relist"] is True   # kept with the failure
+    for minute in (1, 2, 3, 4):                                          # inside the 5-minute back-off
+        tick(at + timedelta(minutes=minute), force=True)
+    assert bms.tick_counts()[0] == 0
+    bms.listing_error = None
+    tick(at + timedelta(minutes=5), force=True)
+    assert bms.tick_counts()[0] == 1
+    assert "relist" not in store.load_discovery()["bookmyshow:hyderabad"]
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 4 · 6 — a malformed targeted dispatch never forces every monitor
+# ══════════════════════════════════════════════════════════════════════════
+def _dispatch(monkeypatch, tmp_path, inputs, argv):
+    import json
+
+    import run_monitor
+
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"inputs": inputs}), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    calls: list[dict] = []
+    monkeypatch.setattr(run_monitor, "run_loop", lambda **kw: calls.append(kw) or _LoopResult())
+    assert run_monitor.main(argv) == 0
+    return calls
+
+
+class _LoopResult:
+    ticks = checks = emails_sent = commits = failed_ticks = 0
+    handed_over = False
+    would_send: list = []
+    reports: list = []
+    push_failures = 0
+    stopped_reason = ""
+
+
+@pytest.mark.parametrize("value,monitor_id,force", [
+    ("a11d0b1e0001", "a11d0b1e0001", True),                  # a valid targeted dispatch
+    ("", "", True),                                          # intentionally untargeted "check all now"
+    ("a11d0b1e0001\n", "", False),                           # malformed: naturally due checks only
+    ("a11d0b1e0001\n::stop-commands::x", "", False),         # newline injection
+    ("A11D0B1E0001", "", False), ("a11d0b1e000", "", False), (" a11d0b1e0001", "", False),
+    ("../../etc", "", False), ("*", "", False),
+])
+def test_t6_the_cli_never_widens_a_malformed_target_into_a_forced_run(monkeypatch, tmp_path, capsys,
+                                                                     value, monitor_id, force):
+    calls = _dispatch(monkeypatch, tmp_path, {"monitor_id": value, "force": "true"},
+                      ["--loop", "--force", "--monitor-from-event"])
+    assert [(c["monitor_id"], c["force"]) for c in calls] == [(monitor_id, force)]
+    out = capsys.readouterr().out
+    if value and value != monitor_id:
+        for part in value.splitlines():
+            if part.strip():
+                assert out.count(part) == 1 and f"::add-mask::{part}" in out    # only in its own mask
+
+
+def test_t6_an_unreadable_event_is_not_a_forced_run(monkeypatch, tmp_path):
+    import run_monitor
+
+    event = tmp_path / "event.json"
+    event.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    calls: list[dict] = []
+    monkeypatch.setattr(run_monitor, "run_loop", lambda **kw: calls.append(kw) or _LoopResult())
+    assert run_monitor.main(["--loop", "--force", "--monitor-from-event"]) == 0
+    assert [(c["monitor_id"], c["force"]) for c in calls] == [("", False)]
+
+
+def test_t6_the_single_pass_never_forces_every_monitor_for_a_malformed_target(monkeypatch, tmp_path):
+    import json
+
+    import run_monitor
+    from monitor import worker
+
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"inputs": {"monitor_id": "a11d0b1e0001\n"}}), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **kw: None)
+    passes: list[dict] = []
+    monkeypatch.setattr(run_monitor, "run_once", lambda **kw: passes.append(kw) or checker.RunReport(started_at=kw["at"]))
+    assert run_monitor.main(["--force", "--monitor-from-event"]) == 0
+    assert [(p["monitor_id"], p["force"]) for p in passes] == [("", False)]
+
+
+@pytest.mark.parametrize("value,monitor_id,force", [
+    ("a11d0b1e0001", "a11d0b1e0001", True), ("", "", True),
+    ("a11d0b1e0001\n", "", False), ("a11d0b1e0001\n::stop-commands::x", "", False), ("nope", "", False),
+])
+def test_t6_the_workflow_step_as_written_passes_the_dispatch_safely(monkeypatch, tmp_path, value, monitor_id, force):
+    """Run the workflow's own shell step (its default force=true) with a
+    ``python`` shim that hands the arguments to run_monitor.main."""
+    import json
+    import os
+    import subprocess
+    from pathlib import Path
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[1]
+    workflow = yaml.safe_load((root / ".github/workflows/bookmyshow-monitor.yml").read_text(encoding="utf-8"))
+    [step] = [s for job in workflow["jobs"].values() for s in job["steps"] if "run_monitor.py" in s.get("run", "")]
+    assert workflow[True]["workflow_dispatch"]["inputs"]["force"]["default"] is True
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "python").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {tmp_path}/argv\n", encoding="utf-8")
+    (shim / "python").chmod(0o755)
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"inputs": {"monitor_id": value, "force": "true", "dry_run": "false"}}),
+                     encoding="utf-8")
+    env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}", "GITHUB_EVENT_NAME": "workflow_dispatch",
+           "GITHUB_EVENT_PATH": str(event), "DISPATCHED": "true", "INPUT_FORCE": "true",
+           "INPUT_DRY_RUN": "false"}
+    env.update({k: str(v) for k, v in (step.get("env") or {}).items() if "${{" not in str(v)})
+    subprocess.run(["bash", "-e", "-c", step["run"]], env=env, check=True, cwd=tmp_path)
+    argv = (tmp_path / "argv").read_text(encoding="utf-8").splitlines()
+    assert argv[0] == "run_monitor.py"
+    assert "--force" in argv and "--monitor-from-event" in argv          # the step forces …
+    if value:
+        assert not any(value.strip() in arg for arg in argv)             # … and never splices the ID in
+    calls: list[dict] = []
+    import run_monitor
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setattr(run_monitor, "run_loop", lambda **kw: calls.append(kw) or _LoopResult())
+    assert run_monitor.main(argv[1:]) == 0
+    assert [(c["monitor_id"], c["force"]) for c in calls] == [(monitor_id, force)]
