@@ -47,6 +47,10 @@ VIEWPORTS = {
                "device_scale_factor": 2},
 }
 RAVI = ("ravi@example.com", "Popcorn2026")
+#: Where a test tells the server's fake Google to fail (``tools/fake_firebase_app.py``).
+FAULTS = Path(tempfile.mkdtemp(prefix="tr-faults-")) / "faults.json"
+#: Retries after Google failed to answer a restore, compressed: 1+1+2 s.
+RESTORE_SCHEDULE = "1,1,2"
 ADA = ("admin@example.com", "Popcorn2026")
 
 
@@ -64,7 +68,8 @@ class Server:
              "--server.port", str(self.port), "--server.headless", "true",
              "--browser.gatherUsageStats", "false", "--server.fileWatcherType", "none"],
             cwd=ROOT, stdout=self.log, stderr=subprocess.STDOUT,
-            env=dict(os.environ, TR_SIMULATE_CLOUD="1", TR_BRIDGE_SCHEDULE=SCHEDULE, PYTHONIOENCODING="utf-8"))
+            env=dict(os.environ, TR_SIMULATE_CLOUD="1", TR_BRIDGE_SCHEDULE=SCHEDULE, PYTHONIOENCODING="utf-8",
+                     TR_FAULT_FILE=str(FAULTS), TR_RESTORE_SCHEDULE=RESTORE_SCHEDULE))
         for _ in range(120):
             try:
                 urllib.request.urlopen(self.url + "_stcore/health", timeout=2)
@@ -474,3 +479,55 @@ def test_no_token_reaches_the_console_or_the_log(page, server):
     everything = " ".join(messages) + server.since(mark)
     for secret in ("refresh.uid-", "id.uid-", "ravi@example.com"):
         assert secret not in everything, secret
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Google not answering a restore (the "login page, then reload = account" report)
+# ──────────────────────────────────────────────────────────────────────────
+def google_fails(**faults) -> None:
+    import json
+
+    FAULTS.write_text(json.dumps(faults), encoding="utf-8")
+
+
+def unavailable(tab) -> bool:
+    return tab.get_by_text("We couldn't reach the sign-in service").count() > 0
+
+
+@pytest.mark.parametrize("mode", ["network", "503"])
+def test_one_failed_exchange_on_reload_is_not_the_login_page_and_heals_itself(page, server, mode):
+    """Before the fix this reload drew the login page, and the next reload
+    brought the account back."""
+    sign_in(page, server)
+    google_fails(token=1, mode=mode)
+    try:
+        page.reload()
+        seen = []
+        started = time.time()
+        while time.time() - started < 20 and not in_app(page):
+            seen.append(on_login(page))
+            page.wait_for_timeout(150)
+        assert in_app(page), "the session comes back by itself once Google answers"
+        assert not any(seen), "the sign-in form was shown to a signed-in person"
+        assert page.evaluate("document.cookie.includes('tr_session=')")
+    finally:
+        google_fails()
+
+
+def test_google_down_is_a_bounded_wait_never_the_login_form_and_the_cookie_stays(desktop, server):
+    sign_in(desktop, server)
+    google_fails(token=999, mode="network")
+    try:
+        mark = server.mark()
+        desktop.reload()
+        wait_for(desktop, unavailable, 30, "the sign-in-service screen")
+        desktop.wait_for_timeout(8000)                  # past the whole compressed schedule
+        log = server.since(mark)
+        assert log.count("UNAVAILABLE reason=network") == 1 + len(RESTORE_SCHEDULE.split(","))
+        assert not on_login(desktop) and not in_app(desktop)
+        assert desktop.evaluate("document.cookie.includes('tr_session=')")
+        google_fails()
+        desktop.get_by_role("button", name="Try again").first.click()
+        wait_for(desktop, in_app, 20, "the app once Google is back")
+    finally:
+        google_fails()

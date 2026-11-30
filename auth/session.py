@@ -867,7 +867,16 @@ def restore() -> AuthUser | None:
         info = client.lookup(creds.id_token)
         log_restore(f"lookup=HTTP {client.last_status} {client.last_code}")
     except AuthError as exc:
+        if not restore_refused(exc):
+            # Google did not *answer* — unreachable, timed out, overloaded,
+            # rate-limited. That says nothing about the session, so the cookie
+            # stays and the person is not shown a sign-in form as if they had
+            # been signed out: the gate shows the restoring/recovery screen and
+            # asks again on a short, bounded schedule (``watch_restore``).
+            _note_restore_unavailable(exc)
+            return None
         log_restore(f"FAILED reason={exc.code} http={exc.status}")
+        st.session_state.pop(RESTORE_FAIL_KEY, None)
         st.session_state["auth_cookie_clear"] = True
         return None
     if not info["email_verified"]:
@@ -896,6 +905,7 @@ def restore() -> AuthUser | None:
         st.session_state["auth_cookie_clear"] = True
         return None
     log_restore(f"uid_present=True admin={str(user.admin).lower()} SUCCESS")
+    st.session_state.pop(RESTORE_FAIL_KEY, None)
     st.session_state[USER_KEY] = user
     st.session_state[SESSION_STARTED_KEY] = started
     st.session_state[SESSION_EXPIRES_KEY] = expires
@@ -904,6 +914,104 @@ def restore() -> AuthUser | None:
     st.session_state["auth_cookie_set"] = user.refresh_token
     st.session_state["auth_session_cookie_set"] = str(started)
     return user
+
+
+# ── A restore Google could not answer: kept, and asked again ──────────────
+#: ``{"step", "at", "code", "since"}`` while a restore is waiting to be retried
+#: because Google could not be reached; absent otherwise.
+RESTORE_FAIL_KEY = "auth_restore_unavailable"
+#: The person chose the login page over waiting for Google to come back.
+RESTORE_SKIP_KEY = "auth_restore_skip"
+#: Seconds to wait before each automatic retry after a transient failure. A
+#: fixed, short schedule — one refresh exchange each, then the page goes quiet
+#: (``Try again`` still works). About a minute in all.
+RESTORE_RETRY_SECONDS: tuple[float, ...] = (2.0, 4.0, 8.0, 15.0, 30.0)
+#: After this many failed attempts the wait is no longer called a wait: the
+#: recovery screen says what happened. Before it, the restoring beat covers it.
+RESTORE_RECOVERY_AFTER = 2
+#: Firebase answers that mean "try again later", not "this session is over",
+#: even though they arrive as an HTTP 4xx.
+TRANSIENT_CODES = frozenset({"TOO_MANY_ATTEMPTS_TRY_LATER", "QUOTA_EXCEEDED", "RESOURCE_EXHAUSTED",
+                             "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED", "network", "malformed"})
+
+
+def restore_refused(exc: AuthError) -> bool:
+    """Did Google actually refuse this session (signed out, correctly), as
+    opposed to not answering (keep the session, try again)?
+
+    Refused: one of the session-ending codes, or any other explicit 4xx answer
+    (a bad request is not going to become good by asking again). Not refused:
+    no answer at all (``network``: DNS, TLS, timeout, connection reset), 408,
+    429, any 5xx, and Firebase's own "try later" codes."""
+    if exc.code in SESSION_ENDING_REFRESH:
+        return True
+    if exc.code in TRANSIENT_CODES or exc.status == 0:
+        return False
+    if exc.status in (408, 429) or exc.status >= 500:
+        return False
+    return 400 <= exc.status < 500
+
+
+def _note_restore_unavailable(exc: AuthError) -> None:
+    now = _now()
+    record = dict(st.session_state.get(RESTORE_FAIL_KEY) or {})
+    step = int(record.get("step", -1)) + 1
+    st.session_state[RESTORE_FAIL_KEY] = {"step": step, "at": now, "code": exc.code,
+                                          "since": record.get("since", now)}
+    left = "none" if step >= len(RESTORE_RETRY_SECONDS) else f"{RESTORE_RETRY_SECONDS[step]:g}s"
+    log_restore(f"UNAVAILABLE reason={exc.code} http={exc.status} attempt={step + 1} "
+                f"cookie_kept=True next_retry={left}")
+
+
+def restore_unavailable() -> bool:
+    """Is a restore waiting on Google (and the person has not chosen the
+    login page instead)?"""
+    return (isinstance(st.session_state.get(RESTORE_FAIL_KEY), dict)
+            and not st.session_state.get(RESTORE_SKIP_KEY))
+
+
+def restore_deadline() -> float | None:
+    """When the next automatic retry is due; None when none is scheduled."""
+    record = st.session_state.get(RESTORE_FAIL_KEY)
+    if not isinstance(record, dict) or st.session_state.get(RESTORE_SKIP_KEY):
+        return None
+    step = int(record.get("step", 0))
+    if step >= len(RESTORE_RETRY_SECONDS):
+        return None
+    return float(record.get("at", 0)) + RESTORE_RETRY_SECONDS[step]
+
+
+def restore_due() -> bool:
+    deadline = restore_deadline()
+    return deadline is not None and _now() >= deadline
+
+
+def restore_needs_recovery() -> bool:
+    record = st.session_state.get(RESTORE_FAIL_KEY)
+    return isinstance(record, dict) and int(record.get("step", 0)) + 1 >= RESTORE_RECOVERY_AFTER
+
+
+def watch_restore() -> None:
+    """At the start of a gate run: if a retry is due, let :func:`restore`
+    run once more. It never signs anybody in by itself — Google's answer to
+    the refresh token still decides."""
+    if restore_unavailable() and restore_due():
+        st.session_state.pop("auth_restore_tried", None)
+
+
+def retry_restore() -> None:
+    """The person pressed Try again: one more exchange, now."""
+    st.session_state.pop("auth_restore_tried", None)
+    st.session_state.pop(RESTORE_SKIP_KEY, None)
+    log_restore("retry requested")
+
+
+def skip_restore_wait() -> None:
+    """The person pressed Go to sign-in. Grants nothing and deletes nothing:
+    the cookie stays (a reload later can still restore), and the login page
+    asks Firebase the same as ever."""
+    st.session_state[RESTORE_SKIP_KEY] = True
+    log_restore("went to sign-in while Google was unavailable")
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -1053,6 +1161,13 @@ __all__ = [
     "apply_pending_reset",
     "request_reset",
     "restore",
+    "restore_due",
+    "restore_needs_recovery",
+    "restore_refused",
+    "restore_unavailable",
+    "retry_restore",
+    "skip_restore_wait",
+    "watch_restore",
     "set_pending",
     "sign_in_user",
     "sign_out",

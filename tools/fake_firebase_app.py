@@ -51,7 +51,35 @@ def _install_fake() -> None:
 
     if isinstance(firebase._post, FakeFirebase):
         return
-    fake = FakeFirebase()
+
+    class FaultyFirebase(FakeFirebase):
+        """``TR_FAULT_FILE``: a JSON file a test rewrites while the server runs,
+        ``{"token": n, "lookup": n, "mode": "network" | "503"}`` — the next ``n``
+        token refreshes / account lookups fail that way (Google unreachable, or
+        answering 503), then everything works again. Harness only."""
+
+        def __call__(self, url, params, payload):
+            path = os.environ.get("TR_FAULT_FILE")
+            action = url.rsplit(":", 1)[-1] if "accounts:" in url else "token"
+            if path and os.path.exists(path):
+                import json
+
+                with open(path, encoding="utf-8") as handle:
+                    faults = json.load(handle)
+                left = int(faults.get(action, 0) or 0)
+                if left > 0:
+                    faults[action] = left - 1
+                    with open(path, "w", encoding="utf-8") as handle:
+                        json.dump(faults, handle)
+                    print(f"[harness] injected {faults.get('mode', 'network')} failure on {action}", flush=True)
+                    if faults.get("mode") == "503":
+                        return 503, {"error": {"code": 503, "message": "UNAVAILABLE", "status": "UNAVAILABLE"}}
+                    import requests
+
+                    raise requests.ConnectionError("harness: Google unreachable")
+            return super().__call__(url, params, payload)
+
+    fake = FaultyFirebase()
     # Real Firebase refresh tokens carry characters encodeURIComponent escapes.
     # The harness uses them so a browser refresh exercises the cookie decode.
     fake.token_suffix = "/aB+cD=eF"
@@ -162,6 +190,11 @@ def _compress_bridge_schedule() -> None:
         from auth import session as auth_session
 
         auth_session.BRIDGE_MOUNT_SECONDS = tuple(float(x) for x in raw.split(","))
+    raw = os.environ.get("TR_RESTORE_SCHEDULE")
+    if raw:
+        from auth import session as auth_session
+
+        auth_session.RESTORE_RETRY_SECONDS = tuple(float(x) for x in raw.split(","))
 
 
 def _simulate_store_latency() -> None:
