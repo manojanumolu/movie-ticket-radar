@@ -1574,3 +1574,21 @@ def test_r5_no_monitor_id_or_owner_is_hard_coded_in_the_worker():
         assert "07e462ba" not in text and "e2c202555929" not in text
         assert not _re.search(r'monitor_id\s*=\s*"[0-9a-f]{12}"', text)
         assert not _re.search(r'owner_uid\s*=\s*"[A-Za-z0-9_-]{6,}"', text)
+
+
+def test_r5_a_service_message_quoting_a_document_path_is_redacted(capsys):
+    """Firestore's own message names the document ("No document to update:
+    projects/…/documents/monitors/<id>"). Neither the raised error — which a
+    crash handler may print — nor the client's log line may carry the ID."""
+    path = f"projects/p/databases/(default)/documents/monitors/{ALLU_ID}"
+
+    def transport(method, url, token, body):
+        return 404, {"error": {"code": 404, "status": "NOT_FOUND", "message": f"No document to update: {path}"}}
+
+    client = fs.FirestoreClient("p", lambda: "token", transport=transport)
+    with pytest.raises(fs.FirestoreError) as raised:
+        client.commit([("monitors", ALLU_ID, {"status": "ACTIVE"})])
+    out = capsys.readouterr().out
+    assert ALLU_ID not in str(raised.value) and ALLU_ID not in out
+    assert str(raised.value) == "No document to update: monitors/…"
+    assert raised.value.reason == "NOT_FOUND"
