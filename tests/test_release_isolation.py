@@ -47,13 +47,18 @@ CATALOGUE_DETAIL_WARNINGS = [
 #: conditional write; checker, discovery and state are already listed above.
 EXPEDITED_DISCOVERY = ["config/firestore.py", "monitor/models.py",
                        ".github/workflows/bookmyshow-monitor.yml"]
+#: A restore Google could not answer (timeout, connection reset, 5xx, rate
+#: limit) is retried behind the restoring screen instead of drawing the login
+#: page and queueing the session cookie's deletion. Only an explicit refusal
+#: signs out. The gate, the session module and the recovery screen's wording.
+SESSION_RESTORE_RESILIENCE = ["auth/gate.py", "auth/session.py", "ui/restoring.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
     changed = git("diff", "--name-only", PRODUCTION, "HEAD", "--", *RUNTIME).split()
     assert changed == sorted(ADMIN_ONLY_CREATION + SINGLE_PASS_MONITOR + OWN_INTERVALS
                              + SMTP_ACCEPTANCE + CATALOGUE_DETAIL_WARNINGS
-                             + EXPEDITED_DISCOVERY), changed
+                             + EXPEDITED_DISCOVERY + SESSION_RESTORE_RESILIENCE), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
