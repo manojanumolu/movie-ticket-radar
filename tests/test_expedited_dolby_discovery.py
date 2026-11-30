@@ -572,6 +572,10 @@ class VersionedFirestore:
         self.during_transaction: Callable[[], None] | None = None
         #: answer 503 to every GET of this monitor document (the re-read)
         self.fail_get: set[str] = set()
+        #: answer 503 to the next N GETs of a document (then recover)
+        self.fail_get_times: dict[str, int] = {}
+        #: called once, right after a commit that wrote a monitor_state document lands
+        self.after_state_commit: Callable[[], None] | None = None
 
     def _bump(self, key) -> None:
         self._clock += 1
@@ -593,6 +597,9 @@ class VersionedFirestore:
         if method == "GET":
             key = tuple(path.strip("/").split("/"))
             if key[-1] in self.fail_get:
+                return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "unavailable"}}
+            if self.fail_get_times.get(key[-1], 0) > 0:
+                self.fail_get_times[key[-1]] -= 1
                 return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "unavailable"}}
             if key not in self.docs:
                 return 404, {"error": {"code": 404, "message": "not found", "status": "NOT_FOUND"}}
@@ -692,6 +699,9 @@ class VersionedFirestore:
                     else:
                         target[parts[-1]] = source
                 self.write_raw(*key, doc)
+        if self.after_state_commit is not None and any(key[0] == "monitor_state" for key, _, _ in staged):
+            hook, self.after_state_commit = self.after_state_commit, None
+            hook()
         if self.land_then_fail and any(mask is not None for _, _, mask in staged):
             self.land_then_fail = False
             return 503, {"error": {"code": 503, "message": "connection reset", "status": "UNAVAILABLE"}}
@@ -1395,7 +1405,7 @@ def test_r1_the_guarded_save_writes_a_live_monitor_s_state_with_its_own_owner(fi
     _seed(firestore, allu)
     refused = state_mod.save_state({allu.id: MonitorState(check_count=3),
                                     "a0a0a0a0a0a0": MonitorState(check_count=9)}, mirror=False)
-    assert refused == {"a0a0a0a0a0a0"}
+    assert refused == {"a0a0a0a0a0a0": "missing"}
     assert firestore.docs[("monitor_state", allu.id)]["owner_uid"] == ALLU_OWNER
     assert ("monitor_state", "a0a0a0a0a0a0") not in firestore.docs
 
@@ -1592,3 +1602,290 @@ def test_r5_a_service_message_quoting_a_document_path_is_redacted(capsys):
     assert ALLU_ID not in str(raised.value) and ALLU_ID not in out
     assert str(raised.value) == "No document to update: monitors/…"
     assert raised.value.reason == "NOT_FOUND"
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 3 · blocker 1 — the alert lifecycle
+# ══════════════════════════════════════════════════════════════════════════
+class Elapsed:
+    """A monotonic clock a test advances: time passing *during* a tick."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _dolby_already_stored(firestore, *monitors):
+    for m in monitors:
+        doc = _doc(firestore, m)
+        doc["movie"]["variants"].append([DOLBY, "Dolby Cinema"])
+        firestore.write_raw("monitors", m.id, doc)
+
+
+def test_q1_a_monitor_that_expires_during_its_showtimes_request_is_not_alerted(firestore, monkeypatch, at):
+    elapsed = Elapsed()
+    monkeypatch.setattr(checker, "_monotonic", elapsed)
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    allu.monitor_until = at + timedelta(seconds=10)                       # expires 10 s into the tick
+    _seed(firestore, allu)
+    _dolby_already_stored(firestore, allu)
+    bms.on_request = lambda: elapsed.advance(30)                          # a 30-second request
+    sent: list = []
+    report = tick(at, sent)
+    assert report.withheld == {allu.id: "not_running"}                   # judged at accept time, not at T
+    assert sent == [] and report.checked == []
+    assert ("monitor_state", allu.id) not in firestore.docs
+
+
+@pytest.mark.parametrize("edit", ["stop", "other-venue", "shorten-expiry"])
+def test_q1_a_stop_or_edit_after_the_re_read_is_caught_by_the_reservation(firestore, monkeypatch, at, edit):
+    """The re-read passed; the app stops or edits the watch before the
+    reservation transaction. The reservation checks the whole watch (not
+    just that the document exists) and the alert is not sent."""
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    _seed(firestore, allu)
+    _dolby_already_stored(firestore, allu)
+    firestore.before_transaction = lambda: _edit(firestore, allu, edit, at)
+    sent: list = []
+    report = tick(at, sent)
+    assert sent == [] and report.emails_sent == 0
+    assert report.withheld_alerts == [f"{allu.id[:8]}: {'changed' if edit == 'other-venue' else 'not_running'}"]
+    stored = firestore.docs.get(("monitor_state", allu.id)) or {}
+    target = (stored.get("targets") or {}).get(ALLU_DOLBY.key) or {}
+    assert not target.get("notified_at")                                 # no reservation stands
+
+
+@pytest.mark.parametrize("edit", ["delete", "stop"])
+def test_q1_a_deletion_or_stop_after_the_reservation_stops_the_email(firestore, monkeypatch, at, edit):
+    """The reservation committed; before the notifier runs the monitor is
+    deleted (or stopped). The last look before SMTP catches it."""
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    _seed(firestore, allu)
+    _dolby_already_stored(firestore, allu)
+    firestore.after_state_commit = lambda: _edit(firestore, allu, edit, at)
+    sent: list = []
+    report = tick(at, sent)
+    assert sent == [] and report.emails_sent == 0
+    assert report.withheld_alerts == [f"{allu.id[:8]}: {'missing' if edit == 'delete' else 'not_running'}"]
+    if edit == "delete":
+        assert allu.id in report.gone
+    else:
+        target = firestore.docs[("monitor_state", allu.id)]["targets"][ALLU_DOLBY.key]
+        assert not target.get("notified_at")                             # the reservation was taken back
+
+
+def test_q1_an_eligible_alert_still_goes_out_exactly_once(firestore, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    _seed(firestore, allu)
+    _dolby_already_stored(firestore, allu)
+    sent: list = []
+    tick(at, sent)
+    tick(at + timedelta(minutes=5), sent)
+    assert [c.kind.value for _, _, c in sent] == ["TICKETS_LIVE"]
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 3 · blocker 2 — no orphan state, no dirty carry
+# ══════════════════════════════════════════════════════════════════════════
+def test_q2_the_app_s_delete_racing_the_first_state_record_leaves_no_orphan(firestore, monkeypatch, at):
+    """App: reads "no state" → worker: writes the monitor's first state
+    record → app: deletes the monitor. The app's post-delete sweep removes
+    the record; the worker's next save cannot recreate it."""
+    allu = watch(at)
+    _seed(firestore, allu)
+    app_store = state_mod._FirestoreStore(
+        fs.FirestoreClient("p", lambda: "app-token", transport=lambda *a: _app_view(firestore, allu, at, *a)),
+        uid=ALLU_OWNER)
+    app_store.delete_monitor(allu.id)
+    assert ("monitors", allu.id) not in firestore.docs
+    assert ("monitor_state", allu.id) not in firestore.docs              # swept: no orphan
+    refused = state_mod.save_state({allu.id: MonitorState(check_count=1)}, mirror=False)
+    assert refused == {allu.id: "missing"} and ("monitor_state", allu.id) not in firestore.docs
+
+
+def _app_view(firestore, monitor, at, method, url, token, body):
+    """The app's client: right after it reads that no state exists, the
+    worker writes the first state record (through its guarded save)."""
+    status, payload = firestore(method, url, token, body)
+    if method == "GET" and url.endswith(f"/monitor_state/{monitor.id}") and status == 404 \
+            and not getattr(firestore, "_raced", False):
+        firestore._raced = True
+        assert state_mod.save_state({monitor.id: MonitorState(check_count=1)}, mirror=False) == {}
+        assert ("monitor_state", monitor.id) in firestore.docs
+    return status, payload
+
+
+def test_q2_a_terminal_503_on_a_mixed_batch_still_forgets_the_deleted_monitor(firestore, monkeypatch, at):
+    """The end-of-tick save's batchGet finds ALLU deleted; committing
+    Prasads' record then fails for good (503). ALLU must still be dropped
+    from state and carry — not parked — and never recreated."""
+    bms = BookMyShow(monkeypatch)
+    allu, prasads = _two_with_state(firestore, at)
+    carry = dict(load_state())
+    for ms in carry.values():
+        ms.check_count += 7
+    firestore.before_transaction = lambda: _edit(firestore, allu, "delete", at)   # after the re-reads
+    firestore.fail_state_writes = True
+    with pytest.raises(fs.FirestoreError):
+        tick(at, carry=carry)
+    assert allu.id not in carry and prasads.id in carry                  # parked: only the live one
+    firestore.fail_state_writes = False
+    tick(at + timedelta(minutes=10), carry=carry)
+    assert ("monitor_state", allu.id) not in firestore.docs
+    assert firestore.docs[("monitor_state", prasads.id)]["check_count"] >= 8
+    assert bms.tick_counts()[1]                                          # (listings were read)
+
+
+def test_q2_missing_monitors_are_reported_before_the_commit_is_tried(firestore, at):
+    allu, prasads = _two_with_state(firestore, at)
+    _edit(firestore, allu, "delete", at)
+    firestore.fail_state_writes = True
+    gone: set = set()
+    with pytest.raises(fs.FirestoreError):
+        state_mod.save_state({allu.id: MonitorState(check_count=2), prasads.id: MonitorState(check_count=2)},
+                             mirror=False, missing=gone)
+    assert gone == {allu.id}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 3 · blocker 3 — pending work is never lost or overwritten
+# ══════════════════════════════════════════════════════════════════════════
+def test_q3_double_failure_then_a_newer_catalogue_sync_still_relists(firestore, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    _seed(firestore, allu)
+    sent: list = []
+    tick(at, sent)
+    bms.publish_dolby()
+    firestore.fail_conditional = 503                                     # the sibling write fails …
+
+    def unwritable(_pending):
+        raise fs.FirestoreError("unavailable", 503, "UNAVAILABLE")
+
+    real_save = discovery._save_pending
+    monkeypatch.setattr(discovery, "_save_pending", unwritable)          # … and so does the pending write
+    tick(at + timedelta(minutes=5), sent)
+    monkeypatch.setattr(discovery, "_save_pending", real_save)
+    assert pending_records() == {}
+    assert store.load_discovery()["bookmyshow:hyderabad"]["relist"] is True
+    _catalogue_sync_at(monkeypatch, at + timedelta(minutes=6))           # a newer listing elsewhere
+    firestore.fail_conditional = 0
+    discovery._RELIST.clear()                                            # as a new process would start
+    bms.tick_counts()
+    report = tick(at + timedelta(minutes=10), sent)
+    assert report.discovery.listed == ["hyderabad"]                      # not skipped as fresh
+    assert [minutes(at, w) for w, _, _ in sent] == [10]
+    assert "relist" not in store.load_discovery()["bookmyshow:hyderabad"]
+
+
+def test_q3_a_pending_read_that_recovers_before_the_save_merges_never_overwrites(firestore, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    _seed(firestore, allu)
+    tick(at)
+    older = {"code": "ET00599900", "label": "IMAX 3D"}
+    firestore.write_raw("worker_runtime", "discovery_pending", {"records": {allu.id: {
+        "region": "bookmyshow:hyderabad", "codes": [older],
+        "identity": discovery.watch_identity(allu), "at": to_iso(at)}}})
+    firestore.fail_get_times = {"discovery_pending": 1}                  # unreadable at tick start only
+    bms.publish_dolby()
+    firestore.fail_conditional = 503                                     # the new sibling cannot be stored
+    tick(at + timedelta(minutes=5))
+    codes = firestore.docs[("worker_runtime", "discovery_pending")]["records"][allu.id]["codes"]
+    assert codes == [older, {"code": DOLBY, "label": "Dolby Cinema"}]    # merged, older first
+
+
+def test_q3_merging_pending_work_keeps_every_older_code():
+    base = {"m1": {"identity": "w", "codes": [{"code": "A", "label": "a"}, {"code": "B", "label": "b"}]},
+            "m2": {"identity": "v", "codes": [{"code": "C", "label": "c"}]}}
+    new = {"m1": {"identity": "w", "codes": [{"code": "B", "label": "b"}, {"code": "D", "label": "d"}]}}
+    merged = discovery._merge_pending(base, new)
+    assert [c["code"] for c in merged["m1"]["codes"]] == ["A", "B", "D"]
+    assert merged["m2"] == base["m2"]
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 3 · blocker 4 — monitor IDs stay out of public logs; strict parsing
+# ══════════════════════════════════════════════════════════════════════════
+@pytest.mark.parametrize("value,ok", [
+    ("a11d0b1e0001", True),
+    ("A11D0B1E0001", False), ("a11d0b1e000", False), ("a11d0b1e00011", False),
+    ("a11d0b1e0001\n", False), (" a11d0b1e0001", False), ("a11d0b1e0001 ", False),
+    ("g11d0b1e0001", False), ("", False), (None, False), (123456789012, False),
+])
+def test_q4_only_an_app_shaped_monitor_id_is_accepted(value, ok):
+    from monitor.models import Monitor, is_monitor_id
+
+    assert is_monitor_id(value) is ok
+    assert is_monitor_id(Monitor(movie=doomsday(), targets=[ALLU_DOLBY]).id)   # what the app generates
+    if isinstance(value, str):
+        watches = discovery.expedited_watches(loader=lambda name: {"monitor_id": value, "owner_uid": ALLU_OWNER})
+        assert bool(watches) is ok
+
+
+@pytest.mark.parametrize("owner,ok", [(ALLU_OWNER, True), (ALLU_OWNER + "\n", False), (" " + ALLU_OWNER, False),
+                                      (ALLU_OWNER + " ", False), ("", False), ("x" * 129, False)])
+def test_q4_the_owner_uid_is_matched_as_a_whole_string(owner, ok):
+    watches = discovery.expedited_watches(loader=lambda name: {"monitor_id": ALLU_ID, "owner_uid": owner})
+    assert bool(watches) is ok
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("a11d0b1e0001", "a11d0b1e0001"), ("A11D0B1E0001", ""), ("a11d0b1e0001\n", ""),
+    (" a11d0b1e0001", ""), ("a11d0b1e000", ""), ("", ""),
+])
+def test_q4_the_dispatched_monitor_id_is_masked_before_anything_and_validated(tmp_path, capsys, value, expected):
+    import json
+    import run_monitor
+
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"inputs": {"monitor_id": value, "force": "true"}}), encoding="utf-8")
+    assert run_monitor.monitor_from_event(str(event)) == expected
+    lines = capsys.readouterr().out.splitlines()
+    if value:
+        masks = [line for line in lines if line.startswith("::add-mask::")]
+        assert lines[:len(masks)] == masks and masks                     # masked first, before any use
+        assert masks == [f"::add-mask::{part}" for part in value.splitlines() if part.strip()]
+        assert not any(value.strip() in line for line in lines[len(masks):])
+    else:
+        assert lines == []
+
+
+def test_q4_a_multi_line_input_cannot_start_a_workflow_command(tmp_path, capsys):
+    import json
+    import run_monitor
+
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"inputs": {"monitor_id": "a11d0b1e0001\n::stop-commands::x"}}), encoding="utf-8")
+    assert run_monitor.monitor_from_event(str(event)) == ""
+    lines = capsys.readouterr().out.splitlines()
+    assert all(line.startswith("::add-mask::") or line.startswith("::warning::") for line in lines)
+
+
+def test_q4_the_monitor_workflow_never_puts_the_monitor_id_in_a_step_env():
+    from pathlib import Path
+
+    import yaml
+
+    workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github/workflows/bookmyshow-monitor.yml")
+                              .read_text(encoding="utf-8"))
+    for job in workflow["jobs"].values():
+        for step in job["steps"]:
+            assert not any("monitor_id" in str(v) for v in (step.get("env") or {}).values())
+            assert "inputs.monitor_id" not in step.get("run", "")
+    [run] = [s for job in workflow["jobs"].values() for s in job["steps"] if "run_monitor.py" in s.get("run", "")]
+    assert "--monitor-from-event" in run["run"]
+    assert workflow[True]["workflow_dispatch"]["inputs"]["monitor_id"]["type"] == "string"   # dispatch kept

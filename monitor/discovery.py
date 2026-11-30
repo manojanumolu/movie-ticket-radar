@@ -85,7 +85,7 @@ from config.store import load_discovery, save_discovery
 import os
 from config.timezone import now_ist, parse_iso, to_iso
 from monitor import policy
-from monitor.models import Availability, Monitor, MovieRef, normalise_format
+from monitor.models import Availability, Monitor, MovieRef, is_monitor_id, normalise_format
 from monitor.state import DUE_TOLERANCE_SECONDS, MonitorState, update_monitor_variants
 from platforms import get_provider, is_enabled
 from platforms.base import PlatformBlocked, PlatformError
@@ -165,8 +165,10 @@ EXPEDITED_WATCH = ExpeditedWatch(monitor_id="", owner_uid="",
 #: by the rules' final ``match /{document=**}``; read only with the worker's
 #: service account. Missing, unreadable or malformed → no watch is expedited.
 EXPEDITED_CONFIG_DOC = "expedited_discovery"
-_MONITOR_ID = re.compile(r"^[0-9a-f]{12}$")
-_OWNER_UID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+#: A Firebase UID as this application sees them: letters, digits, ``_`` and
+#: ``-``, 1–128 characters. Matched against the *whole* string
+#: (``fullmatch``): an anchored ``match`` would accept a trailing newline.
+_OWNER_UID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 def expedited_watches(loader: Callable[[str], Any] | None = None) -> tuple[ExpeditedWatch, ...]:
@@ -187,8 +189,8 @@ def expedited_watches(loader: Callable[[str], Any] | None = None) -> tuple[Exped
     if raw is None:
         return ()
     if (not isinstance(raw, dict) or set(raw) != {"monitor_id", "owner_uid"}
-            or not isinstance(raw["monitor_id"], str) or not _MONITOR_ID.match(raw["monitor_id"])
-            or not isinstance(raw["owner_uid"], str) or not _OWNER_UID.match(raw["owner_uid"])):
+            or not is_monitor_id(raw["monitor_id"])
+            or not isinstance(raw["owner_uid"], str) or not _OWNER_UID.fullmatch(raw["owner_uid"])):
         print("[discover] expedited discovery off: its configuration is malformed", flush=True)
         return ()
     return (replace(EXPEDITED_WATCH, monitor_id=raw["monitor_id"], owner_uid=raw["owner_uid"]),)
@@ -376,6 +378,13 @@ def last_listed_at(region_key: str, clock: dict[str, Any]) -> tuple[datetime | N
     return when, ok
 
 
+#: Cities whose last listing's discoveries could not all be stored, kept in
+#: this process as well as in the clock (``"relist": True``): if the clock
+#: itself cannot be written, the process still re-lists. Cleared by a fully
+#: stored listing.
+_RELIST: set[str] = set()
+
+
 def is_fresh(region_key: str, clock: dict[str, Any], at: datetime, *,
              ttl: timedelta | None = None) -> tuple[bool, str]:
     """Is the city's last listing still trusted at ``at``?
@@ -395,6 +404,11 @@ def is_fresh(region_key: str, clock: dict[str, Any], at: datetime, *,
         minutes = int((at - failed_at).total_seconds() // 60)
         left = max(int((DISCOVERY_RETRY - (at - failed_at)).total_seconds() // 60), 1)
         return True, f"last attempt failed {minutes} min ago — retry in {left} min"
+    # A listing whose discoveries could not all be stored is not a listing
+    # anyone may lean on — not the worker, and not a catalogue sync that
+    # happened since (it does not store siblings on monitors): re-list.
+    if own.get("relist") or region_key in _RELIST:
+        return False, "events from the last listing are still to be stored"
     when, ok = last_listed_at(region_key, clock)
     if when is None:
         return False, "never listed by the worker"
@@ -644,6 +658,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             expedite.setdefault(_region_key(monitor), f"{monitor.movie.title}: {fast}")
 
     dirty = False
+    #: cities whose listing's events were not all stored this tick
+    unstored: set[str] = set()
     for region_key, why in reasons.items():
         platform, _, slug = region_key.partition(":")
         ttl = DISCOVERY_TTL
@@ -669,21 +685,23 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             report.failed.append(f"{slug}: {exc}")
             print(f"[discover] {slug}: listing refused ({exc}) — keeping known siblings, "
                   f"retry in {int(DISCOVERY_RETRY.total_seconds() // 60)} min")
-            clock[region_key] = {"at": to_iso(at), "ok": False, "message": str(exc)[:300]}
+            clock[region_key] = _carry_relist(clock, region_key,
+                                              {"at": to_iso(at), "ok": False, "message": str(exc)[:300]})
             dirty = True
             continue
         except PlatformError as exc:
             report.failed.append(f"{slug}: {exc}")
             print(f"[discover] {slug}: listing failed ({exc}) — keeping known siblings, "
                   f"retry in {int(DISCOVERY_RETRY.total_seconds() // 60)} min")
-            clock[region_key] = {"at": to_iso(at), "ok": False, "message": str(exc)[:300]}
+            clock[region_key] = _carry_relist(clock, region_key,
+                                              {"at": to_iso(at), "ok": False, "message": str(exc)[:300]})
             dirty = True
             continue
         except Exception as exc:  # noqa: BLE001 - a parser bug must not stop the checks
             report.failed.append(f"{slug}: unexpected {type(exc).__name__}: {exc}")
             print(f"[discover] {slug}: unexpected {type(exc).__name__}: {exc} — keeping known siblings")
-            clock[region_key] = {"at": to_iso(at), "ok": False,
-                                 "message": f"{type(exc).__name__}: {exc}"[:300]}
+            clock[region_key] = _carry_relist(clock, region_key, {
+                "at": to_iso(at), "ok": False, "message": f"{type(exc).__name__}: {exc}"[:300]})
             dirty = True
             continue
 
@@ -693,13 +711,18 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
         stored_all = True
         for monitor in watched:
             if monitor.id in blocked:
-                stored_all = False          # its pending work stands; not written twice
+                # Its pending retry failed again this tick: not written twice,
+                # but anything *else* this listing names is added to its work.
+                stored_all = False
+                extra = _new_codes(monitor, listed)
+                if extra:
+                    pending = _merge_pending(pending, {monitor.id: _pending_record(monitor, region_key, extra, at)})
+                    pending_dirty = True
                 continue
             outcome, new = _merge_into(monitor, listed, report, persist=persist, at=at)
             if outcome == "failed":
                 stored_all = False
-                pending[monitor.id] = {"region": region_key, "codes": _encode_codes(new),
-                                       "identity": watch_identity(monitor), "at": to_iso(at)}
+                pending = _merge_pending(pending, {monitor.id: _pending_record(monitor, region_key, new, at)})
                 pending_dirty = True
 
         # The listing counts as done only once everything it taught us is
@@ -709,13 +732,23 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
         # lost pending record still leads to a fresh listing.
         if stored_all:
             clock[region_key] = {"at": to_iso(at), "ok": True, "message": "", "movies": len(listed)}
+            _RELIST.discard(region_key)
             dirty = True
         else:
+            unstored.add(region_key)
             print(f"::warning::{slug}: a newly listed sibling event could not be stored; it is kept "
                   "as pending work for that monitor and retried on the next tick", flush=True)
 
-    if pending_dirty:
-        _keep_pending(pending, pending_known, load_pending, save_pending)
+    if pending_dirty and not _keep_pending(pending, pending_known, load_pending, save_pending):
+        # The events could be stored neither on their monitors nor as pending
+        # work. Mark the cities (in the clock and in this process) so that
+        # nothing — a catalogue sync included — makes them look fresh until a
+        # listing's events are all stored: the next due check lists the city
+        # again and finds the same events.
+        for region_key in unstored:
+            clock[region_key] = {**(clock.get(region_key) or {}), "relist": True}
+            _RELIST.add(region_key)
+            dirty = True
     if dirty:
         _save_clock(clock, mirror=mirror)
     return report
@@ -755,7 +788,7 @@ def _no_save(_pending: dict[str, Any]) -> None:
     raise PermissionError("pending work is the worker's")
 
 
-def _keep_pending(pending: dict[str, Any], known: bool, load, save) -> None:
+def _keep_pending(pending: dict[str, Any], known: bool, load, save) -> bool:
     """Write the pending records back. If they could not be read this tick,
     read them again and only *add* this tick's new records — never write a
     list that might have dropped someone else's work. Failing that, keep
@@ -763,13 +796,49 @@ def _keep_pending(pending: dict[str, Any], known: bool, load, save) -> None:
     lists the city again and finds the same events."""
     try:
         if not known:
-            current = load()
-            current.update(pending)
-            pending = current
+            pending = _merge_pending(load(), pending)
         save(pending)
-    except Exception as exc:  # noqa: BLE001 - the stale listing time is the fallback
+        return True
+    except Exception as exc:  # noqa: BLE001 - the re-list mark is the fallback
         print(f"::warning::pending discovery work could not be saved ({type(exc).__name__}); the "
               "city is listed again on its next due check", flush=True)
+        return False
+
+
+def _pending_record(monitor: Monitor, region_key: str, codes: list[tuple[str, str]],
+                    at: datetime) -> dict[str, Any]:
+    return {"region": region_key, "codes": _encode_codes(codes),
+            "identity": watch_identity(monitor), "at": to_iso(at)}
+
+
+def _merge_pending(base: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """``base`` with ``new`` added — never replaced by it.
+
+    For a monitor in both, recorded for the same watch, the codes are the
+    union (``base``'s first, in order; nothing dropped). A record for a
+    *different* watch under the same ID is obsolete either way (a retry
+    applies work only to the watch it was recorded for), so the newer one is
+    kept. Records for other monitors are untouched."""
+    out = dict(base)
+    for monitor_id, record in new.items():
+        old = out.get(monitor_id)
+        if (isinstance(old, dict) and isinstance(record, dict)
+                and old.get("identity") == record.get("identity")):
+            codes = _decode_codes(old.get("codes"))
+            known = {code for code, _ in codes}
+            codes += [(c, label) for c, label in _decode_codes(record.get("codes")) if c not in known]
+            out[monitor_id] = {**old, "codes": _encode_codes(codes)}
+        else:
+            out[monitor_id] = record
+    return out
+
+
+def _carry_relist(clock: dict[str, Any], region_key: str, record: dict[str, Any]) -> dict[str, Any]:
+    """A new clock record for a city that keeps its ``relist`` mark."""
+    previous = clock.get(region_key)
+    if isinstance(previous, dict) and previous.get("relist"):
+        return {**record, "relist": True}
+    return record
 
 
 def _encode_codes(pairs: Iterable[tuple[str, str]]) -> list[dict[str, str]]:
@@ -798,8 +867,6 @@ def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryRepor
     monitor did not know, and ``outcome`` what :func:`_store_siblings` made of
     them — ``"stored"`` (or nothing to store), ``"withdrawn"`` or ``"failed"``.
     """
-    from monitor.checker import with_current_variants  # local: checker imports us
-
     movie = monitor.movie
     family = family_for(movie, listed)
     label = f"{movie.title} · {movie.language}" if movie.language else movie.title
@@ -808,15 +875,25 @@ def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryRepor
               f"{len(movie.variant_codes)} known sibling(s)")
         return "stored", []
 
-    known = with_current_variants(movie)  # monitor ∪ catalogue, as the checker sees it
-    known_codes = {*known.variant_codes, movie.event_code}
-    new = [(code, fmt) for code, fmt in _pairs(family) if code and code not in known_codes]
+    new = _new_codes(monitor, listed)
     if not new:
-        print(f"[discover]   {label} ({movie.event_code}): no new sibling events "
-              f"({len(known.variant_codes)} known)")
+        print(f"[discover]   {label} ({movie.event_code}): no new sibling events")
         return "stored", []
     return _store_siblings(monitor, list(_pairs(family)), new, report,
                            persist=persist or _persist_to_store(mirror), at=at or now_ist()), new
+
+
+def _new_codes(monitor: Monitor, listed: list[MovieRef]) -> list[tuple[str, str]]:
+    """The sibling events the listing names for this monitor's film that it
+    does not know yet (neither stored on it nor in the catalogue)."""
+    from monitor.checker import with_current_variants  # local: checker imports us
+
+    family = family_for(monitor.movie, listed)
+    if family is None:
+        return []
+    known = with_current_variants(monitor.movie)
+    known_codes = {*known.variant_codes, monitor.movie.event_code}
+    return [(code, fmt) for code, fmt in _pairs(family) if code and code not in known_codes]
 
 
 def _store_siblings(monitor: Monitor, family: list[tuple[str, str]], new: list[tuple[str, str]],

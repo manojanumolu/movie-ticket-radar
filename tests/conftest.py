@@ -30,6 +30,17 @@ APP_SCRIPT = str(Path(__file__).resolve().parent.parent / "app.py")
 # Isolated data directory
 # ──────────────────────────────────────────────────────────────────────────
 @pytest.fixture(autouse=True)
+def fresh_relist_memory():
+    """Discovery remembers, per process, cities to re-list (``_RELIST``);
+    each test starts as a new worker process would."""
+    from monitor import discovery
+
+    discovery._RELIST.clear()
+    yield
+    discovery._RELIST.clear()
+
+
+@pytest.fixture(autouse=True)
 def isolated_data(tmp_path, monkeypatch):
     """Point every persistence path at a throwaway directory."""
     from config import store

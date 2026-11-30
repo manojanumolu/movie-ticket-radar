@@ -278,6 +278,17 @@ def _as_variants(raw: Any) -> Variants:
     return tuple(out)
 
 
+def _stored_monitor(monitor_id: str, raw: dict[str, Any]) -> Monitor | None:
+    """A stored document as a monitor — None if it is not one this
+    application wrote (unknown fields) or cannot be read."""
+    if policy.unknown_fields(raw):
+        return None
+    try:
+        return Monitor.from_dict({**raw, "id": monitor_id})
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 class _JsonStore:
     name = "json"
 
@@ -397,9 +408,22 @@ class _JsonStore:
                 if (owned_ids is None or k in owned_ids) and isinstance(v, dict)}
 
     def save_state(self, state: dict[str, MonitorState], *, mirror: bool = True,
-                   only: Iterable[str] | None = None) -> set[str]:
+                   only: Iterable[str] | None = None, missing: set[str] | None = None,
+                   require: dict[str, Callable[[Monitor | None], str]] | None = None) -> dict[str, str]:
         # ``only`` narrows a Firestore write to named records; this store's
-        # file is written whole from ``state`` whatever it names.
+        # file is written whole from ``state`` whatever it names. ``require``
+        # (an alert's reservation) is checked against the file as it is now;
+        # a refused check writes nothing.
+        if require:
+            refused = {}
+            for monitor_id, check in require.items():
+                reason = check(self.fetch_monitor(monitor_id))
+                if reason:
+                    refused[monitor_id] = reason
+            if missing is not None:
+                missing.update(mid for mid, why in refused.items() if why == "missing")
+            if refused:
+                return refused
         if self.uid is None:
             payload = {k: v.to_dict() for k, v in state.items()}
         else:
@@ -410,7 +434,7 @@ class _JsonStore:
             payload.update({k: v.to_dict() for k, v in state.items() if k in owned_ids})
         write_json(STATE_FILE, payload, mirror=self._mirror(mirror),
                    message="chore: update monitoring state")
-        return set()
+        return {}
 
     def fetch_monitor(self, monitor_id: str) -> Monitor | None:
         return next((m for m in self.load_monitors() if m.id == monitor_id), None)
@@ -706,7 +730,26 @@ class _FirestoreStore:
             if self.uid is not None and exc.status in (401, 403):
                 return
             raise
+        self._sweep_states([monitor_id])
         _owner_of.pop(monitor_id, None)
+
+    def _sweep_states(self, monitor_ids: list[str]) -> None:
+        """Delete any state document of these (just deleted) monitors that
+        exists *now*.
+
+        The check above ran before the delete committed: the worker could
+        have written the first state record in between (its write proves the
+        monitor exists inside its own transaction, so it lands either before
+        the monitor's deletion or not at all). After the deletion has
+        committed no new record can be created, so one more look closes the
+        window. Best effort and quiet: the monitor itself is gone either way."""
+        for monitor_id in monitor_ids:
+            try:
+                if self.client.get(STATES, monitor_id, absent_if_denied=self.uid is not None) is not None:
+                    self.client.commit([(STATES, monitor_id, None)])
+            except fs.FirestoreError:
+                print("[state] a deleted monitor's state document could not be swept and may remain "
+                      "(it is never written again: the monitor is gone)", flush=True)
 
     def delete_all_monitors(self, *, mirror: bool = True) -> int:
         """Every monitor this UID owns, with its state document, in one
@@ -730,6 +773,7 @@ class _FirestoreStore:
             if monitor_id in states:
                 writes.append((STATES, monitor_id, None))
         self.client.commit(writes)
+        self._sweep_states([m for m in monitors if m not in states])
         for monitor_id in monitors:
             _owner_of.pop(monitor_id, None)
         return len(monitors)
@@ -751,7 +795,8 @@ class _FirestoreStore:
         return out
 
     def save_state(self, state: dict[str, MonitorState], *, mirror: bool = True,
-                   only: Iterable[str] | None = None) -> set[str]:
+                   only: Iterable[str] | None = None, missing: set[str] | None = None,
+                   require: dict[str, "Callable[[Monitor | None], str]"] | None = None) -> dict[str, str]:
         """Write the records that changed since they were read — and only
         those. A tick that checked one monitor used to rewrite every state
         document it had loaded, finished monitors' included: a document
@@ -768,7 +813,7 @@ class _FirestoreStore:
         dirty = [(monitor_id, ms) for monitor_id, ms in state.items()
                  if ms.is_dirty() and (wanted is None or monitor_id in wanted)]
         if self.uid is None:
-            return self._save_state_guarded(dirty)
+            return self._save_state_guarded(dirty, missing=missing, require=require)
         writes = []
         for monitor_id, ms in dirty:
             owner = self.uid or _owner_of.get(monitor_id, "")
@@ -777,35 +822,56 @@ class _FirestoreStore:
                 owner = str(existing.get(fs.OWNER, ""))
             writes.append((STATES, monitor_id, {**ms.to_dict(), fs.OWNER: owner}))
         if not writes:
-            return set()
+            return {}
         self.client.commit(writes)
         for _, ms in dirty:
             ms.mark_clean()
-        return set()
+        return {}
 
     #: A refused (contended) state transaction is begun again this many times.
     STATE_SAVE_ATTEMPTS = 3
 
-    def _save_state_guarded(self, dirty: list[tuple[str, MonitorState]]) -> set[str]:
+    def _save_state_guarded(self, dirty: list[tuple[str, MonitorState]], *,
+                            missing: set[str] | None = None,
+                            require: dict[str, Callable[[Monitor | None], str]] | None = None,
+                            ) -> dict[str, str]:
         """The worker's state save: a record is written only together with
-        proof that its monitor still exists.
+        proof, inside one read-write transaction, that its monitor exists —
+        and, for a record in ``require`` (an alert's reservation), that the
+        monitor as stored right now still passes that check (running, the
+        same watch). Firestore refuses the commit (ABORTED) if any monitor it
+        read changes or is deleted before it lands, and the transaction is
+        begun again.
 
-        One read-write transaction reads every affected monitor document and
-        writes the state of those that exist; Firestore refuses the commit
-        (ABORTED) if any of them changes or is deleted before it lands, and
-        the transaction is begun again. A record whose monitor is gone is not
-        written — so a deleted monitor's state document is never recreated,
-        however stale the worker's copy — and its ID is returned, for the
-        caller to forget. The owner written is the monitor document's own.
+        Returns ``{monitor_id: reason}`` for every record *not* written:
+        ``"missing"`` (the monitor is gone — never recreated, however stale
+        the caller's copy) or the check's reason. Monitors found missing are
+        also added to ``missing`` *as soon as they are read*, before the
+        commit — so a commit that then fails (a terminal 503 on a live
+        sibling's record) still tells the caller which monitors are gone.
+        The owner written is the monitor document's own.
         """
         if not dirty:
-            return set()
+            return {}
         ids = [monitor_id for monitor_id, _ in dirty]
         for attempt in range(1, self.STATE_SAVE_ATTEMPTS + 1):
             tx = self.client.begin_transaction()
             try:
                 found = self.client.get_many_in(tx, MONITORS, ids)
-                alive = [(mid, ms) for mid, ms in dirty if found.get(mid) is not None]
+                refused: dict[str, str] = {}
+                for mid, _ms in dirty:
+                    doc = found.get(mid)
+                    if doc is None:
+                        refused[mid] = "missing"
+                        continue
+                    check = (require or {}).get(mid)
+                    if check is not None:
+                        reason = check(_stored_monitor(mid, doc))
+                        if reason:
+                            refused[mid] = reason
+                if missing is not None:
+                    missing.update(mid for mid, why in refused.items() if why == "missing")
+                alive = [(mid, ms) for mid, ms in dirty if mid not in refused]
                 writes = [(STATES, mid, {**ms.to_dict(), fs.OWNER: str(found[mid].get(fs.OWNER, ""))})
                           for mid, ms in alive]
                 if writes:
@@ -820,10 +886,9 @@ class _FirestoreStore:
                 raise
             for _, ms in alive:
                 ms.mark_clean()
-            refused = {mid for mid, _ in dirty} - {mid for mid, _ in alive}
             if refused:
-                print(f"[state] {len(refused)} state record(s) not written: the monitor no longer exists",
-                      flush=True)
+                print(f"[state] {len(refused)} state record(s) not written: "
+                      + ", ".join(sorted(set(refused.values()))), flush=True)
             return refused
         raise AssertionError("unreachable")  # pragma: no cover
 
@@ -1663,15 +1728,20 @@ def load_state() -> dict[str, MonitorState]:
 
 
 def save_state(state: dict[str, MonitorState], *, mirror: bool = True,
-               only: Iterable[str] | None = None) -> set[str]:
+               only: Iterable[str] | None = None, missing: set[str] | None = None,
+               require: dict[str, Callable[[Monitor | None], str]] | None = None) -> dict[str, str]:
     """``only`` (Firestore): write just these monitors' records, if changed.
     The JSON store writes its whole file from ``state`` either way.
 
-    Returns the IDs whose record was *not* written because the monitor no
-    longer exists (the worker's Firestore store proves existence in the same
-    transaction as the write); the caller must forget them."""
+    Returns ``{monitor_id: reason}`` for records *not* written: "missing"
+    (the monitor no longer exists — the worker's Firestore store proves
+    existence in the same transaction as the write) or a ``require`` check's
+    reason (``require[id](monitor as stored now)`` returns '' to allow).
+    IDs found missing are also added to ``missing`` even if the save then
+    fails; the caller must forget them."""
     invalidate_cache("state")
-    return _backend().save_state(state, mirror=mirror, only=only) or set()
+    return _backend().save_state(state, mirror=mirror, only=only, missing=missing,
+                                 require=require) or {}
 
 
 def fetch_monitor(monitor_id: str) -> Monitor | None:

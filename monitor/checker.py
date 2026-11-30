@@ -34,8 +34,10 @@ Order of operations, and why:
 from __future__ import annotations
 
 import copy
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import Callable
 
 from config import readonly
 from config.timezone import now_ist
@@ -129,6 +131,10 @@ class RunReport:
     #: "missing", "not_running", "changed" or "unverified" (the store could
     #: not be read; nothing about it is accepted this tick).
     withheld: dict[str, str] = field(default_factory=dict)
+    #: "<short id>: <reason>" for each alert not sent because, at its
+    #: reservation or at the last look before SMTP, the monitor was no longer
+    #: the running watch that was checked (or could not be read).
+    withheld_alerts: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
         text = (
@@ -608,8 +614,11 @@ def _record_history_safely(monitor: Monitor, kind: str, message: str, **kwargs) 
 
 def _persist_now(state: dict[str, MonitorState], carry: dict[str, MonitorState] | None,
                  monitor_id: str, *, mirror: bool, park: bool = True,
-                 gone: set[str] | None = None) -> bool:
-    """Write one monitor's state record now. Never raises.
+                 gone: set[str] | None = None,
+                 require: Callable[[Monitor | None], str] | None = None) -> str:
+    """Write one monitor's state record now. Never raises. Returns
+    "stored", "failed" (the store could not be written) or why the record
+    was refused ("missing", or ``require``'s reason).
 
     Called just before an alert is sent (write-ahead: the "announced" mark
     is stored first, so a run that cannot store it does not send it) and
@@ -620,21 +629,23 @@ def _persist_now(state: dict[str, MonitorState], carry: dict[str, MonitorState] 
     a ``--loop`` segment's own memory.
     """
     try:
-        refused = save_state(state, mirror=mirror, only=[monitor_id])
+        refused = save_state(state, mirror=mirror, only=[monitor_id], missing=gone,
+                             require={monitor_id: require} if require is not None else None)
     except Exception as exc:  # noqa: BLE001 - reported; the caller decides
         print(f"::warning::monitoring state could not be saved ({type(exc).__name__})", flush=True)
         if park and carry is not None and monitor_id not in (gone or ()) and monitor_id in state:
             carry[monitor_id] = state[monitor_id]
-        return False
+        return "failed"
     if refused and monitor_id in refused:
-        # The monitor was deleted: its record was not written (and never will
-        # be), so whatever the caller was about to send is not sent.
-        if gone is not None:
+        # Not written: the monitor was deleted (never recreated), or — for an
+        # alert's reservation — is no longer the running watch that was
+        # checked. Whatever the caller was about to send is not sent.
+        if refused[monitor_id] == "missing" and gone is not None:
             _forget(monitor_id, state, carry, gone)
-        return False
+        return refused[monitor_id]
     if carry is not None:
         carry.pop(monitor_id, None)
-    return True
+    return "stored"
 
 
 def _unmark(ms: MonitorState, target_key: str, previous) -> None:
@@ -664,8 +675,40 @@ def _forget(monitor_id: str, state: dict[str, MonitorState],
         carry.pop(monitor_id, None)
 
 
+#: The clock that measures time passing *during* a tick. Replaced by tests
+#: that need a monitor to expire while its request is in flight.
+_monotonic = time.monotonic
+#: ``(at, monotonic reading)`` taken when the current tick began.
+_tick_origin: tuple[datetime, float] | None = None
+
+
+def _decision_time(at: datetime) -> datetime:
+    """The moment a decision is taken: the tick's ``at`` plus the time that
+    has passed since the tick began. ``at`` is when the tick *began*; a
+    monitor that expired while its showtimes were being read must be judged
+    by the time its result is accepted, not by the time the request went
+    out. Measured on a monotonic clock, so it is exactly the elapsed time
+    whatever the wall clock (or a replay's ``at``) says."""
+    origin = _tick_origin
+    if origin is None or origin[0] != at:
+        return at
+    return at + timedelta(seconds=max(0.0, _monotonic() - origin[1]))
+
+
+def _ineligible(fresh: Monitor | None, monitor: Monitor, when: datetime) -> str:
+    """'' when ``fresh`` (the monitor as stored now) is still the running
+    watch ``monitor`` was checked as; otherwise why not."""
+    if fresh is None:
+        return "missing"
+    if not fresh.is_running(when):
+        return "not_running"
+    if watch_identity(fresh) != watch_identity(monitor):
+        return "changed"
+    return ""
+
+
 def _revalidate(monitor: Monitor, at: datetime) -> str:
-    """Re-read the monitor just before its check is accepted. '' when it is
+    """Re-read the monitor and judge it at the decision time. '' when it is
     still there, running and the same watch; otherwise why not. A store that
     cannot be read answers "unverified": an unverified monitor is not
     checked, recorded or alerted this tick (it is still due on the next)."""
@@ -674,16 +717,10 @@ def _revalidate(monitor: Monitor, at: datetime) -> str:
     try:
         fresh = fetch_monitor(monitor.id)
     except Exception as exc:  # noqa: BLE001 - a read failure withholds, never accepts
-        print(f"::warning::monitor {short_id(monitor.id)} could not be re-read before its check was "
-              f"accepted ({type(exc).__name__}); not checked this tick", flush=True)
+        print(f"::warning::monitor {short_id(monitor.id)} could not be re-read before its result was "
+              f"accepted ({type(exc).__name__}); not accepted this tick", flush=True)
         return "unverified"
-    if fresh is None:
-        return "missing"
-    if not fresh.is_running(at):
-        return "not_running"
-    if watch_identity(fresh) != watch_identity(monitor):
-        return "changed"
-    return ""
+    return _ineligible(fresh, monitor, _decision_time(at))
 
 
 def _within_budget(groups: list, state: dict[str, MonitorState]) -> tuple[list, list]:
@@ -820,6 +857,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     the end of the tick.
     """
     at = at or now_ist()
+    global _tick_origin
+    _tick_origin = (at, _monotonic())
     report = RunReport(started_at=at, dry_run=dry_run)
 
     if notifier is None:
@@ -1000,16 +1039,21 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
 
     if dirty and not dry_run:
         try:
-            refused = save_state(state, mirror=mirror)
+            refused = save_state(state, mirror=mirror, missing=report.gone)
         except Exception:
             # Nothing this tick learned reached the store. Park it for the
             # next tick (so nobody is emailed or checked twice meanwhile) —
             # never a monitor known to be deleted — and let the failure be
             # seen: the segment decides what next.
+            # ``report.gone`` already holds every monitor the failed save
+            # found deleted (they are added before its commit is tried).
+            for monitor_id in list(report.gone):
+                _forget(monitor_id, state, carry, report.gone)
             _park(state, carry, report.gone)
             raise
-        for monitor_id in refused or ():
-            _forget(monitor_id, state, carry, report.gone)
+        for monitor_id, why in (refused or {}).items():
+            if why == "missing":
+                _forget(monitor_id, state, carry, report.gone)
         if carry is not None:
             carry.clear()
 
@@ -1065,17 +1109,46 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
         # Persist the reservation before sending. A restart can then avoid
         # repeating an accepted alert, but cannot tell whether SMTP accepted
         # a reserved alert when the previous process died.
+        # The delivery protocol. Firestore and SMTP cannot commit together,
+        # so the alert is sent only after two checks of the monitor *as
+        # stored now*, judged at the decision time:
+        #   1. the reservation — the "announced" mark is written in a
+        #      transaction that also proves the monitor is still the running
+        #      watch that was checked (not just that it exists);
+        #   2. a last look, a fresh read immediately before SMTP.
+        # Only then is the email handed to the mail server. What remains is
+        # the gap between that last read and the server's acceptance (one
+        # SMTP exchange): a stop or deletion landing inside it cannot be seen.
         previous = copy.deepcopy(ms.targets.get(change.target_key))
         mark_notified(change, ms, at)
-        if not _persist_now(state, carry, monitor.id, mirror=mirror, park=False, gone=report.gone):
+        reserved = _persist_now(
+            state, carry, monitor.id, mirror=mirror, park=False, gone=report.gone,
+            require=lambda fresh, _m=monitor: _ineligible(fresh, _m, _decision_time(at)))
+        if reserved != "stored":
             if monitor.id in report.gone:
                 # Deleted since the re-read: nothing more is sent or recorded.
+                report.withheld_alerts.append(f"{short_id(monitor.id)}: missing")
                 print(f"    {short_id(monitor.id)} was deleted before its alert could be recorded — not sent")
                 return False
             _unmark(ms, change.target_key, previous)
+            if reserved != "failed":
+                report.withheld_alerts.append(f"{short_id(monitor.id)}: {reserved}")
+                print(f"    alert not sent: the monitor is {reserved.replace('_', ' ')} now")
+                continue
             report.email_errors.append(f"{short_id(monitor.id)}: held back — the store could not "
                                        "record it before sending; eligible to retry on the next check")
             print("    alert held back: the store could not record it first. Will retry if still eligible.")
+            continue
+        last_look = _revalidate(monitor, at)
+        if last_look:
+            report.withheld_alerts.append(f"{short_id(monitor.id)}: {last_look}")
+            print(f"    alert not sent: the monitor is {last_look.replace('_', ' ')} just before sending")
+            _unmark(ms, change.target_key, previous)
+            if last_look == "missing":
+                _forget(monitor.id, state, carry, report.gone)
+                return False
+            # Take the reservation back (best effort): nothing was announced.
+            _persist_now(state, carry, monitor.id, mirror=mirror, gone=report.gone)
             continue
         try:
             notifier(monitor, change)
@@ -1085,7 +1158,7 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             report.email_errors.append(f"{short_id(monitor.id)}: {exc}")
             ms.last_email_error = f"{type(exc).__name__}: {exc}"[:300]
             print(f"    email failed ({exc}) — will retry next check")
-            if not _persist_now(state, carry, monitor.id, mirror=mirror, gone=report.gone):
+            if _persist_now(state, carry, monitor.id, mirror=mirror, gone=report.gone) != "stored":
                 print("::error::an alert that failed to send could not be re-queued in the store; "
                       "the end-of-run save retries it", flush=True)
             continue

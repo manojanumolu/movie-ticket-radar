@@ -105,16 +105,18 @@ jobs:
           PYTHONUNBUFFERED: "1"
           # Dispatch inputs reach the shell as variables, never spliced into
           # the command. On a push or schedule run they are simply empty.
+          # The monitor ID is not one of them: a step's env is printed in the
+          # public log. run_monitor.py reads it from the event file, masks it
+          # and validates it (--monitor-from-event).
           DISPATCHED: ${{ github.event_name == 'workflow_dispatch' }}
           INPUT_FORCE: ${{ inputs.force }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
-          INPUT_MONITOR_ID: ${{ inputs.monitor_id }}
         run: |
           args=()
           if [ "$DISPATCHED" = "true" ]; then
             [ "$INPUT_FORCE" = "true" ] && args+=(--force)
             [ "$INPUT_DRY_RUN" = "true" ] && args+=(--dry-run)
-            [ -n "$INPUT_MONITOR_ID" ] && args+=(--monitor "$INPUT_MONITOR_ID")
+            args+=(--monitor-from-event)
           fi
           python run_monitor.py --loop --max-minutes 50 --poll-seconds 30 "${args[@]}"
 

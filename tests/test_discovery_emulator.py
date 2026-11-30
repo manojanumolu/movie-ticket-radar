@@ -62,7 +62,10 @@ class Emulator:
         self.fail_for: set[str] = set()
         self.fail_state_writes = False
         self.fail_get: set[str] = set()
+        self.fail_get_times: dict[str, int] = {}
+        self.fail_pending_writes = False
         self.before_transaction: Callable[[], None] | None = None
+        self.after_state_commit: Callable[[], None] | None = None
         self.conditional_writes = 0
 
     def raw(self, method, url, _token, body):
@@ -75,6 +78,9 @@ class Emulator:
     def __call__(self, method, url, token, body):
         if method == "GET" and url.rsplit("/", 1)[-1] in self.fail_get:
             return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "injected outage"}}
+        if method == "GET" and self.fail_get_times.get(url.rsplit("/", 1)[-1], 0) > 0:
+            self.fail_get_times[url.rsplit("/", 1)[-1]] -= 1
+            return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "injected outage"}}
         if url.endswith(":beginTransaction") and self.before_transaction is not None:
             hook, self.before_transaction = self.before_transaction, None
             hook()
@@ -82,6 +88,16 @@ class Emulator:
         if self.fail_state_writes and any("/monitor_state/" in (w.get("update") or {}).get("name", "")
                                           for w in writes):
             return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "injected outage"}}
+        if self.fail_pending_writes and any("/discovery_pending" in (w.get("update") or {}).get("name", "")
+                                            for w in writes):
+            return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "injected outage"}}
+        if self.after_state_commit is not None and any(
+                "/monitor_state/" in (w.get("update") or {}).get("name", "") for w in writes):
+            status, payload = self.raw(method, url, token, body)
+            if status == 200:
+                hook, self.after_state_commit = self.after_state_commit, None
+                hook()
+            return status, payload
         conditional = [w for w in writes if "currentDocument" in w]
         if conditional:
             self.conditional_writes += 1
@@ -487,3 +503,149 @@ def test_r5_real_firestore_errors_reach_no_log_with_a_document_id(emulator, caps
                                             mask=["movie.variants"], update_time=version)
     out = capsys.readouterr().out
     assert allu.id not in out and allu.id not in str(refused.value)
+
+
+# ── Review 3 ──────────────────────────────────────────────────────────────
+def _new_worker(at_, isolated_data, **faults):
+    """One worker tick in a brand-new process (tests/discovery_worker_invocation.py)."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    child = subprocess.run(
+        [sys.executable, str(root / "tests" / "discovery_worker_invocation.py")],
+        env={**os.environ, "RADAR_TEST_INVOCATION": json.dumps(
+            {"data_dir": str(isolated_data), "at": at_.isoformat(), "dolby": True, **faults})},
+        capture_output=True, text=True, timeout=120, cwd=str(root))
+    assert child.returncode == 0, child.stderr[-2000:]
+    result = json.loads(child.stdout.strip().splitlines()[-1])
+    assert result["pid"] != os.getpid()
+    return result
+
+
+def test_q1_expiry_during_the_request_is_judged_at_accept_time(emulator, monkeypatch, at):
+    from monitor import checker
+
+    clock = [1000.0]
+    monkeypatch.setattr(checker, "_monotonic", lambda: clock[0])
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    allu.monitor_until = at + timedelta(seconds=10)
+    emulator.store.save_monitors([allu], mirror=False)
+    _store_dolby(emulator, allu)
+    bms.on_request = lambda: clock.__setitem__(0, clock[0] + 30)
+    sent: list = []
+    report = tick(at, sent)
+    assert report.withheld == {allu.id: "not_running"} and sent == []
+    assert doc(emulator, allu.id, "monitor_state") is None
+
+
+@pytest.mark.parametrize("edit", ["stop", "other-venue"])
+def test_q1_a_stop_or_edit_before_the_reservation_stops_the_alert(emulator, monkeypatch, at, edit):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    _store_dolby(emulator, allu)
+    emulator.before_transaction = lambda: app_edit(emulator, allu, edit, at)
+    sent: list = []
+    report = tick(at, sent)
+    assert sent == [] and report.withheld_alerts
+
+
+@pytest.mark.parametrize("edit", ["delete", "stop"])
+def test_q1_a_deletion_or_stop_after_the_reservation_stops_the_email(emulator, monkeypatch, at, edit):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    _store_dolby(emulator, allu)
+    emulator.after_state_commit = lambda: app_edit(emulator, allu, edit, at)
+    sent: list = []
+    report = tick(at, sent)
+    assert sent == [] and report.withheld_alerts == [
+        f"{allu.id[:8]}: {'missing' if edit == 'delete' else 'not_running'}"]
+
+
+def test_q2_the_app_s_delete_racing_the_first_state_record_leaves_no_orphan(emulator, at):
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    raced = []
+
+    def app_transport(method, url, token, body):
+        status, payload = emulator.raw(method, url, token, body)
+        if method == "GET" and url.endswith(f"/monitor_state/{allu.id}") and status == 404 and not raced:
+            raced.append(True)                       # the worker writes the first record now
+            assert state_mod.save_state({allu.id: MonitorState(check_count=1)}, mirror=False) == {}
+        return status, payload
+
+    app = state_mod._FirestoreStore(fs.FirestoreClient(PROJECT, lambda: "owner", transport=app_transport),
+                                    uid=ALLU_OWNER)
+    app.delete_monitor(allu.id)
+    assert raced and doc(emulator, allu.id) is None
+    assert doc(emulator, allu.id, "monitor_state") is None
+    assert state_mod.save_state({allu.id: MonitorState(check_count=2)}, mirror=False) == {allu.id: "missing"}
+
+
+def test_q2_a_terminal_503_on_a_mixed_batch_still_forgets_the_deleted_monitor(emulator, monkeypatch, at):
+    BookMyShow(monkeypatch)
+    allu, prasads = watch(at), watch(at, PRASADS_PCX, interval=10, owner="uid-b")
+    emulator.store.save_monitors([allu, prasads], mirror=False)
+    unresolved = lambda t: {t.key: TargetState(availability=Availability.SHOW_NOT_AVAILABLE)}  # noqa: E731
+    state_mod.save_state({
+        allu.id: MonitorState(last_check_at=at - timedelta(minutes=5), targets=unresolved(ALLU_DOLBY)),
+        prasads.id: MonitorState(last_check_at=at - timedelta(minutes=10), targets=unresolved(PRASADS_PCX)),
+    }, mirror=False)
+    carry = dict(load_state())
+    for ms in carry.values():
+        ms.check_count += 7
+    emulator.before_transaction = lambda: app_edit(emulator, allu, "delete", at)
+    emulator.fail_state_writes = True
+    with pytest.raises(fs.FirestoreError):
+        tick(at, carry=carry)
+    assert allu.id not in carry and prasads.id in carry
+    emulator.fail_state_writes = False
+    tick(at + timedelta(minutes=10), carry=carry)
+    assert doc(emulator, allu.id, "monitor_state") is None
+    assert doc(emulator, prasads.id, "monitor_state")["check_count"] >= 8
+
+
+def test_q3_double_failure_then_a_newer_catalogue_sync_is_recovered_by_a_new_worker(
+        emulator, monkeypatch, at, isolated_data):
+    from monitor import catalogue
+
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    tick(at)
+    bms.publish_dolby()
+    emulator.fail_for = {allu.id}                     # the sibling write fails …
+    emulator.fail_pending_writes = True               # … and so does the pending write
+    tick(at + timedelta(minutes=5))
+    assert pending(emulator) == {}
+    assert store.load_discovery()["bookmyshow:hyderabad"]["relist"] is True
+    monkeypatch.setattr(catalogue, "now_ist", lambda: at + timedelta(minutes=6))
+    catalogue._record_sync("hyderabad", catalogue.SyncStatus.OK, "", 44, mirror=False)
+    emulator.fail_for, emulator.fail_pending_writes = set(), False
+    result = _new_worker(at + timedelta(minutes=10), isolated_data)
+    assert result["listed"] == ["hyderabad"] and result["sent"] == ["TICKETS_LIVE"]
+    assert DOLBY in variants(emulator, allu.id)
+
+
+def test_q3_a_new_worker_whose_pending_read_recovers_merges_and_never_overwrites(
+        emulator, monkeypatch, at, isolated_data):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    tick(at)
+    older = {"code": "ET00599900", "label": "IMAX 3D"}
+    emulator.app.set("worker_runtime", "discovery_pending", {"records": {allu.id: {
+        "region": "bookmyshow:hyderabad", "codes": [older],
+        "identity": discovery.watch_identity(allu), "at": to_iso(at)}}})
+    bms.publish_dolby()
+    _new_worker(at + timedelta(minutes=5), isolated_data,
+                fail_get_times={"discovery_pending": 1}, fail_for=[allu.id])
+    assert pending(emulator)[allu.id]["codes"] == [older, {"code": DOLBY, "label": "Dolby Cinema"}]

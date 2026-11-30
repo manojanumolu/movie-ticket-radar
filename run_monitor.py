@@ -16,11 +16,44 @@ you to ignore the one that matters. Exit 1 is reserved for the run breaking.
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
 
 from config.timezone import fmt_datetime, now_ist
 from monitor.checker import run_once, short_id
+from monitor.models import is_monitor_id
 from monitor.worker import DEFAULT_MAX_MINUTES, DEFAULT_POLL_SECONDS, run_loop
+
+
+def monitor_from_event(event_path: str) -> str:
+    """The dispatched ``monitor_id`` input, read from the event file.
+
+    It is never passed through a step's environment (GitHub prints a step's
+    env in the public log); it is masked (``::add-mask::``) before anything
+    else is printed, so no later line can show it whole; and it is used only
+    if it is exactly an ID the app generates — 12 lowercase hexadecimal
+    characters (``uuid4().hex[:12]``), the whole string, no whitespace. A
+    malformed value is ignored: the run serves every due monitor as usual.
+    """
+    if not event_path:
+        return ""
+    try:
+        with open(event_path, encoding="utf-8") as handle:
+            value = (json.load(handle).get("inputs") or {}).get("monitor_id", "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    if not isinstance(value, str) or not value:
+        return ""
+    # Mask every line of it separately: a newline inside the value must not
+    # be able to start a workflow command of its own after "::add-mask::".
+    for part in value.splitlines() or [value]:
+        if part.strip():
+            print(f"::add-mask::{part}", flush=True)
+    if not is_monitor_id(value):
+        print("::warning::the dispatched monitor_id is not a monitor ID; ignored", flush=True)
+        return ""
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -28,6 +61,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--force", action="store_true",
                         help="check even if the interval hasn't elapsed")
     parser.add_argument("--monitor", default="", help="restrict to one monitor id")
+    parser.add_argument("--monitor-from-event", action="store_true",
+                        help="take --monitor from the workflow_dispatch event (GITHUB_EVENT_PATH), "
+                             "masked in the log before anything is printed")
     parser.add_argument("--dry-run", action="store_true",
                         help="evaluate and report, but send no email")
     parser.add_argument("--loop", action="store_true",
@@ -41,6 +77,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-git", action="store_true",
                         help="don't pull/commit/push between ticks")
     args = parser.parse_args(argv)
+    if args.monitor_from_event:
+        args.monitor = monitor_from_event(os.environ.get("GITHUB_EVENT_PATH", ""))
 
     started = now_ist()
     print(f"Movie Ticket Radar — worker run at {fmt_datetime(started)} IST")

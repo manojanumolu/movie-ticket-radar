@@ -7,7 +7,9 @@ nothing with the first but what production shares between segments: the
 Firestore project (here the loopback emulator) and the data directory.
 
 Input: the ``RADAR_TEST_INVOCATION`` environment variable, JSON
-``{"data_dir", "at", "dolby"}``. Output: one JSON line on stdout.
+``{"data_dir", "at", "dolby"}`` plus optional fault injection for this
+process (``fail_for``, ``fail_get_times``, ``fail_pending_writes``).
+Output: one JSON line on stdout.
 """
 
 from __future__ import annotations
@@ -51,6 +53,9 @@ def main() -> int:
     from tests.test_expedited_dolby_discovery import BookMyShow
 
     service = Emulator()
+    service.fail_for = set(args.get("fail_for", []))
+    service.fail_get_times = dict(args.get("fail_get_times", {}))
+    service.fail_pending_writes = bool(args.get("fail_pending_writes"))
     worker = state_mod._FirestoreStore(fs.FirestoreClient(PROJECT, lambda: "owner", transport=service), uid=None)
     state_mod._backend = lambda: worker
     bms = BookMyShow(MonkeyPatch())
@@ -63,6 +68,7 @@ def main() -> int:
     print(json.dumps({
         "pid": os.getpid(),
         "checked": report.checked,
+        "listed": report.discovery.listed,
         "retried": {k: [list(p) for p in v] for k, v in report.discovery.retried.items()},
         "sent": sent,
     }))
