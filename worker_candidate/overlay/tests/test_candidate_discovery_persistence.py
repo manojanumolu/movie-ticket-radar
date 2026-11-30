@@ -120,3 +120,58 @@ def test_a_fully_stored_discovery_counts_the_listing_and_leaves_no_pending_work(
     assert set(report.discovery.updated) == {allu.id, prasads.id}
     assert shared["clock"][REGION]["at"] == (at + timedelta(minutes=5)).isoformat()
     assert shared.get("pending", {}) == {}
+
+
+class FlakyPending(FakeExecution):
+    """The fenced pending store fails: reads (``read_failures`` times) and/or every write."""
+
+    def __init__(self, shared, *, read_failures=0, writes_fail=False, **kw):
+        super().__init__(shared, **kw)
+        self.read_failures = read_failures
+        self.writes_fail = writes_fail
+
+    def discovery_pending(self):
+        if self.read_failures:
+            self.read_failures -= 1
+            raise RuntimeError("pending store unavailable")
+        return super().discovery_pending()
+
+    def save_discovery_pending(self, records, **kwargs):
+        if self.writes_fail:
+            raise RuntimeError("pending store unavailable")
+        super().save_discovery_pending(records, **kwargs)
+
+
+def test_a_double_failure_marks_the_city_and_the_next_execution_relists(monkeypatch, at):
+    from monitor import catalogue
+
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    state_mod.save_monitors([allu], mirror=False)
+    shared = {}
+    _invoke(FakeExecution(shared), at)
+    bms.publish_dolby()
+    _invoke(FlakyPending(shared, refuse={allu.id}, writes_fail=True), at + timedelta(minutes=5))
+    assert shared.get("pending", {}) == {}                    # nothing could be kept …
+    assert shared["clock"][REGION]["relist"] is True          # … so the city is marked
+    monkeypatch.setattr(catalogue, "now_ist", lambda: at + timedelta(minutes=6))
+    catalogue._record_sync("hyderabad", catalogue.SyncStatus.OK, "", 44, mirror=False)
+    discovery._RELIST.clear()                                 # a new process
+    report = _invoke(FakeExecution(shared), at + timedelta(minutes=10))
+    assert report.discovery.listed == ["hyderabad"]           # not skipped as fresh
+    assert report.discovery.updated == {allu.id: [(DOLBY, "Dolby Cinema")]}
+    assert "relist" not in shared["clock"][REGION]
+
+
+def test_an_unreadable_pending_store_that_recovers_is_merged_never_overwritten(monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    state_mod.save_monitors([allu], mirror=False)
+    shared = {}
+    _invoke(FakeExecution(shared), at)
+    older = {"code": "ET00599900", "label": "IMAX 3D"}
+    shared["pending"] = {allu.id: {"region": REGION, "codes": [older],
+                                   "identity": discovery.watch_identity(allu), "at": at.isoformat()}}
+    bms.publish_dolby()
+    _invoke(FlakyPending(shared, read_failures=1, refuse={allu.id}), at + timedelta(minutes=5))
+    assert shared["pending"][allu.id]["codes"] == [older, {"code": DOLBY, "label": "Dolby Cinema"}]
