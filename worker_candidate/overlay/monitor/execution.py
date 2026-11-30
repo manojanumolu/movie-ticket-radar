@@ -87,6 +87,18 @@ class Execution:
             tx.set("worker_runtime", "discovery", {"clock": clock})
             tx.commit()
 
+    def discovery_pending(self):
+        """Pending discovery work (``monitor.discovery``): private, fenced."""
+        records = (self.client.get("worker_runtime", "discovery_pending") or {}).get("records")
+        return dict(records) if isinstance(records, dict) else {}
+
+    def save_discovery_pending(self, records, **_kwargs):
+        with self.client.transaction() as tx:
+            self.assert_lease(tx)
+            tx.get("worker_runtime", "discovery_pending")
+            tx.set("worker_runtime", "discovery_pending", {"records": records})
+            tx.commit()
+
     def update_monitor(self, original, monitor, *, expired=False):
         mid = original.id
         with self.client.transaction() as tx:
