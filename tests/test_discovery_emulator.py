@@ -18,7 +18,6 @@ job), which starts the emulator on 127.0.0.1:8080; skipped otherwise.
 from __future__ import annotations
 
 import os
-from dataclasses import replace
 from datetime import timedelta
 from typing import Callable
 
@@ -38,7 +37,6 @@ from tests.test_expedited_dolby_discovery import (
     ALLU_OWNER,
     DOLBY,
     PRASADS_PCX,
-    PRODUCTION_ENTRY,
     BookMyShow,
     minutes,
     tick,
@@ -63,6 +61,8 @@ class Emulator:
         self.before_conditional: Callable[[], None] | None = None
         self.fail_for: set[str] = set()
         self.fail_state_writes = False
+        self.fail_get: set[str] = set()
+        self.before_transaction: Callable[[], None] | None = None
         self.conditional_writes = 0
 
     def raw(self, method, url, _token, body):
@@ -73,6 +73,11 @@ class Emulator:
         return reply.status_code, reply.json()
 
     def __call__(self, method, url, token, body):
+        if method == "GET" and url.rsplit("/", 1)[-1] in self.fail_get:
+            return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "injected outage"}}
+        if url.endswith(":beginTransaction") and self.before_transaction is not None:
+            hook, self.before_transaction = self.before_transaction, None
+            hook()
         writes = (body or {}).get("writes") or []
         if self.fail_state_writes and any("/monitor_state/" in (w.get("update") or {}).get("name", "")
                                           for w in writes):
@@ -108,10 +113,16 @@ def emulator(monkeypatch):
     monkeypatch.setattr(fs, "_sleep", lambda _s: None)
     state_mod.set_scope_provider(None)
     state_mod.invalidate_cache()
-    monkeypatch.setattr(discovery, "EXPEDITED_WATCHES",
-                        (replace(PRODUCTION_ENTRY, monitor_id=ALLU_ID, owner_uid=ALLU_OWNER),))
+    # The private, worker-only configuration — a real document in the
+    # emulator, read by the worker's own store like production's.
+    service.app.set("worker_runtime", "expedited_discovery", {"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER})
     yield service
     service.reset()
+
+
+def pending(emulator) -> dict:
+    """The private pending-work records, straight from the emulator."""
+    return (emulator.app.get("worker_runtime", "discovery_pending") or {}).get("records") or {}
 
 
 def doc(emulator, monitor_id: str, collection: str = "monitors") -> dict | None:
@@ -293,7 +304,7 @@ def test_b3_partial_success_keeps_the_failed_watch_s_work_and_restores_the_share
     emulator.fail_for = {prasads.id}
     report = tick(at + timedelta(minutes=5), sent)
     assert allu.id in report.discovery.updated and prasads.id in report.discovery.save_failed
-    assert list(store.load_discovery()[discovery.PENDING_KEY]) == [prasads.id]
+    assert list(pending(emulator)) == [prasads.id]
     emulator.fail_for = set()
     state_mod.invalidate_cache()                                     # as a new segment would start
     report = tick(at + timedelta(minutes=10), sent)                  # shared boundary
@@ -301,7 +312,7 @@ def test_b3_partial_success_keeps_the_failed_watch_s_work_and_restores_the_share
     assert sorted(report.checked) == sorted([allu.id, prasads.id])
     assert report.fetches == 1 and report.sharing.shared_fetches == 1
     assert DOLBY in variants(emulator, prasads.id) and variants(emulator, allu.id).count(DOLBY) == 1
-    assert discovery.PENDING_KEY not in store.load_discovery()
+    assert pending(emulator) == {}
     assert [(m, minutes(at, w)) for w, m, _ in sent] == [(allu.id, 5)]
 
 
@@ -325,7 +336,7 @@ def test_b3_pending_work_is_discarded_for_a_stopped_deleted_or_expired_watch(emu
         app_edit(emulator, allu, change, at)
     report = tick(when, sent)
     assert allu.id in report.discovery.discarded and allu.id not in report.checked
-    assert discovery.PENDING_KEY not in store.load_discovery()
+    assert pending(emulator) == {}
     assert DOLBY not in variants(emulator, allu.id) and sent == []
 
 
@@ -346,3 +357,133 @@ def test_b4_only_the_bound_document_is_expedited_and_only_when_naturally_due(emu
     state_mod.save_monitors([twin], mirror=False)                    # only the twin left running
     emulator.app.delete("monitors", allu.id)
     assert not discovery.expedited_reason(twin, None)
+
+
+# ── Review 2 · blocker 1: nothing stale is accepted ──────────────────────
+def _store_dolby(emulator, *monitors):
+    for m in monitors:
+        fields = doc(emulator, m.id)
+        fields["movie"]["variants"] = [*fields["movie"].get("variants", []), [DOLBY, "Dolby Cinema"]]
+        emulator.app.set("monitors", m.id, fields)
+
+
+@pytest.mark.parametrize("save", ["state-save-succeeds", "state-save-fails"])
+def test_r1_deletion_during_the_in_flight_showtime_request(emulator, monkeypatch, at, save):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu, prasads = watch(at), watch(at, PRASADS_PCX, interval=10, owner="uid-b")
+    emulator.store.save_monitors([allu, prasads], mirror=False)
+    _store_dolby(emulator, allu, prasads)
+    unresolved = lambda t: {t.key: TargetState(availability=Availability.SHOW_NOT_AVAILABLE)}  # noqa: E731
+    state_mod.save_state({
+        allu.id: MonitorState(last_check_at=at - timedelta(minutes=5), targets=unresolved(ALLU_DOLBY)),
+        prasads.id: MonitorState(last_check_at=at - timedelta(minutes=10), targets=unresolved(PRASADS_PCX)),
+    }, mirror=False)
+    carry = dict(load_state())
+    for ms in carry.values():
+        ms.check_count += 7
+    bms.on_request = lambda: app_edit(emulator, allu, "delete", at)
+    emulator.fail_state_writes = save == "state-save-fails"
+    sent: list = []
+    if save == "state-save-fails":
+        with pytest.raises(fs.FirestoreError):
+            tick(at, sent, carry=carry)
+    else:
+        report = tick(at, sent, carry=carry)
+        assert report.withheld == {allu.id: "missing"} and report.checked == [prasads.id]
+    assert sent == [] and allu.id not in carry
+    assert doc(emulator, allu.id, "monitor_state") is None
+    emulator.fail_state_writes = False
+    tick(at + timedelta(minutes=10), sent, carry=carry)
+    assert doc(emulator, allu.id) is None and doc(emulator, allu.id, "monitor_state") is None
+    assert doc(emulator, prasads.id, "monitor_state")["check_count"] >= 8
+
+
+def test_r1_a_terminal_503_on_the_re_read_is_not_accepted(emulator, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    _store_dolby(emulator, allu)
+    emulator.fail_get = {allu.id}
+    sent: list = []
+    report = tick(at, sent)
+    assert report.withheld == {allu.id: "unverified"} and sent == []
+    assert doc(emulator, allu.id, "monitor_state") is None
+    emulator.fail_get = set()
+    report = tick(at + timedelta(seconds=30), sent)                       # still due: checked now
+    assert report.checked == [allu.id] and [c.kind.value for _, _, c in sent] == ["TICKETS_LIVE"]
+
+
+def test_r1_a_deletion_just_before_the_alert_is_recorded_stops_the_alert(emulator, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    _store_dolby(emulator, allu)
+    emulator.before_transaction = lambda: app_edit(emulator, allu, "delete", at)
+    sent: list = []
+    report = tick(at, sent)
+    assert sent == [] and allu.id in report.gone
+    assert doc(emulator, allu.id, "monitor_state") is None
+
+
+# ── Review 2 · blocker 2: private, valid, durable across processes ───────
+def test_r2_pending_work_is_valid_firestore_and_recovered_by_a_new_worker_process(
+        emulator, monkeypatch, at, isolated_data):
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    tick(at)
+    bms.publish_dolby()
+    emulator.fail_for = {allu.id}
+    tick(at + timedelta(minutes=5))
+    # Accepted by the real Firestore (no array inside an array) …
+    assert pending(emulator)[allu.id]["codes"] == [{"code": DOLBY, "label": "Dolby Cinema"}]
+    # … and nothing about it in the public clock file.
+    assert allu.id not in store.DISCOVERY_FILE.read_text()
+    emulator.fail_for = set()
+    root = Path(__file__).resolve().parents[1]
+    child = subprocess.run(
+        [sys.executable, str(root / "tests" / "discovery_worker_invocation.py")],
+        env={**os.environ, "RADAR_TEST_INVOCATION": json.dumps(
+            {"data_dir": str(isolated_data), "at": (at + timedelta(minutes=10)).isoformat(), "dolby": True})},
+        capture_output=True, text=True, timeout=120, cwd=str(root))
+    assert child.returncode == 0, child.stderr[-2000:]
+    result = json.loads(child.stdout.strip().splitlines()[-1])
+    assert result["pid"] != os.getpid()                                  # a different process
+    assert result["retried"] == {allu.id: [[DOLBY, "Dolby Cinema"]]}
+    assert result["sent"] == ["TICKETS_LIVE"]
+    assert pending(emulator) == {} and DOLBY in variants(emulator, allu.id)
+
+
+# ── Review 2 · blocker 5: the private configuration ──────────────────────
+def test_r5_the_watch_is_bound_only_by_the_private_document(emulator, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    emulator.app.delete("worker_runtime", "expedited_discovery")          # not configured
+    tick(at)
+    bms.publish_dolby()
+    assert tick(at + timedelta(minutes=5)).discovery.expedited == []
+    emulator.app.set("worker_runtime", "expedited_discovery", {"monitor_id": ALLU_ID})   # incomplete
+    assert tick(at + timedelta(minutes=10)).discovery.expedited == []
+    emulator.app.set("worker_runtime", "expedited_discovery", {"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER})
+    assert tick(at + timedelta(minutes=15)).discovery.expedited == ["hyderabad"]
+
+
+def test_r5_real_firestore_errors_reach_no_log_with_a_document_id(emulator, capsys, at):
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    _, version = emulator.store.client.get_versioned("monitors", allu.id)
+    emulator.app.delete("monitors", allu.id)
+    with pytest.raises(fs.FirestoreError) as refused:
+        emulator.store.client.update_fields("monitors", allu.id, {"movie": {"variants": []}},
+                                            mask=["movie.variants"], update_time=version)
+    out = capsys.readouterr().out
+    assert allu.id not in out and allu.id not in str(refused.value)

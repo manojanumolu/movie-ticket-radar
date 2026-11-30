@@ -44,23 +44,28 @@ So while something is being watched, the worker re-lists the city itself.
   the stored monitor one the worker's screen refuses outright — no checks at all
   — and one its owner could no longer stop under the Phase 5 rules.
 
-* **Expedited for one exact watch.** :data:`EXPEDITED_WATCHES` names the
-  monitor documents — by ID and owner, and by the exact watch they hold —
+* **Expedited for one exact watch.** :data:`EXPEDITED_WATCH` is the watch
   whose release must not wait a quarter hour (Avengers: Doomsday · ALLU
-  Cinemas · Dolby Cinema, every five minutes). While one is *naturally* due
-  (not merely forced by "Check now") and its target unresolved, a successful
-  listing is trusted for :data:`EXPEDITED_TTL` (4 min 30 s) instead of
-  :data:`DISCOVERY_TTL`; every other watch, and that one once resolved, keeps
-  the quarter hour. Failed listings keep :data:`DISCOVERY_RETRY` either way.
-* **Stored safely, then counted.** New siblings are stored with
-  :func:`monitor.state.update_monitor_variants`, which writes ``movie.variants``
-  and nothing else, merged with the store's current list, conditioned on the
-  version it read, and only onto a monitor that — as the store holds it at
-  that moment — is still running and still the same watch
-  (:func:`still_the_watch`). Only when every new sibling is stored is the
-  listing recorded as fresh. What could not be stored is pending work for its
-  own monitor (:data:`PENDING_KEY`), retried first on every later tick; the
-  unsaved events are never swept or alerted on until stored.
+  Cinemas · Dolby Cinema, every five minutes); :func:`expedited_watches`
+  binds it to one monitor document — its ID and owner — named only in the
+  private, worker-only Firestore document :data:`EXPEDITED_CONFIG_DOC`.
+  Without a valid configuration nothing is expedited. While the bound
+  monitor is *naturally* due (not merely forced by "Check now") and its
+  target unresolved, a successful listing is trusted for
+  :data:`EXPEDITED_TTL` (4 min 30 s) instead of :data:`DISCOVERY_TTL`; every
+  other watch, and that one once resolved, keeps the quarter hour. A failed
+  listing by the worker is retried after :data:`DISCOVERY_RETRY` whatever
+  else has listed the city since.
+* **Stored safely, then counted.** New siblings are stored through a
+  ``persist`` hook — in production :func:`monitor.state.update_monitor_variants`,
+  which writes ``movie.variants`` and nothing else, merged with the store's
+  current list, conditioned on the version it read, and only onto a monitor
+  that, as the store holds it at that moment, is still running and still
+  the same watch (:func:`still_the_watch`). Only when every new sibling is
+  stored is the listing recorded as fresh. What could not be stored is
+  pending work for its own monitor, kept in the private worker-only document
+  :data:`PENDING_DOC` and retried first on every later tick; the unsaved
+  events are never swept or alerted on until stored.
 
 New siblings are merged onto the monitor and persisted, so the very next fetch
 — in the same tick — sweeps them, and the ordinary state-transition rules in
@@ -71,6 +76,7 @@ the catalogue: the sync notices the changed family on its own
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable
@@ -146,21 +152,60 @@ class ExpeditedWatch:
 
 #: The production watch this exists for (Doomsday release, Dec 2026):
 #: Avengers: Doomsday (English row, ET00439706) in Hyderabad at ALLU Cinemas
-#: (ALUC), Dolby Cinema, every five minutes.
-#:
-#: NOT YET CONFIGURED. The worker's public logs show only the first eight
-#: characters of the monitor's ID (``07e462ba``) and never its owner, and the
-#: run that started it was cancelled before it logged its input, so neither
-#: value can be read from anything in this repository or its Actions history.
-#: Both must be copied from the Firebase console (Firestore → ``monitors`` →
-#: the document whose ID starts ``07e462ba``: its document ID and its
-#: ``owner_uid`` field). Until they are filled in this entry matches nothing
-#: and every watch keeps the quarter-hour policy.
-EXPEDITED_WATCHES: tuple[ExpeditedWatch, ...] = (
-    ExpeditedWatch(monitor_id="", owner_uid="",
-                   platform="bookmyshow", region_slug="hyderabad", event_code="ET00439706",
-                   venue_code="ALUC", fmt=normalise_format("Dolby Cinema"), interval_minutes=5),
-)
+#: (ALUC), Dolby Cinema, every five minutes. Only the *watch* is public; the
+#: document it is bound to — its monitor ID and owner UID — is private and
+#: lives in the worker-only Firestore document :data:`EXPEDITED_CONFIG_DOC`
+#: (see :func:`expedited_watches`). Nothing here names a monitor or a person.
+EXPEDITED_WATCH = ExpeditedWatch(monitor_id="", owner_uid="",
+                                 platform="bookmyshow", region_slug="hyderabad", event_code="ET00439706",
+                                 venue_code="ALUC", fmt=normalise_format("Dolby Cinema"), interval_minutes=5)
+
+#: ``worker_runtime/expedited_discovery``: ``{"monitor_id": "<12 hex>",
+#: "owner_uid": "<Firebase UID>"}`` and nothing else. Denied to every client
+#: by the rules' final ``match /{document=**}``; read only with the worker's
+#: service account. Missing, unreadable or malformed → no watch is expedited.
+EXPEDITED_CONFIG_DOC = "expedited_discovery"
+_MONITOR_ID = re.compile(r"^[0-9a-f]{12}$")
+_OWNER_UID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def expedited_watches(loader: Callable[[str], Any] | None = None) -> tuple[ExpeditedWatch, ...]:
+    """The expedited watch bound to the document the private configuration
+    names — or none at all.
+
+    Fail-closed: a document that is missing, cannot be read, is not exactly
+    ``{monitor_id, owner_uid}``, or whose values are not a monitor ID and a
+    UID, enables nothing, and every watch keeps the quarter-hour policy. The
+    values are never logged.
+    """
+    try:
+        raw = (loader or _load_worker_doc)(EXPEDITED_CONFIG_DOC)
+    except Exception as exc:  # noqa: BLE001 - unreadable config disables, never stops a tick
+        print(f"[discover] expedited discovery off this tick: its configuration could not be read "
+              f"({type(exc).__name__})", flush=True)
+        return ()
+    if raw is None:
+        return ()
+    if (not isinstance(raw, dict) or set(raw) != {"monitor_id", "owner_uid"}
+            or not isinstance(raw["monitor_id"], str) or not _MONITOR_ID.match(raw["monitor_id"])
+            or not isinstance(raw["owner_uid"], str) or not _OWNER_UID.match(raw["owner_uid"])):
+        print("[discover] expedited discovery off: its configuration is malformed", flush=True)
+        return ()
+    return (replace(EXPEDITED_WATCH, monitor_id=raw["monitor_id"], owner_uid=raw["owner_uid"]),)
+
+
+def _load_worker_doc(name: str) -> Any:
+    from monitor.state import load_worker_doc
+
+    return load_worker_doc(name)
+
+
+def _signature_matches(monitor: Monitor) -> bool:
+    """Does the monitor hold the expedited watch at all (ignoring which
+    document it is)? Used only to avoid reading the private configuration
+    on ticks where nothing could match it."""
+    probe = replace(EXPEDITED_WATCH, monitor_id=monitor.id, owner_uid=monitor.owner_uid or "-")
+    return probe.matches(monitor)[0]
 
 #: How long a *successful* listing is trusted while an expedited watch is due
 #: and unresolved: its interval less the early-check tolerance
@@ -180,7 +225,9 @@ UNRESOLVED = frozenset(
     }
 )
 
-#: Where the clock document keeps sibling events a listing named but that
+#: The key pending work was kept under in the clock document before it moved
+#: to the private store (:data:`PENDING_DOC`); stripped from any clock read.
+#: Where the clock document used to keep sibling events a listing named but that
 #: could not be stored on a monitor: ``{monitor_id: {"region", "codes",
 #: "identity", "at"}}``. Kept beside the per-city listing times, so it is
 #: written in the same document, at the same moment, as the listing time it
@@ -289,12 +336,14 @@ def needs_discovery(monitor: Monitor, ms: MonitorState | None) -> str:
     return ""
 
 
-def expedited_reason(monitor: Monitor, ms: MonitorState | None) -> str:
+def expedited_reason(monitor: Monitor, ms: MonitorState | None,
+                     watches: tuple[ExpeditedWatch, ...] | None = None) -> str:
     """Why this monitor's due check calls for :data:`EXPEDITED_TTL` — '' when
-    it does not: it is not one of :data:`EXPEDITED_WATCHES`, or every one of
-    its matching targets has resolved (found its event: bookable, sold out or
-    waiting to open). Its other targets, if any, never qualify it."""
-    for watch in EXPEDITED_WATCHES:
+    it does not: it is not the configured expedited watch (``watches``,
+    default :func:`expedited_watches`), or every one of its matching targets
+    has resolved (found its event: bookable, sold out or waiting to open).
+    Its other targets, if any, never qualify it."""
+    for watch in (expedited_watches() if watches is None else watches):
         matched, targets = watch.matches(monitor)
         if not matched:
             continue
@@ -335,6 +384,17 @@ def is_fresh(region_key: str, clock: dict[str, Any], at: datetime, *,
     :data:`DISCOVERY_TTL`); a failed one is always retried after
     :data:`DISCOVERY_RETRY`, whatever ``ttl`` says.
     """
+    # The worker's own failed attempt is a back-off of its own: a catalogue
+    # sync that succeeded since (another process, another IP) says nothing
+    # about whether *this* worker's listing request will be refused again,
+    # so it never shortens the retry wait.
+    own = clock.get(region_key)
+    own = own if isinstance(own, dict) else {}
+    failed_at = parse_iso(own.get("at")) if own and not own.get("ok", False) else None
+    if failed_at is not None and at - failed_at < DISCOVERY_RETRY:
+        minutes = int((at - failed_at).total_seconds() // 60)
+        left = max(int((DISCOVERY_RETRY - (at - failed_at)).total_seconds() // 60), 1)
+        return True, f"last attempt failed {minutes} min ago — retry in {left} min"
     when, ok = last_listed_at(region_key, clock)
     if when is None:
         return False, "never listed by the worker"
@@ -467,7 +527,10 @@ def _save_clock(clock: dict, *, mirror: bool) -> None:
 def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[str, MonitorState],
                       *, at: datetime | None = None, mirror: bool = False,
                       provider_for: Callable[[str], Any] | None = None,
-                      naturally_due: Iterable[str] | None = None) -> DiscoveryReport:
+                      naturally_due: Iterable[str] | None = None,
+                      persist: "Persist | None" = None,
+                      load_pending: Callable[[], dict[str, Any]] | None = None,
+                      save_pending: Callable[[dict[str, Any]], None] | None = None) -> DiscoveryReport:
     """Re-list each city a due, unresolved monitor is watching, and store any
     sibling events the listing names that the monitors don't know yet.
 
@@ -485,18 +548,25 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
     not be checked this tick.
 
     Pending work. When a sibling cannot be stored on a monitor, the events are
-    kept for *that monitor* under :data:`PENDING_KEY` in the clock document,
-    with the watch's identity, and the city's listing is not recorded as
-    fresh. Every later tick with anything due retries pending work first —
-    before, and regardless of, the freshness and unresolved-target gates, so
-    neither a newer catalogue sync nor another monitor resolving can postpone
-    it — and only while the monitor is still running and still the same watch;
-    otherwise the work is discarded. The pending record and the listing time
-    are written in one document at one moment, so a worker segment that ends
-    before a retry hands both to the next (the worker commits ``data/`` after
-    every tick that checked anything, and the workflow's last step commits
-    again); if that document is lost, both are, and the stale listing time
-    makes the next due tick list the city again and find the event anew.
+    kept for *that monitor*, with the watch's identity, in the private
+    worker-only document :data:`PENDING_DOC` (``load_pending`` /
+    ``save_pending`` replace it for a caller with its own private storage),
+    and the city's listing is not recorded as fresh. Every later tick with
+    anything due retries pending work first — before, and regardless of, the
+    freshness and unresolved-target gates, so neither a newer catalogue sync
+    nor another monitor resolving can postpone it — and only while the
+    monitor is still running and still the same watch; otherwise the work is
+    discarded. It lives in Firestore, not the worker's checkout, so a new
+    worker invocation reads exactly what the last one wrote. If it cannot be
+    read, freshness is not trusted for that tick (every due city is listed
+    again) and the unread records are never overwritten. If it cannot be
+    written, the unadvanced listing time makes the next due tick list the
+    city again and find the events anew.
+
+    ``persist`` stores one monitor's merged siblings and reports what the
+    store did (default: :func:`monitor.state.update_monitor_variants`); the
+    fenced worker candidate passes its own transactional write, so the clock
+    and pending work follow what was *actually* stored.
     Never raises.
     """
     at = at or now_ist()
@@ -507,8 +577,22 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
     natural = {m.id for m in due} if naturally_due is None else set(naturally_due)
 
     clock = _load_clock()
-    raw_pending = clock.get(PENDING_KEY)
-    pending: dict[str, Any] = dict(raw_pending) if isinstance(raw_pending, dict) else {}
+    clock.pop(PENDING_KEY, None)          # never kept in the (public) clock
+    persist = persist or _persist_to_store(mirror)
+    load_pending = load_pending or _load_pending
+    save_pending = save_pending or _save_pending
+    try:
+        pending = load_pending()
+        pending_known = True
+    except PermissionError:
+        # Not the worker (a signed-in page): there is no private store here,
+        # so there is no pending work to know about, and none is written.
+        pending, pending_known = {}, True
+        save_pending = _no_save
+    except Exception as exc:  # noqa: BLE001 - reported; discovery must not trust a stale freshness
+        pending, pending_known = {}, False
+        print(f"::warning::pending discovery work could not be read ({type(exc).__name__}); every "
+              "due city is re-listed this tick instead of trusting its listing time", flush=True)
     pending_dirty = False
     running = {m.id: m for m in monitors if m.is_running(at)}
     #: monitors whose pending retry failed again this tick: not written twice
@@ -529,8 +613,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             report.discarded[monitor_id] = why
             print(f"[discover] pending sibling event(s) for {monitor_id[:8]} dropped: {why}")
             continue
-        codes = list(_pairs(record.get("codes")))
-        outcome = _store_siblings(monitor, codes, codes, report, mirror=mirror, at=at, retry=True)
+        codes = _decode_codes(record.get("codes"))
+        outcome = _store_siblings(monitor, codes, codes, report, persist=persist, at=at, retry=True)
         if outcome == "failed":
             blocked.add(monitor_id)
         else:
@@ -543,6 +627,11 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
     # DISCOVERY_TTL.
     reasons: dict[str, str] = {}
     expedite: dict[str, str] = {}
+    # The private configuration is read only on a tick where a naturally due,
+    # unresolved monitor holds the expedited watch at all.
+    candidates = [m for m in due if m.id in natural and m.id not in report.withdrawn
+                  and _signature_matches(m) and needs_discovery(m, state.get(m.id))]
+    watches = expedited_watches() if candidates else ()
     for monitor in due:
         if monitor.id in report.withdrawn or not is_enabled(monitor.movie.platform):
             continue                       # a disabled platform is never read, not even listed
@@ -550,7 +639,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
         why = needs_discovery(monitor, ms)
         if why:
             reasons.setdefault(_region_key(monitor), f"{monitor.movie.title}: {why}")
-        fast = expedited_reason(monitor, ms) if monitor.id in natural else ""
+        fast = expedited_reason(monitor, ms, watches) if monitor.id in natural else ""
         if fast:
             expedite.setdefault(_region_key(monitor), f"{monitor.movie.title}: {fast}")
 
@@ -562,6 +651,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             ttl, why = EXPEDITED_TTL, expedite[region_key]
             report.expedited.append(slug)
         fresh, age = is_fresh(region_key, clock, at, ttl=ttl)
+        if fresh and not pending_known and not age.startswith("last attempt failed"):
+            fresh, age = False, f"{age}; re-listing anyway: pending work is unreadable"
         if fresh:
             report.skipped.append(f"{slug} ({age})")
             print(f"[discover] {slug}: {age}; not re-listing ({why})")
@@ -604,10 +695,10 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             if monitor.id in blocked:
                 stored_all = False          # its pending work stands; not written twice
                 continue
-            outcome, new = _merge_into(monitor, listed, report, mirror=mirror, at=at)
+            outcome, new = _merge_into(monitor, listed, report, persist=persist, at=at)
             if outcome == "failed":
                 stored_all = False
-                pending[monitor.id] = {"region": region_key, "codes": [list(p) for p in new],
+                pending[monitor.id] = {"region": region_key, "codes": _encode_codes(new),
                                        "identity": watch_identity(monitor), "at": to_iso(at)}
                 pending_dirty = True
 
@@ -624,17 +715,83 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                   "as pending work for that monitor and retried on the next tick", flush=True)
 
     if pending_dirty:
-        if pending:
-            clock[PENDING_KEY] = pending
-        else:
-            clock.pop(PENDING_KEY, None)
-    if dirty or pending_dirty:
+        _keep_pending(pending, pending_known, load_pending, save_pending)
+    if dirty:
         _save_clock(clock, mirror=mirror)
     return report
 
 
+#: ``persist(monitor, merge, check) -> VariantUpdate`` — store the result of
+#: ``merge`` (applied to the stored sibling list) on ``monitor`` if ``check``
+#: accepts the monitor as stored. Raises when it could not be stored.
+Persist = Callable[[Monitor, Callable, Callable[[Monitor], str]], Any]
+
+#: ``worker_runtime/discovery_pending``: ``{"records": {monitor_id: {"region",
+#: "codes": [{"code", "label"}], "identity", "at"}}}``. Private (worker-only),
+#: one document, no file fallback: what the worker cannot read here it does
+#: not guess at (see ``pending_known`` above).
+PENDING_DOC = "discovery_pending"
+
+
+def _persist_to_store(mirror: bool) -> Persist:
+    def persist(monitor: Monitor, merge, check):
+        return update_monitor_variants(monitor.id, merge, mirror=mirror, check=check)
+    return persist
+
+
+def _load_pending() -> dict[str, Any]:
+    raw = _load_worker_doc(PENDING_DOC)
+    records = raw.get("records") if isinstance(raw, dict) else None
+    return dict(records) if isinstance(records, dict) else {}
+
+
+def _save_pending(pending: dict[str, Any]) -> None:
+    from monitor.state import save_worker_doc
+
+    save_worker_doc(PENDING_DOC, {"records": pending})
+
+
+def _no_save(_pending: dict[str, Any]) -> None:
+    raise PermissionError("pending work is the worker's")
+
+
+def _keep_pending(pending: dict[str, Any], known: bool, load, save) -> None:
+    """Write the pending records back. If they could not be read this tick,
+    read them again and only *add* this tick's new records — never write a
+    list that might have dropped someone else's work. Failing that, keep
+    nothing: the city's listing time was not advanced, so the next due tick
+    lists the city again and finds the same events."""
+    try:
+        if not known:
+            current = load()
+            current.update(pending)
+            pending = current
+        save(pending)
+    except Exception as exc:  # noqa: BLE001 - the stale listing time is the fallback
+        print(f"::warning::pending discovery work could not be saved ({type(exc).__name__}); the "
+              "city is listed again on its next due check", flush=True)
+
+
+def _encode_codes(pairs: Iterable[tuple[str, str]]) -> list[dict[str, str]]:
+    """Firestore takes no array inside an array: pairs travel as maps."""
+    return [{"code": code, "label": label} for code, label in pairs]
+
+
+def _decode_codes(raw: Any) -> list[tuple[str, str]]:
+    out = []
+    for item in raw or ():
+        if isinstance(item, dict):
+            code, label = item.get("code"), item.get("label", "")
+            if isinstance(code, str) and code:
+                out.append((code, label if isinstance(label, str) else ""))
+        else:
+            out.extend(_pairs([item]))
+    return out
+
+
 def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryReport, *,
-                mirror: bool = False, at: datetime | None = None) -> tuple[str, list[tuple[str, str]]]:
+                persist: Persist | None = None, at: datetime | None = None,
+                mirror: bool = False) -> tuple[str, list[tuple[str, str]]]:
     """Store the listing's new siblings on one monitor, then sweep them.
 
     Returns ``(outcome, new)``: ``new`` the events the listing named that this
@@ -658,12 +815,12 @@ def _merge_into(monitor: Monitor, listed: list[MovieRef], report: DiscoveryRepor
         print(f"[discover]   {label} ({movie.event_code}): no new sibling events "
               f"({len(known.variant_codes)} known)")
         return "stored", []
-    return _store_siblings(monitor, list(_pairs(family)), new, report, mirror=mirror,
-                           at=at or now_ist()), new
+    return _store_siblings(monitor, list(_pairs(family)), new, report,
+                           persist=persist or _persist_to_store(mirror), at=at or now_ist()), new
 
 
 def _store_siblings(monitor: Monitor, family: list[tuple[str, str]], new: list[tuple[str, str]],
-                    report: DiscoveryReport, *, mirror: bool, at: datetime, retry: bool = False) -> str:
+                    report: DiscoveryReport, *, persist: Persist, at: datetime, retry: bool = False) -> str:
     """Write ``family``'s events onto one monitor's ``movie.variants``.
 
     The write is :func:`monitor.state.update_monitor_variants`: only
@@ -684,8 +841,7 @@ def _store_siblings(monitor: Monitor, family: list[tuple[str, str]], new: list[t
         return merge_variants(current, family, own_code=movie.event_code, valid=valid)
 
     try:
-        result = update_monitor_variants(monitor.id, merge, mirror=mirror,
-                                         check=still_the_watch(watch_identity(monitor), at))
+        result = persist(monitor, merge, still_the_watch(watch_identity(monitor), at))
     except Exception as exc:  # noqa: BLE001 - a failed save is retried, never a stopped tick
         report.save_failed[monitor.id] = f"{type(exc).__name__}{f' HTTP {exc.status}' if getattr(exc, 'status', 0) else ''}"
         print(f"::warning::monitor {monitor.id[:8]}: {len(new)} new sibling event(s) could not be "
@@ -732,14 +888,16 @@ def _store_siblings(monitor: Monitor, family: list[tuple[str, str]], new: list[t
 __all__ = [
     "DISCOVERY_RETRY",
     "DISCOVERY_TTL",
+    "EXPEDITED_CONFIG_DOC",
     "EXPEDITED_TTL",
-    "EXPEDITED_WATCHES",
+    "EXPEDITED_WATCH",
     "DiscoveryReport",
     "ExpeditedWatch",
     "PENDING_KEY",
     "UNRESOLVED",
     "discover_siblings",
     "expedited_reason",
+    "expedited_watches",
     "still_the_watch",
     "watch_identity",
     "family_for",

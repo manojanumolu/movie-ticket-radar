@@ -219,7 +219,7 @@ def _judge(raw: dict[str, Any], monitor_id: str, check: "VariantCheck | None") -
     """The early answer for a freshly read document, or None to go on."""
     movie = raw.get("movie")
     if not isinstance(movie, dict):
-        raise ValueError(f"monitor {monitor_id[:8]} has no readable movie")
+        raise ValueError("a monitor document has no readable movie")
     current = _as_variants(movie.get("variants"))
     if raw.get("status") != MonitorStatus.ACTIVE.value:
         return VariantUpdate("not_running", current)
@@ -397,7 +397,7 @@ class _JsonStore:
                 if (owned_ids is None or k in owned_ids) and isinstance(v, dict)}
 
     def save_state(self, state: dict[str, MonitorState], *, mirror: bool = True,
-                   only: Iterable[str] | None = None) -> None:
+                   only: Iterable[str] | None = None) -> set[str]:
         # ``only`` narrows a Firestore write to named records; this store's
         # file is written whole from ``state`` whatever it names.
         if self.uid is None:
@@ -410,6 +410,33 @@ class _JsonStore:
             payload.update({k: v.to_dict() for k, v in state.items() if k in owned_ids})
         write_json(STATE_FILE, payload, mirror=self._mirror(mirror),
                    message="chore: update monitoring state")
+        return set()
+
+    def fetch_monitor(self, monitor_id: str) -> Monitor | None:
+        return next((m for m in self.load_monitors() if m.id == monitor_id), None)
+
+    @staticmethod
+    def _worker_file(name: str):
+        # A developer's machine only (the worker refuses this store inside
+        # Actions). ``*.local.json`` is git-ignored: never committed, never pushed.
+        from config import store as config_store
+
+        return config_store.DATA_DIR / f"worker_runtime.{name}.local.json"
+
+    def load_worker_doc(self, name: str) -> dict[str, Any] | None:
+        if self.uid is not None:
+            raise PermissionError("worker-only document")
+        raw = read_json(self._worker_file(name))
+        return raw if isinstance(raw, dict) else None
+
+    def save_worker_doc(self, name: str, fields: dict[str, Any]) -> None:
+        if self.uid is not None:
+            raise PermissionError("worker-only document")
+        import json
+
+        path = self._worker_file(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(fields, indent=2, sort_keys=True), encoding="utf-8")
 
     def clear_monitor_state(self, monitor_id: str, *, mirror: bool = True) -> None:
         state = self.load_state()
@@ -493,6 +520,9 @@ _JSON = _JsonStore()
 # The Firestore store — every record carries owner_uid
 # ──────────────────────────────────────────────────────────────────────────
 MONITORS, STATES, HISTORY, USERS = "monitors", "monitor_state", "history", "users"
+#: Worker-only documents: denied to every client by the rules' final
+#: ``match /{document=**}``; only the worker's service account reads them.
+WORKER_RUNTIME = "worker_runtime"
 HISTORY_LIMIT = 50
 #: monitor id → owner, remembered from the last load so the worker (which
 #: has no UID of its own) can write each state document to its owner.
@@ -644,13 +674,13 @@ class _FirestoreStore:
             except fs.FirestoreError as exc:
                 if not exc.conflict:
                     raise
-                print(f"[state] monitor {monitor_id[:8]} changed while its events were being "
-                      f"saved ({exc.reason}); reading it again ({attempt}/{self.VARIANT_UPDATE_ATTEMPTS})",
+                print(f"[state] a monitor changed while its events were being saved "
+                      f"({exc.reason}); reading it again ({attempt}/{self.VARIANT_UPDATE_ATTEMPTS})",
                       flush=True)
                 continue
             return VariantUpdate("updated", merged)
         raise fs.FirestoreError(
-            f"monitor {monitor_id[:8]} kept changing while its events were being saved", 409, "ABORTED")
+            "a monitor kept changing while its events were being saved", 409, "ABORTED")
 
     def delete_monitor(self, monitor_id: str, *, mirror: bool = True) -> None:
         # A direct document read of somebody else's monitor is rightly denied
@@ -721,7 +751,7 @@ class _FirestoreStore:
         return out
 
     def save_state(self, state: dict[str, MonitorState], *, mirror: bool = True,
-                   only: Iterable[str] | None = None) -> None:
+                   only: Iterable[str] | None = None) -> set[str]:
         """Write the records that changed since they were read — and only
         those. A tick that checked one monitor used to rewrite every state
         document it had loaded, finished monitors' included: a document
@@ -734,10 +764,12 @@ class _FirestoreStore:
         monitor's record the moment its alert has gone out, without also
         writing the still-blank records of monitors it has yet to reach.
         """
-        writes = []
         wanted = None if only is None else set(only)
         dirty = [(monitor_id, ms) for monitor_id, ms in state.items()
                  if ms.is_dirty() and (wanted is None or monitor_id in wanted)]
+        if self.uid is None:
+            return self._save_state_guarded(dirty)
+        writes = []
         for monitor_id, ms in dirty:
             owner = self.uid or _owner_of.get(monitor_id, "")
             if not owner:
@@ -745,10 +777,78 @@ class _FirestoreStore:
                 owner = str(existing.get(fs.OWNER, ""))
             writes.append((STATES, monitor_id, {**ms.to_dict(), fs.OWNER: owner}))
         if not writes:
-            return
+            return set()
         self.client.commit(writes)
         for _, ms in dirty:
             ms.mark_clean()
+        return set()
+
+    #: A refused (contended) state transaction is begun again this many times.
+    STATE_SAVE_ATTEMPTS = 3
+
+    def _save_state_guarded(self, dirty: list[tuple[str, MonitorState]]) -> set[str]:
+        """The worker's state save: a record is written only together with
+        proof that its monitor still exists.
+
+        One read-write transaction reads every affected monitor document and
+        writes the state of those that exist; Firestore refuses the commit
+        (ABORTED) if any of them changes or is deleted before it lands, and
+        the transaction is begun again. A record whose monitor is gone is not
+        written — so a deleted monitor's state document is never recreated,
+        however stale the worker's copy — and its ID is returned, for the
+        caller to forget. The owner written is the monitor document's own.
+        """
+        if not dirty:
+            return set()
+        ids = [monitor_id for monitor_id, _ in dirty]
+        for attempt in range(1, self.STATE_SAVE_ATTEMPTS + 1):
+            tx = self.client.begin_transaction()
+            try:
+                found = self.client.get_many_in(tx, MONITORS, ids)
+                alive = [(mid, ms) for mid, ms in dirty if found.get(mid) is not None]
+                writes = [(STATES, mid, {**ms.to_dict(), fs.OWNER: str(found[mid].get(fs.OWNER, ""))})
+                          for mid, ms in alive]
+                if writes:
+                    self.client.commit_in(tx, writes)
+                else:
+                    self.client.rollback(tx)
+            except fs.FirestoreError as exc:
+                self.client.rollback(tx)
+                if attempt < self.STATE_SAVE_ATTEMPTS and (exc.conflict or exc.transient):
+                    fs._sleep(fs.backoff_delay(attempt))
+                    continue
+                raise
+            for _, ms in alive:
+                ms.mark_clean()
+            refused = {mid for mid, _ in dirty} - {mid for mid, _ in alive}
+            if refused:
+                print(f"[state] {len(refused)} state record(s) not written: the monitor no longer exists",
+                      flush=True)
+            return refused
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def fetch_monitor(self, monitor_id: str) -> Monitor | None:
+        """The monitor as the store holds it right now — None when it is
+        gone, not this store's to see, or not a document this application
+        wrote. Never cached."""
+        doc = self.client.get(MONITORS, monitor_id)
+        if doc is None or not self._owned(doc):
+            return None
+        if self.uid is None and policy.unknown_fields(doc):
+            return None
+        return Monitor.from_dict({**doc, "id": monitor_id})
+
+    def load_worker_doc(self, name: str) -> dict[str, Any] | None:
+        """A worker-only document (``worker_runtime/<name>``). The rules deny
+        every client; only the worker's service account reaches it."""
+        if self.uid is not None:
+            raise PermissionError("worker-only document")
+        return self.client.get(WORKER_RUNTIME, name)
+
+    def save_worker_doc(self, name: str, fields: dict[str, Any]) -> None:
+        if self.uid is not None:
+            raise PermissionError("worker-only document")
+        self.client.set(WORKER_RUNTIME, name, fields)
 
     def clear_monitor_state(self, monitor_id: str, *, mirror: bool = True) -> None:
         # Absent and not-ours are one answer here (see ``states_for``), and
@@ -1563,11 +1663,31 @@ def load_state() -> dict[str, MonitorState]:
 
 
 def save_state(state: dict[str, MonitorState], *, mirror: bool = True,
-               only: Iterable[str] | None = None) -> None:
+               only: Iterable[str] | None = None) -> set[str]:
     """``only`` (Firestore): write just these monitors' records, if changed.
-    The JSON store writes its whole file from ``state`` either way."""
+    The JSON store writes its whole file from ``state`` either way.
+
+    Returns the IDs whose record was *not* written because the monitor no
+    longer exists (the worker's Firestore store proves existence in the same
+    transaction as the write); the caller must forget them."""
     invalidate_cache("state")
-    _backend().save_state(state, mirror=mirror, only=only)
+    return _backend().save_state(state, mirror=mirror, only=only) or set()
+
+
+def fetch_monitor(monitor_id: str) -> Monitor | None:
+    """The monitor as the store holds it at this moment (None: gone). The
+    worker reads it again before it accepts a check's result. Raises when
+    the store cannot be read — an unverified monitor is not checked."""
+    return _backend().fetch_monitor(monitor_id)
+
+
+def load_worker_doc(name: str) -> dict[str, Any] | None:
+    """A private, worker-only document (Firestore ``worker_runtime/<name>``)."""
+    return _backend().load_worker_doc(name)
+
+
+def save_worker_doc(name: str, fields: dict[str, Any]) -> None:
+    _backend().save_worker_doc(name, fields)
 
 
 def get_monitor_state(monitor_id: str) -> MonitorState:
@@ -1683,5 +1803,8 @@ __all__ = [
     "set_scope_provider",
     "stop_monitor",
     "update_monitor_variants",
+    "fetch_monitor",
+    "load_worker_doc",
+    "save_worker_doc",
     "upsert_monitor",
 ]

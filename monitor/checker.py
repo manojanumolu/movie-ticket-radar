@@ -40,7 +40,7 @@ from datetime import datetime, timedelta
 from config import readonly
 from config.timezone import now_ist
 from monitor.changes import Change, apply_outcome, detect_changes, mark_notified
-from monitor.discovery import DiscoveryReport, discover_siblings
+from monitor.discovery import DiscoveryReport, discover_siblings, watch_identity
 from monitor.models import (
     Availability,
     CheckOutcome,
@@ -121,6 +121,14 @@ class RunReport:
     dry_run: bool = False
     would_send: list[Change] = field(default_factory=list)
     would_expire: list[str] = field(default_factory=list)
+    #: Monitors confirmed deleted during this tick (by discovery, by the
+    #: re-read before evaluation, or by a refused state write). Never
+    #: checked, recorded, carried or parked again.
+    gone: set[str] = field(default_factory=set)
+    #: Monitor id → why the re-read just before evaluation withheld it:
+    #: "missing", "not_running", "changed" or "unverified" (the store could
+    #: not be read; nothing about it is accepted this tick).
+    withheld: dict[str, str] = field(default_factory=dict)
 
     def summary(self) -> str:
         text = (
@@ -599,7 +607,8 @@ def _record_history_safely(monitor: Monitor, kind: str, message: str, **kwargs) 
 
 
 def _persist_now(state: dict[str, MonitorState], carry: dict[str, MonitorState] | None,
-                 monitor_id: str, *, mirror: bool, park: bool = True) -> bool:
+                 monitor_id: str, *, mirror: bool, park: bool = True,
+                 gone: set[str] | None = None) -> bool:
     """Write one monitor's state record now. Never raises.
 
     Called just before an alert is sent (write-ahead: the "announced" mark
@@ -611,11 +620,17 @@ def _persist_now(state: dict[str, MonitorState], carry: dict[str, MonitorState] 
     a ``--loop`` segment's own memory.
     """
     try:
-        save_state(state, mirror=mirror, only=[monitor_id])
+        refused = save_state(state, mirror=mirror, only=[monitor_id])
     except Exception as exc:  # noqa: BLE001 - reported; the caller decides
         print(f"::warning::monitoring state could not be saved ({type(exc).__name__})", flush=True)
-        if park and carry is not None:
+        if park and carry is not None and monitor_id not in (gone or ()) and monitor_id in state:
             carry[monitor_id] = state[monitor_id]
+        return False
+    if refused and monitor_id in refused:
+        # The monitor was deleted: its record was not written (and never will
+        # be), so whatever the caller was about to send is not sent.
+        if gone is not None:
+            _forget(monitor_id, state, carry, gone)
         return False
     if carry is not None:
         carry.pop(monitor_id, None)
@@ -630,9 +645,45 @@ def _unmark(ms: MonitorState, target_key: str, previous) -> None:
         ms.targets[target_key] = previous
 
 
-def _park(state: dict[str, MonitorState], carry: dict[str, MonitorState] | None) -> None:
+def _park(state: dict[str, MonitorState], carry: dict[str, MonitorState] | None,
+          gone: set[str] = frozenset()) -> None:
+    """Keep unsaved records for the next tick — never a deleted monitor's."""
     if carry is not None:
-        carry.update({mid: ms for mid, ms in state.items() if ms.is_dirty()})
+        carry.update({mid: ms for mid, ms in state.items() if ms.is_dirty() and mid not in gone})
+        for mid in gone:
+            carry.pop(mid, None)
+
+
+def _forget(monitor_id: str, state: dict[str, MonitorState],
+            carry: dict[str, MonitorState] | None, gone: set[str]) -> None:
+    """A monitor confirmed deleted: out of this tick's state, out of the
+    segment's carry, and remembered so nothing parks or writes it again."""
+    gone.add(monitor_id)
+    state.pop(monitor_id, None)
+    if carry is not None:
+        carry.pop(monitor_id, None)
+
+
+def _revalidate(monitor: Monitor, at: datetime) -> str:
+    """Re-read the monitor just before its check is accepted. '' when it is
+    still there, running and the same watch; otherwise why not. A store that
+    cannot be read answers "unverified": an unverified monitor is not
+    checked, recorded or alerted this tick (it is still due on the next)."""
+    from monitor.state import fetch_monitor
+
+    try:
+        fresh = fetch_monitor(monitor.id)
+    except Exception as exc:  # noqa: BLE001 - a read failure withholds, never accepts
+        print(f"::warning::monitor {short_id(monitor.id)} could not be re-read before its check was "
+              f"accepted ({type(exc).__name__}); not checked this tick", flush=True)
+        return "unverified"
+    if fresh is None:
+        return "missing"
+    if not fresh.is_running(at):
+        return "not_running"
+    if watch_identity(fresh) != watch_identity(monitor):
+        return "changed"
+    return ""
 
 
 def _within_budget(groups: list, state: dict[str, MonitorState]) -> tuple[list, list]:
@@ -879,9 +930,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             running = [m for m in running if m.id != withdrawn_id]
             due = [m for m in due if m.id != withdrawn_id]
             if why == "missing":
-                state.pop(withdrawn_id, None)
-                if carry is not None:
-                    carry.pop(withdrawn_id, None)
+                _forget(withdrawn_id, state, carry, report.gone)
             elif state.get(withdrawn_id) is not None and state[withdrawn_id].loaded_as is None:
                 state.pop(withdrawn_id)
             report.skipped.append(f"{short_id(withdrawn_id)} ({why.replace('_', ' ')} in the store)")
@@ -919,6 +968,21 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         _warn_if_listing_vanished(group, listing, state)
 
         for monitor in group.monitors:
+            # The listing was read with this tick's copy of the monitor; the
+            # app may have deleted, stopped, shortened or changed it while the
+            # request was in flight. Nothing is accepted about a monitor that
+            # is not, right now, still the watch the request was made for.
+            withheld = _revalidate(monitor, at)
+            if withheld:
+                report.withheld[monitor.id] = withheld
+                if withheld == "missing":
+                    _forget(monitor.id, state, carry, report.gone)
+                elif withheld != "unverified" and state.get(monitor.id) is not None \
+                        and state[monitor.id].loaded_as is None:
+                    state.pop(monitor.id)
+                report.skipped.append(f"{short_id(monitor.id)} ({withheld.replace('_', ' ')} "
+                                      "when re-read; result not accepted)")
+                continue
             # One monitor is one unit of failure. Whatever goes wrong inside
             # it — a parser surprise in its evaluation, its alert, its
             # bookkeeping — is this monitor's problem this tick, and the
@@ -936,13 +1000,16 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
 
     if dirty and not dry_run:
         try:
-            save_state(state, mirror=mirror)
+            refused = save_state(state, mirror=mirror)
         except Exception:
             # Nothing this tick learned reached the store. Park it for the
-            # next tick (so nobody is emailed or checked twice meanwhile)
-            # and let the failure be seen: the segment decides what next.
-            _park(state, carry)
+            # next tick (so nobody is emailed or checked twice meanwhile) —
+            # never a monitor known to be deleted — and let the failure be
+            # seen: the segment decides what next.
+            _park(state, carry, report.gone)
             raise
+        for monitor_id in refused or ():
+            _forget(monitor_id, state, carry, report.gone)
         if carry is not None:
             carry.clear()
 
@@ -1000,7 +1067,11 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
         # a reserved alert when the previous process died.
         previous = copy.deepcopy(ms.targets.get(change.target_key))
         mark_notified(change, ms, at)
-        if not _persist_now(state, carry, monitor.id, mirror=mirror, park=False):
+        if not _persist_now(state, carry, monitor.id, mirror=mirror, park=False, gone=report.gone):
+            if monitor.id in report.gone:
+                # Deleted since the re-read: nothing more is sent or recorded.
+                print(f"    {short_id(monitor.id)} was deleted before its alert could be recorded — not sent")
+                return False
             _unmark(ms, change.target_key, previous)
             report.email_errors.append(f"{short_id(monitor.id)}: held back — the store could not "
                                        "record it before sending; eligible to retry on the next check")
@@ -1014,7 +1085,7 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             report.email_errors.append(f"{short_id(monitor.id)}: {exc}")
             ms.last_email_error = f"{type(exc).__name__}: {exc}"[:300]
             print(f"    email failed ({exc}) — will retry next check")
-            if not _persist_now(state, carry, monitor.id, mirror=mirror):
+            if not _persist_now(state, carry, monitor.id, mirror=mirror, gone=report.gone):
                 print("::error::an alert that failed to send could not be re-queued in the store; "
                       "the end-of-run save retries it", flush=True)
             continue

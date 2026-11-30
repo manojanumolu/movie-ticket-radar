@@ -40,7 +40,8 @@ from monitor.discovery import (
     DISCOVERY_RETRY,
     DISCOVERY_TTL,
     EXPEDITED_TTL,
-    EXPEDITED_WATCHES,
+    EXPEDITED_CONFIG_DOC,
+    EXPEDITED_WATCH,
     discover_siblings,
     expedited_reason,
     is_fresh,
@@ -71,17 +72,33 @@ PRASADS_PCX = TheatreTarget("PRHY", "Prasads Multiplex", "Hyderabad", "PCX")
 
 #: The production entry as shipped: the watch is fixed, the document identity
 #: (ID and owner) is not filled in — it cannot be read from the repository.
-PRODUCTION_ENTRY = EXPEDITED_WATCHES[0]
+PRODUCTION_ENTRY = EXPEDITED_WATCH
 #: A synthetic monitor identity the tests bind the entry to (never production's).
 ALLU_ID, ALLU_OWNER = "a11d0b1e0001", "uid-allu-test"
 
 
 @pytest.fixture(autouse=True)
 def bound_watch(monkeypatch):
-    """Bind the expedited entry to the test ALLU monitor's ID and owner,
-    exactly as production's must be bound to the real document's."""
-    monkeypatch.setattr(discovery, "EXPEDITED_WATCHES",
-                        (replace(PRODUCTION_ENTRY, monitor_id=ALLU_ID, owner_uid=ALLU_OWNER),))
+    """The private configuration document names the test ALLU monitor's ID
+    and owner, exactly as production's must name the real document's. Every
+    other private document is read from the real (fake or JSON) store."""
+    real = discovery._load_worker_doc
+
+    def load(name):
+        if name == EXPEDITED_CONFIG_DOC:
+            return {"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER}
+        return real(name)
+
+    monkeypatch.setattr(discovery, "_load_worker_doc", load)
+
+
+def pending_records() -> dict:
+    """The private pending-work records, as the worker would read them."""
+    return discovery._load_pending()
+
+
+def pending_codes(monitor_id: str) -> list:
+    return [(c["code"], c["label"]) for c in pending_records()[monitor_id]["codes"]]
 
 
 @pytest.fixture(autouse=True)
@@ -139,6 +156,9 @@ class BookMyShow:
         self.dolby_published = False
         self.dolby_on_sale = False
         self.listing_error: Exception | None = None
+        #: called once, during the next showtimes request (an app action
+        #: landing while the request is in flight)
+        self.on_request: Callable[[], None] | None = None
         self.listings = 0
         self.requests: list[str] = []
         outer = self
@@ -147,6 +167,9 @@ class BookMyShow:
             def get(self, url, headers=None, params=None, timeout=None):
                 code = (params or {}).get("eventCode", "")
                 outer.requests.append(code)
+                if outer.on_request is not None:
+                    hook, outer.on_request = outer.on_request, None
+                    hook()
                 shows = LIVE.get(code, []) if (code != DOLBY or outer.dolby_on_sale) else []
                 return FakeResponse(200, build_payload(shows))
 
@@ -213,7 +236,6 @@ def test_the_expedited_ttl_is_the_five_minute_interval_less_the_early_check_tole
     entry = PRODUCTION_ENTRY
     assert (entry.platform, entry.region_slug, entry.event_code, entry.venue_code, entry.fmt,
             entry.interval_minutes) == ("bookmyshow", "hyderabad", DOOMSDAY, "ALUC", "dolbycinema", 5)
-    assert len(EXPEDITED_WATCHES) == 1
 
 
 def test_an_entry_without_its_document_identity_matches_nothing(at):
@@ -225,8 +247,8 @@ def test_an_entry_without_its_document_identity_matches_nothing(at):
                          replace(PRODUCTION_ENTRY, monitor_id="", owner_uid=ALLU_OWNER)):
         assert not unconfigured.configured
         assert unconfigured.matches(watch(at)) == (False, [])
-    if not PRODUCTION_ENTRY.configured:
-        assert PRODUCTION_ENTRY.matches(watch(at)) == (False, [])
+    assert not PRODUCTION_ENTRY.configured                           # the public code names no one
+    assert PRODUCTION_ENTRY.matches(watch(at)) == (False, [])
 
 
 def test_1_the_exact_allu_dolby_watch_gets_the_expedited_policy(at):
@@ -329,9 +351,9 @@ def test_4_9_17_a_dolby_event_published_just_after_a_sweep_is_found_and_alerted_
 
 
 def test_before_the_fix_the_same_release_waited_for_the_quarter_hour(monkeypatch, at):
-    """The same timeline with the watch outside EXPEDITED_WATCHES: what
-    production did before this change, and what every other watch still does."""
-    monkeypatch.setattr(discovery, "EXPEDITED_WATCHES", ())
+    """The same timeline with no private configuration: what production did
+    before this change, and what every other watch still does."""
+    monkeypatch.setattr(discovery, "_load_worker_doc", lambda name: None)
     bms = BookMyShow(monkeypatch)
     allu = watch(at)
     upsert_monitor(allu, mirror=False)
@@ -495,7 +517,8 @@ def test_10_11_a_failed_sibling_save_keeps_known_checks_and_is_retried_next_chec
     assert allu_state(allu.id) is Availability.SHOW_NOT_AVAILABLE
     after = store.load_discovery()
     assert after["bookmyshow:hyderabad"] == clock_before["bookmyshow:hyderabad"]   # listing not counted (10)
-    assert after[discovery.PENDING_KEY][allu.id]["codes"] == [[DOLBY, "Dolby Cinema"]]  # durable pending work
+    assert discovery.PENDING_KEY not in after                          # nothing private in the public clock
+    assert pending_codes(allu.id) == [(DOLBY, "Dolby Cinema")]         # durable, private pending work
     assert DOLBY not in load_monitors()[0].movie.variant_codes
 
     monkeypatch.setattr(discovery, "update_monitor_variants", real)
@@ -543,6 +566,12 @@ class VersionedFirestore:
         self.land_then_fail = False
         #: answer 503 to every commit that writes a monitor_state document
         self.fail_state_writes = False
+        #: read-write transactions: id -> {document key: version read}
+        self.transactions: dict[str, dict] = {}
+        self.before_transaction: Callable[[], None] | None = None
+        self.during_transaction: Callable[[], None] | None = None
+        #: answer 503 to every GET of this monitor document (the re-read)
+        self.fail_get: set[str] = set()
 
     def _bump(self, key) -> None:
         self._clock += 1
@@ -563,6 +592,8 @@ class VersionedFirestore:
         self.calls.append((f"{method} {path}", body))
         if method == "GET":
             key = tuple(path.strip("/").split("/"))
+            if key[-1] in self.fail_get:
+                return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "unavailable"}}
             if key not in self.docs:
                 return 404, {"error": {"code": 404, "message": "not found", "status": "NOT_FOUND"}}
             return 200, {"name": f"{ROOT}{path}", "updateTime": self.versions[key],
@@ -578,7 +609,39 @@ class VersionedFirestore:
                                        "fields": {k: fs.encode(v, field=k) for k, v in fields.items()}}}
                          for (c, d), fields in self.docs.items()
                          if c == collection and all(fields.get(k) == v for k, v in equals.items())]
+        if path == ":beginTransaction":
+            self._tx_counter = getattr(self, "_tx_counter", 0) + 1
+            tx = f"tx-{self._tx_counter}"
+            self.transactions[tx] = {}
+            if self.before_transaction is not None:
+                hook, self.before_transaction = self.before_transaction, None
+                hook()
+            return 200, {"transaction": tx}
+        if path == ":batchGet":
+            reads = self.transactions.setdefault(body.get("transaction", ""), {})
+            rows = []
+            for name in body["documents"]:
+                key = tuple(name.split("/documents/", 1)[1].split("/"))
+                reads[key] = self.versions.get(key)
+                if key in self.docs:
+                    rows.append({"found": {"name": name, "updateTime": self.versions[key],
+                                           "fields": {k: fs.encode(v, field=k) for k, v in self.docs[key].items()}}})
+                else:
+                    rows.append({"missing": name})
+            if self.during_transaction is not None:
+                hook, self.during_transaction = self.during_transaction, None
+                hook()                       # someone else's write lands mid-transaction
+            return 200, rows
+        if path == ":rollback":
+            self.transactions.pop(body.get("transaction", ""), None)
+            return 200, {}
         if path == ":commit":
+            tx = body.get("transaction")
+            if tx is not None:
+                reads = self.transactions.pop(tx, {})
+                if any(self.versions.get(key) != version for key, version in reads.items()):
+                    return 409, {"error": {"code": 409, "status": "ABORTED",
+                                           "message": "Transaction lock timeout / contention"}}
             return self._commit(body)
         raise AssertionError(f"unexpected {method} {path}")
 
@@ -819,7 +882,7 @@ def test_10_firestore_save_failure_leaves_discovery_retryable(firestore, monkeyp
     assert report.listed == ["hyderabad"] and allu.id in report.save_failed
     after = store.load_discovery()
     assert after["bookmyshow:hyderabad"] == stale_clock["bookmyshow:hyderabad"]   # not counted as fresh
-    assert allu.id in after[discovery.PENDING_KEY]           # kept as pending work
+    assert allu.id in pending_records()                      # kept as private pending work
     assert DOLBY not in [c for c, _ in _doc(firestore, allu)["movie"]["variants"]]
     fresh, _ = is_fresh("bookmyshow:hyderabad", store.load_discovery(), at + timedelta(minutes=5),
                         ttl=EXPEDITED_TTL)
@@ -828,7 +891,7 @@ def test_10_firestore_save_failure_leaves_discovery_retryable(firestore, monkeyp
     report = _found_dolby(firestore, Monitor.from_dict(allu.to_dict()), at + timedelta(minutes=5))
     assert report.retried == {allu.id: [(DOLBY, "Dolby Cinema")]}  # the pending work, stored first
     assert store.load_discovery()["bookmyshow:hyderabad"]["ok"] is True
-    assert discovery.PENDING_KEY not in store.load_discovery()
+    assert pending_records() == {}
 
 
 def test_firestore_end_to_end_one_alert_and_one_history_row(firestore, monkeypatch, at):
@@ -1000,7 +1063,7 @@ def test_b3_a_newer_catalogue_sync_cannot_postpone_a_failed_save(firestore, monk
     assert report.discovery.retried == {allu.id: [(DOLBY, "Dolby Cinema")]}
     assert listings == 0                         # the stored work, not another city request
     assert DOLBY in requests and [minutes(at, w) for w, _, _ in sent] == [10]   # +10, not +15
-    assert discovery.PENDING_KEY not in store.load_discovery()
+    assert pending_records() == {}
 
 
 def test_b3_partial_success_keeps_the_failed_watch_s_work_and_restores_the_shared_read(
@@ -1016,8 +1079,7 @@ def test_b3_partial_success_keeps_the_failed_watch_s_work_and_restores_the_share
     assert report.discovery.updated == {allu.id: [(DOLBY, "Dolby Cinema")]}
     assert prasads.id in report.discovery.save_failed
     assert [(m, minutes(at, w)) for w, m, _ in sent] == [(allu.id, 5)]
-    pending = store.load_discovery()[discovery.PENDING_KEY]
-    assert list(pending) == [prasads.id]                                    # per watch, durable
+    assert list(pending_records()) == [prasads.id]                                    # per watch, durable
     report = tick(at + timedelta(minutes=10), sent)                         # still failing: known checks go on
     assert sorted(report.checked) == sorted([allu.id, prasads.id]) and prasads.id in report.discovery.save_failed
     assert report.fetches == 2                                              # keys differ while unsaved
@@ -1029,12 +1091,11 @@ def test_b3_partial_success_keeps_the_failed_watch_s_work_and_restores_the_share
     report = tick(at + timedelta(minutes=20), sent)                         # the next shared boundary
     assert sorted(report.checked) == sorted([allu.id, prasads.id])
     assert report.fetches == 1 and report.sharing.shared_fetches == 1       # PR #12 sharing restored
-    assert discovery.PENDING_KEY not in store.load_discovery()
+    assert pending_records() == {}
     assert len(sent) == 1                                                   # ALLU's one alert only
 
 
-def test_b3_pending_work_survives_a_segment_handover_and_a_lost_record_is_rediscovered(
-        firestore, monkeypatch, at):
+def test_b3_pending_work_survives_a_segment_handover(firestore, monkeypatch, at):
     bms = BookMyShow(monkeypatch)
     allu = watch(at)
     _seed(firestore, allu)
@@ -1043,22 +1104,42 @@ def test_b3_pending_work_survives_a_segment_handover_and_a_lost_record_is_redisc
     bms.publish_dolby()
     firestore.fail_conditional = 503
     tick(at + timedelta(minutes=5), sent)
-    # What the next segment starts from is what was committed: the file.
-    persisted = store.load_discovery()
-    assert allu.id in persisted[discovery.PENDING_KEY]
+    # What the next segment starts from is what the store holds (private,
+    # in Firestore) — not anything in this process's memory.
+    assert pending_codes(allu.id) == [(DOLBY, "Dolby Cinema")]
     firestore.fail_conditional = 0
     state_mod.invalidate_cache()
-    report = tick(at + timedelta(minutes=10), sent)                         # a fresh process: no memory
+    report = tick(at + timedelta(minutes=10), sent)
     assert report.discovery.retried == {allu.id: [(DOLBY, "Dolby Cinema")]}
-    # And if a segment died before its clock reached the repository, the
-    # listing time is lost with the pending record: the next tick re-lists.
-    other = watch(at, monitor_id="c33f2d3a0003", owner=ALLU_OWNER, target=replace(ALLU_DOLBY, venue_code="ALU2"),
-                  interval=5)
-    _seed(firestore, other)
-    store.DISCOVERY_FILE.unlink()
+    assert [minutes(at, w) for w, _, _ in sent] == [10]
+
+
+def test_b3_a_pending_record_that_cannot_be_written_is_recovered_by_relisting(firestore, monkeypatch, at):
+    """Both the sibling save and the pending-work write fail. The city's
+    listing time was not advanced, so the next due tick lists it again and
+    finds the event anew."""
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    _seed(firestore, allu)
+    sent: list = []
+    tick(at, sent)
+    bms.publish_dolby()
+    firestore.fail_conditional = 503
+
+    def unwritable(_pending):
+        raise fs.FirestoreError("Firestore unreachable (ConnectionError)")
+
+    real_save = discovery._save_pending
+    monkeypatch.setattr(discovery, "_save_pending", unwritable)
+    tick(at + timedelta(minutes=5), sent)
+    monkeypatch.setattr(discovery, "_save_pending", real_save)
+    assert pending_records() == {}                                          # nothing was kept
+    firestore.fail_conditional = 0
     bms.tick_counts()
-    report = tick(at + timedelta(minutes=15), sent)
-    assert report.discovery.listed == ["hyderabad"]
+    report = tick(at + timedelta(minutes=10), sent)
+    assert report.discovery.listed == ["hyderabad"] and bms.tick_counts()[0] == 1
+    assert report.discovery.updated == {allu.id: [(DOLBY, "Dolby Cinema")]}
+    assert [minutes(at, w) for w, _, _ in sent] == [10]
 
 
 @pytest.mark.parametrize("change", ["stop", "delete", "expire", "redefine"])
@@ -1075,7 +1156,7 @@ def test_b3_pending_work_for_a_stopped_deleted_expired_or_changed_watch_is_disca
     tick(at, sent)
     bms.publish_dolby()
     tick(at + timedelta(minutes=5), sent)
-    assert allu.id in store.load_discovery()[discovery.PENDING_KEY]
+    assert allu.id in pending_records()
     firestore.fail_for = set()
     when = at + timedelta(minutes=10)
     if change == "expire":
@@ -1089,7 +1170,7 @@ def test_b3_pending_work_for_a_stopped_deleted_expired_or_changed_watch_is_disca
     report = tick(when, sent)
     assert allu.id in report.discovery.discarded                            # dropped, never applied
     assert allu.id not in report.discovery.retried
-    assert discovery.PENDING_KEY not in store.load_discovery()
+    assert pending_records() == {}
     assert [m for _, m, _ in sent] == []
     doc = _doc(firestore, allu)
     if change == "redefine":
@@ -1117,12 +1198,10 @@ def test_b3_a_retry_of_work_that_had_actually_landed_adds_nothing_twice(firestor
     assert report.discovery.updated == {allu.id: [(DOLBY, "Dolby Cinema")]} and not report.discovery.save_failed
     # A pending record for work that is already stored (a lost answer on an
     # earlier tick) is retried harmlessly.
-    clock = store.load_discovery()
-    clock[discovery.PENDING_KEY] = {allu.id: {"region": "bookmyshow:hyderabad",
-                                              "codes": [[DOLBY, "Dolby Cinema"]],
-                                              "identity": discovery.watch_identity(allu),
-                                              "at": to_iso(at)}}
-    store.save_discovery(clock, mirror=False)
+    discovery._save_pending({allu.id: {"region": "bookmyshow:hyderabad",
+                                       "codes": [{"code": DOLBY, "label": "Dolby Cinema"}],
+                                       "identity": discovery.watch_identity(allu),
+                                       "at": to_iso(at)}})
     tick(at + timedelta(minutes=10), sent)
     codes = [c for c, _ in _doc(firestore, allu)["movie"]["variants"]]
     assert codes.count(DOLBY) == 1 and len(codes) == len(set(codes))
@@ -1199,3 +1278,299 @@ def test_b2_when_the_tick_s_state_save_fails_the_deleted_id_is_not_parked_in_car
     tick(at + timedelta(minutes=5), carry=carry)
     assert ("monitor_state", allu.id) not in firestore.docs
     assert ("monitor_state", prasads.id) in firestore.docs
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 2 · blocker 1 — nothing stale is checked, recorded or alerted
+# ══════════════════════════════════════════════════════════════════════════
+def _two_with_state(firestore, at):
+    allu, prasads = watch(at), watch(at, PRASADS_PCX, interval=10, owner="uid-b")
+    _seed(firestore, allu, prasads)
+    unresolved = lambda t: {t.key: TargetState(availability=Availability.SHOW_NOT_AVAILABLE)}  # noqa: E731
+    state_mod.save_state({
+        allu.id: MonitorState(last_check_at=at - timedelta(minutes=5), targets=unresolved(ALLU_DOLBY)),
+        prasads.id: MonitorState(last_check_at=at - timedelta(minutes=10), targets=unresolved(PRASADS_PCX)),
+    }, mirror=False)
+    return allu, prasads
+
+
+@pytest.mark.parametrize("save", ["state-save-succeeds", "state-save-fails"])
+def test_r1_a_monitor_deleted_while_its_showtimes_request_is_in_flight_is_not_accepted(
+        firestore, monkeypatch, at, save):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu, prasads = _two_with_state(firestore, at)
+    # Dolby is already stored, so no discovery write happens: the deletion is
+    # caught only by the re-read after the request.
+    for m in (allu, prasads):
+        doc = _doc(firestore, m)
+        doc["movie"]["variants"].append([DOLBY, "Dolby Cinema"])
+        firestore.write_raw("monitors", m.id, doc)
+    carry = dict(load_state())
+    for ms in carry.values():
+        ms.check_count += 7
+    bms.on_request = lambda: _edit(firestore, allu, "delete", at)
+    firestore.fail_state_writes = save == "state-save-fails"
+    sent: list = []
+    if save == "state-save-fails":
+        with pytest.raises(fs.FirestoreError):
+            tick(at, sent, carry=carry)
+    else:
+        report = tick(at, sent, carry=carry)
+        assert report.withheld == {allu.id: "missing"} and allu.id in report.gone
+        assert report.checked == [prasads.id]
+    assert sent == []                                                    # no alert for the deleted one
+    assert allu.id not in carry                                          # never parked or carried
+    assert ("monitor_state", allu.id) not in firestore.docs              # never recreated
+    firestore.fail_state_writes = False
+    tick(at + timedelta(minutes=10), sent, carry=carry)
+    assert ("monitors", allu.id) not in firestore.docs
+    assert ("monitor_state", allu.id) not in firestore.docs
+    assert firestore.docs[("monitor_state", prasads.id)]["check_count"] >= 8
+
+
+@pytest.mark.parametrize("edit", ["stop", "shorten-expiry", "other-venue"])
+def test_r1_a_monitor_stopped_expired_or_changed_in_flight_is_not_accepted(firestore, monkeypatch, at, edit):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    _seed(firestore, allu)
+    doc = _doc(firestore, allu)
+    doc["movie"]["variants"].append([DOLBY, "Dolby Cinema"])
+    firestore.write_raw("monitors", allu.id, doc)
+    bms.on_request = lambda: _edit(firestore, allu, edit, at)
+    sent: list = []
+    report = tick(at, sent)
+    assert report.withheld == {allu.id: {"stop": "not_running", "shorten-expiry": "not_running"}.get(edit, "changed")}
+    assert report.checked == [] and sent == []
+    assert ("monitor_state", allu.id) not in firestore.docs
+    assert not [d for (c, _), d in firestore.docs.items() if c == "history"]
+
+
+def test_r1_a_terminal_503_on_the_re_read_leaves_the_monitor_unverified_and_unaccepted(firestore, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    _seed(firestore, allu)
+    doc = _doc(firestore, allu)
+    doc["movie"]["variants"].append([DOLBY, "Dolby Cinema"])
+    firestore.write_raw("monitors", allu.id, doc)
+    firestore.fail_get = {allu.id}                                       # every retry: 503
+    sent: list = []
+    report = tick(at, sent)
+    assert report.withheld == {allu.id: "unverified"} and report.checked == [] and sent == []
+    assert ("monitor_state", allu.id) not in firestore.docs
+    firestore.fail_get = set()
+    report = tick(at + timedelta(seconds=30), sent)                      # still due: checked now
+    assert report.checked == [allu.id] and [c.kind.value for _, _, c in sent] == ["TICKETS_LIVE"]
+
+
+@pytest.mark.parametrize("when", ["before-the-transaction-reads", "inside-the-transaction"])
+def test_r1_a_deletion_just_before_the_alert_is_recorded_stops_the_alert(firestore, monkeypatch, at, when):
+    """The re-read passed; the monitor is deleted before the write-ahead mark
+    lands. The guarded save refuses the record (no state document is
+    created) and the alert is never sent."""
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    _seed(firestore, allu)
+    doc = _doc(firestore, allu)
+    doc["movie"]["variants"].append([DOLBY, "Dolby Cinema"])
+    firestore.write_raw("monitors", allu.id, doc)
+    delete = lambda: _edit(firestore, allu, "delete", at)  # noqa: E731
+    if when == "before-the-transaction-reads":
+        firestore.before_transaction = delete
+    else:
+        firestore.during_transaction = delete                           # commit is ABORTED, then re-read
+    sent: list = []
+    report = tick(at, sent)
+    assert sent == [] and report.emails_sent == 0
+    assert allu.id in report.gone
+    assert ("monitor_state", allu.id) not in firestore.docs
+    assert not [d for (c, _), d in firestore.docs.items() if c == "history" and d.get("kind") == "TICKETS_LIVE"]
+
+
+def test_r1_the_guarded_save_writes_a_live_monitor_s_state_with_its_own_owner(firestore, at):
+    allu = watch(at)
+    _seed(firestore, allu)
+    refused = state_mod.save_state({allu.id: MonitorState(check_count=3),
+                                    "a0a0a0a0a0a0": MonitorState(check_count=9)}, mirror=False)
+    assert refused == {"a0a0a0a0a0a0"}
+    assert firestore.docs[("monitor_state", allu.id)]["owner_uid"] == ALLU_OWNER
+    assert ("monitor_state", "a0a0a0a0a0a0") not in firestore.docs
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 2 · blocker 2 — pending work is private, valid and never bypassed
+# ══════════════════════════════════════════════════════════════════════════
+def test_r2_pending_work_lives_only_in_the_private_firestore_document_as_valid_values(firestore, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    _seed(firestore, allu)
+    tick(at)
+    bms.publish_dolby()
+    firestore.fail_conditional = 503
+    tick(at + timedelta(minutes=5))
+    stored = firestore.docs[("worker_runtime", "discovery_pending")]["records"][allu.id]
+    assert stored["codes"] == [{"code": DOLBY, "label": "Dolby Cinema"}]   # maps: no array in an array
+    assert discovery.PENDING_KEY not in store.load_discovery()
+    assert allu.id not in store.DISCOVERY_FILE.read_text()               # nothing about it is public
+    commits = [b for c, b in firestore.calls if c == "POST :commit"
+               and any("discovery_pending" in (w.get("update") or {}).get("name", "") for w in b["writes"])]
+    assert commits                                                       # written through the fake's
+                                                                         # nested-array check
+
+
+def test_r2_an_unreadable_pending_document_forces_relisting_and_is_never_overwritten(firestore, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu, prasads = watch(at), watch(at, PRASADS_PCX, interval=10, owner="uid-b")
+    _seed(firestore, allu, prasads)
+    tick(at)                                                             # city listed at T
+    other_work = {prasads.id: {"region": "bookmyshow:hyderabad", "codes": [{"code": "ET00599902", "label": "X"}],
+                               "identity": discovery.watch_identity(prasads), "at": to_iso(at)}}
+    firestore.write_raw("worker_runtime", "discovery_pending", {"records": other_work})
+    firestore.fail_get = {"discovery_pending"}
+    bms.publish_dolby()
+    firestore.fail_conditional = 503                                     # ALLU's save fails too
+    bms.tick_counts()
+    # ALLU was checked at T, so at T+2 it is not due: force it. The city was
+    # listed two minutes ago — fresh by any TTL — but with pending work
+    # unreadable that listing time is not trusted.
+    report = tick(at + timedelta(minutes=2), force=True, monitor_id=allu.id)
+    assert report.discovery.listed == ["hyderabad"]
+    assert firestore.docs[("worker_runtime", "discovery_pending")]["records"] == other_work   # untouched
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 2 · blocker 4 — the worker's failure back-off is its own
+# ══════════════════════════════════════════════════════════════════════════
+def test_r4_a_catalogue_sync_five_seconds_after_a_worker_failure_does_not_shorten_the_backoff(monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    upsert_monitor(allu, mirror=False)
+    bms.listing_error = PlatformBlocked("HTTP 403 (refused)")
+    report = tick(at)
+    assert report.discovery.failed
+    bms.listing_error = None
+    _catalogue_sync_at(monkeypatch, at + timedelta(seconds=5))           # someone else lists the city
+    clock = store.load_discovery()
+    for offset in (timedelta(minutes=4, seconds=30), timedelta(minutes=4, seconds=40),
+                   timedelta(minutes=4, seconds=59)):
+        fresh, why = is_fresh("bookmyshow:hyderabad", clock, at + offset, ttl=EXPEDITED_TTL)
+        assert fresh and "failed" in why                                 # still inside the back-off
+    fresh, _ = is_fresh("bookmyshow:hyderabad", clock, at + DISCOVERY_RETRY, ttl=EXPEDITED_TTL)
+    assert not fresh
+    bms.tick_counts()
+    report = tick(at + timedelta(minutes=4, seconds=40), force=True, monitor_id=allu.id)
+    assert bms.tick_counts()[0] == 0 and "retry in" in report.discovery.skipped[0]
+    report = tick(at + DISCOVERY_RETRY + timedelta(minutes=4, seconds=40))
+    assert report.discovery.listed == ["hyderabad"]
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Review 2 · blocker 5 — the identity is private, validated, fail-closed
+# ══════════════════════════════════════════════════════════════════════════
+@pytest.mark.parametrize("config,ok", [
+    ({"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER}, True),
+    (None, False),                                                       # missing
+    ({"monitor_id": ALLU_ID}, False),                                    # incomplete
+    ({"owner_uid": ALLU_OWNER}, False),
+    ({"monitor_id": ALLU_ID, "owner_uid": ""}, False),
+    ({"monitor_id": "07e462ba", "owner_uid": ALLU_OWNER}, False),        # a prefix is not an ID
+    ({"monitor_id": ALLU_ID.upper(), "owner_uid": ALLU_OWNER}, False),
+    ({"monitor_id": 123456789012, "owner_uid": ALLU_OWNER}, False),
+    ({"monitor_id": ALLU_ID, "owner_uid": "uid with space"}, False),
+    ({"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER, "enabled": True}, False),   # unknown field
+    (["a11d0b1e0001", "uid-allu-test"], False),
+])
+def test_r5_only_a_complete_valid_private_configuration_enables_the_watch(capsys, config, ok):
+    watches = discovery.expedited_watches(loader=lambda name: config)
+    assert (len(watches) == 1) is ok
+    if ok:
+        assert (watches[0].monitor_id, watches[0].owner_uid) == (ALLU_ID, ALLU_OWNER)
+    out = capsys.readouterr().out
+    assert ALLU_ID not in out and ALLU_OWNER not in out                  # values never logged
+
+
+def test_r5_an_unreadable_configuration_disables_expediting_and_ordinary_discovery_goes_on(
+        firestore, monkeypatch, capsys, at):
+    monkeypatch.setattr(discovery, "_load_worker_doc", lambda name: (_ for _ in ()).throw(
+        fs.FirestoreError("unavailable", 503, "UNAVAILABLE")) if name == EXPEDITED_CONFIG_DOC else None)
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    _seed(firestore, allu)
+    tick(at)
+    bms.publish_dolby()
+    report = tick(at + timedelta(minutes=5))
+    assert report.discovery.expedited == [] and not report.discovery.listed     # quarter hour
+    assert report.checked == [allu.id]                                   # the check itself goes on
+    report = tick(at + timedelta(minutes=15))
+    assert report.discovery.listed == ["hyderabad"]                      # ordinary discovery is intact
+    assert "could not be read" in capsys.readouterr().out
+
+
+def test_r5_a_configuration_naming_another_monitor_expedites_nothing_here(monkeypatch, at):
+    monkeypatch.setattr(discovery, "_load_worker_doc",
+                        lambda name: {"monitor_id": "e5e5e5e5e5e5", "owner_uid": ALLU_OWNER}
+                        if name == EXPEDITED_CONFIG_DOC else None)
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    upsert_monitor(allu, mirror=False)
+    tick(at)
+    bms.publish_dolby()
+    report = tick(at + timedelta(minutes=5))
+    assert report.discovery.expedited == [] and not report.discovery.listed
+
+
+def test_r5_the_configuration_is_read_from_the_private_store(firestore, monkeypatch, at):
+    """Through the worker's own Firestore store, not a monkeypatch: the
+    document ``worker_runtime/expedited_discovery``."""
+    monkeypatch.undo()                                                   # drop the bound_watch shortcut
+    monkeypatch.setattr(state_mod, "_backend", lambda: firestore.store)
+    monkeypatch.setattr(fs, "_sleep", lambda _s: None)
+    assert discovery.expedited_watches() == ()                           # nothing configured
+    firestore.write_raw("worker_runtime", "expedited_discovery", {"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER})
+    (only,) = discovery.expedited_watches()
+    assert only.matches(watch(at))[0]
+
+
+def test_r5_a_signed_in_page_cannot_read_or_write_worker_documents():
+    from monitor.state import Scope
+
+    state_mod.set_scope_provider(lambda: Scope("", "uid-page", lambda: "tok", firestore_enabled=False, admin=True))
+    try:
+        with pytest.raises(PermissionError):
+            state_mod.load_worker_doc(EXPEDITED_CONFIG_DOC)
+        with pytest.raises(PermissionError):
+            state_mod.save_worker_doc("discovery_pending", {"records": {}})
+    finally:
+        state_mod.set_scope_provider(None)
+
+
+def test_r5_firestore_errors_and_logs_never_carry_a_document_id(firestore, capsys, at):
+    allu = watch(at)
+    _seed(firestore, allu)
+    firestore.fail_get = {allu.id}
+    with pytest.raises(fs.FirestoreError) as raised:
+        state_mod.fetch_monitor(allu.id)
+    client = firestore.store.client
+    with pytest.raises(fs.FirestoreError) as refused:
+        client.update_fields("monitors", allu.id, {"movie": {"variants": []}},
+                             mask=["movie.variants"], update_time="2000-01-01T00:00:00Z")
+    out = capsys.readouterr().out
+    assert allu.id not in out and allu.id not in str(raised.value) and allu.id not in str(refused.value)
+    assert "monitors/…" in out
+    assert fs.redact(f"No document to update: projects/p/databases/(default)/documents/monitors/{allu.id}") \
+        == "No document to update: monitors/…"
+
+
+def test_r5_no_monitor_id_or_owner_is_hard_coded_in_the_worker():
+    import re as _re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    for rel in ("monitor/discovery.py", "monitor/checker.py", "monitor/state.py", "config/firestore.py"):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert "07e462ba" not in text and "e2c202555929" not in text
+        assert not _re.search(r'monitor_id\s*=\s*"[0-9a-f]{12}"', text)
+        assert not _re.search(r'owner_uid\s*=\s*"[A-Za-z0-9_-]{6,}"', text)

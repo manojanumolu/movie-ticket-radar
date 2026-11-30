@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -94,9 +95,22 @@ def _credential_status(exc: BaseException) -> int:
     return 0
 
 
+#: A document path inside a message or a request path. Logs from the worker
+#: are public (GitHub Actions on a public repository): a document ID — a
+#: monitor's, a person's UID — must never appear in one. Only the collection
+#: survives redaction.
+_DOC_PATH = re.compile(r"(?:projects/[^/\s'\"]+/databases/[^/\s'\"]+/documents)?/?"
+                       r"(monitors|monitor_state|history|users|worker_runtime|[a-z_]+)/[^/\s'\"?:]+")
+
+
+def redact(text: str) -> str:
+    """``text`` with every document path reduced to its collection."""
+    return _DOC_PATH.sub(lambda m: f"{m.group(1)}/…", str(text or ""))
+
+
 class FirestoreError(Exception):
     def __init__(self, message: str, status: int = 0, reason: str = ""):
-        super().__init__(message)
+        super().__init__(redact(message))
         self.status = status
         #: Firestore's canonical error name (``error.status`` in the answer),
         #: e.g. ``FAILED_PRECONDITION`` or ``NOT_FOUND``. Empty when the call
@@ -366,7 +380,7 @@ class FirestoreClient:
         conflict and never applied twice. A permanent refusal is raised on the
         first answer.
         """
-        where = suffix.split("?")[0]
+        where = redact(suffix.split("?")[0])
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
                 return self._call_once(method, suffix, body, absent=absent)
@@ -403,7 +417,10 @@ class FirestoreClient:
             error = (payload or {}).get("error") if isinstance(payload, dict) else None
             message = (error or {}).get("message") or f"HTTP {status}"
             reason = (error or {}).get("status") if isinstance(error, dict) else ""
-            print(f"[firestore] {method} {suffix.split('?')[0]}: HTTP {status} {message[:120]}", flush=True)
+            # The service's message can quote the document path; only the
+            # status and its canonical reason reach the (public) log.
+            print(f"[firestore] {method} {redact(suffix.split('?')[0])}: HTTP {status} {reason or ''}".rstrip(),
+                  flush=True)
             raise FirestoreError(str(message), status, str(reason or ""))
         return payload
 
@@ -507,6 +524,44 @@ class FirestoreClient:
         }]}
         self._call("POST", ":commit", body)
 
+    # -- a read-write transaction (the worker's guarded state save) ---------
+    def begin_transaction(self) -> str:
+        """Start a read-write transaction; Firestore holds what it reads until
+        the commit, and refuses the commit (ABORTED) rather than let a
+        document it read change underneath it."""
+        return str(self._call_once("POST", ":beginTransaction", {"options": {"readWrite": {}}})["transaction"])
+
+    def get_many_in(self, transaction: str, collection: str, docs: list[str]) -> dict[str, dict[str, Any] | None]:
+        """``{doc: fields-or-None}`` for several documents, read inside ``transaction``."""
+        names = [f"{self.root}/{collection}/{doc}" for doc in docs]
+        rows = self._call_once("POST", ":batchGet", {"documents": names, "transaction": transaction}) or []
+        out: dict[str, dict[str, Any] | None] = {doc: None for doc in docs}
+        for row in rows if isinstance(rows, list) else []:
+            found = row.get("found") if isinstance(row, dict) else None
+            if found:
+                out[doc_id(found)] = fields_of(found)
+        return out
+
+    def commit_in(self, transaction: str, writes: list[tuple[str, str, dict[str, Any] | None]]) -> None:
+        """Commit ``writes`` as ``transaction``. Not retried here: a refused
+        transaction must be started again from its reads."""
+        from config import readonly
+
+        readonly.refuse(f"{len(writes)} Firestore document(s)")
+        body = {"transaction": transaction, "writes": [
+            {"delete": f"{self.root}/{collection}/{doc}"} if fields is None else
+            {"update": {"name": f"{self.root}/{collection}/{doc}",
+                        "fields": {k: encode(v, field=k) for k, v in fields.items()}}}
+            for collection, doc, fields in writes
+        ]}
+        self._call_once("POST", ":commit", body)
+
+    def rollback(self, transaction: str) -> None:
+        try:
+            self._call_once("POST", ":rollback", {"transaction": transaction})
+        except FirestoreError:
+            pass
+
     def set(self, collection: str, doc: str, fields: dict[str, Any]) -> None:
         self.commit([(collection, doc, fields)])
 
@@ -525,6 +580,7 @@ __all__ = [
     "backoff_delay",
     "decode",
     "encode",
+    "redact",
     "project_from_env",
     "service_account_from_env",
     "service_account_status",
