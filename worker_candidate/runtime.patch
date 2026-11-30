@@ -525,7 +525,7 @@ index d277f83..43346b8 100644
      """The worker's read: on Firestore, only ACTIVE monitors (see the store);
      on JSON, the file. Never cached — the worker has no session to cache in,
 diff --git a/notifications/email.py b/notifications/email.py
-index cde81a9..cbed2f2 100644
+index a788851..143f76c 100644
 --- a/notifications/email.py
 +++ b/notifications/email.py
 @@ -15,6 +15,7 @@ from __future__ import annotations
@@ -536,7 +536,7 @@ index cde81a9..cbed2f2 100644
  import threading
  import time
  from collections import deque
-@@ -106,12 +107,7 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
+@@ -132,12 +133,7 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
          raise NotificationError(str(exc)) from None
  
      address, password = credentials()
@@ -550,7 +550,7 @@ index cde81a9..cbed2f2 100644
  
      accepted = False
      uncertain = None
-@@ -145,6 +141,58 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
+@@ -170,6 +166,64 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
      print(f"[email] sent '{subject}' to {_mask(to)}")
  
  
@@ -583,8 +583,8 @@ index cde81a9..cbed2f2 100644
 +    server = None
 +    try:
 +        try:
-+            server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=10,
-+                                      context=ssl.create_default_context())
++            server = _DeliverySMTP(SMTP_HOST, SMTP_PORT, timeout=10,
++                                   context=ssl.create_default_context())
 +            server.login(address, password)
 +        except smtplib.SMTPResponseException as exc:
 +            raise Rejected(retryable=400 <= exc.smtp_code < 500) from None
@@ -592,10 +592,16 @@ index cde81a9..cbed2f2 100644
 +            raise Rejected(retryable=True) from None
 +        try:
 +            refused = server.send_message(msg, from_addr=address, to_addrs=[to])
-+        except smtplib.SMTPRecipientsRefused as exc:
-+            raise Rejected(retryable=any(400 <= c < 500 for c, _ in exc.recipients.values())) from None
-+        except (smtplib.SMTPSenderRefused, smtplib.SMTPDataError) as exc:
-+            raise Rejected(retryable=400 <= exc.smtp_code < 500) from None
++        except OSError as exc:
++            if server.delivery_uncertain:
++                raise DeliveryUncertain(f"SMTP acceptance is unknown ({type(exc).__name__})") from None
++            if isinstance(exc, smtplib.SMTPRecipientsRefused):
++                retryable = any(400 <= code < 500 for code, _ in exc.recipients.values())
++            elif isinstance(exc, smtplib.SMTPResponseException):
++                retryable = 400 <= exc.smtp_code < 500
++            else:
++                retryable = True
++            raise Rejected(retryable=retryable) from None
 +        if refused:
 +            raise Rejected(retryable=any(400 <= c < 500 for c, _ in refused.values()))
 +    finally:

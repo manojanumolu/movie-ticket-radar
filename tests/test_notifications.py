@@ -126,7 +126,7 @@ def test_smtp_cleanup_does_not_change_whether_the_message_was_accepted(monkeypat
     monkeypatch.setenv("GMAIL_ADDRESS", "me@gmail.com")
     monkeypatch.setenv("GMAIL_APP_PASSWORD", "fake password")
 
-    class SMTP(smtplib.SMTP):
+    class SMTP(mail._DeliverySMTP):
         def __init__(self):
             self.sent = 0
             self.closed = False
@@ -150,7 +150,7 @@ def test_smtp_cleanup_does_not_change_whether_the_message_was_accepted(monkeypat
             self.closed = True
 
     server = SMTP()
-    monkeypatch.setattr(smtplib, "SMTP_SSL", lambda *args, **kwargs: server)
+    monkeypatch.setattr(mail, "_DeliverySMTP", lambda *args, **kwargs: server)
     if accepted:
         mail.send_email("you@example.com", "subject", "<p>x</p>", "x")
         assert "SMTP cleanup failed after acceptance" in capsys.readouterr().out
@@ -180,7 +180,7 @@ def test_auth_failure_message_does_not_leak_the_credential(monkeypatch):
         def send_message(self, *a):
             pass
 
-    monkeypatch.setattr(smtplib, "SMTP_SSL", lambda *a, **k: Boom())
+    monkeypatch.setattr(mail, "_DeliverySMTP", lambda *a, **k: Boom())
     with pytest.raises(mail.NotificationError) as exc:
         mail.send_email("you@example.com", "s", "<p>h</p>", "t")
     assert "supersecretpw123" not in str(exc.value)
@@ -316,3 +316,39 @@ def test_book_button_opens_the_theatre_page(change):
     _, html, text = mail.render_change(monitor, replace(ch, booking_url=theatre))
     assert f'href="{theatre}"' in html and "BOOK ON BOOKMYSHOW" in html
     assert theatre in text
+
+
+
+@pytest.mark.parametrize(("outcome", "classification", "last_stage", "accepted"), [
+    ("connect_failure", mail.NotificationError, None, 0),
+    ("mail_disconnect", mail.NotificationError, "MAIL", 0),
+    ("rcpt_disconnect", mail.NotificationError, "RCPT", 0),
+    ("mail_reject", mail.NotificationError, "MAIL", 0),
+    ("rcpt_reject", mail.NotificationError, "RCPT", 0),
+    ("data_disconnect", mail.NotificationError, "DATA", 0),
+    ("data_timeout", mail.NotificationError, "DATA", 0),
+    ("data_reject", mail.NotificationError, "DATA", 0),
+    ("body_disconnect", mail.DeliveryUncertain, "BODY", 0),
+    ("final_reply_lost", mail.DeliveryUncertain, "BODY", 1),
+    ("final_reply_timeout", mail.DeliveryUncertain, "BODY", 1),
+    ("final_reject", mail.NotificationError, "BODY", 0),
+    ("confirmed", None, "BODY", 1),
+])
+def test_smtp_delivery_classification_follows_protocol(
+        monkeypatch, outcome, classification, last_stage, accepted):
+    from tests.smtp_protocol import install_smtp
+
+    smtp = install_smtp(monkeypatch, outcome)
+    if classification is None:
+        mail.send_email("you@example.com", "subject", "<p>html part</p>", "plain part")
+    else:
+        with pytest.raises(classification) as error:
+            mail.send_email("you@example.com", "subject", "<p>html part</p>", "plain part")
+        assert type(error.value) is classification
+    stages = ["EHLO", "AUTH", "MAIL", "RCPT", "DATA", "BODY"]
+    wanted = stages[:stages.index(last_stage) + 1] if last_stage else []
+    assert [cmd for cmd in smtp.commands if cmd not in {"QUIT", "RSET"}] == wanted
+    assert smtp.accepted == accepted
+    if accepted:
+        assert b"To: you@example.com" in smtp.message
+        assert b"plain part" in smtp.message and b"<p>html part</p>" in smtp.message

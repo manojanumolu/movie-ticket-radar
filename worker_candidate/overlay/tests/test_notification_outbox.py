@@ -87,6 +87,8 @@ def test_smtp_explicit_data_errors_and_stable_message_id(monkeypatch, failure, r
     monkeypatch.setenv("GMAIL_APP_PASSWORD", "synthetic")
 
     class SMTP:
+        delivery_uncertain = False
+
         def login(self, *_):
             pass
 
@@ -97,7 +99,38 @@ def test_smtp_explicit_data_errors_and_stable_message_id(monkeypatch, failure, r
         def close(self):
             pass
 
-    monkeypatch.setattr(email.smtplib, "SMTP_SSL", lambda *args, **kwargs: SMTP())
+    monkeypatch.setattr(email, "_DeliverySMTP", lambda *args, **kwargs: SMTP())
     with pytest.raises(Rejected) as exc:
         email.send_outbox_email("to@example.com", "Subject", "<b>Hi</b>", "Hi", "fixture")
     assert exc.value.retryable is retryable
+
+
+
+@pytest.mark.parametrize(("outcome", "status", "stage"), [
+    ("mail_disconnect", "retry", "MAIL"),
+    ("rcpt_disconnect", "retry", "RCPT"),
+    ("mail_reject", "retry", "MAIL"),
+    ("rcpt_reject", "retry", "RCPT"),
+    ("data_timeout", "retry", "DATA"),
+    ("final_reject", "retry", "BODY"),
+    ("body_disconnect", "uncertain", "BODY"),
+    ("final_reply_lost", "uncertain", "BODY"),
+    ("confirmed", "accepted", "BODY"),
+])
+def test_outbox_smtp_protocol_preserves_retry_decision_across_invocations(
+        ledger, monkeypatch, outcome, status, stage):
+    from tests.smtp_protocol import install_smtp
+
+    store, at, monitor, state, check = ledger
+    smtp = install_smtp(monkeypatch, outcome)
+    with Execution(store, "shadow-test", clock=lambda: at[0]) as worker:
+        item_id = enqueue(worker, store, monitor, state, check)
+        assert Outbox(worker, email.send_outbox_email).deliver(item_id, monitor.notify_email) == status
+    assert [cmd for cmd in smtp.commands if cmd not in {"QUIT", "RSET"}][-1] == stage
+
+    at[0] += timedelta(minutes=3)
+    recovered = install_smtp(monkeypatch, "confirmed")
+    with Execution(store, "shadow-test", clock=lambda: at[0]) as worker:
+        result = Outbox(worker, email.send_outbox_email).deliver(item_id, monitor.notify_email)
+    assert result == ("accepted" if status == "retry" else "skipped")
+    assert recovered.accepted == int(status == "retry")

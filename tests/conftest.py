@@ -353,7 +353,7 @@ def no_smtp(monkeypatch):
     def explode(*args, **kwargs):
         raise AssertionError("a test tried to open a real SMTP connection")
 
-    monkeypatch.setattr(smtplib, "SMTP_SSL", explode)
+    monkeypatch.setattr(smtplib.SMTP_SSL, "_get_socket", explode)
 
 
 # ──────────────────────────────────────────────────────────────────────────

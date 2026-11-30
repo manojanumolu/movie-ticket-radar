@@ -827,3 +827,43 @@ def test_fresh_worker_retries_alert_after_failed_last_look_and_rollback(
     assert result["sent"] == ["TICKETS_LIVE"]
     result = _new_worker(at + timedelta(minutes=10), isolated_data)
     assert result["sent"] == []
+
+
+
+@pytest.mark.parametrize(("outcome", "retry", "stage"), [
+    ("mail_disconnect", True, "MAIL"),
+    ("rcpt_disconnect", True, "RCPT"),
+    ("mail_reject", True, "MAIL"),
+    ("rcpt_reject", True, "RCPT"),
+    ("data_timeout", True, "DATA"),
+    ("final_reject", True, "BODY"),
+    ("body_disconnect", False, "BODY"),
+    ("final_reply_lost", False, "BODY"),
+    ("confirmed", False, "BODY"),
+])
+def test_smtp_stage_controls_alert_recovery_in_a_fresh_worker(
+        emulator, monkeypatch, at, isolated_data, outcome, retry, stage):
+    from monitor import checker
+    from tests.smtp_protocol import install_smtp
+
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    _store_dolby(emulator, allu)
+    smtp = install_smtp(monkeypatch, outcome)
+
+    report = checker.run_once(at=at, mirror=False)
+    assert report.emails_sent == int(outcome == "confirmed")
+    assert [cmd for cmd in smtp.commands if cmd not in {"QUIT", "RSET"}][-1] == stage
+
+    before = doc(emulator, allu.id, "monitor_state")["targets"][ALLU_DOLBY.key]
+    assert (before["notified_availability"] == "AVAILABLE") is not retry
+
+    recovered = _new_worker(at + timedelta(minutes=5), isolated_data, smtp_protocol=True)
+    assert recovered["emails_sent"] == int(retry)
+    assert recovered["smtp_commands"] == (
+        ["EHLO", "AUTH", "MAIL", "RCPT", "DATA", "BODY", "QUIT"] if retry else []
+    )
+    mark = doc(emulator, allu.id, "monitor_state")["targets"][ALLU_DOLBY.key]
+    assert mark["notified_availability"] == "AVAILABLE"

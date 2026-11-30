@@ -8,7 +8,8 @@ Firestore project (here the loopback emulator) and the data directory.
 
 Input: the ``RADAR_TEST_INVOCATION`` environment variable, JSON
 ``{"data_dir", "at", "dolby"}`` plus optional fault injection for this
-process (``fail_for``, ``fail_get_times``, ``fail_pending_writes``).
+process (``fail_for``, ``fail_get_times``, ``fail_pending_writes``) and an optional
+``smtp_protocol`` switch that delivers through the scripted SMTP transport.
 Output: one JSON line on stdout.
 """
 
@@ -63,14 +64,22 @@ def main() -> int:
         bms.publish_dolby()
 
     sent: list[str] = []
-    report = checker.run_once(at=datetime.fromisoformat(args["at"]), mirror=False,
-                              notifier=lambda monitor, change: sent.append(change.kind.value))
+    smtp = None
+    notifier = lambda monitor, change: sent.append(change.kind.value)
+    if args.get("smtp_protocol"):
+        from tests.smtp_protocol import install_smtp
+
+        smtp = install_smtp(MonkeyPatch(), "confirmed")
+        notifier = None
+    report = checker.run_once(at=datetime.fromisoformat(args["at"]), mirror=False, notifier=notifier)
     print(json.dumps({
         "pid": os.getpid(),
         "checked": report.checked,
         "listed": report.discovery.listed,
         "retried": {k: [list(p) for p in v] for k, v in report.discovery.retried.items()},
         "sent": sent,
+        "emails_sent": report.emails_sent,
+        "smtp_commands": smtp.commands if smtp is not None else [],
         "unused_get_failures": service.fail_get_times,
     }))
     return 0

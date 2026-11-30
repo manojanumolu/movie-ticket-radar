@@ -2395,24 +2395,15 @@ def test_lost_smtp_confirmation_does_not_resend_the_alert(firestore, monkeypatch
     bms = BookMyShow(monkeypatch)
     bms.publish_dolby()
     _allu_with_prior_state(firestore, at)
-    attempts = []
-    monkeypatch.setattr(email, "credentials", lambda: ("sender@example.com", "fake"))
+    from tests.smtp_protocol import install_smtp
 
-    class MailServer:
-        def __enter__(self):
-            return self
+    smtp = install_smtp(monkeypatch, "final_reply_lost")
 
-        def __exit__(self, *exc):
-            raise smtplib.SMTPResponseException(421, b"closed")
+    def fail_cleanup(_server, *_exc):
+        raise smtplib.SMTPResponseException(421, b"closed")
 
-        def login(self, *_args):
-            pass
-
-        def send_message(self, message):
-            attempts.append(message)
-            raise smtplib.SMTPServerDisconnected("lost final reply")
-
-    monkeypatch.setattr(smtplib, "SMTP_SSL", lambda *_args, **_kwargs: MailServer())
+    monkeypatch.setattr(email._DeliverySMTP, "__exit__", fail_cleanup)
     checker.run_once(at=at, mirror=False)
     checker.run_once(at=at + timedelta(minutes=5), mirror=False)
-    assert len(attempts) == 1
+    assert smtp.commands.count("BODY") == 1
+    assert smtp.accepted == 1
