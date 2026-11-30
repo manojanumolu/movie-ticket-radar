@@ -409,7 +409,8 @@ class _JsonStore:
 
     def save_state(self, state: dict[str, MonitorState], *, mirror: bool = True,
                    only: Iterable[str] | None = None, missing: set[str] | None = None,
-                   require: dict[str, Callable[[Monitor | None], str]] | None = None) -> dict[str, str]:
+                   require: dict[str, Callable[[Monitor | None], str]] | None = None,
+                   rejected: dict[str, str] | None = None) -> dict[str, str]:
         # ``only`` narrows a Firestore write to named records; this store's
         # file is written whole from ``state`` whatever it names. ``require``
         # (an alert's reservation) is checked against the file as it is now;
@@ -422,6 +423,8 @@ class _JsonStore:
                     refused[monitor_id] = reason
             if missing is not None:
                 missing.update(mid for mid, why in refused.items() if why == "missing")
+            if rejected is not None:
+                rejected.update(refused)
             if refused and only is not None:
                 return refused
         if self.uid is None:
@@ -830,7 +833,8 @@ class _FirestoreStore:
 
     def save_state(self, state: dict[str, MonitorState], *, mirror: bool = True,
                    only: Iterable[str] | None = None, missing: set[str] | None = None,
-                   require: dict[str, "Callable[[Monitor | None], str]"] | None = None) -> dict[str, str]:
+                   require: dict[str, "Callable[[Monitor | None], str]"] | None = None,
+                   rejected: dict[str, str] | None = None) -> dict[str, str]:
         """Write the records that changed since they were read — and only
         those. A tick that checked one monitor used to rewrite every state
         document it had loaded, finished monitors' included: a document
@@ -847,7 +851,7 @@ class _FirestoreStore:
         dirty = [(monitor_id, ms) for monitor_id, ms in state.items()
                  if ms.is_dirty() and (wanted is None or monitor_id in wanted)]
         if self.uid is None:
-            return self._save_state_guarded(dirty, missing=missing, require=require)
+            return self._save_state_guarded(dirty, missing=missing, require=require, rejected=rejected)
         writes = []
         for monitor_id, ms in dirty:
             owner = self.uid or _owner_of.get(monitor_id, "")
@@ -868,7 +872,7 @@ class _FirestoreStore:
     def _save_state_guarded(self, dirty: list[tuple[str, MonitorState]], *,
                             missing: set[str] | None = None,
                             require: dict[str, Callable[[Monitor | None], str]] | None = None,
-                            ) -> dict[str, str]:
+                            rejected: dict[str, str] | None = None) -> dict[str, str]:
         """The worker's state save: a record is written only together with
         proof, inside one read-write transaction, that its monitor exists —
         and, for a record in ``require`` (an alert's reservation), that the
@@ -888,12 +892,14 @@ class _FirestoreStore:
         if not dirty:
             return {}
         ids = [monitor_id for monitor_id, _ in dirty]
+        refused: dict[str, str] = {}
         for attempt in range(1, self.STATE_SAVE_ATTEMPTS + 1):
             tx = self.client.begin_transaction()
             try:
                 found = self.client.get_many_in(tx, MONITORS, ids)
-                refused: dict[str, str] = {}
                 for mid, _ms in dirty:
+                    if mid in refused:
+                        continue
                     doc = found.get(mid)
                     if doc is None:
                         refused[mid] = "missing"
@@ -905,6 +911,8 @@ class _FirestoreStore:
                             refused[mid] = reason
                 if missing is not None:
                     missing.update(mid for mid, why in refused.items() if why == "missing")
+                if rejected is not None:
+                    rejected.update(refused)
                 alive = [(mid, ms) for mid, ms in dirty if mid not in refused]
                 writes = [(STATES, mid, {**ms.to_dict(), fs.OWNER: str(found[mid].get(fs.OWNER, ""))})
                           for mid, ms in alive]
@@ -1723,6 +1731,12 @@ class MonitorState:
     #: (``to_dict`` never emits it) and not part of equality. None for a
     #: record that was never loaded, which is always written.
     loaded_as: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    # Preparation never changes observation or delivery state. A fresh worker can
+    # recompute this alert from the previous observation and normal due time.
+    prepared_alert: str = ""
+    # Unsaved observations stay guarded when carried to another tick. A new
+    # process starts from committed state and has no unsaved records to replay.
+    observation_guard: Callable[[Monitor | None], str] | None = field(default=None, repr=False, compare=False)
 
     def is_dirty(self) -> bool:
         """Has this record changed since it was loaded (or was it never loaded)?"""
@@ -1769,6 +1783,7 @@ class MonitorState:
             "last_error_kind": self.last_error_kind,
             "last_email_error": self.last_email_error,
             "targets": {k: v.to_dict() for k, v in self.targets.items()},
+            **({"prepared_alert": self.prepared_alert} if self.prepared_alert else {}),
         }
 
     @classmethod
@@ -1785,6 +1800,7 @@ class MonitorState:
             last_error=raw.get("last_error", "") or "",
             last_error_kind=str(raw.get("last_error_kind", "") or ""),
             last_email_error=str(raw.get("last_email_error", "") or ""),
+            prepared_alert=str(raw.get("prepared_alert", "") or ""),
             targets={
                 k: TargetState.from_dict(v)
                 for k, v in (targets.items() if isinstance(targets, dict) else [])
@@ -1801,7 +1817,8 @@ def load_state() -> dict[str, MonitorState]:
 
 def save_state(state: dict[str, MonitorState], *, mirror: bool = True,
                only: Iterable[str] | None = None, missing: set[str] | None = None,
-               require: dict[str, Callable[[Monitor | None], str]] | None = None) -> dict[str, str]:
+               require: dict[str, Callable[[Monitor | None], str]] | None = None,
+               rejected: dict[str, str] | None = None) -> dict[str, str]:
     """``only`` (Firestore): write just these monitors' records, if changed.
     The JSON store writes its whole file from ``state`` either way.
 
@@ -1809,11 +1826,16 @@ def save_state(state: dict[str, MonitorState], *, mirror: bool = True,
     (the monitor no longer exists — the worker's Firestore store proves
     existence in the same transaction as the write) or a ``require`` check's
     reason (``require[id](monitor as stored now)`` returns '' to allow).
-    IDs found missing are also added to ``missing`` even if the save then
-    fails; the caller must forget them."""
+    Refusals are added to ``rejected`` as soon as they are known, even if a
+    later write fails. Missing IDs are also added to ``missing``."""
     invalidate_cache("state")
-    return _backend().save_state(state, mirror=mirror, only=only, missing=missing,
-                                 require=require) or {}
+    wanted = None if only is None else set(only)
+    guards = {mid: ms.observation_guard for mid, ms in state.items()
+              if ms.observation_guard is not None and ms.is_dirty()
+              and (wanted is None or mid in wanted)}
+    guards.update(require or {})
+    return _backend().save_state(state, mirror=mirror, only=wanted, missing=missing,
+                                 require=guards or None, rejected=rejected) or {}
 
 
 def sweep_orphan_states(candidates: list[str]) -> list[str]:

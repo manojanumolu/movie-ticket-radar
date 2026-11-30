@@ -804,3 +804,26 @@ def test_t5_a_relist_mark_lists_the_city_in_a_new_worker_for_a_resolved_watch(
     assert result["listed"] == ["hyderabad"]                             # the mark enqueued the city
     assert DOLBY in variants(emulator, allu.id)
     assert "relist" not in store.load_discovery()["bookmyshow:hyderabad"]
+
+
+def test_fresh_worker_retries_alert_after_failed_last_look_and_rollback(
+        emulator, monkeypatch, at, isolated_data):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    _store_dolby(emulator, allu)
+    sent = []
+
+    def fail_after_preparation():
+        emulator.fail_get.add(allu.id)
+        emulator.fail_state_writes = True
+
+    emulator.after_state_commit = fail_after_preparation
+    report = tick(at, sent, carry={})
+    assert report.withheld_alerts == [f"{allu.id[:8]}: unverified"] and not sent
+    assert emulator.fail_get and emulator.fail_state_writes
+    result = _new_worker(at + timedelta(minutes=5), isolated_data)
+    assert result["sent"] == ["TICKETS_LIVE"]
+    result = _new_worker(at + timedelta(minutes=10), isolated_data)
+    assert result["sent"] == []

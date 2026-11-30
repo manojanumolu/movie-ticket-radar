@@ -627,9 +627,8 @@ def _persist_now(state: dict[str, MonitorState], carry: dict[str, MonitorState] 
     "stored", "failed" (the store could not be written) or why the record
     was refused ("missing", or ``require``'s reason).
 
-    Called just before an alert is sent (write-ahead: the "announced" mark
-    is stored first, so a run that cannot store it does not send it) and
-    after a send fails (to take the mark back). Only that monitor's record:
+    Used to prepare an alert, record a possible SMTP attempt, or take
+    back an unsent alert. Only that monitor's record:
     the ones the tick has not reached yet are still blank and are not worth
     a write. The store client already retries passing failures. If the store
     still refuses and ``park`` is set, the record is parked in ``carry`` —
@@ -661,6 +660,15 @@ def _unmark(ms: MonitorState, target_key: str, previous) -> None:
         ms.targets.pop(target_key, None)
     else:
         ms.targets[target_key] = previous
+
+
+def _keep_notification(before: MonitorState, current: MonitorState, target_key: str) -> None:
+    target = before.target(target_key)
+    delivered = current.targets[target_key]
+    target.notified_at = delivered.notified_at
+    target.notified_availability = delivered.notified_availability
+    target.notified_showtime_keys = list(delivered.notified_showtime_keys)
+    target.new_showtime_notice_at = delivered.new_showtime_notice_at
 
 
 def _park(state: dict[str, MonitorState], carry: dict[str, MonitorState] | None,
@@ -753,6 +761,15 @@ def _discard_observation(monitor_id: str, state: dict[str, MonitorState],
     report.discarded[monitor_id] = why
     if monitor_id in report.checked:
         report.checked.remove(monitor_id)
+
+
+def _drop_refused(state: dict[str, MonitorState], carry: dict[str, MonitorState] | None,
+                  report: RunReport, refused: dict[str, str]) -> None:
+    for monitor_id, why in refused.items():
+        if why == "missing":
+            _forget(monitor_id, state, carry, report.gone)
+        else:
+            _discard_observation(monitor_id, state, carry, report, why)
 
 
 def _revalidate(monitor: Monitor, at: datetime, read: frozenset[str] = frozenset()) -> str:
@@ -973,11 +990,6 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     dirty = bool(newly_expired) or bool(carry)
     if not dry_run and not report.state_read_skipped:
         _sweep_orphans(state, {m.id for m in stored}, carry, report)
-    #: monitor id → (the monitor as checked, the events its read used, when
-    #: its result was accepted): the end-of-tick save writes its observation
-    #: only if it is still that watch.
-    observed: dict[str, tuple[Monitor, frozenset[str], datetime]] = {}
-
     running: list[Monitor] = []
     due: list[Monitor] = []
     #: Due on their own interval — as opposed to checked now only because the
@@ -1087,11 +1099,12 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             # bookkeeping — is this monitor's problem this tick, and the
             # next monitor is still checked.
             accepted_at = _decision_time(at)
+            state[monitor.id].observation_guard = (
+                lambda fresh, m=monitor, r=read, when=accepted_at: _ineligible(fresh, m, when, r))
             try:
                 if _check_one(monitor, listing, state, report, at=at, mirror=mirror,
                               notifier=notifier, carry=carry, dry_run=dry_run, read=read):
                     dirty = True
-                    observed[monitor.id] = (monitor, read, accepted_at)
             except Exception as exc:  # noqa: BLE001 - isolate, report, move on
                 dirty = True
                 if monitor.id not in report.failed:
@@ -1100,34 +1113,16 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                       f"({type(exc).__name__}); the others continue", flush=True)
 
     if dirty and not dry_run:
+        refused: dict[str, str] = {}
         try:
-            # Each observation is written only while its monitor is still the
-            # watch it was checked as (running when its result was accepted,
-            # same identity, same events): checked in the save's own
-            # transaction, so a change landing after the checks cannot bring
-            # a stale observation back.
-            guard = {mid: (lambda fresh, _m=m, _r=r, _w=w: _ineligible(fresh, _m, _w, _r))
-                     for mid, (m, r, w) in observed.items()
-                     if state.get(mid) is not None and state[mid].is_dirty()}
-            refused = save_state(state, mirror=mirror, missing=report.gone, require=guard or None)
+            save_state(state, mirror=mirror, missing=report.gone, rejected=refused)
         except Exception:
-            # Nothing this tick learned reached the store. Park it for the
-            # next tick (so nobody is emailed or checked twice meanwhile) —
-            # never a monitor known to be deleted — and let the failure be
-            # seen: the segment decides what next.
-            # ``report.gone`` already holds every monitor the failed save
-            # found deleted (they are added before its commit is tried).
+            _drop_refused(state, carry, report, refused)
             for monitor_id in list(report.gone):
                 _forget(monitor_id, state, carry, report.gone)
             _park(state, carry, report.gone)
             raise
-        for monitor_id, why in (refused or {}).items():
-            if why == "missing":
-                _forget(monitor_id, state, carry, report.gone)
-            else:
-                _discard_observation(monitor_id, state, carry, report, why)
-                print(f"    {short_id(monitor_id)}: observation not saved — the monitor is "
-                      f"{why.replace('_', ' ')} now", flush=True)
+        _drop_refused(state, carry, report, refused)
         if carry is not None:
             carry.clear()
 
@@ -1152,7 +1147,10 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
     ms = state[monitor.id]
     #: The record as it was before this check: what a refused alert's
     #: reservation is taken back to.
-    before = copy.deepcopy(ms)
+    before = MonitorState.from_dict(ms.loaded_as or {})
+    before.prepared_alert = ""
+    ms.prepared_alert = ""
+    from notifications.email import DeliveryUncertain
     print(f"[checker] {short_id(monitor.id)} — {monitor.movie.title} "
           f"({len(monitor.targets)} target(s))")
     outcome = outcome_for(monitor, listing, at=at)
@@ -1184,60 +1182,52 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             report.would_send.append(change)
             print(f"    [dry-run] would email: {change.headline} ({change.venue_name} · {change.fmt})")
             continue
-        # Persist the reservation before sending. A restart can then avoid
-        # repeating an accepted alert, but cannot tell whether SMTP accepted
-        # a reserved alert when the previous process died.
-        # The delivery protocol. Firestore and SMTP cannot commit together,
-        # so the alert is sent only after two checks of the monitor *as
-        # stored now*, judged at the decision time:
-        #   1. the reservation — the "announced" mark is written in a
-        #      transaction that also proves the monitor is still the running
-        #      watch that was checked (not just that it exists);
-        #   2. a last look, a fresh read immediately before SMTP.
-        # Only then is the email handed to the mail server. What remains is
-        # the gap between that last read and the server's acceptance (one
-        # SMTP exchange): a stop or deletion landing inside it cannot be seen.
-        previous = copy.deepcopy(ms.targets.get(change.target_key))
-        mark_notified(change, ms, at)
-        reserved = _persist_now(
-            state, carry, monitor.id, mirror=mirror, park=False, gone=report.gone,
-            require=lambda fresh, _m=monitor: _ineligible(fresh, _m, _decision_time(at), read))
+        # Prepare without advancing the observation or marking delivery. If
+        # the last look and cleanup both fail, a fresh worker still sees
+        # the old observation and can safely make a new attempt.
+        prepared = copy.deepcopy(before)
+        prepared.loaded_as = ms.loaded_as
+        prepared.prepared_alert = change.target_key
+        state[monitor.id] = prepared
+        require = lambda fresh: _ineligible(fresh, monitor, _decision_time(at), read)
+        reserved = _persist_now(state, carry, monitor.id, mirror=mirror, park=False,
+                                gone=report.gone, require=require)
         if reserved != "stored":
-            if monitor.id in report.gone:
-                # Deleted since the re-read: nothing more is sent or recorded.
-                report.withheld_alerts.append(f"{short_id(monitor.id)}: missing")
-                print(f"    {short_id(monitor.id)} was deleted before its alert could be recorded — not sent")
-                return False
-            _unmark(ms, change.target_key, previous)
-            if reserved != "failed":
-                # Not the watch that was checked any more: the whole
-                # observation is stale, not just its alert. Nothing was
-                # written (the reservation was refused) and nothing will be.
-                report.withheld_alerts.append(f"{short_id(monitor.id)}: {reserved}")
-                print(f"    alert not sent: the monitor is {reserved.replace('_', ' ')} now; "
-                      "this check's observation is discarded")
-                _discard_observation(monitor.id, state, carry, report, reserved)
-                return False
-            report.email_errors.append(f"{short_id(monitor.id)}: held back — the store could not "
-                                       "record it before sending; eligible to retry on the next check")
-            print("    alert held back: the store could not record it first. Will retry if still eligible.")
-            continue
+            if reserved == "failed":
+                state[monitor.id] = ms
+                report.email_errors.append(f"{short_id(monitor.id)}: alert preparation failed; will retry")
+                continue
+            report.withheld_alerts.append(f"{short_id(monitor.id)}: {reserved}")
+            _discard_observation(monitor.id, state, carry, report, reserved)
+            return False
+
         last_look = _revalidate(monitor, at, read)
+        if not last_look:
+            # After this guarded write the email may go out. Its mark
+            # protects against repeats after a crash or a lost SMTP reply.
+            # There is no further Firestore read between this write and SMTP.
+            ms.loaded_as = prepared.loaded_as
+            state[monitor.id] = ms
+            previous = copy.deepcopy(ms.targets.get(change.target_key))
+            mark_notified(change, ms, at)
+            armed = _persist_now(state, carry, monitor.id, mirror=mirror, park=False,
+                                 gone=report.gone, require=require)
+            if armed != "stored":
+                _unmark(ms, change.target_key, previous)
+                last_look = armed
         if last_look:
             report.withheld_alerts.append(f"{short_id(monitor.id)}: {last_look}")
-            print(f"    alert not sent: the monitor is {last_look.replace('_', ' ')} just before "
-                  "sending; this check's observation is discarded")
             if last_look == "missing":
                 _forget(monitor.id, state, carry, report.gone)
                 return False
-            # The reservation stored this check's observation with its mark.
-            # Take it back to the record as it was before the check (existence
-            # is still proven; the watch's identity is not required — it is
-            # exactly what changed). If that write fails, the record is
-            # parked and the segment's next save retries it.
-            restored = copy.deepcopy(before)
-            restored.loaded_as = ms.loaded_as        # what the store holds now
-            state[monitor.id] = restored
+            # The baseline retains notification marks for other targets that
+            # already sent. This rollback must not publish this observation.
+            before.loaded_as = prepared.loaded_as
+            if last_look == "failed":
+                # The final write may have landed without an acknowledgement.
+                # Force an explicit cleanup even if the baseline looks clean.
+                before.loaded_as = None
+            state[monitor.id] = before
             _persist_now(state, carry, monitor.id, mirror=mirror, gone=report.gone)
             report.discarded[monitor.id] = last_look
             if monitor.id in report.checked:
@@ -1245,6 +1235,11 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             return False
         try:
             notifier(monitor, change)
+        except DeliveryUncertain as exc:
+            ms.last_email_error = str(exc)
+            print(f"::warning::monitor {short_id(monitor.id)}: {exc}; delivery will not be retried", flush=True)
+            _keep_notification(before, ms, change.target_key)
+            continue
         except Exception as exc:  # noqa: BLE001 - retried on the next tick
             # Rearm for the next eligible check. A lost SMTP reply can leave acceptance ambiguous.
             _unmark(ms, change.target_key, previous)
@@ -1255,6 +1250,7 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
                 print("::error::an alert that failed to send could not be re-queued in the store; "
                       "the end-of-run save retries it", flush=True)
             continue
+        _keep_notification(before, ms, change.target_key)
         report.emails_sent += 1
         ms.last_email_error = ""
         _record_history_safely(

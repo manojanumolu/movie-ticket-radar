@@ -2331,3 +2331,88 @@ def test_t6_the_workflow_step_as_written_passes_the_dispatch_safely(monkeypatch,
     monkeypatch.setattr(run_monitor, "run_loop", lambda **kw: calls.append(kw) or _LoopResult())
     assert run_monitor.main(argv[1:]) == 0
     assert [(c["monitor_id"], c["force"]) for c in calls] == [(monitor_id, force)]
+
+
+def test_second_target_rollback_preserves_first_delivery(firestore, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu, _ = _allu_with_prior_state(firestore, at)
+    laser = replace(ALLU_DOLBY, fmt="Laser 4K Atmos")
+    raw = _doc(firestore, allu)
+    raw["targets"].append(laser.to_dict())
+    firestore.write_raw("monitors", allu.id, raw)
+    sent = []
+
+    def send(_monitor, change):
+        sent.append(change.target_key)
+        if len(sent) == 1:
+            # B's preparation is durable, then its last read fails.
+            firestore.after_state_commit = lambda: firestore.fail_get.add(allu.id)
+
+    report = checker.run_once(at=at, mirror=False, notifier=send)
+    assert report.withheld_alerts and sent == [ALLU_DOLBY.key]
+    assert _stored_target(firestore, allu)["notified_availability"] == "AVAILABLE"
+
+    firestore.fail_get.clear()
+    checker.run_once(at=at + timedelta(minutes=5), mirror=False, notifier=send)
+    assert sent == [ALLU_DOLBY.key, laser.key]
+    assert _stored_target(firestore, allu, laser)["notified_availability"] == "AVAILABLE"
+
+
+@pytest.mark.parametrize("known_refusal", [True, False])
+def test_mixed_batch_failure_never_retries_observations_without_their_guards(
+        firestore, monkeypatch, at, known_refusal):
+    BookMyShow(monkeypatch)
+    allu, prasads = _two_with_state(firestore, at)
+    prior = _deep_copy(firestore.docs[("monitor_state", allu.id)])
+    if known_refusal:
+        firestore.before_transaction = lambda: _edit(firestore, allu, "other-venue", at)
+    firestore.fail_state_writes = True
+    carry = {}
+    with pytest.raises(fs.FirestoreError):
+        tick(at, carry=carry)
+    assert prasads.id in carry
+    if known_refusal:
+        assert allu.id not in carry
+    else:
+        # The guard must also survive a failed save where A was valid when
+        # the transaction read it but subsequently changed.
+        _edit(firestore, allu, "other-venue", at)
+    firestore.fail_state_writes = False
+    state_mod.invalidate_cache()
+    tick(at + timedelta(seconds=30), carry=carry, monitor_id=prasads.id)
+    assert firestore.docs[("monitor_state", allu.id)] == prior
+    assert firestore.docs[("monitor_state", prasads.id)]["last_check_at"] == to_iso(at)
+    assert not carry
+
+
+
+def test_lost_smtp_confirmation_does_not_resend_the_alert(firestore, monkeypatch, at):
+    import smtplib
+
+    from notifications import email
+
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    _allu_with_prior_state(firestore, at)
+    attempts = []
+    monkeypatch.setattr(email, "credentials", lambda: ("sender@example.com", "fake"))
+
+    class MailServer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            raise smtplib.SMTPResponseException(421, b"closed")
+
+        def login(self, *_args):
+            pass
+
+        def send_message(self, message):
+            attempts.append(message)
+            raise smtplib.SMTPServerDisconnected("lost final reply")
+
+    monkeypatch.setattr(smtplib, "SMTP_SSL", lambda *_args, **_kwargs: MailServer())
+    checker.run_once(at=at, mirror=False)
+    checker.run_once(at=at + timedelta(minutes=5), mirror=False)
+    assert len(attempts) == 1

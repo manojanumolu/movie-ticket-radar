@@ -49,6 +49,10 @@ class NotificationError(RuntimeError):
     """Sending failed. Raised so the caller retries instead of marking as sent."""
 
 
+class DeliveryUncertain(NotificationError):
+    """SMTP may have accepted a message before the confirmation was lost."""
+
+
 # ──────────────────────────────────────────────────────────────────────────
 # Credentials
 # ──────────────────────────────────────────────────────────────────────────
@@ -110,16 +114,25 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
     msg.add_alternative(html, subtype="html")
 
     accepted = False
+    uncertain = None
     try:
         with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=SMTP_TIMEOUT) as server:
             server.login(address, password)
-            server.send_message(msg)
+            try:
+                server.send_message(msg)
+            except (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused):
+                raise                         # the server explicitly rejected it
+            except OSError as exc:
+                uncertain = type(exc).__name__
+                raise
             accepted = True
     except OSError as exc:
         # The context manager sends QUIT after DATA was accepted. A failed
         # teardown must not re-arm an alert that Gmail already accepted.
         if accepted:
             print(f"[email] SMTP cleanup failed after acceptance ({type(exc).__name__})")
+        elif uncertain is not None:
+            raise DeliveryUncertain(f"SMTP acceptance is unknown ({uncertain})") from None
         elif isinstance(exc, smtplib.SMTPAuthenticationError):
             # Never echo the exception body because it can contain the credential.
             raise NotificationError(
