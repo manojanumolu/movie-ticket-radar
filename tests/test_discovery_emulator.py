@@ -867,3 +867,47 @@ def test_smtp_stage_controls_alert_recovery_in_a_fresh_worker(
     )
     mark = doc(emulator, allu.id, "monitor_state")["targets"][ALLU_DOLBY.key]
     assert mark["notified_availability"] == "AVAILABLE"
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# The missed-scan watchdog's private document, on the real emulator
+# ══════════════════════════════════════════════════════════════════════════
+def test_scan_watchdog_state_survives_a_restart_and_alerts_once(emulator, monkeypatch, at):
+    """An outage while the worker runs (BookMyShow refusing it): one alert,
+    stored in worker_runtime/scan_watchdog as valid Firestore values; a new
+    process reads it back and neither repeats the alert nor misses the
+    recovery."""
+    from monitor import checker
+    from monitor.scan_watchdog import ScanWatchdog
+    from platforms.base import PlatformBlocked
+
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    emulator.store.save_monitors([allu], mirror=False)
+    sent = []
+
+    def ticks(dog, start, minutes):
+        for k in range(minutes * 2 + 1):
+            t = start + timedelta(seconds=30 * k)
+            report = checker.run_once(at=t, mirror=False, notifier=lambda m, c: None)
+            dog.after_tick(report.monitors, report.state, t, deferred=report.deferred)
+
+    def new_dog(started):
+        dog = ScanWatchdog(send=lambda to, s, h, x: sent.append(s), recipient=lambda: "ops@example.com",
+                           segment_started=started)
+        dog.start(started)
+        return dog
+
+    ticks(new_dog(at), at, 10)
+    real = bms.provider.fetch
+    monkeypatch.setattr(bms.provider, "fetch", lambda *a, **k: (_ for _ in ()).throw(PlatformBlocked("403")))
+    ticks(new_dog(at + timedelta(minutes=10, seconds=30)), at + timedelta(minutes=10, seconds=30), 22)
+    assert len(sent) == 1 and "alert" in sent[0]
+    stored = emulator.app.get("worker_runtime", "scan_watchdog")
+    assert stored["monitors"][allu.id]["alert"]["missed"] >= 3 and stored["outbox"] == []
+    ticks(new_dog(at + timedelta(minutes=33)), at + timedelta(minutes=33), 2)     # restart, still failing
+    assert len(sent) == 1
+    monkeypatch.setattr(bms.provider, "fetch", real)
+    ticks(new_dog(at + timedelta(minutes=36)), at + timedelta(minutes=36), 6)
+    assert len(sent) == 2 and "recovered" in sent[1]
+    assert "alert" not in emulator.app.get("worker_runtime", "scan_watchdog")["monitors"][allu.id]

@@ -182,6 +182,8 @@ class LoopReport:
     stopped_reason: str = ""
     #: Ticks that raised instead of finishing. The segment carried on.
     failed_ticks: int = 0
+    #: Missed-scan / resumed / recovered events the scan watchdog raised.
+    watchdog_events: int = 0
     #: Which store this segment actually used. In the summary so that a run
     #: which checked nothing can be told apart from one that was looking in
     #: the wrong place.
@@ -421,6 +423,17 @@ def run_loop(
     if use_git:
         git_configure()
 
+    # The missed-scan watchdog (monitor.scan_watchdog): reads what each tick
+    # already holds and emails the operator when a running monitor misses
+    # three expected scans in a row, or resumes after a gap. No run, schedule
+    # or scan of its own; never in a dry run; it can never fail a tick.
+    watchdog = None
+    if not dry_run:
+        from monitor.scan_watchdog import ScanWatchdog
+
+        watchdog = ScanWatchdog(segment_started=started)
+        watchdog.start(started)
+
     first = True
     known_state: dict[str, MonitorState] | None = None
     #: State records a tick changed but could not save (``run_once``): held
@@ -486,6 +499,11 @@ def run_loop(
 
             failures_in_a_row = permanent_in_a_row = 0
             known_state = report.state
+            if watchdog is not None:
+                # Judged at the tick's own time: no extra clock read, so the
+                # loop's timing is exactly what it was without the watchdog.
+                loop.watchdog_events += len(watchdog.after_tick(report.monitors, report.state, at,
+                                                                deferred=report.deferred))
             loop.ticks += 1
             loop.reports.append(report)
             first = False

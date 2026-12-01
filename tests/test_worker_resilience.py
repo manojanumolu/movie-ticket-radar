@@ -606,7 +606,9 @@ def test_a_store_that_refuses_the_worker_stops_the_segment_without_a_successor(l
     assert loop.failed_ticks == loop.ticks == worker.MAX_PERMANENT_FAILURES
     assert loop.stopped_reason == "store refused the worker"
     assert loop.handed_over is False and dispatched == []
-    assert live.outage.refused == loop.ticks + 1, "one request per tick (plus start-up): never retried"
+    # One request per tick, plus start-up (preflight) and the scan watchdog's
+    # one read of its private document at the segment's start: never retried.
+    assert live.outage.refused == loop.ticks + 2, "one request per tick (plus start-up): never retried"
     assert "::error::" in capsys.readouterr().out
 
 
