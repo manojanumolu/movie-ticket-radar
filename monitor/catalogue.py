@@ -427,7 +427,9 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     movies today", because tomorrow the UI would show an empty grid and the
     user would believe it.
     """
-    say = on_progress or (lambda msg: print(f"[catalogue] {msg}"))
+    # Flushed, so each line's Actions timestamp is when it happened (the job
+    # pipes stdout; buffered, every line carried the run's last timestamp).
+    say = on_progress or (lambda msg: print(f"[catalogue] {msg}", flush=True))
     if not is_enabled(platform):
         # A disabled platform is never read and its catalogue never written.
         message = f"{platform} is not enabled; nothing was synced."
@@ -483,7 +485,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
 
     _upsert(entries, region_slug=region_slug, mirror=mirror, platform=platform)
 
-    detailed = failed = partial = 0
+    detailed = failed = partial = deferred = 0
     #: This sync's reads, kept for the Showtime Explorer's snapshot (below).
     read: list[Snapshot] = []
     city_read = getattr(provider, "city_snapshots", None)
@@ -519,6 +521,18 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
             except PlatformError as exc:
                 failed += 1
                 say(f"  {movie.title or movie.event_code}: {exc}")
+                if rate_limited(exc):
+                    # BookMyShow is rate-limiting this runner. In every
+                    # rate-limited sync since 27 Nov 2026 not one later read
+                    # succeeded (about 270 attempts, ~3 requests each), so
+                    # the rest of the pass is stopped instead of spent: the
+                    # remaining films keep the detail they already have, and
+                    # — stalest first — are the first read on the next sync.
+                    deferred = len(pending) - index - 1
+                    if deferred:
+                        say(f"  rate limited by BookMyShow: stopping the detail pass; {deferred} movie(s) "
+                            "keep their earlier details and are read first next sync")
+                    break
                 continue
             except Exception as exc:  # noqa: BLE001 - one bad movie must not end the sync
                 failed += 1
@@ -538,11 +552,13 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     if detail and platform == "bookmyshow":
         record_explorer_snapshot(region_slug, read, entries, mirror=mirror, say=say)
 
-    incomplete = failed + partial
+    incomplete = failed + partial + deferred
     status = SyncStatus.PARTIAL if incomplete else SyncStatus.OK
     message = (
         f"Showtime details could not be fully refreshed for {incomplete} movie(s). "
         "Some theatres, formats or showtimes may be missing."
+        + (f" BookMyShow rate-limited the refresh; {deferred} movie(s) kept their earlier details."
+           if deferred else "")
     ) if incomplete else ""
     _record_sync(region_slug, status, message, movie_count=len(entries), mirror=mirror, platform=platform)
     return {
@@ -552,6 +568,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         "detailed": detailed,
         "failed": failed,
         "partial": partial,
+        **({"deferred": deferred} if deferred else {}),
     }
 
 
@@ -580,6 +597,13 @@ def sale_dates_for_catalogue() -> list[str]:
 
     today = now_ist().date()
     return [(today + _td(days=i)).strftime("%Y%m%d") for i in range(DATE_SWEEP)]
+
+
+def rate_limited(exc: BaseException) -> bool:
+    """Did BookMyShow answer HTTP 429 to this read (after the adapter's own
+    retries)? The adapter reports it in its error text: "… HTTP 429 (rate
+    limited)." — pinned by tests/test_catalogue_rate_limit.py."""
+    return "HTTP 429" in str(exc)
 
 
 def provider_sleep(provider, seconds: float) -> None:
