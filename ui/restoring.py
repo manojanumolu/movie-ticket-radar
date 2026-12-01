@@ -50,6 +50,13 @@ RECOVERY_HINT = "If trying again doesn't help, reload this page or check your co
 RECOVERY_RETRYING = "Still trying in the background…"
 RECOVERY_RETRY = "Try again"
 RECOVERY_SIGN_IN = "Go to sign-in"
+#: The same screen when the browser *did* answer, with a session cookie, but
+#: Google's sign-in service could not be reached to confirm it. The person is
+#: not signed out, and must not be told they are.
+UNAVAILABLE_TITLE = "We couldn't reach the sign-in service"
+UNAVAILABLE_BODY = ("Google's sign-in service didn't answer, so we couldn't confirm your session yet. "
+                    "You haven't been signed out, and your account and monitors aren't affected.")
+UNAVAILABLE_HINT = "If it keeps happening, try again in a minute or reload this page."
 
 
 def markup() -> str:
@@ -80,7 +87,8 @@ def screen() -> None:
     C.html(markup())
 
 
-def recovery_markup(*, retrying: bool) -> str:
+def recovery_markup(*, retrying: bool, title: str = RECOVERY_TITLE, body: str = RECOVERY_BODY,
+                    hint: str = RECOVERY_HINT) -> str:
     """The recovery screen's words and the radar at rest. ``role="alert"``, so a
     screen reader hears it, which the beat's polite status would not force."""
     still = f'<div class="tr-boot-still">{C.e(RECOVERY_RETRYING)}</div>' if retrying else ""
@@ -90,21 +98,22 @@ def recovery_markup(*, retrying: bool) -> str:
         + '<div class="tr-boot-stage">'
         + radar.svg(size=132, state="idle", cls="boot", label="")
         + '</div>'
-        + f'<div class="tr-boot-title">{C.e(RECOVERY_TITLE)}</div>'
-        + f'<div class="tr-boot-body">{C.e(RECOVERY_BODY)}</div>'
-        + f'<div class="tr-boot-hint">{C.e(RECOVERY_HINT)}</div>'
+        + f'<div class="tr-boot-title">{C.e(title)}</div>'
+        + f'<div class="tr-boot-body">{C.e(body)}</div>'
+        + f'<div class="tr-boot-hint">{C.e(hint)}</div>'
         + still
         + '</div>'
     )
 
 
-def recovery(*, on_retry, on_sign_in, retrying: bool) -> None:
+def recovery(*, on_retry, on_sign_in, retrying: bool, title: str = RECOVERY_TITLE,
+             body: str = RECOVERY_BODY, hint: str = RECOVERY_HINT) -> None:
     """Draw the recovery screen. Both buttons are callbacks so one click is one
     run; neither can sign anybody in. ``retrying`` is true while another
     automatic attempt is still scheduled."""
     with st.sidebar:
         C.logo()
-    C.html(recovery_markup(retrying=retrying))
+    C.html(recovery_markup(retrying=retrying, title=title, body=body, hint=hint))
     with st.container(key="tr_boot_actions"):
         st.button(RECOVERY_RETRY, key="tr_boot_retry", type="primary",
                   use_container_width=True, on_click=on_retry)
@@ -166,4 +175,5 @@ CSS = "<style>" + radar.CSS + """
 </style>"""
 
 __all__ = ["CSS", "LEAD", "RECOVERY_BODY", "RECOVERY_HINT", "RECOVERY_RETRY", "RECOVERY_RETRYING",
-           "RECOVERY_SIGN_IN", "RECOVERY_TITLE", "STATUS", "markup", "recovery", "recovery_markup", "screen"]
+           "RECOVERY_SIGN_IN", "RECOVERY_TITLE", "STATUS", "UNAVAILABLE_BODY", "UNAVAILABLE_HINT",
+           "UNAVAILABLE_TITLE", "markup", "recovery", "recovery_markup", "screen"]

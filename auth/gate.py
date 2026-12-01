@@ -121,6 +121,9 @@ def require_user() -> AuthUser:
             # let restore() — Google's answer to the refresh token — decide.
             print("[auth] gate: google popup signalled; restoring", flush=True)
             session.allow_restore_again()
+        # A restore that Google could not answer is asked again when its
+        # retry is due — and only then.
+        session.watch_restore()
         user = session.restore()
         if user is None and session.BRIDGE_ENABLED and not session.bridge_answered():
             # The browser has not answered yet. Rendering the login page now
@@ -141,6 +144,21 @@ def require_user() -> AuthUser:
                         _bridge_watchdog()
                 st.stop()
             print("[auth] gate: no browser answer; login page by request", flush=True)
+        if user is None and session.restore_unavailable():
+            # The browser holds a session cookie, but Google could not be
+            # reached to confirm it. That is not "signed out": showing the
+            # login form here is what made a signed-in person look signed out
+            # until they happened to reload. Still closed — no app, no account
+            # — and the retries are a fixed, short schedule.
+            print("[auth] gate: sign-in service unavailable; waiting to retry the restore", flush=True)
+            with _page.page:
+                if session.restore_needs_recovery():
+                    _restore_recovery()
+                else:
+                    _restoring()
+                if session.restore_deadline() is not None:
+                    _restore_watchdog()
+            st.stop()
         if user is None:
             # Back from Google? The browser has answered, so the state cookie
             # is readable; a genuine return signs in and reruns, anything
@@ -176,6 +194,25 @@ def _bridge_watchdog() -> None:
     """
     if session.bridge_due():
         st.rerun(scope="app")
+
+
+@st.fragment(run_every=session.BRIDGE_TICK_SECONDS)
+def _restore_watchdog() -> None:
+    """Ends a wait for Google: when the next retry is due, one normal run of
+    the gate. Checks the clock only; drawn only while a retry is scheduled."""
+    if session.restore_due():
+        st.rerun(scope="app")
+
+
+def _restore_recovery() -> None:
+    """Google has not answered for a while. Still closed; the buttons only
+    choose what happens next, and the session cookie is untouched."""
+    from ui import restoring
+
+    restoring.recovery(on_retry=session.retry_restore, on_sign_in=session.skip_restore_wait,
+                       retrying=session.restore_deadline() is not None,
+                       title=restoring.UNAVAILABLE_TITLE, body=restoring.UNAVAILABLE_BODY,
+                       hint=restoring.UNAVAILABLE_HINT)
 
 
 def _recovery() -> None:
