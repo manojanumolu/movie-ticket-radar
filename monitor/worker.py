@@ -37,8 +37,8 @@ the commit in place and is retried on the next tick, and the workflow's final
 from __future__ import annotations
 
 import os
-import os
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -83,6 +83,11 @@ HANDOVER_BACKOFF = 5.0   # seconds, doubled per attempt
 #: workflow, after its own handover (:func:`start_catalogue_sync`).
 CATALOGUE_WORKFLOW = "catalogue-sync.yml"
 CATALOGUE_HOURS = frozenset({1, 7, 13, 19})
+#: The most a segment waits for the catalogue dispatch's answer. The next
+#: segment is already dispatched but queued behind this run (one concurrency
+#: slot), so every second spent here delays it: PyGithub's own timeout and
+#: retries could otherwise hold the run for minutes when GitHub is slow.
+CATALOGUE_DISPATCH_SECONDS = 20.0
 
 #: Replaced by the tests so a retried handover costs no wall-clock time.
 _sleep: Callable[[float], None] = time.sleep
@@ -347,7 +352,7 @@ def hand_over(attempts: int = HANDOVER_ATTEMPTS) -> bool:
     return False
 
 
-def start_catalogue_sync(at: datetime) -> bool:
+def start_catalogue_sync(at: datetime, *, budget: float = CATALOGUE_DISPATCH_SECONDS) -> bool:
     """Start the catalogue sync when this segment ends in one of its slots.
     Best effort: one attempt, never raises, never retried, and called only
     after :func:`hand_over`, so it can neither delay nor prevent the next
@@ -363,15 +368,31 @@ def start_catalogue_sync(at: datetime) -> bool:
     pressing the button: it syncs only when the last recorded sync is at
     least five hours old (``tools/catalogue_due.py``), so two segments
     ending in the same hour, or a late cron run, never sync a slot twice.
-    Only from ``main``: a segment of another branch starts nothing here."""
+    Only from ``main``: a segment of another branch starts nothing here.
+
+    The call runs on a daemon thread and is waited for at most ``budget``
+    seconds: the run ends then whatever GitHub is doing, so the queued next
+    segment is never held longer than that."""
     if at.astimezone(timezone.utc).hour not in CATALOGUE_HOURS:
         return False
     if (os.environ.get("GITHUB_REF_NAME") or "main") != "main":
         return False
+    answer: dict[str, tuple[bool, str]] = {}
+
+    def attempt() -> None:
+        try:
+            answer["result"] = dispatch_workflow(CATALOGUE_WORKFLOW, {"scheduled": "true"}, ref="main")
+        except Exception as exc:  # noqa: BLE001 - dispatch_workflow never raises; nor may this
+            answer["result"] = (False, f"unexpected {type(exc).__name__}")
+
     try:
-        ok, message = dispatch_workflow(CATALOGUE_WORKFLOW, {"scheduled": "true"}, ref="main")
-    except Exception as exc:  # noqa: BLE001 - dispatch_workflow never raises; nor may this
-        ok, message = False, f"unexpected {type(exc).__name__}"
+        caller = threading.Thread(target=attempt, name="catalogue-dispatch", daemon=True)
+        caller.start()
+        caller.join(max(0.0, budget))
+    except Exception as exc:  # noqa: BLE001 - a thread that cannot start is just a failed attempt
+        answer.setdefault("result", (False, f"unexpected {type(exc).__name__}"))
+    ok, message = answer.get("result", (False, f"no answer from GitHub within {budget:g}s (not waited for; "
+                                            "the request may still go through)"))
     print("[worker] catalogue sync: dispatched" if ok
           else f"::warning::catalogue sync not dispatched — {message}. The catalogue's own "
                "schedule remains, and the next segment in a catalogue hour tries again.", flush=True)

@@ -230,3 +230,51 @@ def test_a_late_cron_run_does_not_sync_a_slot_twice_but_covers_a_slot_nobody_syn
     assert due.is_due(f, "schedule", late)[0] is False
     write_sync(f, datetime(2026, 12, 3, 7, 5, tzinfo=UTC))     # no segment ran in the 13 slot
     assert due.is_due(f, "schedule", late)[0] is True
+
+
+# ── slot boundaries, a slow GitHub, and searchable logs (PR #18 completion) ──
+@pytest.mark.parametrize("stamp,expected", [
+    ("00:59:59", False), ("01:00:00", True), ("01:59:59", True), ("02:00:00", False),
+    ("06:59:59", False), ("07:00:00", True), ("07:59:59", True), ("08:00:00", False),
+    ("12:59:59", False), ("13:00:00", True), ("13:59:59", True), ("14:00:00", False),
+    ("18:59:59", False), ("19:00:00", True), ("19:59:59", True), ("20:00:00", False),
+])
+def test_the_slot_boundaries_are_whole_utc_hours(dispatches, stamp, expected):
+    h, m, s = map(int, stamp.split(":"))
+    assert worker.start_catalogue_sync(datetime(2026, 12, 3, h, m, s, tzinfo=UTC)) is expected
+    assert len(dispatches) == int(expected)
+
+
+def test_a_slow_github_holds_the_ending_segment_no_longer_than_the_budget(monkeypatch, capsys):
+    """PyGithub's own timeout (15 s) and retries (10) could hold the run for
+    minutes; the queued next segment starts only when this run ends."""
+    import threading
+    import time as _time
+
+    release = threading.Event()
+    monkeypatch.setattr(worker, "dispatch_workflow",
+                        lambda wf, inputs=None, ref="": (release.wait(5), (True, "ok"))[1])
+    monkeypatch.delenv("GITHUB_REF_NAME", raising=False)
+    began = _time.monotonic()
+    assert worker.start_catalogue_sync(datetime(2026, 12, 3, 7, 1, tzinfo=UTC), budget=0.2) is False
+    assert _time.monotonic() - began < 1.5
+    release.set()
+    out = capsys.readouterr().out
+    assert "::warning::catalogue sync not dispatched — no answer from GitHub within 0.2s" in out
+    assert worker.CATALOGUE_DISPATCH_SECONDS <= 30
+
+
+def test_the_logs_are_searchable(dispatches, capsys):
+    worker.start_catalogue_sync(datetime(2026, 12, 3, 19, 4, tzinfo=UTC))
+    assert "[worker] catalogue sync: dispatched" in capsys.readouterr().out
+
+
+def test_the_ui_s_manual_dispatch_never_sets_scheduled():
+    """The app's "Refresh catalogue" sends only a city: a person's dispatch
+    is always due, never checked against the five-hour guard."""
+    import inspect
+
+    from monitor import dispatch as ui_dispatch
+
+    source = inspect.getsource(ui_dispatch)
+    assert "scheduled" not in source and ui_dispatch.CATALOGUE_WORKFLOW == "catalogue-sync.yml"
