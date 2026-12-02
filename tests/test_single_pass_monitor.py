@@ -86,7 +86,7 @@ def test_no_second_scheduler_for_the_monitor_and_catalogue_unchanged():
         if "schedule" in (wf["on"] or {}):
             scheduled[path.name] = [c["cron"] for c in wf["on"]["schedule"]]
     assert scheduled == {"bookmyshow-monitor.yml": ["*/5 * * * *"],
-                         "catalogue-sync.yml": ["0 1,7,13,19 * * *"]}
+                         "catalogue-sync.yml": ["17 1,7,13,19 * * *"]}
     texts = {p.name: p.read_text(encoding="utf-8") for p in WORKFLOWS.glob("*.yml")}
     assert [n for n, t in texts.items() if "run_monitor.py" in t] == ["bookmyshow-monitor.yml"]
 
