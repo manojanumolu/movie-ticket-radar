@@ -52,13 +52,17 @@ EXPEDITED_DISCOVERY = ["config/firestore.py", "monitor/models.py",
 #: page and queueing the session cookie's deletion. Only an explicit refusal
 #: signs out. The gate, the session module and the recovery screen's wording.
 SESSION_RESTORE_RESILIENCE = ["auth/gate.py", "auth/session.py", "ui/restoring.py"]
+#: The missed-scan watchdog: its own module, called once per tick by the
+#: worker loop (monitor/worker.py, already listed above).
+MISSED_SCAN_WATCHDOG = ["monitor/scan_watchdog.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
     changed = git("diff", "--name-only", PRODUCTION, "HEAD", "--", *RUNTIME).split()
     assert changed == sorted(ADMIN_ONLY_CREATION + SINGLE_PASS_MONITOR + OWN_INTERVALS
                              + SMTP_ACCEPTANCE + CATALOGUE_DETAIL_WARNINGS
-                             + EXPEDITED_DISCOVERY + SESSION_RESTORE_RESILIENCE), changed
+                             + EXPEDITED_DISCOVERY + SESSION_RESTORE_RESILIENCE
+                             + MISSED_SCAN_WATCHDOG), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():

@@ -302,9 +302,14 @@ def test_monitors_are_read_every_tick_and_state_only_when_something_can_be_due(f
     assert len(w.queries("monitor_state")) == 1
     assert [r.state_read_skipped for r in loop.reports] == [False, True]
     assert [len(r.checked) for r in loop.reports] == [1, 0]
-    # One GET across both ticks: the first tick's check, re-read before its
-    # result was accepted. The second checks nothing and reads no document.
-    assert w.gets() == 1 and w.get_paths()[0].startswith("/monitors/")
+    # One GET across both ticks for the check: the first tick's, re-read before
+    # its result was accepted. The second checks nothing and reads no document.
+    # Plus, once per segment, the scan watchdog's own private document
+    # (monitor.scan_watchdog) — read at the segment's start, never per tick.
+    paths = w.get_paths()
+    assert [p for p in paths if not p.startswith("/worker_runtime/")] == [paths[-1]]
+    assert paths[-1].startswith("/monitors/")
+    assert [p for p in paths if p.startswith("/worker_runtime/")] == ["/worker_runtime/scan_watchdog"]
 
 
 def test_the_state_hint_never_outlives_its_segment(firestore_worker):
