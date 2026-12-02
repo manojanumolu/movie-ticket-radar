@@ -200,12 +200,18 @@ def listings_from_entry(entry: dict[str, Any]) -> dict[str, dict[str, tuple[str,
     return out
 
 
-def read_detail(provider, movie: MovieRef) -> Snapshot:
+def read_detail(provider, movie: MovieRef, *, stop_on_rate_limit: bool = False) -> Snapshot:
     """The platform's default date, then the next bookable dates it names,
     up to ``DATE_SWEEP`` in all — one snapshot, its shows dated. The extra
     dates are read only when the platform lists them, and only here, on the
-    runner: the pages never fetch."""
+    runner: the pages never fetch.
+
+    ``stop_on_rate_limit`` (the scheduled sync): when the default read already
+    carries a rate-limited failure (:func:`snapshot_rate_limited`), the extra
+    dates are not requested."""
     snapshot = provider.fetch(movie)
+    if stop_on_rate_limit and snapshot_rate_limited(snapshot):
+        return snapshot
     seen = {s.date_code for s in snapshot.showtimes if s.date_code}
     extra = [d for d in snapshot.bookable_dates if d not in seen][:max(0, DATE_SWEEP - max(1, len(seen)))]
     if not extra:
@@ -215,7 +221,9 @@ def read_detail(provider, movie: MovieRef) -> Snapshot:
     except Exception as exc:  # noqa: BLE001 - the extra dates are a bonus; the default date's read stands
         print(f"[catalogue]   {snapshot.movie.title or snapshot.movie.event_code}: "
               f"further dates {extra} not read ({type(exc).__name__}); keeping the default date")
-        failures = [ReadFailure(snapshot.movie.event_code, date, type(exc).__name__,
+        # The error's own text, not just its type: it is how a rate-limited
+        # extra-date read is recognised (``rate_limited``).
+        failures = [ReadFailure(snapshot.movie.event_code, date, str(exc) or type(exc).__name__,
                                 blocked=isinstance(exc, PlatformBlocked)) for date in extra]
         return replace(snapshot, failures=[*snapshot.failures, *failures])
     return merge_snapshots(snapshot, more)
@@ -254,11 +262,37 @@ def is_detailed(entry: dict[str, Any]) -> bool:
 
 
 def is_stale(entry: dict[str, Any], *, at: datetime | None = None) -> bool:
-    """Is the detail older than ``DETAIL_TTL``? (Never-resolved counts as stale.)"""
+    """Is the detail older than ``DETAIL_TTL``, or invalidated (``detail_stale``:
+    the listing changed the film's premium siblings since it was read)?
+    Never-resolved counts as stale."""
+    if entry.get("detail_stale"):
+        return True
     resolved = parse_iso(entry.get("resolved_at"))
     if resolved is None:
         return True
     return (at or now_ist()) - resolved >= DETAIL_TTL
+
+
+def _queue_time(entry: dict[str, Any]) -> datetime:
+    """When the sync last tried this film's detail: its last unsuccessful
+    attempt (``detail_failed_at``) or its last successful read
+    (``resolved_at``), whichever is later. Ordering by it puts a film that
+    just failed behind the others, without pretending it was refreshed."""
+    times = [t for t in (parse_iso(entry.get("detail_failed_at")), parse_iso(entry.get("resolved_at"))) if t]
+    return max(times) if times else datetime.min.replace(tzinfo=now_ist().tzinfo)
+
+
+def _pending_order(entry: dict[str, Any]) -> tuple[bool, datetime]:
+    """The detail pass's order. First group: films with no usable detail —
+    never detailed, or invalidated by a sibling change — in listing order,
+    except that one whose last attempt failed goes behind those not yet
+    tried, oldest failure first. Second
+    group: the rest, stalest first by :func:`_queue_time`."""
+    first = not is_detailed(entry) or bool(entry.get("detail_stale"))
+    if first:
+        attempted = parse_iso(entry.get("detail_failed_at"))
+        return False, attempted or datetime.min.replace(tzinfo=now_ist().tzinfo)
+    return True, _queue_time(entry)
 
 
 def siblings_changed(entry: dict[str, Any], listed: MovieRef) -> bool:
@@ -463,7 +497,16 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     entries: list[dict[str, Any]] = []
     for movie in movies:
         prior = existing.get(movie.id)
-        if prior and is_detailed(prior) and not siblings_changed(prior, movie):
+        if prior and is_detailed(prior) and siblings_changed(prior, movie):
+            # The listing names different premium siblings than the stored
+            # detail was read with. Take the listing's film row (so the next
+            # read sweeps the new siblings) but keep the last known-good
+            # detail, marked for re-reading, until a complete read replaces it.
+            prior = dict(prior)
+            prior["movie"] = asdict(movie)
+            prior["detail_stale"] = True
+            entries.append(prior)
+        elif prior and is_detailed(prior):
             # Carry the resolved detail forward, but take the fresher title.
             prior = dict(prior)
             stored = movie_from_entry(prior)
@@ -480,12 +523,17 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
             entries.append(prior)
         else:
             entries.append(entry_from_movie(movie))
+            if prior and prior.get("detail_failed_at"):
+                # A film never detailed keeps the record of its failed
+                # attempt, or a film refused every time would be first again.
+                entries[-1]["detail_failed_at"] = prior["detail_failed_at"]
         if dimensions.get(movie.event_code):
             entries[-1]["dimension"] = dimensions[movie.event_code]
 
     _upsert(entries, region_slug=region_slug, mirror=mirror, platform=platform)
 
     detailed = failed = partial = deferred = 0
+    throttled = False
     #: This sync's reads, kept for the Showtime Explorer's snapshot (below).
     read: list[Snapshot] = []
     city_read = getattr(provider, "city_snapshots", None)
@@ -506,40 +554,39 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                     detailed += int(snapshot.complete)
                     partial += int(not snapshot.complete)
     elif detail:
-        # Never-detailed rows first, then the stalest, up to the limit.
+        # Never-detailed films first — with them, films whose detail a sibling
+        # change invalidated (they used to be emptied and so came first) —
+        # then the stalest. Within each group the film touched longest ago
+        # (``_queue_time``) goes first, so one that keeps failing rotates
+        # behind the rest instead of being first every time.
         pending = sorted(
             (e for e in entries if not is_detailed(e) or is_stale(e)),
-            key=lambda e: (is_detailed(e), e.get("resolved_at") or ""),
+            key=_pending_order,
         )[:detail_limit]
         say(f"resolving theatres/formats for {len(pending)} movie(s)")
         for index, entry in enumerate(pending):
             movie = movie_from_entry(entry)
             if index:
                 provider_sleep(provider, DETAIL_DELAY)
+            attempted = now_ist()
             try:
-                snapshot = read_detail(provider, movie)
+                snapshot = read_detail(provider, movie, stop_on_rate_limit=True)
             except PlatformError as exc:
                 failed += 1
+                _mark_failed(movie.id, attempted, mirror=False)
                 say(f"  {movie.title or movie.event_code}: {exc}")
                 if rate_limited(exc):
-                    # BookMyShow is rate-limiting this runner. In every
-                    # rate-limited sync since 27 Nov 2026 not one later read
-                    # succeeded (about 270 attempts, ~3 requests each), so
-                    # the rest of the pass is stopped instead of spent: the
-                    # remaining films keep the detail they already have, and
-                    # — stalest first — are the first read on the next sync.
+                    throttled = True
                     deferred = len(pending) - index - 1
-                    if deferred:
-                        say(f"  rate limited by BookMyShow: stopping the detail pass; {deferred} movie(s) "
-                            "keep their earlier details and are read first next sync")
                     break
                 continue
             except Exception as exc:  # noqa: BLE001 - one bad movie must not end the sync
                 failed += 1
+                _mark_failed(movie.id, attempted, mirror=False)
                 say(f"  {movie.title or movie.event_code}: unexpected {type(exc).__name__}")
                 continue
-            store_snapshot(snapshot, mirror=False)
-            read.append(snapshot)
+            if _store_detail(snapshot, attempted):
+                read.append(snapshot)
             detailed += int(snapshot.complete)
             partial += int(not snapshot.complete)
             if not snapshot.complete:
@@ -548,18 +595,25 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 f"  {snapshot.movie.title}: {len(snapshot.venues)} theatre(s), "
                 f"{len(snapshot.showtimes)} showtime(s)"
             )
+            if snapshot_rate_limited(snapshot):
+                throttled = True
+                deferred = len(pending) - index - 1
+                break
+        if throttled:
+            say(f"  rate limited by BookMyShow (HTTP 429): detail pass stopped; "
+                f"{deferred} movie refresh(es) skipped until the next sync")
 
     if detail and platform == "bookmyshow":
         record_explorer_snapshot(region_slug, read, entries, mirror=mirror, say=say)
 
     incomplete = failed + partial + deferred
-    status = SyncStatus.PARTIAL if incomplete else SyncStatus.OK
+    status = SyncStatus.PARTIAL if incomplete or throttled else SyncStatus.OK
     message = (
         f"Showtime details could not be fully refreshed for {incomplete} movie(s). "
         "Some theatres, formats or showtimes may be missing."
-        + (f" BookMyShow rate-limited the refresh; {deferred} movie(s) kept their earlier details."
-           if deferred else "")
-    ) if incomplete else ""
+        + (f" BookMyShow rate-limited the refresh (HTTP 429); it stopped early and skipped "
+           f"{deferred} movie refresh(es)." if throttled else "")
+    ) if status is SyncStatus.PARTIAL else ""
     _record_sync(region_slug, status, message, movie_count=len(entries), mirror=mirror, platform=platform)
     return {
         "ok": True,
@@ -568,7 +622,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         "detailed": detailed,
         "failed": failed,
         "partial": partial,
-        **({"deferred": deferred} if deferred else {}),
+        **({"throttled": True, "deferred": deferred} if throttled else {}),
     }
 
 
@@ -599,11 +653,59 @@ def sale_dates_for_catalogue() -> list[str]:
     return [(today + _td(days=i)).strftime("%Y%m%d") for i in range(DATE_SWEEP)]
 
 
-def rate_limited(exc: BaseException) -> bool:
-    """Did BookMyShow answer HTTP 429 to this read (after the adapter's own
-    retries)? The adapter reports it in its error text: "… HTTP 429 (rate
-    limited)." — pinned by tests/test_catalogue_rate_limit.py."""
-    return "HTTP 429" in str(exc)
+def _rate_limited_text() -> str:
+    """The BookMyShow adapter's own error text for a request whose attempts
+    ended in HTTP 429 (``platforms.bookmyshow._get``) — raised as the
+    ``PlatformError`` of a terminal read, and kept verbatim as the
+    ``ReadFailure.message`` of a sibling or date read inside a snapshot."""
+    from platforms.bookmyshow import MAX_ATTEMPTS
+
+    return f"Could not reach BookMyShow after {MAX_ATTEMPTS} attempts — HTTP 429 (rate limited)."
+
+
+def rate_limited(error: BaseException | str) -> bool:
+    """Is this the adapter's rate-limited error — exactly, not any text that
+    happens to mention 429?"""
+    return str(error) == _rate_limited_text()
+
+
+def snapshot_rate_limited(snapshot: Snapshot) -> bool:
+    """Did any request behind this snapshot (a sibling event, a date) end in
+    HTTP 429?"""
+    return any(rate_limited(failure.message) for failure in snapshot.failures)
+
+
+def _store_detail(snapshot: Snapshot, attempted: datetime) -> bool:
+    """The scheduled sync's write of one film's read. Returns whether it was
+    written (and so belongs in the Explorer's snapshot).
+
+    A complete read replaces the stored detail and clears any invalidation.
+    An incomplete read is stored only for a film never detailed before
+    (flagged ``detail_incomplete``); it never replaces detail already stored,
+    so the last good theatres, formats, dated listings and showtimes — and
+    their ``resolved_at`` — stay as they were. An incomplete read is
+    recorded as a failed attempt (``detail_failed_at``) for the next sync's
+    ordering; a complete one writes a fresh entry without it."""
+    previous = find_entry(snapshot.movie.id)
+    written = snapshot.complete or previous is None or not is_detailed(previous)
+    if written:
+        store_snapshot(snapshot, mirror=False)
+    if not snapshot.complete:
+        _mark_failed(snapshot.movie.id, attempted, mirror=False)
+    return written
+
+
+def _mark_failed(movie_id: str, at: datetime, *, mirror: bool) -> None:
+    """Record that the sync's attempt at this film's detail at ``at`` did not
+    produce a complete read — and nothing else: ``resolved_at`` (the last
+    successful read) is not touched."""
+    platform = platform_of(movie_id)
+    catalogue = load_catalogue(platform)
+    for entry in catalogue.get("movies", []):
+        if isinstance(entry, dict) and entry.get("movie") and movie_from_entry(entry).id == movie_id:
+            entry["detail_failed_at"] = to_iso(at)
+            save_catalogue(catalogue, mirror=mirror, platform=platform)
+            return
 
 
 def provider_sleep(provider, seconds: float) -> None:
@@ -666,7 +768,9 @@ __all__ = [
     "listings_from_showtimes",
     "merge_snapshots",
     "platform_of",
+    "rate_limited",
     "sale_dates_for_catalogue",
+    "snapshot_rate_limited",
     "read_detail",
     "list_entries",
     "movie_from_entry",

@@ -88,13 +88,16 @@ def main(argv: list[str] | None = None) -> int:
         status = result["status"]
         if status in (SyncStatus.OK, SyncStatus.PARTIAL):
             failed, partial = result.get("failed", 0), result.get("partial", 0)
-            deferred = result.get("deferred", 0)
+            throttled, deferred = bool(result.get("throttled")), result.get("deferred", 0)
             print(f"  {city.name}: {result['movies']} movie(s), "
                   f"{result.get('detailed', 0)} detailed, {partial} partial, {failed} failed"
-                  + (f", {deferred} kept from an earlier sync (rate limited)" if deferred else ""))
-            if failed or partial or deferred:
+                  + (f", rate limited (HTTP 429): {deferred} refresh(es) skipped" if throttled else ""))
+            if failed or partial or deferred or throttled:
                 print(f"::warning::{city.name} catalogue details could not be fully refreshed "
-                      f"for {failed + partial + deferred} movie(s). See the log for per-movie errors.")
+                      f"for {failed + partial + deferred} movie(s)."
+                      + (f" BookMyShow rate-limited the refresh (HTTP 429); the detail pass stopped and "
+                         f"skipped {deferred} movie refresh(es)." if throttled else "")
+                      + " See the log for per-movie errors.")
         else:
             print(f"  {city.name}: {status.value} — {result.get('message', '')}")
 
