@@ -574,7 +574,6 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
             key=_pending_order,
         )[:detail_limit]
         say(f"resolving theatres/formats for {len(pending)} movie(s)")
-        explorer_good = _complete_explorer_records() if platform == "bookmyshow" else set()
         for index, entry in enumerate(pending):
             movie = movie_from_entry(entry)
             if index:
@@ -597,10 +596,11 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 say(f"  {movie.title or movie.event_code}: unexpected {type(exc).__name__}")
                 continue
             _store_detail(snapshot, attempted)
-            # The Explorer's record is guarded on its own, not through the
-            # catalogue row: the two files can disagree.
-            if snapshot.complete or snapshot.movie.id not in explorer_good:
-                read.append(snapshot)
+            # Every read is kept for the Explorer; whether a partial one may
+            # replace the film's record is decided when it is published
+            # (``record_explorer_snapshot``), on the Explorer's own record —
+            # not the catalogue row, which can disagree with it.
+            read.append(snapshot)
             detailed += int(snapshot.complete)
             partial += int(not snapshot.complete)
             if not snapshot.complete:
@@ -645,14 +645,27 @@ def record_explorer_snapshot(region_slug: str, snapshots: list[Snapshot], entrie
     """Keep the times this sync just read for the Showtime Explorer
     (``explorer.snapshot``). The responses are already in hand — nothing
     more is requested — and it is strictly best-effort: whatever goes wrong
-    here is logged and the catalogue, written above, is untouched."""
+    here is logged and the catalogue, written above, is untouched.
+
+    An incomplete read never replaces a film's complete record that is still
+    offered (:func:`_offered_complete`). That is decided here, at
+    publication, against one reference time — the same one the file is
+    written with — so a record that expires while the detail pass runs no
+    longer counts, and the partial read (with its ``missing_dates`` and its
+    own ``read_at``) is published in its place."""
     try:
         from explorer import snapshot as explorer_snapshot
 
-        kept = explorer_snapshot.record(region_slug, snapshots,
+        at = now_ist()
+        existing = explorer_snapshot.load()
+        publish = [s for s in snapshots
+                   if s.complete or not _offered_complete(existing, s.movie.id, at)]
+        kept = explorer_snapshot.record(region_slug, publish,
                                         listed_ids={movie_from_entry(e).id for e in entries},
-                                        mirror=mirror)
-        say(f"showtimes snapshot: {len(snapshots)} film(s) re-read, {kept} kept")
+                                        mirror=mirror, at=at)
+        held = len(snapshots) - len(publish)
+        say(f"showtimes snapshot: {len(publish)} film(s) re-read, {kept} kept"
+            + (f", {held} incomplete read(s) not replacing a complete record" if held else ""))
     except Exception as exc:  # noqa: BLE001 - the Explorer's snapshot must never fail a sync
         say(f"showtimes snapshot not written ({type(exc).__name__}: {exc})")
 
@@ -689,21 +702,19 @@ def snapshot_rate_limited(snapshot: Snapshot) -> bool:
     return any(rate_limited(failure.message) for failure in snapshot.failures)
 
 
-def _complete_explorer_records() -> set[str]:
-    """The films whose Showtime Explorer record is complete (no
-    ``missing_dates``) and still offered (``explorer.snapshot.movie_record``:
-    not older than its ``MAX_AGE``). An incomplete read never replaces one of
-    these; where there is none, a partial read is better than nothing and is
-    recorded with its missing dates. Best-effort: unreadable means none."""
+def _offered_complete(data: dict[str, Any], movie_id: str, at: datetime) -> bool:
+    """Is the film's Showtime Explorer record complete (no ``missing_dates``)
+    and still offered at ``at`` (``explorer.snapshot.movie_record``: not
+    older than its ``MAX_AGE``, the boundary included)? Each record is judged
+    on its own: a missing or malformed one is simply not a complete record,
+    and never affects another film's."""
     try:
         from explorer import snapshot as explorer_snapshot
 
-        data = explorer_snapshot.load()
-        return {movie_id for movie_id in data["movies"]
-                if (rec := explorer_snapshot.movie_record(movie_id, data=data)) is not None
-                and not rec.get("missing_dates")}
-    except Exception:  # noqa: BLE001 - the Explorer's snapshot must never fail a sync
-        return set()
+        rec = explorer_snapshot.movie_record(movie_id, at=at, data=data)
+        return isinstance(rec, dict) and not rec.get("missing_dates")
+    except Exception:  # noqa: BLE001 - one unreadable record is just not a complete one
+        return False
 
 
 def _store_detail(snapshot: Snapshot, attempted: datetime) -> bool:

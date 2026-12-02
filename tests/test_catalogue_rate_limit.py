@@ -566,3 +566,94 @@ def test_a_partial_read_is_kept_for_the_explorer_where_no_complete_record_is_off
     catalogue.sync_region("hyderabad")
     now = explorer_snapshot.load()["movies"][a.id]
     assert now["read_at"] != old["read_at"] and now["missing_dates"] == [""]   # partial, and says so
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# The Explorer decision is made at publication, record by record
+# (Codex review of 32f0c2b)
+# ──────────────────────────────────────────────────────────────────────────
+class PartialAfter:
+    """Answers every film with a usable but partial read (one failed date),
+    the clock moving ``seconds`` while the read is under way."""
+
+    def __init__(self, movies, monkeypatch, seconds=0):
+        self.movies, self.monkeypatch, self.seconds = movies, monkeypatch, seconds
+
+    def list_movies(self, slug):
+        return list(self.movies)
+
+    def fetch(self, film, dates=None):
+        from monitor.models import ReadFailure
+
+        self.monkeypatch.setattr(suite, "SUITE_NOW", suite.SUITE_NOW + timedelta(seconds=self.seconds))
+        return Snapshot(film, [Venue(f"P-{film.event_code}", "Partial Theatre")], [],
+                        failures=[ReadFailure(film.event_code, D2, "HTTP 503")],
+                        fetched_at=catalogue.now_ist())
+
+
+def _seed_complete(make_monitor, monkeypatch, n=1):
+    movies = films(make_monitor, n)
+    _patch_provider(monkeypatch, RealDetail(movies, [FakeResponse(200, build_payload(shows(D1)))] * n))
+    catalogue.sync_region("hyderabad")
+    records = explorer_snapshot.load()["movies"]
+    for m in movies:
+        assert "missing_dates" not in records[m.id] and records[m.id]["venues"] and records[m.id]["shows"]
+        _listing_only(m)
+    return movies, {m.id: dict(records[m.id]) for m in movies}
+
+
+def _age_to(monkeypatch, read_at, age):
+    monkeypatch.setattr(suite, "SUITE_NOW", catalogue.parse_iso(read_at) + age)
+
+
+MAX = explorer_snapshot.MAX_AGE
+SECOND = timedelta(seconds=1)
+
+
+def test_a_complete_record_that_expires_during_the_pass_gives_way_to_the_partial_read(make_monitor, monkeypatch):
+    (a,), good = _seed_complete(make_monitor, monkeypatch)
+    _age_to(monkeypatch, good[a.id]["read_at"], MAX - SECOND)              # 29 h 59 min 59 s at the start
+    _patch_provider(monkeypatch, PartialAfter([a], monkeypatch, seconds=2))  # 30 h 00 min 01 s at publication
+    assert catalogue.sync_region("hyderabad")["status"] is SyncStatus.PARTIAL
+    published = explorer_snapshot.movie_record(a.id)
+    assert published is not None                                            # a usable fallback is offered
+    assert published["missing_dates"] == [D2] and list(published["venues"]) == [f"P-{a.event_code}"]
+    assert published["read_at"] == catalogue.to_iso(catalogue.now_ist())   # the read's own time
+
+
+@pytest.mark.parametrize("age", [MAX - SECOND, MAX], ids=["29h59m59s", "30h-exactly"])
+def test_a_complete_record_is_kept_through_exactly_30_hours_then_replaced_by_a_complete_read(
+        make_monitor, monkeypatch, age):
+    (a,), good = _seed_complete(make_monitor, monkeypatch)
+    _age_to(monkeypatch, good[a.id]["read_at"], age)
+    _patch_provider(monkeypatch, PartialAfter([a], monkeypatch))
+    catalogue.sync_region("hyderabad")
+    kept = explorer_snapshot.load()["movies"][a.id]
+    assert kept["read_at"] == good[a.id]["read_at"] and kept["venues"] == good[a.id]["venues"]
+    assert "missing_dates" not in kept and explorer_snapshot.movie_record(a.id) is not None
+
+    advance(monkeypatch, 1)                                                 # a complete read replaces it
+    _patch_provider(monkeypatch, Scripted([a]))
+    assert catalogue.sync_region("hyderabad")["status"] is SyncStatus.OK
+    replaced = explorer_snapshot.movie_record(a.id)
+    assert replaced["read_at"] == catalogue.to_iso(catalogue.now_ist()) and "missing_dates" not in replaced
+    assert list(replaced["venues"]) == [f"V-{a.title}"]
+
+
+def test_one_malformed_record_does_not_disable_protection_for_another_film(make_monitor, monkeypatch):
+    from config import store
+
+    (a, b), good = _seed_complete(make_monitor, monkeypatch, n=2)
+    data = explorer_snapshot.load()
+    data["movies"][b.id] = {**data["movies"][b.id], "read_at": 0}          # b's record is malformed
+    store.write_json(explorer_snapshot.path(), data, mirror=False, message="test")
+    advance(monkeypatch, 1)
+    _patch_provider(monkeypatch, PartialAfter([a, b], monkeypatch))
+    assert catalogue.sync_region("hyderabad")["status"] is SyncStatus.PARTIAL
+    records = explorer_snapshot.load()["movies"]
+    assert records[a.id]["read_at"] == good[a.id]["read_at"]                # a's complete record is kept
+    assert records[a.id]["venues"] == good[a.id]["venues"] and "missing_dates" not in records[a.id]
+    assert records[a.id]["shows"] == [s for s in good[a.id]["shows"] if s[1] >= catalogue.now_ist().strftime("%Y%m%d")]
+    fallback = explorer_snapshot.movie_record(b.id)                         # b has no usable complete record:
+    assert fallback is not None and fallback["missing_dates"] == [D2]       # its partial read is published
+    assert fallback["read_at"] == catalogue.to_iso(catalogue.now_ist())
