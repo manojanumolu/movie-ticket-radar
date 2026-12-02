@@ -1,12 +1,13 @@
 """The catalogue sync's trigger: the monitor's segment chain, four slots a
 day, one sync per slot, with the cron as the fallback.
 
-GitHub's scheduler creates few of this repository's scheduled runs, so the
-segments of "BookMyShow monitor" (each dispatches the next, every ~50
-minutes) are the clock. These tests pin the workflow's shape and show, by
-simulation, that a 50-minute segment chain gives exactly one sync in each of
-the 01, 07, 13 and 19 UTC hours, and that a late cron run never adds a
-second sync to a slot.
+GitHub's scheduler creates few of this repository's scheduled runs, and a
+``workflow_run`` trigger never fires for segments dispatched with
+``GITHUB_TOKEN``. So a segment ending in one of the 01, 07, 13 and 19 UTC
+hours dispatches the catalogue workflow itself (``scheduled: true``), after
+its own handover. These tests pin the workflow's shape, the worker's
+dispatch, and show by simulation that a 50-minute segment chain gives
+exactly one sync in each slot, and that a late cron run never adds a second.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
 sys.path.insert(0, str(ROOT / "tools"))
 import catalogue_due as due  # noqa: E402
+from monitor import worker  # noqa: E402
 
 UTC = timezone.utc
 SLOTS = (1, 7, 13, 19)
@@ -90,22 +92,27 @@ def test_the_script_prints_a_step_output_and_uses_only_the_standard_library(tmp_
 
 
 # ── the workflow ───────────────────────────────────────────────────────────
-def test_the_triggers_are_the_segment_chain_the_fallback_cron_and_dispatch():
+def test_the_triggers_are_the_fallback_cron_and_dispatch():
     wf = load("catalogue-sync.yml")
     on = wf["on"]
-    assert set(on) == {"schedule", "workflow_run", "workflow_dispatch"}
+    assert set(on) == {"schedule", "workflow_dispatch"}                    # no workflow_run: it never fires
     assert [c["cron"] for c in on["schedule"]] == ["17 1,7,13,19 * * *"]   # same four slots, off the hour
-    assert on["workflow_run"] == {"workflows": [load("bookmyshow-monitor.yml")["name"]], "types": ["completed"]}
-    assert set(on["workflow_dispatch"]["inputs"]) == {"city", "probe", "no_detail"}
+    inputs = on["workflow_dispatch"]["inputs"]
+    assert set(inputs) == {"city", "probe", "no_detail", "scheduled"}
+    assert inputs["scheduled"] == {"description": inputs["scheduled"]["description"],
+                                   "type": "boolean", "default": False}   # a person's dispatch: always due
     assert wf["concurrency"] == {"group": "catalogue-sync", "cancel-in-progress": False}
     assert wf["permissions"] == {"contents": "write"}
 
 
-def test_a_segment_outside_the_four_hours_starts_no_runner_and_others_pass_the_gate():
-    gate = load("catalogue-sync.yml")["jobs"]["due"]["if"]
-    assert "github.event_name != 'workflow_run'" in gate
-    assert sorted(re.findall(r"'T(\d\d):'", gate)) == [f"{h:02d}" for h in SLOTS]
-    assert set(re.findall(r"github\.event\.workflow_run\.(\w+)", gate)) == {"updated_at"}
+def test_a_scheduled_dispatch_is_checked_like_the_cron_and_a_manual_one_is_not():
+    [check] = [s for s in load("catalogue-sync.yml")["jobs"]["due"]["steps"] if s.get("id") == "due"]
+    event = check["env"]["EVENT"]
+    assert event == ("${{ (github.event_name == 'workflow_dispatch' && inputs.scheduled) && 'worker' "
+                     "|| github.event_name }}")
+    assert "if" not in load("catalogue-sync.yml")["jobs"]["due"]                # every trigger reaches the check
+    f = Path(__file__)                                                         # any readable path; only event matters
+    assert due.is_due(f, "workflow_dispatch", NOW)[0] is True
 
 
 def test_the_sync_runs_only_when_due_and_its_steps_are_unchanged():
@@ -128,32 +135,91 @@ def test_the_monitor_workflow_knows_nothing_of_the_catalogue():
     assert "catalogue" not in text.lower()
 
 
+# ── the worker's dispatch ──────────────────────────────────────────────────
+@pytest.fixture
+def dispatches(monkeypatch):
+    calls = []
+    monkeypatch.setattr(worker, "dispatch_workflow",
+                        lambda wf, inputs=None, ref="": (calls.append((wf, inputs, ref)), (True, "ok"))[1])
+    monkeypatch.delenv("GITHUB_REF_NAME", raising=False)
+    return calls
+
+
+@pytest.mark.parametrize("hour", range(24))
+def test_a_segment_dispatches_the_catalogue_only_in_its_four_hours(dispatches, hour):
+    for minute in (0, 29, 59):
+        at = datetime(2026, 12, 3, hour, minute, tzinfo=UTC)
+        assert worker.start_catalogue_sync(at) is (hour in SLOTS)
+    expected = [("catalogue-sync.yml", {"scheduled": "true"}, "main")] * 3 if hour in SLOTS else []
+    assert dispatches == expected
+
+
+def test_the_hours_are_utc_whatever_zone_the_clock_gives(dispatches):
+    ist = timezone(timedelta(hours=5, minutes=30))
+    assert worker.start_catalogue_sync(datetime(2026, 12, 3, 6, 45, tzinfo=ist)) is True    # 01:15 UTC
+    assert worker.start_catalogue_sync(datetime(2026, 12, 3, 1, 15, tzinfo=ist)) is True    # 19:45 UTC, 2 Dec
+    assert worker.start_catalogue_sync(datetime(2026, 12, 3, 2, 30, tzinfo=ist)) is False   # 21:00 UTC
+    assert worker.start_catalogue_sync(datetime(2026, 12, 3, 12, 0, tzinfo=ist)) is False   # 06:30 UTC
+
+
+def test_a_segment_of_another_branch_starts_no_catalogue_sync(dispatches, monkeypatch):
+    monkeypatch.setenv("GITHUB_REF_NAME", "feature")
+    assert worker.start_catalogue_sync(datetime(2026, 12, 3, 7, 5, tzinfo=UTC)) is False and dispatches == []
+
+
+@pytest.mark.parametrize("failure", ["refused", "raises"])
+def test_a_failed_catalogue_dispatch_is_contained_and_tried_once(monkeypatch, capsys, failure):
+    calls = []
+
+    def dispatch(wf, inputs=None, ref=""):
+        calls.append(wf)
+        if failure == "raises":
+            raise RuntimeError("boom")
+        return False, "GitHub refused the dispatch."
+
+    monkeypatch.setattr(worker, "dispatch_workflow", dispatch)
+    monkeypatch.delenv("GITHUB_REF_NAME", raising=False)
+    assert worker.start_catalogue_sync(datetime(2026, 12, 3, 13, 4, tzinfo=UTC)) is False
+    assert calls == ["catalogue-sync.yml"]                                    # one attempt, no retry wait
+    assert "::warning::catalogue sync not dispatched" in capsys.readouterr().out
+
+
 # ── by simulation: one sync per slot ───────────────────────────────────────
-def gate_passes(completed: datetime) -> bool:
-    """The ``due`` job's ``if`` for a workflow_run event, on the run's
-    ``updated_at`` (which GitHub gives as ``YYYY-MM-DDTHH:MM:SSZ``)."""
-    stamp = completed.strftime("%Y-%m-%dT%H:%M:%SZ")
-    return any(f"T{h:02d}:" in stamp for h in SLOTS)
-
-
+@pytest.mark.parametrize("duration", [2, 10, 25])
 @pytest.mark.parametrize("offset_min", [0, 7, 23, 41, 49])
 @pytest.mark.parametrize("period", [timedelta(minutes=50, seconds=5), timedelta(minutes=50, seconds=40)])
-def test_a_segment_chain_syncs_once_in_each_slot(tmp_path, offset_min, period):
+def test_a_segment_chain_syncs_once_in_each_slot(tmp_path, offset_min, period, duration, monkeypatch):
+    """Every segment end goes through the worker's own hour check and the
+    workflow's due check ("worker" event); a sync records its time when it
+    ends, up to the job's 25-minute limit."""
     f = tmp_path / "catalogue.json"
     write_sync(f, None)
-    start = datetime(2026, 12, 3, tzinfo=UTC) + timedelta(minutes=offset_min)
+    started = []
+    monkeypatch.setattr(worker, "dispatch_workflow",
+                        lambda wf, inputs=None, ref="": (started.append(1), (True, "ok"))[1])
+    monkeypatch.delenv("GITHUB_REF_NAME", raising=False)
     syncs = []
-    t = start
-    while t < start + timedelta(days=3):
-        if gate_passes(t) and due.is_due(f, "workflow_run", t)[0]:
-            synced = t + timedelta(minutes=10)                  # the sync records its time when it ends
-            write_sync(f, synced)
+    t = datetime(2026, 12, 3, tzinfo=UTC) + timedelta(minutes=offset_min)
+    end = t + timedelta(days=3)
+    while t < end:
+        if worker.start_catalogue_sync(t) and due.is_due(f, "worker", t)[0]:
+            write_sync(f, t + timedelta(minutes=duration))
             syncs.append(t)
         t += period
     per_day = {}
     for s in syncs:
         per_day.setdefault(s.date(), []).append(s.hour)
-    assert all(hours == list(SLOTS) for hours in per_day.values()), per_day
+    assert per_day and all(hours == list(SLOTS) for hours in per_day.values()), per_day
+    assert len(started) >= len(syncs)                                          # extra dispatches are absorbed
+
+
+def test_two_segments_in_one_hour_sync_once(tmp_path):
+    f = tmp_path / "catalogue.json"
+    write_sync(f, datetime(2026, 12, 3, 1, 5, tzinfo=UTC))
+    first, second = datetime(2026, 12, 3, 7, 2, tzinfo=UTC), datetime(2026, 12, 3, 7, 52, tzinfo=UTC)
+    assert due.is_due(f, "worker", first)[0] is True
+    write_sync(f, first + timedelta(minutes=12))
+    assert due.is_due(f, "worker", second)[0] is False
 
 
 def test_a_late_cron_run_does_not_sync_a_slot_twice_but_covers_a_slot_nobody_synced(tmp_path):

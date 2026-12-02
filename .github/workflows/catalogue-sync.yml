@@ -14,27 +14,24 @@ name: Catalogue sync
 # by the minute.
 #
 # GitHub's scheduler cannot be relied on for that here: it creates scheduled
-# runs late (hours) or not at all. This repository's own history shows it:
-# in the week of 23 Nov it created 14 of this workflow's 28 scheduled runs,
-# and on 1 Dec it created 1 of the monitor's 288. So the clock that actually
-# drives the sync is the monitor's segment chain, which GitHub does deliver
-# (each segment dispatches the next, every ~50 minutes): when a segment of
-# "BookMyShow monitor" completes inside one of the four hours, this workflow
-# runs. Nothing in the monitor workflow changes for it. Outside those hours
-# the run is skipped at the job level, which starts no runner.
+# runs late (hours) or not at all (in the week of 23 Nov, 14 of this
+# workflow's 28; on 1 Dec, 1 of the monitor's 288). A `workflow_run` trigger
+# on the monitor does not help either: its segments are dispatched with the
+# run's GITHUB_TOKEN, and GitHub starts no workflow from that token's events
+# except `workflow_dispatch`. So the monitor's segment chain starts this
+# workflow itself: a segment that ends in one of the four hours dispatches
+# it with `scheduled: true`, after its own handover (monitor/worker.py,
+# start_catalogue_sync). The monitor workflow file is unchanged.
 #
 # The cron stays as the fallback for when no segment runs (no active
 # monitor), off the top of the hour, where GitHub's docs say scheduled
-# events are most often delayed or dropped. Whatever starts a run, the
-# "due" job lets it sync only when the last recorded sync is at least five
-# hours old, so a late cron run and a segment-driven run never both read
-# BookMyShow for the same slot. A manual dispatch always runs.
+# events are most often delayed or dropped. Whatever starts a run, other
+# than a person, the "due" job lets it sync only when the last recorded sync
+# is at least five hours old, so two segments in the same hour or a late
+# cron run never sync a slot twice. A manual dispatch always runs.
 on:
   schedule:
     - cron: "17 1,7,13,19 * * *"
-  workflow_run:
-    workflows: ["BookMyShow monitor"]
-    types: [completed]
   workflow_dispatch:
     inputs:
       city:
@@ -49,6 +46,10 @@ on:
         description: "Only list movies; skip per-movie theatre/format reads"
         type: boolean
         default: false
+      scheduled:
+        description: "Started by the monitor's segment chain: sync only if the last sync is 5 h old"
+        type: boolean
+        default: false
 
 concurrency:
   group: catalogue-sync
@@ -59,13 +60,6 @@ permissions:
 
 jobs:
   due:
-    # A segment completing outside the four hours skips here: no runner.
-    if: >-
-      github.event_name != 'workflow_run' ||
-      contains(github.event.workflow_run.updated_at, 'T01:') ||
-      contains(github.event.workflow_run.updated_at, 'T07:') ||
-      contains(github.event.workflow_run.updated_at, 'T13:') ||
-      contains(github.event.workflow_run.updated_at, 'T19:')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -80,7 +74,9 @@ jobs:
 
       - id: due
         env:
-          EVENT: ${{ github.event_name }}
+          # A dispatch by the segment chain is checked like the cron; only a
+          # person's dispatch is always due.
+          EVENT: ${{ (github.event_name == 'workflow_dispatch' && inputs.scheduled) && 'worker' || github.event_name }}
         run: python3 tools/catalogue_due.py data/catalogue.json "$EVENT" >> "$GITHUB_OUTPUT"
 
   sync:

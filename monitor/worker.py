@@ -37,10 +37,11 @@ the commit in place and is retried on the next tick, and the workflow's final
 from __future__ import annotations
 
 import os
+import os
 import subprocess
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from config.store import MONITOR_WORKFLOW, REPO_ROOT, dispatch_workflow, running_in_actions
@@ -77,6 +78,11 @@ FAILURE_BACKOFF_CAP = 4
 #: to do it.
 HANDOVER_ATTEMPTS = 3
 HANDOVER_BACKOFF = 5.0   # seconds, doubled per attempt
+#: The catalogue sync's four slots (UTC hours: 06:30, 12:30, 18:30 and 00:30
+#: IST, roughly). A segment ending in one of them also starts the catalogue
+#: workflow, after its own handover (:func:`start_catalogue_sync`).
+CATALOGUE_WORKFLOW = "catalogue-sync.yml"
+CATALOGUE_HOURS = frozenset({1, 7, 13, 19})
 
 #: Replaced by the tests so a retried handover costs no wall-clock time.
 _sleep: Callable[[float], None] = time.sleep
@@ -341,6 +347,37 @@ def hand_over(attempts: int = HANDOVER_ATTEMPTS) -> bool:
     return False
 
 
+def start_catalogue_sync(at: datetime) -> bool:
+    """Start the catalogue sync when this segment ends in one of its slots.
+    Best effort: one attempt, never raises, never retried, and called only
+    after :func:`hand_over`, so it can neither delay nor prevent the next
+    segment.
+
+    Why the worker: GitHub creates few of this repository's scheduled runs,
+    and a ``workflow_run`` trigger on this workflow never fires, because the
+    segments are dispatched with the run's ``GITHUB_TOKEN`` and GitHub
+    starts no workflow from that token's events — except a
+    ``workflow_dispatch``, the same call the handover makes.
+
+    ``scheduled=true`` tells the catalogue workflow this is not a person
+    pressing the button: it syncs only when the last recorded sync is at
+    least five hours old (``tools/catalogue_due.py``), so two segments
+    ending in the same hour, or a late cron run, never sync a slot twice.
+    Only from ``main``: a segment of another branch starts nothing here."""
+    if at.astimezone(timezone.utc).hour not in CATALOGUE_HOURS:
+        return False
+    if (os.environ.get("GITHUB_REF_NAME") or "main") != "main":
+        return False
+    try:
+        ok, message = dispatch_workflow(CATALOGUE_WORKFLOW, {"scheduled": "true"}, ref="main")
+    except Exception as exc:  # noqa: BLE001 - dispatch_workflow never raises; nor may this
+        ok, message = False, f"unexpected {type(exc).__name__}"
+    print("[worker] catalogue sync: dispatched" if ok
+          else f"::warning::catalogue sync not dispatched — {message}. The catalogue's own "
+               "schedule remains, and the next segment in a catalogue hour tries again.", flush=True)
+    return bool(ok)
+
+
 def describe_failure(exc: BaseException) -> str:
     """A failure for a public log: what kind it was, and an HTTP status when
     it has one. Never the exception's own text — a store's error message can
@@ -532,6 +569,8 @@ def run_loop(
         print("[worker] dry run: no next segment is dispatched", flush=True)
     elif chain and loop.stopped_reason not in ("nothing running", "store refused the worker"):
         loop.handed_over = hand_over()
+        # After the handover, whatever its result: the catalogue's own slot.
+        start_catalogue_sync(clock())
     if carry:
         print(f"::warning::{len(carry)} state record(s) were never saved this segment; "
               "an alert already sent for them may be sent again", flush=True)
@@ -552,4 +591,5 @@ __all__ = [
     "report_did_work",
     "run_loop",
     "seconds_until_next_due",
+    "start_catalogue_sync",
 ]
