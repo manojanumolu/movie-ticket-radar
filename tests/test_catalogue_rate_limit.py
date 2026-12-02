@@ -224,7 +224,7 @@ def test_on_demand_reads_are_unchanged_by_the_scheduled_stop(make_monitor, monke
     after a default read that carried a 429; only the scheduled pass stops."""
     a = films(make_monitor, 1, siblings=(("ET00999901", "4DX 3D"),))[0]
     p = RealDetail([a], [FakeResponse(200, build_payload(shows(D1), bookable_dates=(D1, D2))), R429, R429, R429,
-                         FakeResponse(200, build_payload(shows(D2))), FakeResponse(200, build_payload([]))])
+                         FakeResponse(200, build_payload(shows(D2), bookable_dates=(D2,), closed_dates=())), FakeResponse(200, build_payload([]))])
     snapshot = catalogue.read_detail(p, a)
     assert (a.event_code, D2) in p.requested() and catalogue.snapshot_rate_limited(snapshot)
 
@@ -403,3 +403,166 @@ def test_rotation_and_recovery_across_capped_syncs(make_monitor, monkeypatch):
     advance(monkeypatch, 7)
     _patch_provider(monkeypatch, Scripted(movies))                     # BookMyShow answers again
     assert catalogue.sync_region("hyderabad")["status"] is SyncStatus.OK
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Rotation across priority groups (Codex review of eee537c, blocker 1)
+# ──────────────────────────────────────────────────────────────────────────
+def test_a_throttled_never_detailed_film_does_not_starve_a_stale_detailed_one(make_monitor, monkeypatch):
+    """A never-detailed film (first group) refused on every sync used to be
+    the only film ever requested: the stale, detailed one behind it (second
+    group) was never refreshed."""
+    blocked, healthy = films(make_monitor, 2)
+    _patch_provider(monkeypatch, Scripted([healthy]))
+    catalogue.sync_region("hyderabad")
+    seeded = entry(healthy)["resolved_at"]
+
+    reads, failures = [], []
+    for _ in range(3):
+        advance(monkeypatch, 7)
+        p = Scripted([blocked, healthy], always_429={blocked.title})
+        _patch_provider(monkeypatch, p)
+        assert catalogue.sync_region("hyderabad")["throttled"] is True      # the same-pass stop is kept
+        reads.append(p.reads)
+        failures.append(entry(blocked)["detail_failed_at"])
+    assert reads[0] == [blocked.title]                                     # never-detailed first, as before
+    assert reads[1] == [healthy.title, blocked.title]                      # then the healthy film gets its turn
+    assert entry(healthy)["resolved_at"] != seeded                         # and is refreshed
+    assert failures == sorted(set(failures))                               # the refused one retried every sync
+    assert entry(blocked)["resolved_at"] is None                           # and never recorded as refreshed
+
+    advance(monkeypatch, 7)
+    _patch_provider(monkeypatch, Scripted([blocked, healthy]))             # it answers again
+    assert catalogue.sync_region("hyderabad")["status"] is SyncStatus.OK
+    assert catalogue.venues_from_entry(entry(blocked)) and "detail_failed_at" not in entry(blocked)
+
+
+def test_a_throttled_sibling_invalidated_film_does_not_starve_a_stale_detailed_one(make_monitor, monkeypatch):
+    """The same, when the refused film is in the first group because a
+    sibling change invalidated its detail."""
+    grown_from, healthy = films(make_monitor, 2)
+    _patch_provider(monkeypatch, Scripted([grown_from, healthy]))
+    catalogue.sync_region("hyderabad")
+    good = dict(entry(grown_from))
+    seeded = entry(healthy)["resolved_at"]
+    grown = replace(grown_from, variants=(("ET00999901", "IMAX 3D"),))
+
+    reads = []
+    for _ in range(3):
+        advance(monkeypatch, 7)
+        p = Scripted([grown, healthy], always_429={grown.title})
+        _patch_provider(monkeypatch, p)
+        catalogue.sync_region("hyderabad")
+        reads.append(p.reads)
+    assert reads[0] == [grown.title]
+    assert reads[1] == [healthy.title, grown.title]
+    assert entry(healthy)["resolved_at"] != seeded
+    kept = entry(grown_from)
+    assert kept["detail_stale"] is True and kept["venues"] == good["venues"]
+    assert kept["resolved_at"] == good["resolved_at"] and kept["detail_failed_at"]
+
+    advance(monkeypatch, 7)
+    _patch_provider(monkeypatch, Scripted([grown, healthy]))
+    assert catalogue.sync_region("hyderabad")["status"] is SyncStatus.OK
+    fresh = entry(grown_from)
+    assert "detail_stale" not in fresh and "detail_failed_at" not in fresh and fresh["resolved_at"] != good["resolved_at"]
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Provisional (first-time partial) detail is not fresh (blocker 2)
+# ──────────────────────────────────────────────────────────────────────────
+def test_a_first_time_partial_read_is_retried_before_the_ttl_and_cannot_report_ok(make_monitor, monkeypatch):
+    a = films(make_monitor, 1, siblings=(("ET00999901", "4DX 3D"),))[0]
+    partial = [FakeResponse(200, build_payload(shows(D1))), FakeResponse(503), FakeResponse(503), FakeResponse(503)]
+    _patch_provider(monkeypatch, RealDetail([a], partial))
+    assert catalogue.sync_region("hyderabad")["status"] is SyncStatus.PARTIAL
+    provisional = entry(a)
+    assert provisional["detail_incomplete"] is True and catalogue.venues_from_entry(provisional)
+    assert catalogue.is_stale(provisional)                                 # provisional, not fresh
+
+    # A listing rebuild keeps the provisional detail and its marker.
+    _patch_provider(monkeypatch, RealDetail([a], []))
+    catalogue.sync_region("hyderabad", detail=False)
+    assert entry(a)["venues"] == provisional["venues"] and entry(a)["detail_incomplete"] is True
+
+    # Still partial a little later: the sync re-reads it and says PARTIAL, not OK.
+    advance(monkeypatch, 1)
+    p = RealDetail([a], partial)
+    _patch_provider(monkeypatch, p)
+    result = catalogue.sync_region("hyderabad")
+    assert p.requested() and result["status"] is SyncStatus.PARTIAL and result["partial"] == 1
+
+    # Healthy 5 h 59 min after that — inside the six-hour TTL — it is retried and completed.
+    advance(monkeypatch, 5 + 59 / 60)
+    p = RealDetail([a], [FakeResponse(200, build_payload(shows(D1))), FakeResponse(200, build_payload([]))])
+    _patch_provider(monkeypatch, p)
+    result = catalogue.sync_region("hyderabad")
+    assert p.requested()[0] == (a.event_code, "")
+    assert result["status"] is SyncStatus.OK and result["detailed"] == 1
+    done = entry(a)
+    assert "detail_incomplete" not in done and "detail_failed_at" not in done and not catalogue.is_stale(done)
+
+
+def test_a_legacy_incomplete_row_is_not_fresh():
+    """Rows written before this change carry ``detail_incomplete`` with a
+    recent ``resolved_at`` and no ``detail_failed_at``."""
+    now = catalogue.to_iso(catalogue.now_ist())
+    assert catalogue.is_stale({"resolved_at": now, "detail_incomplete": True})
+    assert not catalogue.is_stale({"resolved_at": now})
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# The Explorer record is guarded on its own (blocker 3)
+# ──────────────────────────────────────────────────────────────────────────
+def _listing_only(movie):
+    """Split cache: the catalogue row for ``movie`` is listing-only."""
+    data = catalogue.load_catalogue("bookmyshow")
+    data["movies"] = [catalogue.entry_from_movie(movie) if catalogue.movie_from_entry(e).id == movie.id else e
+                      for e in data["movies"]]
+    catalogue.save_catalogue(data, mirror=False, platform="bookmyshow")
+
+
+def test_an_incomplete_refresh_keeps_a_complete_explorer_record_when_the_catalogue_row_is_unresolved(
+        make_monitor, monkeypatch):
+    a = films(make_monitor, 1, siblings=(("ET00999901", "4DX 3D"),))[0]
+    complete = [FakeResponse(200, build_payload(shows(D1))), FakeResponse(200, build_payload([]))]
+    _patch_provider(monkeypatch, RealDetail([a], complete))
+    catalogue.sync_region("hyderabad")
+    good = dict(explorer_snapshot.load()["movies"][a.id])
+    assert "missing_dates" not in good and good["venues"]
+    _listing_only(a)
+    assert not catalogue.is_detailed(entry(a))
+
+    advance(monkeypatch, 1)
+    partial = [FakeResponse(200, build_payload(shows(D2), bookable_dates=(D2,), closed_dates=())), FakeResponse(503), FakeResponse(503), FakeResponse(503)]
+    _patch_provider(monkeypatch, RealDetail([a], partial))
+    assert catalogue.sync_region("hyderabad")["status"] is SyncStatus.PARTIAL
+    kept = explorer_snapshot.load()["movies"][a.id]
+    assert kept["read_at"] == good["read_at"] and kept["venues"] == good["venues"]
+    assert kept["shows"] == good["shows"] and "missing_dates" not in kept
+    assert entry(a)["detail_incomplete"] is True                           # the catalogue's own fallback
+
+    advance(monkeypatch, 1)
+    _patch_provider(monkeypatch, RealDetail([a], [FakeResponse(200, build_payload(shows(D2), bookable_dates=(D2,), closed_dates=())),
+                                                  FakeResponse(200, build_payload([], bookable_dates=(D2,),
+                                                                                  closed_dates=()))]))
+    assert catalogue.sync_region("hyderabad")["status"] is SyncStatus.OK
+    replaced = explorer_snapshot.load()["movies"][a.id]
+    assert replaced["read_at"] != good["read_at"] and "missing_dates" not in replaced
+    assert {s[1] for s in replaced["shows"]} == {D2}
+    assert "detail_incomplete" not in entry(a)
+
+
+def test_a_partial_read_is_kept_for_the_explorer_where_no_complete_record_is_offered(make_monitor, monkeypatch):
+    a = films(make_monitor, 1, siblings=(("ET00999901", "4DX 3D"),))[0]
+    _patch_provider(monkeypatch, RealDetail([a], [FakeResponse(200, build_payload(shows(D1))),
+                                                  FakeResponse(200, build_payload([]))]))
+    catalogue.sync_region("hyderabad")
+    old = explorer_snapshot.load()["movies"][a.id]
+    _listing_only(a)
+    advance(monkeypatch, explorer_snapshot.MAX_AGE.total_seconds() / 3600 + 1)   # no longer offered
+    _patch_provider(monkeypatch, RealDetail([a], [FakeResponse(200, build_payload(shows(D1))),
+                                                  FakeResponse(503), FakeResponse(503), FakeResponse(503)]))
+    catalogue.sync_region("hyderabad")
+    now = explorer_snapshot.load()["movies"][a.id]
+    assert now["read_at"] != old["read_at"] and now["missing_dates"] == [""]   # partial, and says so

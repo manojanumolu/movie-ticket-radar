@@ -262,10 +262,12 @@ def is_detailed(entry: dict[str, Any]) -> bool:
 
 
 def is_stale(entry: dict[str, Any], *, at: datetime | None = None) -> bool:
-    """Is the detail older than ``DETAIL_TTL``, or invalidated (``detail_stale``:
-    the listing changed the film's premium siblings since it was read)?
-    Never-resolved counts as stale."""
-    if entry.get("detail_stale"):
+    """Is the detail older than ``DETAIL_TTL``, invalidated (``detail_stale``:
+    the listing changed the film's premium siblings since it was read), or
+    only provisional (``detail_incomplete``: the read behind it was partial)?
+    Never-resolved counts as stale. A provisional read is shown, flagged, but
+    never counts as fresh: the next sync retries it, whatever its age."""
+    if entry.get("detail_stale") or entry.get("detail_incomplete"):
         return True
     resolved = parse_iso(entry.get("resolved_at"))
     if resolved is None:
@@ -283,15 +285,22 @@ def _queue_time(entry: dict[str, Any]) -> datetime:
 
 
 def _pending_order(entry: dict[str, Any]) -> tuple[bool, datetime]:
-    """The detail pass's order. First group: films with no usable detail —
-    never detailed, or invalidated by a sibling change — in listing order,
-    except that one whose last attempt failed goes behind those not yet
-    tried, oldest failure first. Second
-    group: the rest, stalest first by :func:`_queue_time`."""
+    """The detail pass's order.
+
+    First: films with no usable detail — never detailed, or invalidated by a
+    sibling change — in listing order. Then the rest, the one touched longest
+    ago (:func:`_queue_time`) first.
+
+    A film whose last attempt did not produce a complete read
+    (``detail_failed_at`` is set; a complete read clears it) loses its place
+    in the first group and queues with the rest by the time of that attempt.
+    So a film refused on every sync (a 429 stops the pass at it) cannot hold
+    the others back, in its own group or the next: every film it was ahead
+    of, and every film last touched before it, gets its turn first, and it
+    is tried again after them — its ``resolved_at`` untouched."""
     first = not is_detailed(entry) or bool(entry.get("detail_stale"))
-    if first:
-        attempted = parse_iso(entry.get("detail_failed_at"))
-        return False, attempted or datetime.min.replace(tzinfo=now_ist().tzinfo)
+    if first and not entry.get("detail_failed_at"):
+        return False, datetime.min.replace(tzinfo=now_ist().tzinfo)
     return True, _queue_time(entry)
 
 
@@ -556,14 +565,16 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     elif detail:
         # Never-detailed films first — with them, films whose detail a sibling
         # change invalidated (they used to be emptied and so came first) —
-        # then the stalest. Within each group the film touched longest ago
-        # (``_queue_time``) goes first, so one that keeps failing rotates
-        # behind the rest instead of being first every time.
+        # then the stalest. A film whose last attempt failed queues with the
+        # stale ones by that attempt's time (``_pending_order``), so one that
+        # keeps failing rotates behind the rest instead of being first
+        # every time.
         pending = sorted(
             (e for e in entries if not is_detailed(e) or is_stale(e)),
             key=_pending_order,
         )[:detail_limit]
         say(f"resolving theatres/formats for {len(pending)} movie(s)")
+        explorer_good = _complete_explorer_records() if platform == "bookmyshow" else set()
         for index, entry in enumerate(pending):
             movie = movie_from_entry(entry)
             if index:
@@ -585,7 +596,10 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 _mark_failed(movie.id, attempted, mirror=False)
                 say(f"  {movie.title or movie.event_code}: unexpected {type(exc).__name__}")
                 continue
-            if _store_detail(snapshot, attempted):
+            _store_detail(snapshot, attempted)
+            # The Explorer's record is guarded on its own, not through the
+            # catalogue row: the two files can disagree.
+            if snapshot.complete or snapshot.movie.id not in explorer_good:
                 read.append(snapshot)
             detailed += int(snapshot.complete)
             partial += int(not snapshot.complete)
@@ -675,9 +689,26 @@ def snapshot_rate_limited(snapshot: Snapshot) -> bool:
     return any(rate_limited(failure.message) for failure in snapshot.failures)
 
 
+def _complete_explorer_records() -> set[str]:
+    """The films whose Showtime Explorer record is complete (no
+    ``missing_dates``) and still offered (``explorer.snapshot.movie_record``:
+    not older than its ``MAX_AGE``). An incomplete read never replaces one of
+    these; where there is none, a partial read is better than nothing and is
+    recorded with its missing dates. Best-effort: unreadable means none."""
+    try:
+        from explorer import snapshot as explorer_snapshot
+
+        data = explorer_snapshot.load()
+        return {movie_id for movie_id in data["movies"]
+                if (rec := explorer_snapshot.movie_record(movie_id, data=data)) is not None
+                and not rec.get("missing_dates")}
+    except Exception:  # noqa: BLE001 - the Explorer's snapshot must never fail a sync
+        return set()
+
+
 def _store_detail(snapshot: Snapshot, attempted: datetime) -> bool:
-    """The scheduled sync's write of one film's read. Returns whether it was
-    written (and so belongs in the Explorer's snapshot).
+    """The scheduled sync's write of one film's read to the catalogue.
+    Returns whether it was written.
 
     A complete read replaces the stored detail and clears any invalidation.
     An incomplete read is stored only for a film never detailed before

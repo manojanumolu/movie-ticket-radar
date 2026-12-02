@@ -173,9 +173,11 @@ def test_detail_throttling_keeps_the_city_and_flags_failed_and_partial_movies(ma
     assert rows[movie.id]["missing_dates"] == ["20260926"]
     assert failed_movie.id not in rows
 
+    # A partial read is provisional, not fresh: the next sync retries it as
+    # well as the failed film, though the detail TTL has not passed.
     result = catalogue.sync_region("hyderabad")
-    assert result["failed"] == 1 and result["partial"] == 0
-    assert calls[-1] == (failed_movie.id, None) and len(calls) == 4
+    assert result["failed"] == 1 and result["partial"] == 1
+    assert calls[3:] == [(movie.id, None), (movie.id, ["20260926"]), (failed_movie.id, None)]
     entry = catalogue.store_snapshot(Snapshot(movie, [], []), mirror=False)
     assert "detail_incomplete" not in entry
 
