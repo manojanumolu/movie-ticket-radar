@@ -52,13 +52,19 @@ EXPEDITED_DISCOVERY = ["config/firestore.py", "monitor/models.py",
 #: page and queueing the session cookie's deletion. Only an explicit refusal
 #: signs out. The gate, the session module and the recovery screen's wording.
 SESSION_RESTORE_RESILIENCE = ["auth/gate.py", "auth/session.py", "ui/restoring.py"]
+#: The catalogue sync is driven by the monitor's segment chain (GitHub's
+#: scheduler creates few of its scheduled runs), gated to four slots a day and
+#: to one sync per slot; the cron stays as the fallback. The monitor workflow
+#: itself is unchanged by it.
+CATALOGUE_SCHEDULE = [".github/workflows/catalogue-sync.yml"]
 
 
 def test_production_runtime_files_match_the_baseline():
     changed = git("diff", "--name-only", PRODUCTION, "HEAD", "--", *RUNTIME).split()
     assert changed == sorted(ADMIN_ONLY_CREATION + SINGLE_PASS_MONITOR + OWN_INTERVALS
                              + SMTP_ACCEPTANCE + CATALOGUE_DETAIL_WARNINGS
-                             + EXPEDITED_DISCOVERY + SESSION_RESTORE_RESILIENCE), changed
+                             + EXPEDITED_DISCOVERY + SESSION_RESTORE_RESILIENCE
+                             + CATALOGUE_SCHEDULE), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
@@ -83,10 +89,10 @@ def test_only_test_ci_can_change_on_release():
     # bookmyshow-monitor.yml is the baseline segment loop with one change (see above).
     # bookmyshow-monitor.yml: only the monitor ID's route out of the step env
     # (test_single_pass_monitor pins the exact change).
-    assert changed == [".github/workflows/bookmyshow-monitor.yml",
+    assert changed == [".github/workflows/bookmyshow-monitor.yml", ".github/workflows/catalogue-sync.yml",
                        ".github/workflows/monitor-maintenance.yml", ".github/workflows/tests.yml"]
     catalogue = git("show", "HEAD:.github/workflows/catalogue-sync.yml")
-    assert re.findall(r'cron:\s*"([^"]+)"', catalogue) == ["0 1,7,13,19 * * *"]
+    assert re.findall(r'cron:\s*"([^"]+)"', catalogue) == ["17 1,7,13,19 * * *"]
     tests = git("show", "HEAD:.github/workflows/tests.yml")
     lines = tests.splitlines()
     event_block = lines.index("on:")
