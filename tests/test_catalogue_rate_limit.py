@@ -240,9 +240,11 @@ def test_a_429_on_the_last_film_is_reported_as_throttled_with_nothing_skipped(ma
     monkeypatch.setattr(sync_catalogue, "enabled_locations", lambda: [sync_catalogue.get_location("hyderabad")])
     assert sync_catalogue.main([]) == 0
     out = capsys.readouterr().out
-    assert "rate limited (HTTP 429): 0 refresh(es) skipped" in out
+    # The scheduled (budgeted) sync: the last film, refused after two others
+    # answered, is the run's limit — deferred to the next sync, not failed.
+    assert "rate limited (HTTP 429): 1 refresh(es) skipped" in out
     assert ("::warning::Hyderabad catalogue details could not be fully refreshed for 1 movie(s). BookMyShow "
-            "rate-limited the refresh (HTTP 429); the detail pass stopped and skipped 0 movie refresh(es).") in out
+            "rate-limited the refresh (HTTP 429); the detail pass stopped and skipped 1 movie refresh(es).") in out
     state = catalogue.sync_state("hyderabad")
     assert state["status"] is SyncStatus.PARTIAL and "rate-limited" in state["message"]
 

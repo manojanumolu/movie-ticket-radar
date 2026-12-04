@@ -164,14 +164,18 @@ def test_the_budget_grows_while_bookmyshow_answers_and_never_passes_its_cap(make
 
 
 # ── HTTP 429: stop, cool down, resume gradually ────────────────────────────
-def test_a_refusal_stops_the_pass_halves_the_budget_and_starts_a_cooldown(make_monitor, monkeypatch):
+def test_a_refusal_stops_the_pass_sets_the_budget_to_what_was_answered_and_starts_a_cooldown(make_monitor,
+                                                                                            monkeypatch):
     movies = films(make_monitor, 20)
     p = Counted(movies, refuse_after=4)
     result = sync(p, monkeypatch)
     assert p.reads == [m.title for m in movies[:5]]                   # four answered, the fifth refused, stop
     assert result["throttled"] is True and result["status"] is SyncStatus.PARTIAL
     rec = record()
-    assert rec["rate_limited_at"] and rec["request_budget"] == max(catalogue.BUDGET_MIN, 15 // 2)
+    # Four films answered (3 planned requests each) before the fifth was
+    # refused: BookMyShow's limit this run was 12, and that is now the
+    # budget and its ceiling.
+    assert rec["rate_limited_at"] and rec["request_budget"] == rec["request_ceiling"] == 12
     assert "rate-limited" in rec["message"]
 
 
@@ -191,12 +195,13 @@ def test_a_run_inside_the_cooldown_reads_only_the_listing(make_monitor, monkeypa
 def test_after_the_cooldown_the_next_slot_resumes_where_the_last_one_stopped(make_monitor, monkeypatch):
     movies = films(make_monitor, 10)
     sync(Counted(movies, refuse_after=2), monkeypatch)              # films 0, 1 read; 2 refused
+    assert "detail_failed_at" not in entry(movies[2])                # the run's limit, not the film's fault
     advance(monkeypatch, 6)                                          # the next slot
     p = Counted(movies)
     result = sync(p, monkeypatch)
-    assert p.reads == [movies[3].title, movies[4].title]           # never-detailed first, the refused one later
+    assert p.reads == [movies[2].title, movies[3].title]           # the refused film first, then the queue
     assert "throttled" not in result
-    assert record()["request_budget"] == catalogue.BUDGET_MIN + catalogue.BUDGET_STEP   # growing again
+    assert record()["request_budget"] == catalogue.BUDGET_MIN       # held at the ceiling the refusal showed
 
 
 def test_a_cooldown_survives_between_runs_in_the_committed_file(make_monitor, monkeypatch):
@@ -335,3 +340,87 @@ def test_the_pace_between_films_is_slower_than_the_old_one():
     assert catalogue.RATE_LIMIT_COOLDOWN < timedelta(hours=6)        # the next slot always resumes
     assert catalogue.SYNC_REFRESH_AGE >= catalogue.DETAIL_TTL
     assert suite.SUITE_NOW                                           # the suite's clock drives every age here
+
+
+# ── production, 4 Dec: the refusal is the run's limit, not a film's ───────
+# Run #242 (47344884806): 20 detail requests answered, then the 21st —
+# Bokshi's second date — refused; run #239: 21 answered, the 22nd refused.
+# The refused film was marked ``detail_failed_at`` and sent behind every
+# other film, so whichever film met the limit — often an expensive one, or
+# one already days old — waited behind films refreshed hours earlier; and
+# the budget then climbed 8 a run back past ~21 into the next refusal.
+def test_a_film_refused_after_others_answered_keeps_its_place_and_goes_first(make_monitor, monkeypatch):
+    movies = films(make_monitor, 12)
+    sync(Counted(movies, refuse_after=3), monkeypatch)
+    refused = movies[3]
+    assert not entry(refused).get("detail_failed_at") and entry(refused).get("resolved_at") is None
+    advance(monkeypatch, 6)
+    p = Counted(movies)
+    sync(p, monkeypatch)
+    assert p.reads[0] == refused.title
+
+
+def test_a_partial_read_cut_short_by_the_run_limit_keeps_good_detail_and_its_place(make_monitor, monkeypatch):
+    [a, b] = films(make_monitor, 2)
+    _patch_provider(monkeypatch, RealDetail([a, b], [ok(), ok()]))
+    catalogue.sync_region("hyderabad")                              # both complete
+    good = entry(b)
+    advance(monkeypatch, 13)
+    # a answers; b's default date answers, its second date is refused.
+    _patch_provider(monkeypatch, RealDetail([a, b], [ok(), ok(D1, (D1, D2)), R429, R429, R429]))
+    result = catalogue.sync_region("hyderabad", budgeted=True)
+    assert result["throttled"] is True
+    after = entry(b)
+    assert after["resolved_at"] == good["resolved_at"] and after["venues"] == good["venues"]   # nothing replaced
+    assert "detail_failed_at" not in after                          # and it keeps its place
+    assert catalogue._pending_order(after) < catalogue._pending_order(entry(a))
+
+
+def test_a_film_refused_as_the_run_s_first_still_rotates_back(make_monitor, monkeypatch):
+    """Refused with nothing read before it, the refusal may be the film's own:
+    it moves behind the others (PR #16), so it cannot block the queue."""
+    movies = films(make_monitor, 4)
+    sync(Counted(movies, refuse_after=0), monkeypatch)
+    assert entry(movies[0])["detail_failed_at"]
+    advance(monkeypatch, 6)
+    p = Counted(movies)
+    sync(p, monkeypatch)
+    assert p.reads[0] == movies[1].title
+
+
+def test_after_a_refusal_the_budget_holds_at_what_was_answered_before_probing():
+    limit, ceiling, clean = catalogue.next_budget(26, 24, throttled=True, waiting=31, accepted=21)   # run #242
+    assert (limit, ceiling, clean) == (21, 21, 0)
+    budgets = []
+    for _ in range(9):
+        limit, ceiling, clean = catalogue.next_budget(limit, limit, throttled=False, waiting=20,
+                                                      ceiling=ceiling, clean_runs=clean)
+        budgets.append(limit)
+    assert budgets == [21, 21, 21, 23, 23, 23, 23, 25, 25]          # +2 only after four clean runs at it
+    assert catalogue.next_budget(18, 18, throttled=False, waiting=5)[0] == 18 + catalogue.BUDGET_STEP   # never refused
+
+
+def test_the_ceiling_survives_in_the_committed_record(make_monitor, monkeypatch):
+    movies = films(make_monitor, 12)
+    sync(Counted(movies, refuse_after=3), monkeypatch)
+    saved = json.loads(json.dumps(catalogue.load_catalogue()))["sync"]["hyderabad"]
+    assert saved["request_ceiling"] == saved["request_budget"] == 9 and saved["ceiling_clean_runs"] == 0
+
+
+def test_every_stale_film_gets_a_turn_under_a_fixed_per_run_limit(make_monitor, monkeypatch):
+    """Twelve films, BookMyShow answering 4 reads a run and refusing the 5th:
+    every film is read within the next few runs, in turn, none twice before
+    all have been read once — whichever film the refusal lands on."""
+    movies = films(make_monitor, 12)
+    p = Counted(movies)
+    _patch_provider(monkeypatch, p)
+    catalogue.sync_region("hyderabad")                              # everything detailed once
+    advance(monkeypatch, 13)
+    seen: list[str] = []
+    for _ in range(5):
+        q = Counted(movies, refuse_after=4)
+        sync(q, monkeypatch)
+        seen += q.reads[:4]                                          # the answered ones
+        advance(monkeypatch, 6)
+    first = seen[:12]
+    assert len(set(first)) == 12, first
