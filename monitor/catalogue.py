@@ -45,8 +45,43 @@ from platforms.base import PlatformBlocked, PlatformError
 #: two-minute job and hammering BookMyShow a hundred times in a row.
 DETAIL_LIMIT = 60
 
-#: Politeness gap between per-movie detail requests, in seconds.
-DETAIL_DELAY = 1.2
+#: Gap between two films' detail reads, in seconds. The adapter keeps its
+#: own one-second gap between a film's requests (dates, premium siblings);
+#: this is the pause between films. From 13 Sep to 27 Nov a full pass of
+#: ~140 requests at the old 1.2 s gap was answered every time; since 27 Nov
+#: BookMyShow refuses the runner (HTTP 429) after roughly 20–30 requests at
+#: that pace (run #239: the 22nd), so the scheduled sync now reads fewer
+#: films per run, slower.
+DETAIL_DELAY = 4.0
+
+#: The scheduled sync's request budget (``plan_budget``): how many detail
+#: requests one run may plan, counted with ``request_cost``. It starts at
+#: ``BUDGET_START`` — below the 21 requests run #239 had answered when its
+#: 22nd was refused — grows by ``BUDGET_STEP`` after every run that used it in full
+#: without a refusal, and after a refusal drops to half of what that run had
+#: sent, never below ``BUDGET_MIN``. Persisted in the city's sync record, so
+#: it carries across runs.
+BUDGET_START = 18
+BUDGET_STEP = 8
+BUDGET_MIN = 8
+BUDGET_MAX = 160
+
+#: After a refusal, the next scheduled run inside this window reads only the
+#: city listing (one request), not details: the same workload is not
+#: restarted against a limit that has just said no. Shorter than the six
+#: hours between slots, so the next slot always resumes.
+RATE_LIMIT_COOLDOWN = timedelta(hours=2)
+
+#: The scheduled sync re-reads a film's complete detail only once it is this
+#: old (``DETAIL_TTL`` still decides what the app itself treats as stale), so
+#: each film is read about twice a day instead of four times: what is new,
+#: invalidated or provisional always goes first, then the oldest.
+SYNC_REFRESH_AGE = timedelta(hours=12)
+
+#: A film whose detail is older than this — the Showtime Explorer's own
+#: ``MAX_AGE`` — or that was never detailed, is *overdue*: the run is
+#: reported PARTIAL while any listed film is.
+DETAIL_OVERDUE = timedelta(hours=30)
 
 #: How long a movie's resolved theatre/format detail is trusted before a sync
 #: re-reads it. Theatres are added as a release approaches and drop off as
@@ -372,15 +407,33 @@ def sync_state(region_slug: str = "", platform: str = "bookmyshow") -> dict[str,
     }
 
 
+#: Sync-record fields the scheduled sync carries from run to run: a run that
+#: does not set them (a failed listing, an unbudgeted sync) keeps them.
+CARRIED = ("request_budget", "rate_limited_at")
+
+
+def _sync_record(region_slug: str, platform: str = "bookmyshow") -> dict[str, Any]:
+    raw = (load_catalogue(platform).get("sync") or {}).get(region_slug)
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
 def _record_sync(region_slug: str, status: SyncStatus, message: str = "",
-                 movie_count: int = 0, *, mirror: bool, platform: str = "bookmyshow") -> None:
+                 movie_count: int = 0, *, mirror: bool, platform: str = "bookmyshow",
+                 extra: dict[str, Any] | None = None) -> None:
     catalogue = load_catalogue(platform)
-    catalogue.setdefault("sync", {})[region_slug] = {
+    previous = (catalogue.get("sync") or {}).get(region_slug)
+    previous = previous if isinstance(previous, dict) else {}
+    record = {
         "status": status.value,
         "message": message,
         "at": to_iso(now_ist()),
         "movie_count": movie_count,
     }
+    record.update({k: previous[k] for k in CARRIED if previous.get(k) is not None})
+    record.update({k: v for k, v in (extra or {}).items() if v is not None})
+    if extra is not None and extra.get("rate_limited_at") is None:
+        record.pop("rate_limited_at", None)
+    catalogue.setdefault("sync", {})[region_slug] = record
     catalogue["updated_at"] = to_iso(now_ist())
     save_catalogue(catalogue, mirror=mirror, platform=platform)
 
@@ -460,8 +513,62 @@ def remove_entry(movie_id: str, *, mirror: bool = True) -> None:
 # ──────────────────────────────────────────────────────────────────────────
 # Syncing a city
 # ──────────────────────────────────────────────────────────────────────────
+def request_cost(entry: dict[str, Any]) -> int:
+    """How many detail requests reading this film plans: its base event and
+    every premium sibling, on each date the read covers — the platform's
+    default date plus up to ``DATE_SWEEP - 1`` more it lists. A film never
+    detailed is costed at the full ``DATE_SWEEP``. (A request the adapter
+    retries after a 429 or 5xx counts once here; the pass stops at the
+    first film a 429 refused.)"""
+    movie = movie_from_entry(entry)
+    dates = DATE_SWEEP
+    if is_detailed(entry):
+        dates = min(DATE_SWEEP, max(1, len(entry.get("bookable_dates") or ())))
+    return (1 + len(movie.variant_codes)) * dates
+
+
+def plan_budget(record: dict[str, Any] | None, at: datetime) -> tuple[int, datetime | None]:
+    """(this run's request budget, the cooldown's end if one is running) from
+    the city's last sync record. 0 while a cooldown runs."""
+    record = record if isinstance(record, dict) else {}
+    limited = parse_iso(record.get("rate_limited_at"))
+    if limited is not None and at < limited + RATE_LIMIT_COOLDOWN:
+        return 0, limited + RATE_LIMIT_COOLDOWN
+    try:
+        budget = int(record.get("request_budget") or BUDGET_START)
+    except (TypeError, ValueError):
+        budget = BUDGET_START
+    return max(BUDGET_MIN, min(BUDGET_MAX, budget)), None
+
+
+def next_budget(budget: int, used: int, *, throttled: bool, waiting: int) -> int:
+    """Additive increase, multiplicative decrease. A refusal: half of what
+    this run had planned when it came. A run that had more to read than its
+    budget allowed and was not refused: one step more. Otherwise unchanged."""
+    if throttled:
+        return max(BUDGET_MIN, used // 2)
+    if budget and waiting:
+        return min(BUDGET_MAX, budget + BUDGET_STEP)
+    return max(BUDGET_MIN, min(BUDGET_MAX, budget or BUDGET_START))
+
+
+def _needs_refresh(entry: dict[str, Any], at: datetime) -> bool:
+    """Is the film queued for the scheduled sync? Never detailed, invalidated
+    or provisional (``is_stale`` says so whatever its age), or complete but
+    ``SYNC_REFRESH_AGE`` old."""
+    if not is_detailed(entry) or entry.get("detail_stale") or entry.get("detail_incomplete"):
+        return True
+    resolved = parse_iso(entry.get("resolved_at"))
+    return resolved is None or at - resolved >= SYNC_REFRESH_AGE
+
+
+def _overdue(entry: dict[str, Any], at: datetime) -> bool:
+    resolved = parse_iso(entry.get("resolved_at"))
+    return resolved is None or at - resolved > DETAIL_OVERDUE
+
+
 def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool = False,
-                detail_limit: int = DETAIL_LIMIT, detail: bool = True,
+                detail_limit: int = DETAIL_LIMIT, detail: bool = True, budgeted: bool = False,
                 on_progress: Callable[[str], None] | None = None) -> dict[str, Any]:
     """Read a city's listing and cache it. Never raises.
 
@@ -469,6 +576,14 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     as it was — a bot check must not be allowed to look like "the city has no
     movies today", because tomorrow the UI would show an empty grid and the
     user would believe it.
+
+    ``budgeted`` (the scheduled sync): the detail pass plans at most the
+    city's request budget (``plan_budget``, carried in its sync record) and
+    reads nothing during a cooldown after a refusal; films are queued by
+    ``_needs_refresh`` (new, invalidated or provisional first, then the
+    oldest); what the budget leaves waits for the next run, its stored
+    detail untouched. Without it, the pass is the unbudgeted one (every film
+    past ``DETAIL_TTL``, up to ``detail_limit``).
     """
     # Flushed, so each line's Actions timestamp is when it happened (the job
     # pipes stdout; buffered, every line carried the run's last timestamp).
@@ -479,6 +594,9 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         say(message)
         return {"ok": False, "status": SyncStatus.ERROR, "message": message, "movies": 0}
     provider = get_provider(platform)
+    started = now_ist()
+    budget, cooldown_until = (plan_budget(_sync_record(region_slug, platform), started)
+                              if budgeted else (None, None))
 
     try:
         movies = provider.list_movies(region_slug)
@@ -542,6 +660,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     _upsert(entries, region_slug=region_slug, mirror=mirror, platform=platform)
 
     detailed = failed = partial = deferred = 0
+    waiting = used = 0
     throttled = False
     #: This sync's reads, kept for the Showtime Explorer's snapshot (below).
     read: list[Snapshot] = []
@@ -569,13 +688,28 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         # stale ones by that attempt's time (``_pending_order``), so one that
         # keeps failing rotates behind the rest instead of being first
         # every time.
-        pending = sorted(
-            (e for e in entries if not is_detailed(e) or is_stale(e)),
-            key=_pending_order,
-        )[:detail_limit]
+        queued = (lambda e: _needs_refresh(e, started)) if budgeted else (
+            lambda e: not is_detailed(e) or is_stale(e))
+        pending = sorted((e for e in entries if queued(e)), key=_pending_order)[:detail_limit]
+        if budget == 0:
+            waiting = len(pending)
+            say(f"detail refresh paused until {to_iso(cooldown_until)[:16]} (cooldown after BookMyShow "
+                f"rate-limited a sync); {waiting} movie(s) waiting, stored detail kept")
+            pending = []
+        elif budget is not None:
+            say(f"request budget: {budget} detail request(s) for {len(pending)} movie(s) due a refresh")
         say(f"resolving theatres/formats for {len(pending)} movie(s)")
         for index, entry in enumerate(pending):
             movie = movie_from_entry(entry)
+            cost = request_cost(entry)
+            if budget is not None and index and used + cost > budget:
+                # The first film always goes, whatever its cost, so an
+                # expensive one at the front cannot block the queue forever.
+                waiting = len(pending) - index
+                say(f"  request budget reached ({used} of {budget} planned): "
+                    f"{waiting} movie(s) wait for the next sync, stored detail kept")
+                break
+            used += cost
             if index:
                 provider_sleep(provider, DETAIL_DELAY)
             attempted = now_ist()
@@ -621,14 +755,43 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         record_explorer_snapshot(region_slug, read, entries, mirror=mirror, say=say)
 
     incomplete = failed + partial + deferred
-    status = SyncStatus.PARTIAL if incomplete or throttled else SyncStatus.OK
-    message = (
-        f"Showtime details could not be fully refreshed for {incomplete} movie(s). "
-        "Some theatres, formats or showtimes may be missing."
-        + (f" BookMyShow rate-limited the refresh (HTTP 429); it stopped early and skipped "
-           f"{deferred} movie refresh(es)." if throttled else "")
-    ) if status is SyncStatus.PARTIAL else ""
-    _record_sync(region_slug, status, message, movie_count=len(entries), mirror=mirror, platform=platform)
+    finished = now_ist()
+    overdue = 0
+    if budgeted and detail:
+        current = {movie_from_entry(e).id: e for e in list_entries(region_slug, platform)}
+        overdue = sum(_overdue(current.get(movie_from_entry(e).id, e), finished) for e in entries)
+    paused = budget == 0 and waiting > 0
+    status = SyncStatus.PARTIAL if incomplete or throttled or overdue or paused else SyncStatus.OK
+    message = " ".join(part for part in (
+        (f"Showtime details could not be fully refreshed for {incomplete} movie(s). "
+         "Some theatres, formats or showtimes may be missing.") if incomplete or throttled else "",
+        (f"BookMyShow rate-limited the refresh (HTTP 429); it stopped early and skipped "
+         f"{deferred} movie refresh(es).") if throttled else "",
+        (f"Detail refresh paused until {to_iso(cooldown_until)[11:16]} after BookMyShow rate-limited a "
+         f"sync; {waiting} movie(s) wait, their stored details kept.") if paused else "",
+        (f"{overdue} movie(s) have details older than {int(DETAIL_OVERDUE.total_seconds() // 3600)} h "
+         "or none yet; they are refreshed a few per sync to stay within BookMyShow's limits.")
+        if overdue else "",
+    ) if part) if status is SyncStatus.PARTIAL else ""
+    extra = None
+    if budget is not None:
+        previous = _sync_record(region_slug, platform)
+        if budget:
+            following = next_budget(budget, used, throttled=throttled, waiting=waiting)
+        else:   # a cooldown run reads nothing: the budget it found stands
+            following = plan_budget({**previous, "rate_limited_at": None}, finished)[0]
+        extra = {
+            "request_budget": following,
+            "requests_planned": used,
+            "details_refreshed": detailed + partial,
+            "details_waiting": waiting + deferred,
+            "details_overdue": overdue,
+            "rate_limited_at": to_iso(finished) if throttled else previous.get("rate_limited_at"),
+        }
+        say(f"budget: {used} of {budget} request(s) planned; next sync's budget {extra['request_budget']}"
+            + (f"; cooldown until {to_iso(finished + RATE_LIMIT_COOLDOWN)[:16]}" if throttled else ""))
+    _record_sync(region_slug, status, message, movie_count=len(entries), mirror=mirror, platform=platform,
+                 extra=extra)
     return {
         "ok": True,
         "status": status,
@@ -637,6 +800,8 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         "failed": failed,
         "partial": partial,
         **({"throttled": True, "deferred": deferred} if throttled else {}),
+        **({"budget": budget, "planned": used, "waiting": waiting, "overdue": overdue}
+           if budget is not None else {}),
     }
 
 
@@ -796,9 +961,13 @@ def ensure_detail(movie_id: str, *, mirror: bool = True) -> tuple[dict[str, Any]
 
 
 __all__ = [
+    "BUDGET_START",
     "DATE_SWEEP",
     "DETAIL_LIMIT",
+    "DETAIL_OVERDUE",
     "DETAIL_TTL",
+    "RATE_LIMIT_COOLDOWN",
+    "SYNC_REFRESH_AGE",
     "SyncStatus",
     "ensure_detail",
     "entry_from_movie",
@@ -809,6 +978,8 @@ __all__ = [
     "listings_from_entry",
     "listings_from_showtimes",
     "merge_snapshots",
+    "next_budget",
+    "plan_budget",
     "platform_of",
     "rate_limited",
     "sale_dates_for_catalogue",
@@ -818,6 +989,7 @@ __all__ = [
     "movie_from_entry",
     "refresh_entry",
     "remove_entry",
+    "request_cost",
     "resolve_url",
     "search_entries",
     "siblings_changed",
