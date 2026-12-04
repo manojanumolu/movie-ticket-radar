@@ -78,6 +78,7 @@ from ui import avatar  # noqa: E402
 from ui import detail  # noqa: E402
 from ui import explorer  # noqa: E402
 from ui import home  # noqa: E402
+from ui import catalogue_schedule as schedule  # noqa: E402
 from ui import catalogue_view as cv  # noqa: E402
 from ui import components as C  # noqa: E402
 from ui import flow  # noqa: E402
@@ -1079,6 +1080,15 @@ def page_settings(settings) -> None:
         state = view.sync
         C.catalogue_banner(state["status"].value, state["message"],
                            flow.ago(state["at"]), len(view.movies))
+        # When the next automatic sync is expected: read from the workflow's
+        # crons and its due rule, display only (ui/catalogue_schedule.py).
+        try:
+            moment = now_ist()
+            upcoming = schedule.next_sync(catalogue.load_catalogue().get("sync"), moment)
+            for kind, text in schedule.lines(upcoming, moment):
+                C.status_line(kind, text)
+        except Exception:  # noqa: BLE001 - a display aid must never break the Settings page
+            C.status_line("info", "Next catalogue sync: not available right now.")
         st.caption(
             "The movie list, the theatres each movie plays at and the formats they run "
             "are synced by a scheduled background job and stored in the repository. "

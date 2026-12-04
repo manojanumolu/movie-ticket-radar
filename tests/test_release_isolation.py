@@ -57,6 +57,9 @@ SESSION_RESTORE_RESILIENCE = ["auth/gate.py", "auth/session.py", "ui/restoring.p
 #: sync per slot; the monitor's segment chain is an optional further fallback.
 #: The monitor workflow itself is unchanged by it.
 CATALOGUE_SCHEDULE = [".github/workflows/catalogue-sync.yml"]
+#: The Movie catalogue card says when the next automatic sync is expected,
+#: read from that workflow's crons and due rule (display only; app.py draws it).
+CATALOGUE_NEXT_SYNC_DISPLAY = ["ui/catalogue_schedule.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -64,7 +67,7 @@ def test_production_runtime_files_match_the_baseline():
     assert changed == sorted(ADMIN_ONLY_CREATION + SINGLE_PASS_MONITOR + OWN_INTERVALS
                              + SMTP_ACCEPTANCE + CATALOGUE_DETAIL_WARNINGS
                              + EXPEDITED_DISCOVERY + SESSION_RESTORE_RESILIENCE
-                             + CATALOGUE_SCHEDULE), changed
+                             + CATALOGUE_SCHEDULE + CATALOGUE_NEXT_SYNC_DISPLAY), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
