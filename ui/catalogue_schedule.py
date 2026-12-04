@@ -176,7 +176,10 @@ def lines(info: NextSync | None, now: datetime) -> list[tuple[str, str]]:
     """(kind, text) for ``components.status_line``, in order."""
     if info is None:
         return [("info", "Next catalogue sync: not available — the schedule could not be read here.")]
-    out = [("wait", f"Next catalogue sync: {clock(info.at, now)}")]
+    # An opportunity, never a promise: GitHub may run it late or not at all
+    # (4 Dec: it created none of the 07 UTC slot's three runs).
+    out = [("wait", f"Next catalogue sync: {clock(info.at, now)} — "
+                    f"{'recovery' if info.recovery else 'scheduled'} opportunity, not a guaranteed time")]
     if info.recovery:
         missed = ", ".join(short(t, now) for t in info.missed) or "earlier"
         out.append(("info", f"Next recovery opportunity: {clock(info.at, now)} — this slot's scheduled run "

@@ -1,0 +1,36 @@
+name: Catalogue heartbeat
+
+# An hourly clock for the catalogue sync that needs neither GitHub's
+# scheduler (which creates almost none of this repository's scheduled runs)
+# nor a running ticket monitor. See tools/catalogue_heartbeat.py.
+#
+# Each run's only job sits in the "catalogue-heartbeat" environment. That
+# environment's wait timer (Settings → Environments → catalogue-heartbeat →
+# Wait timer: 60 minutes) holds the job for an hour before a runner is used.
+# Then it starts the catalogue's due check (catalogue-sync.yml, scheduled:
+# true — a slot still syncs once) and the next heartbeat. Without the wait
+# timer the job finds it started too soon and stops the chain.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: catalogue-heartbeat
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: catalogue-heartbeat
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          sparse-checkout: tools/catalogue_heartbeat.py
+          sparse-checkout-cone-mode: false
+      - name: Start the catalogue's due check and the next heartbeat
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/catalogue_heartbeat.py tick

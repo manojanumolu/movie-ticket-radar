@@ -92,7 +92,9 @@ def test_only_test_ci_can_change_on_release():
     # bookmyshow-monitor.yml is the baseline segment loop with one change (see above).
     # bookmyshow-monitor.yml: only the monitor ID's route out of the step env
     # (test_single_pass_monitor pins the exact change).
-    assert changed == [".github/workflows/bookmyshow-monitor.yml", ".github/workflows/catalogue-sync.yml",
+    # catalogue-heartbeat.yml: the catalogue's hourly clock (no schedule, no secret).
+    assert changed == [".github/workflows/bookmyshow-monitor.yml", ".github/workflows/catalogue-heartbeat.yml",
+                       ".github/workflows/catalogue-sync.yml",
                        ".github/workflows/monitor-maintenance.yml", ".github/workflows/tests.yml"]
     catalogue = git("show", "HEAD:.github/workflows/catalogue-sync.yml")
     assert re.findall(r'cron:\s*"([^"]+)"', catalogue) == ["17 1,7,13,19 * * *", "47 2,8,14,20 * * *", "37 4,10,16,22 * * *"]

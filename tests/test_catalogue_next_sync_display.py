@@ -82,7 +82,7 @@ def test_a_slot_already_synced_is_never_shown_as_next():
     assert info.at == at("2026-12-04T13:17:00+00:00") and info.recovery is False
     assert info.recovery_next == (at("2026-12-04T14:47:00+00:00"), at("2026-12-04T16:37:00+00:00"))
     lines = text(info, now)
-    assert lines.splitlines()[0] == "Next catalogue sync: 6:47 PM IST"
+    assert lines.splitlines()[0] == "Next catalogue sync: 6:47 PM IST — scheduled opportunity, not a guaranteed time"
     assert "Next scheduled opportunity: 6:47 PM IST · recovery if GitHub misses it: 8:17 PM, 10:07 PM." in lines
     assert "Last successful catalogue sync: 1:20 PM IST" in lines
     assert "2:17 PM" not in lines and "4:07 PM" not in lines
@@ -97,7 +97,7 @@ def test_a_missed_first_opportunity_shows_the_recovery():
     assert info.missed == (at("2026-12-04T07:17:00+00:00"),)
     assert info.scheduled == at("2026-12-04T13:17:00+00:00")
     lines = text(info, now)
-    assert lines.splitlines()[0] == "Next catalogue sync: 2:17 PM IST"
+    assert lines.splitlines()[0] == "Next catalogue sync: 2:17 PM IST — recovery opportunity, not a guaranteed time"
     assert "Next recovery opportunity: 2:17 PM IST — this slot's scheduled run (12:47 PM) has not synced; " \
            "another recovery at 4:07 PM." in lines
     assert "Next scheduled opportunity: 6:47 PM IST (the following slot)." in lines
