@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-04T13:20:47.640175+05:30",
+  "updated_at": "2026-12-04T19:04:24.816397+05:30",
   "movies": {
     "bookmyshow:ET00516269": {
       "region": "hyderabad",
@@ -6513,630 +6513,6 @@
         ]
       },
       "shows": []
-    },
-    "bookmyshow:ET00526323": {
-      "region": "hyderabad",
-      "read_at": "2026-11-29T02:20:19.483456+05:30",
-      "venues": {
-        "ALUC": [
-          "ALLU Cinemas",
-          "Kokapet"
-        ],
-        "CVMU": [
-          "Cineverse Multiplex",
-          "Uppal"
-        ],
-        "AKYJ": [
-          "INOX",
-          "Ashoka One, 4K LASER Dolby ATMOS: Kukatpally"
-        ],
-        "MMCA": [
-          "Miraj Cinemas",
-          "CineTown, Miyapur"
-        ],
-        "MCSS": [
-          "Miraj Cinemas",
-          "Shalini Shivani, Kothapet"
-        ],
-        "MRAA": [
-          "Miraj Cinemas",
-          "A2A Central Mall, Balanagar"
-        ],
-        "MRGT": [
-          "Miraj Cinemas",
-          "Geeta, Chandanagar"
-        ],
-        "MRRG": [
-          "Miraj Cinemas",
-          "Raghavendra, Malkajgiri"
-        ],
-        "MMAH": [
-          "MovieMax",
-          "AMR, ECIL Secunderabad"
-        ]
-      },
-      "shows": [
-        [
-          "MMCA",
-          "20261217",
-          "0930",
-          "09:30 AM",
-          "",
-          "",
-          "27765",
-          0
-        ],
-        [
-          "MMCA",
-          "20261217",
-          "1245",
-          "12:45 PM",
-          "",
-          "",
-          "27767",
-          0
-        ],
-        [
-          "MMCA",
-          "20261217",
-          "1600",
-          "04:00 PM",
-          "",
-          "",
-          "27768",
-          0
-        ],
-        [
-          "MMCA",
-          "20261217",
-          "1915",
-          "07:15 PM",
-          "",
-          "",
-          "27769",
-          0
-        ],
-        [
-          "MMCA",
-          "20261217",
-          "2230",
-          "10:30 PM",
-          "",
-          "",
-          "27770",
-          0
-        ],
-        [
-          "MMAH",
-          "20261217",
-          "0830",
-          "08:30 AM",
-          "Laser & 7.1",
-          "",
-          "64140",
-          0
-        ],
-        [
-          "MMAH",
-          "20261217",
-          "1435",
-          "02:35 PM",
-          "Laser & 7.1",
-          "",
-          "64142",
-          0
-        ],
-        [
-          "MMAH",
-          "20261217",
-          "2320",
-          "11:20 PM",
-          "Laser & 7.1",
-          "",
-          "64145",
-          0
-        ],
-        [
-          "MCSS",
-          "20261217",
-          "0930",
-          "09:30 AM",
-          "",
-          "",
-          "74114",
-          0
-        ],
-        [
-          "MCSS",
-          "20261217",
-          "1245",
-          "12:45 PM",
-          "",
-          "",
-          "74120",
-          0
-        ],
-        [
-          "MCSS",
-          "20261217",
-          "1600",
-          "04:00 PM",
-          "",
-          "",
-          "74121",
-          0
-        ],
-        [
-          "MCSS",
-          "20261217",
-          "1915",
-          "07:15 PM",
-          "",
-          "",
-          "74122",
-          0
-        ],
-        [
-          "MCSS",
-          "20261217",
-          "2230",
-          "10:30 PM",
-          "",
-          "",
-          "74123",
-          0
-        ],
-        [
-          "CVMU",
-          "20261217",
-          "1315",
-          "01:15 PM",
-          "4K Rgb Laser Large Screen Dolby Atmos",
-          "",
-          "5496",
-          0
-        ],
-        [
-          "AKYJ",
-          "20261217",
-          "1145",
-          "11:45 AM",
-          "",
-          "",
-          "35435",
-          0
-        ],
-        [
-          "AKYJ",
-          "20261217",
-          "1610",
-          "04:10 PM",
-          "",
-          "",
-          "35481",
-          0
-        ],
-        [
-          "AKYJ",
-          "20261217",
-          "1855",
-          "06:55 PM",
-          "",
-          "",
-          "35436",
-          0
-        ],
-        [
-          "MRAA",
-          "20261217",
-          "0945",
-          "09:45 AM",
-          "",
-          "",
-          "46258",
-          0
-        ],
-        [
-          "MRAA",
-          "20261217",
-          "1305",
-          "01:05 PM",
-          "",
-          "",
-          "46259",
-          0
-        ],
-        [
-          "MRAA",
-          "20261217",
-          "1625",
-          "04:25 PM",
-          "",
-          "",
-          "46260",
-          0
-        ],
-        [
-          "MRAA",
-          "20261217",
-          "1945",
-          "07:45 PM",
-          "",
-          "",
-          "46261",
-          0
-        ],
-        [
-          "MRAA",
-          "20261217",
-          "2305",
-          "11:05 PM",
-          "",
-          "",
-          "46262",
-          0
-        ],
-        [
-          "MRGT",
-          "20261217",
-          "0930",
-          "09:30 AM",
-          "Atmos",
-          "",
-          "40219",
-          0
-        ],
-        [
-          "MRGT",
-          "20261217",
-          "1250",
-          "12:50 PM",
-          "Atmos",
-          "",
-          "40221",
-          0
-        ],
-        [
-          "MRGT",
-          "20261217",
-          "1605",
-          "04:05 PM",
-          "Atmos",
-          "",
-          "40222",
-          0
-        ],
-        [
-          "MRGT",
-          "20261217",
-          "1920",
-          "07:20 PM",
-          "Atmos",
-          "",
-          "40223",
-          0
-        ],
-        [
-          "MRGT",
-          "20261217",
-          "2235",
-          "10:35 PM",
-          "Atmos",
-          "",
-          "40224",
-          0
-        ],
-        [
-          "MRRG",
-          "20261217",
-          "0940",
-          "09:40 AM",
-          "",
-          "",
-          "26635",
-          0
-        ],
-        [
-          "MRRG",
-          "20261217",
-          "1600",
-          "04:00 PM",
-          "",
-          "",
-          "26637",
-          0
-        ],
-        [
-          "MRRG",
-          "20261217",
-          "2220",
-          "10:20 PM",
-          "",
-          "",
-          "26639",
-          0
-        ],
-        [
-          "ALUC",
-          "20261217",
-          "0945",
-          "09:45 AM",
-          "Laser 4K Atmos",
-          "Ms Infvsn 2D",
-          "7010",
-          0
-        ],
-        [
-          "CVMU",
-          "20261217",
-          "2100",
-          "09:00 PM",
-          "4K Rgb Laser Large Screen Dolby 7.1",
-          "Ms Infvsn 2D",
-          "5527",
-          0
-        ],
-        [
-          "MMAH",
-          "20261218",
-          "0830",
-          "08:30 AM",
-          "Laser & 7.1",
-          "",
-          "64152",
-          0
-        ],
-        [
-          "MMAH",
-          "20261218",
-          "1435",
-          "02:35 PM",
-          "Laser & 7.1",
-          "",
-          "64154",
-          0
-        ],
-        [
-          "MMAH",
-          "20261218",
-          "2320",
-          "11:20 PM",
-          "Laser & 7.1",
-          "",
-          "64151",
-          0
-        ],
-        [
-          "CVMU",
-          "20261218",
-          "1315",
-          "01:15 PM",
-          "4K Rgb Laser Large Screen Dolby Atmos",
-          "",
-          "5505",
-          0
-        ],
-        [
-          "MRAA",
-          "20261218",
-          "0945",
-          "09:45 AM",
-          "",
-          "",
-          "46282",
-          0
-        ],
-        [
-          "MRAA",
-          "20261218",
-          "1305",
-          "01:05 PM",
-          "",
-          "",
-          "46283",
-          0
-        ],
-        [
-          "MRAA",
-          "20261218",
-          "1625",
-          "04:25 PM",
-          "",
-          "",
-          "46284",
-          0
-        ],
-        [
-          "MRAA",
-          "20261218",
-          "1945",
-          "07:45 PM",
-          "",
-          "",
-          "46285",
-          0
-        ],
-        [
-          "MRAA",
-          "20261218",
-          "2305",
-          "11:05 PM",
-          "",
-          "",
-          "46286",
-          0
-        ],
-        [
-          "AKYJ",
-          "20261218",
-          "1145",
-          "11:45 AM",
-          "",
-          "",
-          "35437",
-          0
-        ],
-        [
-          "AKYJ",
-          "20261218",
-          "1855",
-          "06:55 PM",
-          "",
-          "",
-          "35438",
-          0
-        ],
-        [
-          "MMAH",
-          "20261219",
-          "0830",
-          "08:30 AM",
-          "Laser & 7.1",
-          "",
-          "64163",
-          0
-        ],
-        [
-          "MMAH",
-          "20261219",
-          "1435",
-          "02:35 PM",
-          "Laser & 7.1",
-          "",
-          "64165",
-          0
-        ],
-        [
-          "MMAH",
-          "20261219",
-          "2320",
-          "11:20 PM",
-          "Laser & 7.1",
-          "",
-          "64162",
-          0
-        ],
-        [
-          "CVMU",
-          "20261219",
-          "1315",
-          "01:15 PM",
-          "4K Rgb Laser Large Screen Dolby Atmos",
-          "",
-          "5510",
-          0
-        ],
-        [
-          "MRAA",
-          "20261219",
-          "0945",
-          "09:45 AM",
-          "",
-          "",
-          "46287",
-          0
-        ],
-        [
-          "MRAA",
-          "20261219",
-          "1305",
-          "01:05 PM",
-          "",
-          "",
-          "46288",
-          0
-        ],
-        [
-          "MRAA",
-          "20261219",
-          "1625",
-          "04:25 PM",
-          "",
-          "",
-          "46289",
-          0
-        ],
-        [
-          "MRAA",
-          "20261219",
-          "1945",
-          "07:45 PM",
-          "",
-          "",
-          "46290",
-          0
-        ],
-        [
-          "MRAA",
-          "20261219",
-          "2305",
-          "11:05 PM",
-          "",
-          "",
-          "46291",
-          0
-        ],
-        [
-          "AKYJ",
-          "20261219",
-          "1145",
-          "11:45 AM",
-          "",
-          "",
-          "35440",
-          0
-        ],
-        [
-          "AKYJ",
-          "20261219",
-          "1855",
-          "06:55 PM",
-          "",
-          "",
-          "35442",
-          0
-        ],
-        [
-          "ALUC",
-          "20261218",
-          "0945",
-          "09:45 AM",
-          "Laser 4K Atmos",
-          "Ms Infvsn 2D",
-          "7518",
-          0
-        ],
-        [
-          "CVMU",
-          "20261218",
-          "2100",
-          "09:00 PM",
-          "4K Rgb Laser Large Screen Dolby 7.1",
-          "Ms Infvsn 2D",
-          "5535",
-          0
-        ],
-        [
-          "ALUC",
-          "20261219",
-          "0945",
-          "09:45 AM",
-          "Laser 4K Atmos",
-          "Ms Infvsn 2D",
-          "7519",
-          0
-        ],
-        [
-          "CVMU",
-          "20261219",
-          "2100",
-          "09:00 PM",
-          "4K Rgb Laser Large Screen Dolby 7.1",
-          "Ms Infvsn 2D",
-          "5540",
-          0
-        ]
-      ]
     },
     "bookmyshow:ET00472260": {
       "region": "hyderabad",
@@ -34410,6 +33786,1683 @@
           "90087",
           0
         ]
+      ]
+    },
+    "bookmyshow:ET00526371": {
+      "region": "hyderabad",
+      "read_at": "2026-12-04T19:03:42.979137+05:30",
+      "venues": {
+        "ALUC": [
+          "ALLU Cinemas",
+          "Kokapet"
+        ],
+        "CVMU": [
+          "Cineverse Multiplex",
+          "Uppal"
+        ],
+        "AKYJ": [
+          "INOX",
+          "Ashoka One, 4K LASER Dolby ATMOS: Kukatpally"
+        ],
+        "MMCA": [
+          "Miraj Cinemas",
+          "CineTown, Miyapur"
+        ],
+        "MCSS": [
+          "Miraj Cinemas",
+          "Shalini Shivani, Kothapet"
+        ],
+        "MRAA": [
+          "Miraj Cinemas",
+          "A2A Central Mall, Balanagar"
+        ],
+        "MRGT": [
+          "Miraj Cinemas",
+          "Geeta, Chandanagar"
+        ],
+        "MRRG": [
+          "Miraj Cinemas",
+          "Raghavendra, Malkajgiri"
+        ],
+        "MMAH": [
+          "MovieMax",
+          "AMR, ECIL Secunderabad"
+        ],
+        "SRCM": [
+          "Sai Ranga70MM 4KLaser Dolby7.1 AirCooled",
+          "Miyapur"
+        ]
+      },
+      "shows": [
+        [
+          "ALUC",
+          "20261217",
+          "0945",
+          "09:45 AM",
+          "Laser 4K Atmos",
+          "",
+          "7010",
+          1
+        ],
+        [
+          "CVMU",
+          "20261217",
+          "2100",
+          "09:00 PM",
+          "4K Rgb Laser Large Screen Dolby 7.1",
+          "",
+          "5527",
+          0
+        ],
+        [
+          "SRCM",
+          "20261217",
+          "0730",
+          "07:30 AM",
+          "Christie 4K Laser",
+          "",
+          "2536",
+          0
+        ],
+        [
+          "SRCM",
+          "20261217",
+          "1100",
+          "11:00 AM",
+          "Christie 4K Laser",
+          "",
+          "2537",
+          0
+        ],
+        [
+          "SRCM",
+          "20261217",
+          "1415",
+          "02:15 PM",
+          "Christie 4K Laser",
+          "",
+          "2538",
+          0
+        ],
+        [
+          "SRCM",
+          "20261217",
+          "1800",
+          "06:00 PM",
+          "Christie 4K Laser",
+          "",
+          "2539",
+          0
+        ],
+        [
+          "SRCM",
+          "20261217",
+          "2145",
+          "09:45 PM",
+          "Christie 4K Laser",
+          "",
+          "2540",
+          0
+        ],
+        [
+          "MMCA",
+          "20261217",
+          "0930",
+          "09:30 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "27765",
+          0
+        ],
+        [
+          "MMCA",
+          "20261217",
+          "1245",
+          "12:45 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "27767",
+          0
+        ],
+        [
+          "MMCA",
+          "20261217",
+          "1600",
+          "04:00 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "27768",
+          0
+        ],
+        [
+          "MMCA",
+          "20261217",
+          "1915",
+          "07:15 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "27769",
+          0
+        ],
+        [
+          "MMCA",
+          "20261217",
+          "2230",
+          "10:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "27770",
+          0
+        ],
+        [
+          "MMAH",
+          "20261217",
+          "0830",
+          "08:30 AM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64140",
+          0
+        ],
+        [
+          "MMAH",
+          "20261217",
+          "1435",
+          "02:35 PM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64142",
+          0
+        ],
+        [
+          "MMAH",
+          "20261217",
+          "2320",
+          "11:20 PM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64145",
+          0
+        ],
+        [
+          "MCSS",
+          "20261217",
+          "0930",
+          "09:30 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74114",
+          0
+        ],
+        [
+          "MCSS",
+          "20261217",
+          "1245",
+          "12:45 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74120",
+          0
+        ],
+        [
+          "MCSS",
+          "20261217",
+          "1600",
+          "04:00 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74121",
+          0
+        ],
+        [
+          "MCSS",
+          "20261217",
+          "1915",
+          "07:15 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74122",
+          0
+        ],
+        [
+          "MCSS",
+          "20261217",
+          "2230",
+          "10:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74123",
+          0
+        ],
+        [
+          "CVMU",
+          "20261217",
+          "1315",
+          "01:15 PM",
+          "4K Rgb Laser Large Screen Dolby Atmos",
+          "Infinity Vision 3D",
+          "5496",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261217",
+          "1145",
+          "11:45 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "35435",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261217",
+          "1610",
+          "04:10 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "35481",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261217",
+          "1855",
+          "06:55 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "35436",
+          0
+        ],
+        [
+          "MRAA",
+          "20261217",
+          "0945",
+          "09:45 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46258",
+          0
+        ],
+        [
+          "MRAA",
+          "20261217",
+          "1305",
+          "01:05 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46259",
+          0
+        ],
+        [
+          "MRAA",
+          "20261217",
+          "1625",
+          "04:25 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46260",
+          0
+        ],
+        [
+          "MRAA",
+          "20261217",
+          "1945",
+          "07:45 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46261",
+          0
+        ],
+        [
+          "MRAA",
+          "20261217",
+          "2305",
+          "11:05 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46262",
+          0
+        ],
+        [
+          "MRGT",
+          "20261217",
+          "0930",
+          "09:30 AM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "40219",
+          0
+        ],
+        [
+          "MRGT",
+          "20261217",
+          "1250",
+          "12:50 PM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "40221",
+          0
+        ],
+        [
+          "MRGT",
+          "20261217",
+          "1605",
+          "04:05 PM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "40222",
+          0
+        ],
+        [
+          "MRGT",
+          "20261217",
+          "1920",
+          "07:20 PM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "40223",
+          0
+        ],
+        [
+          "MRGT",
+          "20261217",
+          "2235",
+          "10:35 PM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "40224",
+          0
+        ],
+        [
+          "MRRG",
+          "20261217",
+          "0940",
+          "09:40 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "26635",
+          0
+        ],
+        [
+          "MRRG",
+          "20261217",
+          "1600",
+          "04:00 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "26637",
+          0
+        ],
+        [
+          "MRRG",
+          "20261217",
+          "2220",
+          "10:20 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "26639",
+          0
+        ],
+        [
+          "ALUC",
+          "20261218",
+          "0945",
+          "09:45 AM",
+          "Laser 4K Atmos",
+          "",
+          "7518",
+          0
+        ],
+        [
+          "CVMU",
+          "20261218",
+          "2100",
+          "09:00 PM",
+          "4K Rgb Laser Large Screen Dolby 7.1",
+          "",
+          "5535",
+          0
+        ],
+        [
+          "SRCM",
+          "20261218",
+          "1100",
+          "11:00 AM",
+          "Christie 4K Laser",
+          "",
+          "2541",
+          0
+        ],
+        [
+          "SRCM",
+          "20261218",
+          "1415",
+          "02:15 PM",
+          "Christie 4K Laser",
+          "",
+          "2542",
+          0
+        ],
+        [
+          "SRCM",
+          "20261218",
+          "1800",
+          "06:00 PM",
+          "Christie 4K Laser",
+          "",
+          "2543",
+          0
+        ],
+        [
+          "SRCM",
+          "20261218",
+          "2145",
+          "09:45 PM",
+          "Christie 4K Laser",
+          "",
+          "2544",
+          0
+        ],
+        [
+          "ALUC",
+          "20261219",
+          "0945",
+          "09:45 AM",
+          "Laser 4K Atmos",
+          "",
+          "7519",
+          0
+        ],
+        [
+          "CVMU",
+          "20261219",
+          "2100",
+          "09:00 PM",
+          "4K Rgb Laser Large Screen Dolby 7.1",
+          "",
+          "5540",
+          0
+        ],
+        [
+          "SRCM",
+          "20261219",
+          "1100",
+          "11:00 AM",
+          "Christie 4K Laser",
+          "",
+          "2545",
+          0
+        ],
+        [
+          "SRCM",
+          "20261219",
+          "1415",
+          "02:15 PM",
+          "Christie 4K Laser",
+          "",
+          "2546",
+          0
+        ],
+        [
+          "SRCM",
+          "20261219",
+          "1800",
+          "06:00 PM",
+          "Christie 4K Laser",
+          "",
+          "2547",
+          0
+        ],
+        [
+          "SRCM",
+          "20261219",
+          "2145",
+          "09:45 PM",
+          "Christie 4K Laser",
+          "",
+          "2548",
+          0
+        ],
+        [
+          "MMAH",
+          "20261218",
+          "0830",
+          "08:30 AM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64152",
+          0
+        ],
+        [
+          "MMAH",
+          "20261218",
+          "1435",
+          "02:35 PM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64154",
+          0
+        ],
+        [
+          "MMAH",
+          "20261218",
+          "2320",
+          "11:20 PM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64151",
+          0
+        ],
+        [
+          "CVMU",
+          "20261218",
+          "1315",
+          "01:15 PM",
+          "4K Rgb Laser Large Screen Dolby Atmos",
+          "Infinity Vision 3D",
+          "5505",
+          0
+        ],
+        [
+          "MCSS",
+          "20261218",
+          "0930",
+          "09:30 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74124",
+          0
+        ],
+        [
+          "MCSS",
+          "20261218",
+          "1245",
+          "12:45 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74125",
+          0
+        ],
+        [
+          "MCSS",
+          "20261218",
+          "1600",
+          "04:00 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74126",
+          0
+        ],
+        [
+          "MCSS",
+          "20261218",
+          "1915",
+          "07:15 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74127",
+          0
+        ],
+        [
+          "MCSS",
+          "20261218",
+          "2230",
+          "10:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74128",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261218",
+          "1145",
+          "11:45 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "35437",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261218",
+          "1855",
+          "06:55 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "35438",
+          0
+        ],
+        [
+          "MRAA",
+          "20261218",
+          "0945",
+          "09:45 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46282",
+          0
+        ],
+        [
+          "MRAA",
+          "20261218",
+          "1305",
+          "01:05 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46283",
+          0
+        ],
+        [
+          "MRAA",
+          "20261218",
+          "1625",
+          "04:25 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46284",
+          0
+        ],
+        [
+          "MRAA",
+          "20261218",
+          "1945",
+          "07:45 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46285",
+          0
+        ],
+        [
+          "MRAA",
+          "20261218",
+          "2305",
+          "11:05 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46286",
+          0
+        ],
+        [
+          "MRRG",
+          "20261218",
+          "1000",
+          "10:00 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "26926",
+          0
+        ],
+        [
+          "MRRG",
+          "20261218",
+          "1620",
+          "04:20 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "26928",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "0830",
+          "08:30 AM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64163",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "1435",
+          "02:35 PM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64165",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "2320",
+          "11:20 PM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64162",
+          0
+        ],
+        [
+          "CVMU",
+          "20261219",
+          "1315",
+          "01:15 PM",
+          "4K Rgb Laser Large Screen Dolby Atmos",
+          "Infinity Vision 3D",
+          "5510",
+          0
+        ],
+        [
+          "MCSS",
+          "20261219",
+          "0930",
+          "09:30 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74129",
+          0
+        ],
+        [
+          "MCSS",
+          "20261219",
+          "1245",
+          "12:45 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74130",
+          0
+        ],
+        [
+          "MCSS",
+          "20261219",
+          "1600",
+          "04:00 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74131",
+          0
+        ],
+        [
+          "MCSS",
+          "20261219",
+          "1915",
+          "07:15 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74132",
+          0
+        ],
+        [
+          "MCSS",
+          "20261219",
+          "2230",
+          "10:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74133",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261219",
+          "1145",
+          "11:45 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "35440",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261219",
+          "1855",
+          "06:55 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "35442",
+          0
+        ],
+        [
+          "MRAA",
+          "20261219",
+          "0945",
+          "09:45 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46287",
+          0
+        ],
+        [
+          "MRAA",
+          "20261219",
+          "1305",
+          "01:05 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46288",
+          0
+        ],
+        [
+          "MRAA",
+          "20261219",
+          "1625",
+          "04:25 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46289",
+          0
+        ],
+        [
+          "MRAA",
+          "20261219",
+          "1945",
+          "07:45 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46290",
+          0
+        ],
+        [
+          "MRAA",
+          "20261219",
+          "2305",
+          "11:05 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "46291",
+          0
+        ],
+        [
+          "MRRG",
+          "20261219",
+          "1000",
+          "10:00 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "26931",
+          0
+        ],
+        [
+          "MRRG",
+          "20261219",
+          "1620",
+          "04:20 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "26933",
+          0
+        ]
+      ]
+    },
+    "bookmyshow:ET00526519": {
+      "region": "hyderabad",
+      "read_at": "2026-12-04T19:03:51.610367+05:30",
+      "venues": {
+        "IOMH": [
+          "INOX",
+          "Odeon 4K, LASER, ATMOS, DTS-X: RTC X Roads"
+        ],
+        "JJPP": [
+          "JP Cinemas",
+          "Chandanagar"
+        ],
+        "PNNG": [
+          "PVR",
+          "Next Galleria Mall, Panjagutta"
+        ]
+      },
+      "shows": [
+        [
+          "PNNG",
+          "20261205",
+          "1000",
+          "10:00 AM",
+          "",
+          "",
+          "43901",
+          0
+        ],
+        [
+          "JJPP",
+          "20261205",
+          "1010",
+          "10:10 AM",
+          "Dolby 7.1",
+          "",
+          "34739",
+          0
+        ],
+        [
+          "IOMH",
+          "20261205",
+          "1055",
+          "10:55 AM",
+          "",
+          "",
+          "12820",
+          0
+        ],
+        [
+          "PNNG",
+          "20261206",
+          "1000",
+          "10:00 AM",
+          "",
+          "",
+          "43906",
+          0
+        ],
+        [
+          "JJPP",
+          "20261206",
+          "1010",
+          "10:10 AM",
+          "Dolby 7.1",
+          "",
+          "34740",
+          0
+        ],
+        [
+          "IOMH",
+          "20261206",
+          "1055",
+          "10:55 AM",
+          "",
+          "",
+          "12825",
+          0
+        ]
+      ]
+    },
+    "bookmyshow:ET00526451": {
+      "region": "hyderabad",
+      "read_at": "2026-12-04T19:03:56.239768+05:30",
+      "venues": {
+        "IOMH": [
+          "INOX",
+          "Odeon 4K, LASER, ATMOS, DTS-X: RTC X Roads"
+        ],
+        "PNNG": [
+          "PVR",
+          "Next Galleria Mall, Panjagutta"
+        ],
+        "PVYH": [
+          "PVR",
+          "Central Mall, Panjagutta"
+        ]
+      },
+      "shows": [
+        [
+          "IOMH",
+          "20261204",
+          "2005",
+          "08:05 PM",
+          "",
+          "",
+          "12748",
+          0
+        ],
+        [
+          "PNNG",
+          "20261205",
+          "1125",
+          "11:25 AM",
+          "",
+          "",
+          "43891",
+          0
+        ],
+        [
+          "IOMH",
+          "20261205",
+          "2005",
+          "08:05 PM",
+          "",
+          "",
+          "12823",
+          0
+        ],
+        [
+          "PVYH",
+          "20261205",
+          "1345",
+          "01:45 PM",
+          "",
+          "",
+          "26682",
+          0
+        ],
+        [
+          "PNNG",
+          "20261206",
+          "1125",
+          "11:25 AM",
+          "",
+          "",
+          "43896",
+          0
+        ],
+        [
+          "IOMH",
+          "20261206",
+          "2005",
+          "08:05 PM",
+          "",
+          "",
+          "12828",
+          0
+        ],
+        [
+          "PVYH",
+          "20261206",
+          "1345",
+          "01:45 PM",
+          "",
+          "",
+          "26687",
+          0
+        ]
+      ]
+    },
+    "bookmyshow:ET00506950": {
+      "region": "hyderabad",
+      "read_at": "2026-12-04T19:04:03.566432+05:30",
+      "venues": {
+        "AMBH": [
+          "AMB Cinemas",
+          "Gachibowli"
+        ],
+        "AACN": [
+          "Aparna Cinemas",
+          "Nallagandla"
+        ],
+        "ABCS": [
+          "Cinepolis",
+          "DSL Virtue Mall Uppal, Hyderabad"
+        ],
+        "IOMH": [
+          "INOX",
+          "Odeon 4K, LASER, ATMOS, DTS-X: RTC X Roads"
+        ],
+        "PVTS": [
+          "PVR",
+          "Atrium Gachibowli, Hyderabad"
+        ],
+        "PVFS": [
+          "PVR",
+          "Nexus Mall Kukatpally, Hyderabad"
+        ],
+        "PIMH": [
+          "PVR",
+          "Irrum Manzil, Hyderabad"
+        ],
+        "PVHM": [
+          "PVR ICON",
+          "Hitech, Madhapur, Hyderabad"
+        ],
+        "ILKS": [
+          "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
+          ""
+        ],
+        "PIIC": [
+          "PVR Superplex Inorbit",
+          "LUXE, PXL, 4DX: Cyberabad"
+        ]
+      },
+      "shows": [
+        [
+          "AMBH",
+          "20261204",
+          "2315",
+          "11:15 PM",
+          "Vip Screen",
+          "",
+          "123556",
+          0
+        ],
+        [
+          "ILKS",
+          "20261204",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "14849",
+          0
+        ],
+        [
+          "ABCS",
+          "20261204",
+          "2050",
+          "08:50 PM",
+          "",
+          "",
+          "11284",
+          0
+        ],
+        [
+          "PVTS",
+          "20261204",
+          "2020",
+          "08:20 PM",
+          "Atmos",
+          "",
+          "26556",
+          0
+        ],
+        [
+          "IOMH",
+          "20261204",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "12711",
+          0
+        ],
+        [
+          "PVHM",
+          "20261204",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "28954",
+          0
+        ],
+        [
+          "PVFS",
+          "20261204",
+          "2000",
+          "08:00 PM",
+          "4DX",
+          "4DX",
+          "49608",
+          0
+        ],
+        [
+          "PIIC",
+          "20261204",
+          "2250",
+          "10:50 PM",
+          "4DX",
+          "4DX",
+          "36323",
+          0
+        ],
+        [
+          "PIMH",
+          "20261204",
+          "2020",
+          "08:20 PM",
+          "4DX",
+          "4DX",
+          "37493",
+          0
+        ],
+        [
+          "AMBH",
+          "20261205",
+          "1340",
+          "01:40 PM",
+          "M B LUXE",
+          "",
+          "123724",
+          0
+        ],
+        [
+          "AMBH",
+          "20261205",
+          "1655",
+          "04:55 PM",
+          "Barco Flagship Laser Dolby Atmos",
+          "",
+          "123590",
+          0
+        ],
+        [
+          "AMBH",
+          "20261205",
+          "2300",
+          "11:00 PM",
+          "Vip Screen",
+          "",
+          "123597",
+          0
+        ],
+        [
+          "AACN",
+          "20261205",
+          "1525",
+          "03:25 PM",
+          "Vip Screen",
+          "",
+          "35775",
+          0
+        ],
+        [
+          "AACN",
+          "20261205",
+          "1745",
+          "05:45 PM",
+          "Vip Screen",
+          "",
+          "35776",
+          0
+        ],
+        [
+          "ABCS",
+          "20261205",
+          "1145",
+          "11:45 AM",
+          "",
+          "",
+          "11304",
+          0
+        ],
+        [
+          "ABCS",
+          "20261205",
+          "2040",
+          "08:40 PM",
+          "",
+          "",
+          "11307",
+          0
+        ],
+        [
+          "ILKS",
+          "20261205",
+          "1700",
+          "05:00 PM",
+          "",
+          "",
+          "14903",
+          0
+        ],
+        [
+          "ILKS",
+          "20261205",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "14905",
+          0
+        ],
+        [
+          "PVTS",
+          "20261205",
+          "1435",
+          "02:35 PM",
+          "Atmos",
+          "",
+          "26621",
+          0
+        ],
+        [
+          "PVTS",
+          "20261205",
+          "2020",
+          "08:20 PM",
+          "Atmos",
+          "",
+          "26623",
+          0
+        ],
+        [
+          "IOMH",
+          "20261205",
+          "1625",
+          "04:25 PM",
+          "",
+          "",
+          "12802",
+          0
+        ],
+        [
+          "IOMH",
+          "20261205",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "12804",
+          0
+        ],
+        [
+          "PVHM",
+          "20261205",
+          "1640",
+          "04:40 PM",
+          "",
+          "",
+          "28990",
+          0
+        ],
+        [
+          "PVHM",
+          "20261205",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "29002",
+          0
+        ],
+        [
+          "AMBH",
+          "20261206",
+          "2310",
+          "11:10 PM",
+          "Vip Screen",
+          "",
+          "123630",
+          0
+        ],
+        [
+          "AACN",
+          "20261206",
+          "1525",
+          "03:25 PM",
+          "Vip Screen",
+          "",
+          "35780",
+          0
+        ],
+        [
+          "AACN",
+          "20261206",
+          "1745",
+          "05:45 PM",
+          "Vip Screen",
+          "",
+          "35781",
+          0
+        ],
+        [
+          "ABCS",
+          "20261206",
+          "1145",
+          "11:45 AM",
+          "",
+          "",
+          "11329",
+          0
+        ],
+        [
+          "ABCS",
+          "20261206",
+          "2040",
+          "08:40 PM",
+          "",
+          "",
+          "11332",
+          0
+        ],
+        [
+          "ILKS",
+          "20261206",
+          "1700",
+          "05:00 PM",
+          "",
+          "",
+          "14908",
+          0
+        ],
+        [
+          "ILKS",
+          "20261206",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "14910",
+          0
+        ],
+        [
+          "PVTS",
+          "20261206",
+          "1435",
+          "02:35 PM",
+          "Atmos",
+          "",
+          "26626",
+          0
+        ],
+        [
+          "PVTS",
+          "20261206",
+          "2020",
+          "08:20 PM",
+          "Atmos",
+          "",
+          "26628",
+          0
+        ],
+        [
+          "IOMH",
+          "20261206",
+          "1625",
+          "04:25 PM",
+          "",
+          "",
+          "12807",
+          0
+        ],
+        [
+          "IOMH",
+          "20261206",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "12809",
+          0
+        ],
+        [
+          "PVHM",
+          "20261206",
+          "1640",
+          "04:40 PM",
+          "",
+          "",
+          "28995",
+          0
+        ],
+        [
+          "PVHM",
+          "20261206",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "29007",
+          0
+        ],
+        [
+          "PVFS",
+          "20261205",
+          "1415",
+          "02:15 PM",
+          "4DX",
+          "4DX",
+          "49665",
+          0
+        ],
+        [
+          "PVFS",
+          "20261205",
+          "2000",
+          "08:00 PM",
+          "4DX",
+          "4DX",
+          "49667",
+          0
+        ],
+        [
+          "PIIC",
+          "20261205",
+          "1405",
+          "02:05 PM",
+          "4DX",
+          "4DX",
+          "36386",
+          0
+        ],
+        [
+          "PIIC",
+          "20261205",
+          "2250",
+          "10:50 PM",
+          "4DX",
+          "4DX",
+          "36389",
+          0
+        ],
+        [
+          "PIMH",
+          "20261205",
+          "1400",
+          "02:00 PM",
+          "4DX",
+          "4DX",
+          "37496",
+          0
+        ],
+        [
+          "PIMH",
+          "20261205",
+          "2020",
+          "08:20 PM",
+          "4DX",
+          "4DX",
+          "37498",
+          0
+        ],
+        [
+          "PVFS",
+          "20261206",
+          "1415",
+          "02:15 PM",
+          "4DX",
+          "4DX",
+          "49670",
+          0
+        ],
+        [
+          "PVFS",
+          "20261206",
+          "2000",
+          "08:00 PM",
+          "4DX",
+          "4DX",
+          "49672",
+          0
+        ],
+        [
+          "PIIC",
+          "20261206",
+          "1405",
+          "02:05 PM",
+          "4DX",
+          "4DX",
+          "36391",
+          0
+        ],
+        [
+          "PIIC",
+          "20261206",
+          "2250",
+          "10:50 PM",
+          "4DX",
+          "4DX",
+          "36394",
+          0
+        ],
+        [
+          "PIMH",
+          "20261206",
+          "1400",
+          "02:00 PM",
+          "4DX",
+          "4DX",
+          "37501",
+          0
+        ],
+        [
+          "PIMH",
+          "20261206",
+          "2020",
+          "08:20 PM",
+          "4DX",
+          "4DX",
+          "37503",
+          0
+        ]
+      ]
+    },
+    "bookmyshow:ET00514196": {
+      "region": "hyderabad",
+      "read_at": "2026-12-04T19:04:12.084596+05:30",
+      "venues": {
+        "PNNG": [
+          "PVR",
+          "Next Galleria Mall, Panjagutta"
+        ]
+      },
+      "shows": [
+        [
+          "PNNG",
+          "20261205",
+          "1255",
+          "12:55 PM",
+          "",
+          "",
+          "43955",
+          0
+        ],
+        [
+          "PNNG",
+          "20261206",
+          "1255",
+          "12:55 PM",
+          "",
+          "",
+          "43960",
+          0
+        ]
+      ]
+    },
+    "bookmyshow:ET00514204": {
+      "region": "hyderabad",
+      "read_at": "2026-12-04T19:04:17.603494+05:30",
+      "venues": {
+        "IOMH": [
+          "INOX",
+          "Odeon 4K, LASER, ATMOS, DTS-X: RTC X Roads"
+        ],
+        "ILKS": [
+          "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
+          ""
+        ]
+      },
+      "shows": [
+        [
+          "ILKS",
+          "20261205",
+          "1325",
+          "01:25 PM",
+          "",
+          "",
+          "14952",
+          0
+        ],
+        [
+          "IOMH",
+          "20261205",
+          "1620",
+          "04:20 PM",
+          "",
+          "",
+          "12812",
+          0
+        ]
+      ],
+      "missing_dates": [
+        "20261206"
       ]
     }
   }
