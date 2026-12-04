@@ -79,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
             mirror=False,          # the workflow commits data/ once, at the end
             detail=not args.no_detail,
             detail_limit=args.limit,
+            budgeted=True,         # request budget + cooldown (monitor.catalogue.plan_budget)
         )
         results.append((city, result))
         print()
@@ -92,6 +93,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {city.name}: {result['movies']} movie(s), "
                   f"{result.get('detailed', 0)} detailed, {partial} partial, {failed} failed"
                   + (f", rate limited (HTTP 429): {deferred} refresh(es) skipped" if throttled else ""))
+            if "budget" in result:
+                print(f"  {city.name}: request budget {result['budget']}, {result['planned']} planned; "
+                      f"{result['waiting']} refresh(es) waiting their turn, {result['overdue']} overdue")
             if failed or partial or deferred or throttled:
                 print(f"::warning::{city.name} catalogue details could not be fully refreshed "
                       f"for {failed + partial + deferred} movie(s)."

@@ -1,0 +1,337 @@
+"""The scheduled catalogue sync's request budget, cooldown and rotation.
+
+Production evidence (catalogue-sync runs #2–#239): from 13 Sep to 27 Nov
+every run read every listed film's detail — about 140 requests at a 1.2 s
+pace — and BookMyShow answered all of them. From run #230 (27 Nov) on, the
+runner is refused (HTTP 429) after roughly 20–30 requests; nothing in the code or
+the runner changed between #229 and #230. So the scheduled sync now plans a
+small, persisted request budget per run, grows it while BookMyShow answers,
+halves it on a refusal, reads nothing but the listing during a cooldown
+after one, and rotates films so each is read in turn.
+
+Request counts here are the real adapter's requests (``RealDetail`` over a
+queued fake session): the budget is checked against what is actually sent.
+These tests prove our own request behaviour and recovery — not that
+BookMyShow will never refuse.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+import tests.conftest as suite
+from monitor import catalogue
+from monitor.catalogue import SyncStatus
+from monitor.models import Snapshot, Venue
+from platforms.base import PlatformError
+from tests.conftest import FakeResponse, build_payload
+from tests.test_catalogue import _patch_provider
+from tests.test_catalogue_rate_limit import (
+    D1, D2, D3, R429, RealDetail, advance, entry, films, rate_limited_text, shows,
+)
+
+
+def ok(day=D1, dates=(D1,)):
+    return FakeResponse(200, build_payload(shows(day), bookable_dates=dates))
+
+
+class Counted:
+    """Every film answers completely, one request per film, unless it is
+    refused; ``refuse_after`` requests per sync are answered. Counts the
+    requests of each sync."""
+
+    def __init__(self, movies, *, refuse_after=None):
+        self.movies = list(movies)
+        self.refuse_after = refuse_after
+        self.reads: list[str] = []
+
+    def list_movies(self, slug):
+        return list(self.movies)
+
+    def fetch(self, film, dates=None):
+        if self.refuse_after is not None and len(self.reads) >= self.refuse_after:
+            self.reads.append(film.title)
+            raise PlatformError(rate_limited_text())
+        self.reads.append(film.title)
+        return Snapshot(film, [Venue(f"V-{film.title}", f"Theatre of {film.title}")], [],
+                        fetched_at=catalogue.now_ist())          # no further dates: one request a film
+
+
+def record():
+    return catalogue._sync_record("hyderabad")
+
+
+def sync(provider, monkeypatch, **kw):
+    provider.reads = []
+    _patch_provider(monkeypatch, provider)
+    return catalogue.sync_region("hyderabad", budgeted=True, **kw)
+
+
+# ── the cost of a film is what the adapter sends ───────────────────────────
+@pytest.mark.parametrize("siblings,dates,expected", [
+    ((), (D1,), 1), ((), (D1, D2, D3), 3), ((("ET00999901", "4DX 3D"),), (D1, D2, D3), 6),
+    ((("ET00999901", "4DX 3D"), ("ET00999902", "IMAX 3D")), (D1, D2), 6),
+])
+def test_request_cost_matches_the_requests_the_real_adapter_sends(make_monitor, monkeypatch, siblings, dates,
+                                                                  expected):
+    [a] = films(make_monitor, 1, siblings=siblings)
+    answers = [FakeResponse(200, build_payload(shows(d), bookable_dates=dates)) for d in dates
+               for _ in range(1 + len(siblings))]
+    p = RealDetail([a], answers)
+    _patch_provider(monkeypatch, p)
+    catalogue.sync_region("hyderabad")                                # unbudgeted: read it, whatever it costs
+    assert len(p.requested()) == expected
+    assert catalogue.request_cost(entry(a)) == expected               # the stored film, costed for next time
+    never = catalogue.entry_from_movie(a)
+    assert catalogue.request_cost(never) == 3 * (1 + len(siblings))   # never detailed: the full date sweep
+
+
+#: Run #239's 41 films as data/catalogue.json at 4fc370a stores them, in
+#: listing order: (premium siblings, dates the detail read covers).
+RUN_239 = [(2, 3), (0, 3), (1, 3), (4, 3), (1, 3), (0, 3), (0, 3), (0, 3), (0, 1), (0, 3), (0, 3), (0, 3),
+           (1, 3), (2, 3), (0, 3), (0, 1), (3, 3), (0, 3), (0, 3), (0, 3), (1, 3), (0, 1), (0, 3), (1, 3),
+           (0, 1), (0, 2), (1, 1), (1, 2), (0, 2), (0, 2), (0, 2), (0, 1), (0, 1), (0, 1), (0, 3), (0, 1),
+           (0, 1), (0, 1), (0, 1), (0, 1), (0, 1)]
+
+
+def test_production_shaped_city_costs_141_requests_a_full_pass(make_monitor):
+    """The old system read every film every run: 141 requests, four times a
+    day. The budget starts below what #239 had answered when it was refused."""
+    base = make_monitor().movie
+    total = 0
+    for i, (sib, d) in enumerate(RUN_239):
+        film = replace(base, event_code=f"ET0091{i:04d}",
+                       variants=tuple((f"ET0092{i:02d}{k:02d}", "3D") for k in range(sib)))
+        e = {**catalogue.entry_from_movie(film), "resolved_at": "2026-12-03T20:00:00+05:30",
+             "bookable_dates": [D1, D2, D3][:d]}
+        total += catalogue.request_cost(e)
+    assert total == 141
+    # #239's detail order: Vrushakarma (9 requests), Alias Rukmini (3), AOT
+    # (6), Eetha (3) all answered — 21 — then Ramayana's 3D sibling was
+    # refused (log of run 47193171801).
+    answered = 9 + 3 + 6 + 3
+    assert catalogue.BUDGET_START < answered == 21
+
+
+# ── the budget ─────────────────────────────────────────────────────────────
+def test_the_first_budgeted_run_plans_no_more_than_the_starting_budget(make_monitor, monkeypatch):
+    movies = films(make_monitor, 40)
+    p = Counted(movies)
+    result = sync(p, monkeypatch)
+    # Never detailed, each is costed at the full three-date sweep.
+    assert len(p.reads) == catalogue.BUDGET_START // 3 and result["planned"] == catalogue.BUDGET_START
+    assert result["waiting"] == 40 - len(p.reads)
+    assert record()["request_budget"] == catalogue.BUDGET_START + catalogue.BUDGET_STEP
+
+
+def test_films_that_wait_keep_their_stored_detail_untouched(make_monitor, monkeypatch):
+    movies = films(make_monitor, 12)
+    p = Counted(movies)
+    _patch_provider(monkeypatch, p)
+    catalogue.sync_region("hyderabad")                               # everything detailed, unbudgeted
+    before = {m.title: entry(m)["resolved_at"] for m in movies}
+    advance(monkeypatch, 13)
+    monkeypatch.setattr(catalogue, "BUDGET_START", 3)
+    monkeypatch.setattr(catalogue, "BUDGET_MIN", 3)
+    sync(p, monkeypatch)
+    read = set(p.reads)
+    assert len(read) == 3
+    for m in movies:
+        changed = entry(m)["resolved_at"] != before[m.title]
+        assert changed is (m.title in read)
+        assert entry(m)["venues"]                                     # nothing emptied
+
+
+def test_a_budget_that_was_not_needed_is_not_raised(make_monitor, monkeypatch):
+    p = Counted(films(make_monitor, 2))
+    sync(p, monkeypatch)
+    assert record()["request_budget"] == catalogue.BUDGET_START and record()["details_waiting"] == 0
+
+
+def test_the_budget_grows_while_bookmyshow_answers_and_never_passes_its_cap(make_monitor, monkeypatch):
+    p = Counted(films(make_monitor, 80))
+    budgets = []
+    for _ in range(25):
+        sync(p, monkeypatch)
+        budgets.append(record()["request_budget"])
+        advance(monkeypatch, 6)
+    assert budgets[0] == catalogue.BUDGET_START + catalogue.BUDGET_STEP
+    assert max(budgets) <= catalogue.BUDGET_MAX and budgets == sorted(budgets)
+
+
+# ── HTTP 429: stop, cool down, resume gradually ────────────────────────────
+def test_a_refusal_stops_the_pass_halves_the_budget_and_starts_a_cooldown(make_monitor, monkeypatch):
+    movies = films(make_monitor, 20)
+    p = Counted(movies, refuse_after=4)
+    result = sync(p, monkeypatch)
+    assert p.reads == [m.title for m in movies[:5]]                   # four answered, the fifth refused, stop
+    assert result["throttled"] is True and result["status"] is SyncStatus.PARTIAL
+    rec = record()
+    assert rec["rate_limited_at"] and rec["request_budget"] == max(catalogue.BUDGET_MIN, 15 // 2)
+    assert "rate-limited" in rec["message"]
+
+
+def test_a_run_inside_the_cooldown_reads_only_the_listing(make_monitor, monkeypatch):
+    movies = films(make_monitor, 10)
+    sync(Counted(movies, refuse_after=2), monkeypatch)
+    budget = record()["request_budget"]
+    advance(monkeypatch, 1)                                          # a manual dispatch an hour later
+    p = Counted(movies)
+    result = sync(p, monkeypatch)
+    assert p.reads == [] and result["planned"] == 0 and result["waiting"] == 8
+    assert result["status"] is SyncStatus.PARTIAL and "paused" in record()["message"]
+    assert record()["request_budget"] == budget                     # the cooldown changes nothing
+    assert record()["rate_limited_at"]                               # and it carries on
+
+
+def test_after_the_cooldown_the_next_slot_resumes_where_the_last_one_stopped(make_monitor, monkeypatch):
+    movies = films(make_monitor, 10)
+    sync(Counted(movies, refuse_after=2), monkeypatch)              # films 0, 1 read; 2 refused
+    advance(monkeypatch, 6)                                          # the next slot
+    p = Counted(movies)
+    result = sync(p, monkeypatch)
+    assert p.reads == [movies[3].title, movies[4].title]           # never-detailed first, the refused one later
+    assert "throttled" not in result
+    assert record()["request_budget"] == catalogue.BUDGET_MIN + catalogue.BUDGET_STEP   # growing again
+
+
+def test_a_cooldown_survives_between_runs_in_the_committed_file(make_monitor, monkeypatch):
+    """The record lives in data/catalogue.json, which the workflow commits:
+    the next run, on a fresh runner, reads it back."""
+    sync(Counted(films(make_monitor, 6), refuse_after=1), monkeypatch)
+    saved = json.loads(json.dumps(catalogue.load_catalogue()))       # what is committed
+    budget, until = catalogue.plan_budget(saved["sync"]["hyderabad"], catalogue.now_ist())
+    assert budget == 0 and until is not None
+    assert catalogue.plan_budget(saved["sync"]["hyderabad"], until)[0] >= catalogue.BUDGET_MIN
+
+
+@pytest.mark.parametrize("raw", [None, {}, {"request_budget": "x"}, {"request_budget": -4},
+                                 {"request_budget": 10 ** 6}, {"rate_limited_at": "garbage"}])
+def test_a_missing_or_unreadable_record_falls_back_to_the_starting_budget(raw):
+    budget, until = catalogue.plan_budget(raw, catalogue.now_ist())
+    assert until is None and catalogue.BUDGET_MIN <= budget <= catalogue.BUDGET_MAX
+    if not raw or raw.get("request_budget") in ("x", None):
+        assert budget == catalogue.BUDGET_START
+
+
+def test_a_failed_listing_keeps_the_budget_and_the_cooldown(make_monitor, monkeypatch):
+    sync(Counted(films(make_monitor, 6), refuse_after=1), monkeypatch)
+    kept = {k: record()[k] for k in ("request_budget", "rate_limited_at")}
+
+    class Down:
+        def list_movies(self, slug):
+            raise PlatformError("listing failed")
+
+    _patch_provider(monkeypatch, Down())
+    catalogue.sync_region("hyderabad", budgeted=True)
+    assert record()["status"] == "ERROR" and {k: record()[k] for k in kept} == kept
+
+
+# ── rotation: new films first, unchanged films not re-read too often ───────
+def test_a_newly_listed_film_is_read_first_even_on_a_small_budget(make_monitor, monkeypatch):
+    movies = films(make_monitor, 8)
+    _patch_provider(monkeypatch, Counted(movies))
+    catalogue.sync_region("hyderabad")
+    advance(monkeypatch, 13)
+    monkeypatch.setattr(catalogue, "BUDGET_START", 3)
+    newcomer = replace(movies[0], event_code="ET00777777", title="Newcomer")
+    p = Counted([*movies, newcomer])
+    sync(p, monkeypatch)
+    assert p.reads[0] == "Newcomer"
+
+
+def test_a_complete_film_is_not_re_read_until_it_is_twelve_hours_old(make_monitor, monkeypatch):
+    movies = films(make_monitor, 4)
+    p = Counted(movies)
+    sync(p, monkeypatch)
+    assert len(p.reads) == 4
+    advance(monkeypatch, 6)                                          # the next slot
+    sync(p, monkeypatch)
+    assert p.reads == []                                             # nothing unchanged is fetched again
+    assert record()["status"] == "OK"
+    advance(monkeypatch, 6)
+    sync(p, monkeypatch)
+    assert sorted(p.reads) == sorted(m.title for m in movies)
+
+
+def test_a_provisional_read_is_retried_at_the_next_run_whatever_its_age(make_monitor, monkeypatch):
+    [a, b] = films(make_monitor, 2)
+    p = RealDetail([a, b], [ok(D1, (D1, D2)), R429, R429, R429])    # a's extra date refused → provisional
+    _patch_provider(monkeypatch, p)
+    catalogue.sync_region("hyderabad", budgeted=True)
+    assert entry(a)["detail_incomplete"] is True
+    advance(monkeypatch, 1)                                          # inside the cooldown: nothing read
+    assert catalogue.plan_budget(record(), catalogue.now_ist())[0] == 0
+    advance(monkeypatch, 5)                                          # the next slot: it is queued again
+    assert catalogue._needs_refresh(entry(a), catalogue.now_ist())
+
+
+def test_rotation_reaches_every_film_and_reads_none_twice_before_all_are_read(make_monitor, monkeypatch):
+    """41 films, the budget starting small: each film is read once before
+    any is read again, and all are read within a day and a half."""
+    movies = films(make_monitor, 41)
+    p = Counted(movies)
+    seen: list[str] = []
+    for _ in range(6):                                               # six slots, 36 h
+        sync(p, monkeypatch)
+        seen += p.reads
+        advance(monkeypatch, 6)
+    assert len(set(seen[:41])) == 41 and set(seen) == {m.title for m in movies}
+
+
+def test_overdue_details_make_the_run_partial_with_an_honest_message(make_monitor, monkeypatch):
+    movies = films(make_monitor, 30)
+    monkeypatch.setattr(catalogue, "BUDGET_START", 3)
+    monkeypatch.setattr(catalogue, "BUDGET_MIN", 3)
+    monkeypatch.setattr(catalogue, "BUDGET_STEP", 0)
+    result = sync(Counted(movies), monkeypatch)
+    assert result["status"] is SyncStatus.PARTIAL and result["overdue"] == 29
+    assert "29 movie(s) have details older than 30 h or none yet" in record()["message"]
+
+
+# ── PR #16's protections hold on the budgeted path ─────────────────────────
+def test_a_budgeted_429_never_replaces_good_detail(make_monitor, monkeypatch):
+    [a, b] = films(make_monitor, 2)
+    _patch_provider(monkeypatch, RealDetail([a, b], [ok(), ok()]))
+    catalogue.sync_region("hyderabad")
+    good = entry(a)
+    advance(monkeypatch, 13)
+    _patch_provider(monkeypatch, RealDetail([a, b], [R429, R429, R429]))
+    result = catalogue.sync_region("hyderabad", budgeted=True)
+    assert result["throttled"] is True
+    after = entry(a)
+    assert after["resolved_at"] == good["resolved_at"] and after["venues"] == good["venues"]
+    assert after["detail_failed_at"]
+
+
+def test_the_unbudgeted_sync_is_unchanged(make_monitor, monkeypatch):
+    p = Counted(films(make_monitor, 40))
+    _patch_provider(monkeypatch, p)
+    result = catalogue.sync_region("hyderabad")
+    assert len(p.reads) == 40 and "budget" not in result and "request_budget" not in record()
+
+
+def test_the_scheduled_command_runs_the_budgeted_sync(monkeypatch):
+    import sync_catalogue
+
+    seen = {}
+
+    def fake(slug, platform, **kw):
+        seen.update(kw)
+        return {"ok": True, "status": SyncStatus.OK, "movies": 1, "detailed": 1, "failed": 0, "partial": 0,
+                "budget": 24, "planned": 3, "waiting": 0, "overdue": 0}
+
+    monkeypatch.setattr(sync_catalogue, "sync_region", fake)
+    assert sync_catalogue.main(["--city", "hyderabad"]) == 0
+    assert seen["budgeted"] is True
+
+
+def test_the_pace_between_films_is_slower_than_the_old_one():
+    assert catalogue.DETAIL_DELAY >= 4.0 > 1.2
+    assert catalogue.RATE_LIMIT_COOLDOWN < timedelta(hours=6)        # the next slot always resumes
+    assert catalogue.SYNC_REFRESH_AGE >= catalogue.DETAIL_TTL
+    assert suite.SUITE_NOW                                           # the suite's clock drives every age here
