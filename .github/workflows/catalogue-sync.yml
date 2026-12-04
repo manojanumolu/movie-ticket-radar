@@ -27,8 +27,10 @@ name: Catalogue sync
 # monitor), off the top of the hour, where GitHub's docs say scheduled
 # events are most often delayed or dropped. Whatever starts a run, other
 # than a person, the "due" job lets it sync only when the last recorded sync
-# is at least five hours old, so two segments in the same hour or a late
-# cron run never sync a slot twice. A manual dispatch always runs.
+# is older than the current slot (01, 07, 13 or 19 UTC) and at least an
+# hour old, so two segments in the same hour or a late cron run never sync a
+# slot twice, and a late cron run never takes the next slot's sync away.
+# A manual dispatch always runs.
 on:
   schedule:
     - cron: "17 1,7,13,19 * * *"
@@ -47,7 +49,7 @@ on:
         type: boolean
         default: false
       scheduled:
-        description: "Started by the monitor's segment chain: sync only if the last sync is 5 h old"
+        description: "Started by the monitor's segment chain: sync only if this slot has not synced yet"
         type: boolean
         default: false
 

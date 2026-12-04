@@ -365,8 +365,8 @@ def start_catalogue_sync(at: datetime, *, budget: float = CATALOGUE_DISPATCH_SEC
     ``workflow_dispatch``, the same call the handover makes.
 
     ``scheduled=true`` tells the catalogue workflow this is not a person
-    pressing the button: it syncs only when the last recorded sync is at
-    least five hours old (``tools/catalogue_due.py``), so two segments
+    pressing the button: it syncs only when the last recorded sync is
+    older than the current slot (``tools/catalogue_due.py``), so two segments
     ending in the same hour, or a late cron run, never sync a slot twice.
     Only from ``main``: a segment of another branch starts nothing here.
 

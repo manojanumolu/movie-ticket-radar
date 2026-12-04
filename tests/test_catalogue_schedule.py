@@ -55,10 +55,16 @@ def test_a_manual_dispatch_is_always_due(tmp_path):
     assert due.is_due(f, "workflow_dispatch", NOW)[0] is True
 
 
-@pytest.mark.parametrize("event", ["workflow_run", "schedule"])
-@pytest.mark.parametrize("age,expected", [(timedelta(minutes=1), False), (timedelta(hours=4, minutes=59), False),
-                                          (due.MIN_GAP, True), (timedelta(hours=6), True), (timedelta(days=3), True)])
-def test_other_events_are_due_only_when_the_last_sync_is_old_enough(tmp_path, event, age, expected):
+@pytest.mark.parametrize("event", ["worker", "schedule"])
+@pytest.mark.parametrize("age,expected", [
+    (timedelta(minutes=1), False),                  # 13:04: this slot (13:00) already synced
+    (timedelta(minutes=5), False),                  # 13:00:00 exactly: inside the slot
+    (timedelta(minutes=5, seconds=1), False),       # 12:59:59: before the slot, but under MIN_GAP
+    (timedelta(minutes=59, seconds=59), False),
+    (due.MIN_GAP, True),                            # 12:05: before the slot, an hour old
+    (timedelta(hours=4, minutes=59), True),         # 08:06: the previous slot's late cron run
+    (timedelta(hours=6), True), (timedelta(days=3), True)])
+def test_other_events_are_due_only_when_this_slot_has_not_synced(tmp_path, event, age, expected):
     f = tmp_path / "catalogue.json"
     write_sync(f, NOW - age)
     assert due.is_due(f, event, NOW)[0] is expected
@@ -66,9 +72,9 @@ def test_other_events_are_due_only_when_the_last_sync_is_old_enough(tmp_path, ev
 
 def test_the_newest_city_sync_counts_and_unreadable_ones_are_ignored(tmp_path):
     f = tmp_path / "catalogue.json"
-    write_sync(f, NOW - timedelta(hours=9), mumbai={"at": (NOW - timedelta(hours=1)).isoformat()},
+    write_sync(f, NOW - timedelta(hours=9), mumbai={"at": (NOW - timedelta(minutes=4)).isoformat()},
                broken={"at": 0}, naive={"at": "2026-12-02T13:00:00"}, missing={})
-    assert due.is_due(f, "workflow_run", NOW)[0] is False            # mumbai synced an hour ago
+    assert due.is_due(f, "schedule", NOW)[0] is False                # mumbai synced in this slot
 
 
 @pytest.mark.parametrize("content", [None, "", "not json", "[]", '{"sync": null}', '{"sync": {}}'])
@@ -232,6 +238,63 @@ def test_a_late_cron_run_does_not_sync_a_slot_twice_but_covers_a_slot_nobody_syn
     assert due.is_due(f, "schedule", late)[0] is True
 
 
+# Production, 2 Dec and 3–4 Dec: the cron run GitHub delivered late for one
+# slot recorded its sync a few hours into the gap; the next slot's segment
+# ends must still sync. A plain "five hours since the last sync" rule refused
+# both of these.
+@pytest.mark.parametrize("synced,segment_end", [
+    ("2026-12-02T04:22:29+00:00", "2026-12-02T07:23:41+00:00"),   # run #237 (01:00 slot, 3 h late) → 07 slot
+    ("2026-12-03T20:12:09+00:00", "2026-12-04T01:09:37+00:00"),   # run #239 (19:17 cron, 54 min late) → 01 slot
+])
+def test_a_late_cron_run_never_takes_the_next_slot_s_sync_away(tmp_path, synced, segment_end):
+    f = tmp_path / "catalogue.json"
+    write_sync(f, datetime.fromisoformat(synced))
+    ok, why = due.is_due(f, "worker", datetime.fromisoformat(segment_end))
+    assert ok is True, why
+
+
+@pytest.mark.parametrize("late_hours", [0.5, 1.5, 3, 4.75, 5.5])
+@pytest.mark.parametrize("offset_min", [0, 23, 49])
+def test_a_chain_with_late_cron_runs_still_syncs_every_slot_once(tmp_path, monkeypatch, late_hours, offset_min):
+    """The segment chain plus every slot's cron run delivered ``late_hours``
+    late: each slot gets exactly one sync from the chain — the late cron run
+    adds none and takes none away — except where the late run lands inside
+    the next slot before that slot's first segment end, when it *is* that
+    slot's sync."""
+    f = tmp_path / "catalogue.json"
+    write_sync(f, None)
+    monkeypatch.setattr(worker, "dispatch_workflow", lambda wf, inputs=None, ref="": (True, "ok"))
+    monkeypatch.delenv("GITHUB_REF_NAME", raising=False)
+    start = datetime(2026, 12, 3, tzinfo=UTC)
+    events = []
+    t = start + timedelta(minutes=offset_min)
+    while t < start + timedelta(days=3):
+        if worker.start_catalogue_sync(t):
+            events.append((t, "worker"))
+        t += timedelta(minutes=50, seconds=10)
+    for day in range(3):
+        for h in SLOTS:
+            events.append((start + timedelta(days=day, hours=h, minutes=17) + timedelta(hours=late_hours), "schedule"))
+    synced = []
+    for at, event in sorted(events):
+        if due.is_due(f, event, at)[0]:
+            write_sync(f, at + timedelta(minutes=2))
+            synced.append(due.slot_start(at))
+    assert len(synced) == len(set(synced)), synced                          # never twice in a slot
+    first_slot = due.slot_start(start + timedelta(hours=1, minutes=offset_min) + timedelta(minutes=51))
+    expected = {start + timedelta(days=d, hours=h) for d in range(3) for h in SLOTS}
+    assert {s for s in expected if s >= first_slot} <= set(synced)          # every slot synced
+
+
+@pytest.mark.parametrize("stamp,start", [
+    ("2026-12-03T01:00:00+00:00", "2026-12-03T01:00:00+00:00"), ("2026-12-03T06:59:59+00:00", "2026-12-03T01:00:00+00:00"),
+    ("2026-12-03T19:30:00+00:00", "2026-12-03T19:00:00+00:00"), ("2026-12-04T00:59:59+00:00", "2026-12-03T19:00:00+00:00"),
+    ("2026-12-04T06:00:00+05:30", "2026-12-04T00:30:00+05:30"),   # an IST clock: 00:30Z → 19:00Z the day before
+])
+def test_the_slot_start_is_the_latest_slot_hour_in_utc(stamp, start):
+    assert due.slot_start(datetime.fromisoformat(stamp)) == datetime.fromisoformat(start)
+
+
 # ── slot boundaries, a slow GitHub, and searchable logs (PR #18 completion) ──
 @pytest.mark.parametrize("stamp,expected", [
     ("00:59:59", False), ("01:00:00", True), ("01:59:59", True), ("02:00:00", False),
@@ -271,7 +334,7 @@ def test_the_logs_are_searchable(dispatches, capsys):
 
 def test_the_ui_s_manual_dispatch_never_sets_scheduled():
     """The app's "Refresh catalogue" sends only a city: a person's dispatch
-    is always due, never checked against the five-hour guard."""
+    is always due, never checked against the slot guard."""
     import inspect
 
     from monitor import dispatch as ui_dispatch
