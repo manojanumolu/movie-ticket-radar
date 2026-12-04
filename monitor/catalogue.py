@@ -340,8 +340,14 @@ def _pending_order(entry: dict[str, Any]) -> tuple[bool, datetime]:
     So a film refused on every sync (a 429 stops the pass at it) cannot hold
     the others back, in its own group or the next: every film it was ahead
     of, and every film last touched before it, gets its turn first, and it
-    is tried again after them — its ``resolved_at`` untouched."""
-    first = not is_detailed(entry) or bool(entry.get("detail_stale"))
+    is tried again after them — its ``resolved_at`` untouched.
+
+    A provisional read with no ``detail_failed_at`` — a film read for the
+    first time whose read the run's rate limit cut short (``sync_region``)
+    — has no usable detail either and stays in the first group: it goes
+    first next time rather than behind every film read since."""
+    first = (not is_detailed(entry) or bool(entry.get("detail_stale"))
+             or bool(entry.get("detail_incomplete")))
     if first and not entry.get("detail_failed_at"):
         return False, datetime.min.replace(tzinfo=now_ist().tzinfo)
     return True, _queue_time(entry)

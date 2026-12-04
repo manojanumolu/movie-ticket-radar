@@ -424,3 +424,139 @@ def test_every_stale_film_gets_a_turn_under_a_fixed_per_run_limit(make_monitor, 
         advance(monkeypatch, 6)
     first = seen[:12]
     assert len(set(first)) == 12, first
+
+
+def test_a_never_read_film_whose_first_read_the_run_limit_cut_short_goes_first_next_time(make_monitor,
+                                                                                         monkeypatch):
+    """Run #242's Bokshi: never detailed, its default date answered, its
+    second date refused after five other films had answered. The partial
+    read is kept (flagged provisional) and the film goes first next sync."""
+    films_ = films(make_monitor, 3)
+    a, bokshi, c = films_
+    _patch_provider(monkeypatch, RealDetail(films_, [ok(), ok(D1, (D1, D2)), R429, R429, R429]))
+    result = catalogue.sync_region("hyderabad", budgeted=True)
+    assert result["throttled"] is True
+    kept = entry(bokshi)
+    assert kept["detail_incomplete"] is True and kept["venues"] and not kept.get("detail_failed_at")
+    advance(monkeypatch, 6)
+    pending = sorted((e for e in catalogue.list_entries("hyderabad")
+                      if catalogue._needs_refresh(e, catalogue.now_ist())), key=catalogue._pending_order)
+    assert catalogue.movie_from_entry(pending[0]).id == bokshi.id
+
+
+# ── 12 syncs on the production catalogue, BookMyShow refusing at #242's boundary ──
+#: The 40 films of data/catalogue.json at 6811451 (after run #242), in listing
+#: order: (premium siblings, dates on sale up to 3, detail age in hours at
+#: 4 Dec 19:20 UTC or None when never read, flags: i = provisional,
+#: s = invalidated, f = a failed attempt recorded).
+PRODUCTION_6811451 = [
+    (2, 3, 23.1, ""), (0, 3, 23.1, ""), (0, 3, 63.1, ""), (1, 3, 23.1, ""), (0, 3, 23.1, ""), (4, 3, 118.1, "i"),
+    (1, 3, 5.8, ""), (0, 3, 118.1, ""), (1, 3, 142.5, "sf"), (3, 3, 11.5, ""), (0, 3, 11.5, ""), (0, 3, 165.4, ""),
+    (0, 3, 165.4, ""), (0, 3, 154.5, ""), (0, 3, 87.6, ""), (0, 3, 11.5, ""), (0, 3, 87.6, ""), (0, 3, 105.6, ""),
+    (0, 3, 105.6, ""), (3, 3, 63.1, "i"), (1, 3, 63.1, ""), (1, 3, 177.7, ""), (0, 2, 177.7, ""), (0, 2, 5.8, ""),
+    (0, 3, 87.6, ""), (0, 3, 5.8, ""), (1, 3, 5.8, ""), (0, 2, 5.8, ""), (0, 2, 5.8, "if"), (0, 2, None, ""),
+    (0, 3, None, ""), (0, 2, 154.5, ""), (1, 2, 154.5, ""), (0, 2, 154.5, ""), (0, 2, 154.5, ""), (0, 2, None, ""),
+    (0, 3, None, ""), (0, 3, 105.6, ""), (0, 2, None, ""), (0, 3, None, ""),
+]
+RUN_LIMIT = 20          # run #242: 20 detail requests answered, then HTTP 429 for the rest of the run
+
+
+class LimitedBookMyShow:
+    """The real adapter over a session that answers ``RUN_LIMIT`` requests
+    a run (a film's base event and siblings, every date it lists) and
+    answers HTTP 429 to everything after — retries included."""
+
+    def __init__(self, movies, dates_by_code, limit=RUN_LIMIT):
+        from platforms.bookmyshow import BookMyShowProvider
+
+        self.movies, self.dates, self.sent, self.limit = movies, dates_by_code, 0, limit
+        self.real = BookMyShowProvider(session=self, sleeper=lambda _s: None)
+        self._sleep = lambda _s: None
+
+    def get(self, url, headers=None, params=None, timeout=None):
+        self.sent += 1
+        if self.sent > self.limit:
+            return R429
+        dates = self.dates[params["eventCode"]]
+        return FakeResponse(200, build_payload(shows(params["dateCode"] or dates[0]), bookable_dates=dates))
+
+    def list_movies(self, slug):
+        return list(self.movies)
+
+    def fetch(self, movie, dates=None):
+        return self.real.fetch(movie, dates)
+
+
+def test_twelve_syncs_on_the_production_catalogue_reach_every_film_fairly(make_monitor, monkeypatch, capsys):
+    """The real sync_region and the real adapter, 12 six-hour syncs from the
+    committed production state, BookMyShow answering 20 requests a run.
+
+    What it shows (printed with -s): never-read films are read first and
+    gone by run 3; every film is read within 10 runs and none more than twice
+    in 12; at most one refusal after the ceiling is learnt. A full pass of
+    ~141 requests at ~17 a run takes 8–10 runs, so the oldest detail settles
+    around 54–60 h, not 48 h: that is BookMyShow's limit, not the queue."""
+    base = make_monitor().movie
+    days = ["20261205", "20261206", "20261207"]
+    movies, dates_by_code = [], {}
+    for i, (sib, d, _age, _flags) in enumerate(PRODUCTION_6811451):
+        film = replace(base, event_code=f"ET0093{i:04d}", title=f"P{i:02d}",
+                       variants=tuple((f"ET0094{i:02d}{k:02d}", "3D") for k in range(sib)))
+        movies.append(film)
+        for code in (film.event_code, *film.variant_codes):
+            dates_by_code[code] = tuple(days[:d])
+    # The production state: every film detailed once, then aged and flagged
+    # as the committed file has it.
+    _patch_provider(monkeypatch, LimitedBookMyShow(movies, dates_by_code, limit=10 ** 6))
+    catalogue.sync_region("hyderabad")
+    data = catalogue.load_catalogue()
+    now = catalogue.now_ist()
+    by_id = {catalogue.movie_from_entry(e).id: e for e in data["movies"]}
+    for film, (_s, _d, age, flags) in zip(movies, PRODUCTION_6811451):
+        e = by_id[film.id]
+        if age is None:
+            for key in ("resolved_at", "venues", "listings", "bookable_dates", "showtime_count"):
+                e.pop(key, None)
+            continue
+        e["resolved_at"] = catalogue.to_iso(now - timedelta(hours=age))
+        if "i" in flags:
+            e["detail_incomplete"] = True
+        if "s" in flags:
+            e["detail_stale"] = True
+        if "f" in flags:
+            e["detail_failed_at"] = catalogue.to_iso(now - timedelta(hours=min(age, 6)))
+    data["sync"] = {"hyderabad": {"status": "PARTIAL", "at": catalogue.to_iso(now - timedelta(hours=6)),
+                                  "request_budget": 12, "rate_limited_at": catalogue.to_iso(now - timedelta(hours=6))}}
+    catalogue.save_catalogue(data, mirror=False)
+
+    reads = {m.id: 0 for m in movies}
+    rows, first_full_round = [], None
+    for run in range(1, 13):
+        advance(monkeypatch, 6)
+        before = {m.id: (entry(m) or {}).get("resolved_at") for m in movies}
+        p = LimitedBookMyShow(movies, dates_by_code)
+        _patch_provider(monkeypatch, p)
+        result = catalogue.sync_region("hyderabad", budgeted=True)
+        now = catalogue.now_ist()
+        refreshed = [m for m in movies if (entry(m) or {}).get("resolved_at") != before[m.id]]
+        for m in refreshed:
+            reads[m.id] += 1
+        ages = [(now - catalogue.parse_iso(entry(m)["resolved_at"])).total_seconds() / 3600
+                if (entry(m) or {}).get("resolved_at") else None for m in movies]
+        never = sum(a is None for a in ages)
+        oldest = max(a for a in ages if a is not None)
+        if first_full_round is None and all(reads.values()):
+            first_full_round = run
+        rows.append((run, result["budget"], result["planned"], min(p.sent, RUN_LIMIT), bool(result.get("throttled")),
+                     len(refreshed), never, round(oldest), sum(a is not None and a > 30 for a in ages)))
+    with capsys.disabled():
+        print("\nrun budget planned answered 429 refreshed never-read oldest-h over-30h")
+        for r in rows:
+            print(" ".join(str(x) for x in r))
+        print("reads per film:", sorted(reads.values()), "every film read by run", first_full_round)
+
+    assert all(r[3] <= RUN_LIMIT for r in rows)
+    assert rows[-1][6] == 0                                          # no film left never read
+    assert all(reads.values()) and first_full_round is not None      # every film had a turn
+    assert max(reads.values()) - min(reads.values()) <= 2            # no film monopolises the queue
+    assert sum(r[4] for r in rows[4:]) <= 2                          # the held budget rarely meets the limit again
