@@ -66,6 +66,14 @@ BUDGET_STEP = 8
 BUDGET_MIN = 8
 BUDGET_MAX = 160
 
+#: After a refusal the budget is set to what that run had answered — the
+#: limit BookMyShow just showed (runs #239, #242: 21 and 20 detail requests
+#: answered, the next refused) — and held there: it is probed
+#: ``CEILING_PROBE`` higher only after ``CEILING_HOLD`` clean runs at it,
+#: instead of climbing ``BUDGET_STEP`` a run back into the same refusal.
+CEILING_HOLD = 4
+CEILING_PROBE = 2
+
 #: After a refusal, the next scheduled run inside this window reads only the
 #: city listing (one request), not details: the same workload is not
 #: restarted against a limit that has just said no. Shorter than the six
@@ -332,8 +340,14 @@ def _pending_order(entry: dict[str, Any]) -> tuple[bool, datetime]:
     So a film refused on every sync (a 429 stops the pass at it) cannot hold
     the others back, in its own group or the next: every film it was ahead
     of, and every film last touched before it, gets its turn first, and it
-    is tried again after them — its ``resolved_at`` untouched."""
-    first = not is_detailed(entry) or bool(entry.get("detail_stale"))
+    is tried again after them — its ``resolved_at`` untouched.
+
+    A provisional read with no ``detail_failed_at`` — a film read for the
+    first time whose read the run's rate limit cut short (``sync_region``)
+    — has no usable detail either and stays in the first group: it goes
+    first next time rather than behind every film read since."""
+    first = (not is_detailed(entry) or bool(entry.get("detail_stale"))
+             or bool(entry.get("detail_incomplete")))
     if first and not entry.get("detail_failed_at"):
         return False, datetime.min.replace(tzinfo=now_ist().tzinfo)
     return True, _queue_time(entry)
@@ -409,7 +423,7 @@ def sync_state(region_slug: str = "", platform: str = "bookmyshow") -> dict[str,
 
 #: Sync-record fields the scheduled sync carries from run to run: a run that
 #: does not set them (a failed listing, an unbudgeted sync) keeps them.
-CARRIED = ("request_budget", "rate_limited_at")
+CARRIED = ("request_budget", "rate_limited_at", "request_ceiling", "ceiling_clean_runs")
 
 
 def _sync_record(region_slug: str, platform: str = "bookmyshow") -> dict[str, Any]:
@@ -541,15 +555,28 @@ def plan_budget(record: dict[str, Any] | None, at: datetime) -> tuple[int, datet
     return max(BUDGET_MIN, min(BUDGET_MAX, budget)), None
 
 
-def next_budget(budget: int, used: int, *, throttled: bool, waiting: int) -> int:
-    """Additive increase, multiplicative decrease. A refusal: half of what
-    this run had planned when it came. A run that had more to read than its
-    budget allowed and was not refused: one step more. Otherwise unchanged."""
+def next_budget(budget: int, used: int, *, throttled: bool, waiting: int,
+                accepted: int | None = None, ceiling: int | None = None,
+                clean_runs: int = 0) -> tuple[int, int | None, int]:
+    """(next budget, ceiling, clean runs at the ceiling).
+
+    A refusal: the budget becomes what this run had answered before it
+    (``accepted``; half of what it had planned when that is unknown), and
+    that becomes the ceiling. A run that had more to read than its budget
+    allowed and was not refused: one step more — up to the ceiling, which is
+    raised by ``CEILING_PROBE`` only after ``CEILING_HOLD`` such runs.
+    Otherwise unchanged."""
     if throttled:
-        return max(BUDGET_MIN, used // 2)
-    if budget and waiting:
-        return min(BUDGET_MAX, budget + BUDGET_STEP)
-    return max(BUDGET_MIN, min(BUDGET_MAX, budget or BUDGET_START))
+        limit = max(BUDGET_MIN, min(BUDGET_MAX, used // 2 if accepted is None else accepted))
+        return limit, limit, 0
+    if not (budget and waiting):
+        return max(BUDGET_MIN, min(BUDGET_MAX, budget or BUDGET_START)), ceiling, clean_runs
+    if ceiling is None:
+        return min(BUDGET_MAX, budget + BUDGET_STEP), None, 0
+    clean_runs += 1
+    if clean_runs >= CEILING_HOLD:
+        ceiling, clean_runs = min(BUDGET_MAX, ceiling + CEILING_PROBE), 0
+    return max(BUDGET_MIN, min(BUDGET_MAX, budget + BUDGET_STEP, ceiling)), ceiling, clean_runs
 
 
 def _needs_refresh(entry: dict[str, Any], at: datetime) -> bool:
@@ -661,6 +688,9 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
 
     detailed = failed = partial = deferred = 0
     waiting = used = 0
+    #: Planned requests of the films answered before a refusal: what
+    #: BookMyShow accepted this run (``next_budget``).
+    accepted: int | None = None
     throttled = False
     #: This sync's reads, kept for the Showtime Explorer's snapshot (below).
     read: list[Snapshot] = []
@@ -713,14 +743,24 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
             if index:
                 provider_sleep(provider, DETAIL_DELAY)
             attempted = now_ist()
+            # A refusal after other films answered is the run's limit, not
+            # this film's fault: in the scheduled sync it keeps its place in
+            # the queue (no ``detail_failed_at``) and goes first next time.
+            # Refused as the run's first film, it rotates back as before.
+            run_limit = budgeted and index > 0
             try:
                 snapshot = read_detail(provider, movie, stop_on_rate_limit=True)
             except PlatformError as exc:
+                if rate_limited(exc) and run_limit:
+                    throttled, accepted = True, used - cost
+                    deferred = len(pending) - index
+                    say(f"  {movie.title or movie.event_code}: {exc} — kept first in the queue")
+                    break
                 failed += 1
                 _mark_failed(movie.id, attempted, mirror=False)
                 say(f"  {movie.title or movie.event_code}: {exc}")
                 if rate_limited(exc):
-                    throttled = True
+                    throttled, accepted = True, used - cost
                     deferred = len(pending) - index - 1
                     break
                 continue
@@ -729,7 +769,8 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 _mark_failed(movie.id, attempted, mirror=False)
                 say(f"  {movie.title or movie.event_code}: unexpected {type(exc).__name__}")
                 continue
-            _store_detail(snapshot, attempted)
+            refused = snapshot_rate_limited(snapshot)
+            _store_detail(snapshot, attempted, record_failure=not (refused and run_limit))
             # Every read is kept for the Explorer; whether a partial one may
             # replace the film's record is decided when it is published
             # (``record_explorer_snapshot``), on the Explorer's own record —
@@ -743,8 +784,8 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 f"  {snapshot.movie.title}: {len(snapshot.venues)} theatre(s), "
                 f"{len(snapshot.showtimes)} showtime(s)"
             )
-            if snapshot_rate_limited(snapshot):
-                throttled = True
+            if refused:
+                throttled, accepted = True, used - cost
                 deferred = len(pending) - index - 1
                 break
         if throttled:
@@ -776,12 +817,21 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     extra = None
     if budget is not None:
         previous = _sync_record(region_slug, platform)
+        try:
+            ceiling = int(previous["request_ceiling"]) if previous.get("request_ceiling") is not None else None
+            clean_runs = int(previous.get("ceiling_clean_runs") or 0)
+        except (TypeError, ValueError):
+            ceiling, clean_runs = None, 0
         if budget:
-            following = next_budget(budget, used, throttled=throttled, waiting=waiting)
+            following, ceiling, clean_runs = next_budget(
+                budget, used, throttled=throttled, waiting=waiting, accepted=accepted,
+                ceiling=ceiling, clean_runs=clean_runs)
         else:   # a cooldown run reads nothing: the budget it found stands
             following = plan_budget({**previous, "rate_limited_at": None}, finished)[0]
         extra = {
             "request_budget": following,
+            "request_ceiling": ceiling,
+            "ceiling_clean_runs": clean_runs,
             "requests_planned": used,
             "details_refreshed": detailed + partial,
             "details_waiting": waiting + deferred,
@@ -882,7 +932,7 @@ def _offered_complete(data: dict[str, Any], movie_id: str, at: datetime) -> bool
         return False
 
 
-def _store_detail(snapshot: Snapshot, attempted: datetime) -> bool:
+def _store_detail(snapshot: Snapshot, attempted: datetime, *, record_failure: bool = True) -> bool:
     """The scheduled sync's write of one film's read to the catalogue.
     Returns whether it was written.
 
@@ -892,12 +942,14 @@ def _store_detail(snapshot: Snapshot, attempted: datetime) -> bool:
     so the last good theatres, formats, dated listings and showtimes — and
     their ``resolved_at`` — stay as they were. An incomplete read is
     recorded as a failed attempt (``detail_failed_at``) for the next sync's
-    ordering; a complete one writes a fresh entry without it."""
+    ordering — unless ``record_failure`` is False (the run's own rate limit
+    cut it short: the film keeps its place); a complete one writes a fresh
+    entry without it."""
     previous = find_entry(snapshot.movie.id)
     written = snapshot.complete or previous is None or not is_detailed(previous)
     if written:
         store_snapshot(snapshot, mirror=False)
-    if not snapshot.complete:
+    if not snapshot.complete and record_failure:
         _mark_failed(snapshot.movie.id, attempted, mirror=False)
     return written
 
