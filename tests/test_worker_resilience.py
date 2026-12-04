@@ -851,3 +851,66 @@ def test_parked_state_for_a_monitor_stopped_meanwhile_is_dropped_not_written(liv
     live.app_stops(m.id)
     run_once(at=live.now + timedelta(minutes=10), force=True, notifier=live.notify, carry=carry)
     assert carry == {} and m.id not in live.docs.get("monitor_state", {})
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# 6 · The catalogue's slot, started after the handover
+# ──────────────────────────────────────────────────────────────────────────
+def _in_catalogue_hour(live, monkeypatch, hour=7):
+    """Move the segment's clock into a catalogue hour (UTC)."""
+    from datetime import timezone as _tz
+
+    start = live.now.astimezone(_tz.utc).replace(hour=hour, minute=0).astimezone(live.now.tzinfo)
+    monkeypatch.setattr(live, "now", start, raising=False)
+    monkeypatch.delenv("GITHUB_REF_NAME", raising=False)
+
+
+def test_a_segment_ending_in_a_catalogue_hour_hands_over_then_starts_the_catalogue(live, dispatched, monkeypatch):
+    _in_catalogue_hour(live, monkeypatch)
+    live.seed(_monitor("ET1", live.now, interval=30), checked=False)
+    loop, _ = _loop(live, minutes=3)
+    assert loop.handed_over is True
+    assert [d["workflow"] for d in dispatched] == [worker.MONITOR_WORKFLOW, "catalogue-sync.yml"]
+    assert dispatched[1] == {"workflow": "catalogue-sync.yml", "scheduled": "true"}
+
+
+def test_a_failed_catalogue_dispatch_leaves_the_segment_and_its_handover_intact(live, monkeypatch, retry_waits):
+    _in_catalogue_hour(live, monkeypatch)
+    calls = []
+
+    def dispatch(workflow, inputs=None, ref=""):
+        calls.append(workflow)
+        if workflow == "catalogue-sync.yml":
+            raise RuntimeError("GitHub is down")
+        return True, "Workflow started."
+
+    monkeypatch.setattr(worker, "dispatch_workflow", dispatch)
+    live.seed(_monitor("ET1", live.now, interval=30), checked=False)
+    loop, _ = _loop(live, minutes=3)
+    assert loop.handed_over is True and loop.failed_ticks == 0
+    assert calls == [worker.MONITOR_WORKFLOW, "catalogue-sync.yml"] and retry_waits == []
+
+
+def test_a_failed_handover_still_tries_the_catalogue_and_neither_is_retried_more(live, monkeypatch, retry_waits):
+    _in_catalogue_hour(live, monkeypatch)
+    calls = []
+    monkeypatch.setattr(worker, "dispatch_workflow",
+                        lambda wf, inputs=None, ref="": (calls.append(wf), (False, "nope"))[1])
+    live.seed(_monitor("ET1", live.now, interval=30), checked=False)
+    loop, _ = _loop(live, minutes=3)
+    assert loop.handed_over is False
+    assert calls == [worker.MONITOR_WORKFLOW] * worker.HANDOVER_ATTEMPTS + ["catalogue-sync.yml"]
+
+
+def test_outside_a_catalogue_hour_only_the_handover_is_dispatched(live, dispatched):
+    live.seed(_monitor("ET1", live.now, interval=30), checked=False)
+    loop, _ = _loop(live, minutes=3)
+    assert [d["workflow"] for d in dispatched] == [worker.MONITOR_WORKFLOW]
+
+
+def test_idle_dry_run_and_unchained_segments_start_no_catalogue_sync(live, dispatched, monkeypatch):
+    _in_catalogue_hour(live, monkeypatch)
+    _loop(live)                                                     # nothing running
+    live.seed(_monitor("ET1", live.now, interval=30), checked=False)
+    _loop(live, minutes=3, chain=False)                             # no chain
+    assert dispatched == []
