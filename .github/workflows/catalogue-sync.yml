@@ -9,31 +9,36 @@ name: Catalogue sync
 # an Actions runner is far more likely to get through than a Streamlit Cloud
 # container. The user picks a city and sees movies either way.
 
-# When it runs: four times a day, in the 01, 07, 13 and 19 UTC hours (06:30,
-# 12:30, 18:30 and 00:30 IST, roughly). Listings change on release days, not
-# by the minute.
+# When it runs: once in each of four six-hour slots a day, starting at 01,
+# 07, 13 and 19 UTC (06:30, 12:30, 18:30 and 00:30 IST). Nothing here depends
+# on the ticket monitors: with no monitor running, or every one expired, the
+# schedule below still drives it.
 #
-# GitHub's scheduler cannot be relied on for that here: it creates scheduled
-# runs late (hours) or not at all (in the week of 23 Nov, 14 of this
-# workflow's 28; on 1 Dec, 1 of the monitor's 288). A `workflow_run` trigger
-# on the monitor does not help either: its segments are dispatched with the
-# run's GITHUB_TOKEN, and GitHub starts no workflow from that token's events
-# except `workflow_dispatch`. So the monitor's segment chain starts this
-# workflow itself: a segment that ends in one of the four hours dispatches
-# it with `scheduled: true`, after its own handover (monitor/worker.py,
-# start_catalogue_sync). The monitor workflow file is unchanged.
+# GitHub's scheduler cannot be relied on to deliver a given cron event: this
+# workflow's own history (cron "0 1,7,13,19 * * *", Sep–Dec 2026) shows 27 of
+# 28 runs a week in September falling to 14 of 28 by late November, a median
+# of 3.7 h late. So each slot has three opportunities, all off the top of the
+# hour, where GitHub's docs say events are most often delayed or dropped:
+# h+0:17, h+1:47 and h+3:37 for a slot starting at hour h. Whichever is
+# delivered first syncs; the "due" job (tools/catalogue_due.py) skips the rest
+# in seconds, starting no BookMyShow read: it syncs only when the last
+# recorded sync is older than the current slot and at least an hour old. A
+# run that fails before committing records nothing, so the slot's next
+# opportunity tries again. Runs never overlap: the workflow-level concurrency
+# group queues them one at a time.
 #
-# The cron stays as the fallback for when no segment runs (no active
-# monitor), off the top of the hour, where GitHub's docs say scheduled
-# events are most often delayed or dropped. Whatever starts a run, other
-# than a person, the "due" job lets it sync only when the last recorded sync
-# is older than the current slot (01, 07, 13 or 19 UTC) and at least an
-# hour old, so two segments in the same hour or a late cron run never sync a
-# slot twice, and a late cron run never takes the next slot's sync away.
-# A manual dispatch always runs.
+# The monitor's segment chain, when one is running, is a further fallback: a
+# segment ending in a slot's first hour dispatches this workflow with
+# `scheduled: true` after its own handover (monitor/worker.py,
+# start_catalogue_sync), checked by the same due rule. (A `workflow_run`
+# trigger cannot do that: segments are dispatched with the run's
+# GITHUB_TOKEN, and GitHub starts no workflow from that token's events except
+# `workflow_dispatch`.) A manual dispatch always runs.
 on:
   schedule:
-    - cron: "17 1,7,13,19 * * *"
+    - cron: "17 1,7,13,19 * * *"     # each slot's first opportunity
+    - cron: "47 2,8,14,20 * * *"     # its second, 1 h 30 min later
+    - cron: "37 4,10,16,22 * * *"    # its third, 3 h 20 min after the first
   workflow_dispatch:
     inputs:
       city:

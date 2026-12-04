@@ -1,13 +1,16 @@
-"""The catalogue sync's trigger: the monitor's segment chain, four slots a
-day, one sync per slot, with the cron as the fallback.
+"""The catalogue sync's schedule: four six-hour slots a day, one sync per
+slot, on its own crons — independent of the ticket monitors — with the
+monitor's segment chain as an optional further fallback.
 
-GitHub's scheduler creates few of this repository's scheduled runs, and a
-``workflow_run`` trigger never fires for segments dispatched with
-``GITHUB_TOKEN``. So a segment ending in one of the 01, 07, 13 and 19 UTC
-hours dispatches the catalogue workflow itself (``scheduled: true``), after
-its own handover. These tests pin the workflow's shape, the worker's
-dispatch, and show by simulation that a 50-minute segment chain gives
-exactly one sync in each slot, and that a late cron run never adds a second.
+GitHub's scheduler drops and delays many events, so each slot has three cron
+opportunities; the due rule (``tools/catalogue_due.py``) lets the first one
+delivered sync and skips the rest. A ``workflow_run`` trigger never fires for
+segments dispatched with ``GITHUB_TOKEN``, so a segment ending in a slot's
+first hour dispatches the workflow itself (``scheduled: true``), after its
+own handover. These tests pin the workflow's shape and the worker's
+dispatch, and show by simulation of GitHub's queue that dropped, late,
+duplicate and overlapping events give one read per slot, with or without a
+monitor running.
 """
 
 from __future__ import annotations
@@ -98,17 +101,43 @@ def test_the_script_prints_a_step_output_and_uses_only_the_standard_library(tmp_
 
 
 # ── the workflow ───────────────────────────────────────────────────────────
-def test_the_triggers_are_the_fallback_cron_and_dispatch():
+CRONS = ["17 1,7,13,19 * * *", "47 2,8,14,20 * * *", "37 4,10,16,22 * * *"]
+
+
+def cron_times(day: datetime) -> list[datetime]:
+    """Every instant the workflow's crons name on ``day`` (UTC)."""
+    out = []
+    for expr in CRONS:
+        minute, hours = expr.split()[:2]
+        out += [day.replace(hour=int(h), minute=int(minute)) for h in hours.split(",")]
+    return sorted(out)
+
+
+def test_the_triggers_are_the_schedule_and_dispatch():
     wf = load("catalogue-sync.yml")
     on = wf["on"]
     assert set(on) == {"schedule", "workflow_dispatch"}                    # no workflow_run: it never fires
-    assert [c["cron"] for c in on["schedule"]] == ["17 1,7,13,19 * * *"]   # same four slots, off the hour
+    assert [c["cron"] for c in on["schedule"]] == CRONS
     inputs = on["workflow_dispatch"]["inputs"]
     assert set(inputs) == {"city", "probe", "no_detail", "scheduled"}
     assert inputs["scheduled"] == {"description": inputs["scheduled"]["description"],
                                    "type": "boolean", "default": False}   # a person's dispatch: always due
     assert wf["concurrency"] == {"group": "catalogue-sync", "cancel-in-progress": False}
     assert wf["permissions"] == {"contents": "write"}
+
+
+def test_every_slot_has_three_opportunities_off_the_hour_inside_it():
+    day = datetime(2026, 12, 5, tzinfo=UTC)
+    times = cron_times(day)
+    assert len(times) == 12 and all(t.minute != 0 for t in times)
+    by_slot = {}
+    for t in times:
+        by_slot.setdefault(due.slot_start(t), []).append(t - due.slot_start(t))
+    assert sorted(s.hour for s in by_slot) == list(SLOTS)
+    assert all(offsets == [timedelta(minutes=17), timedelta(hours=1, minutes=47), timedelta(hours=3, minutes=37)]
+               for offsets in by_slot.values()), by_slot
+    # The hours agree everywhere: the due rule's slots and the worker's.
+    assert tuple(sorted(worker.CATALOGUE_HOURS)) == due.SLOT_HOURS == SLOTS
 
 
 def test_a_scheduled_dispatch_is_checked_like_the_cron_and_a_manual_one_is_not():
@@ -341,3 +370,162 @@ def test_the_ui_s_manual_dispatch_never_sets_scheduled():
 
     source = inspect.getsource(ui_dispatch)
     assert "scheduled" not in source and ui_dispatch.CATALOGUE_WORKFLOW == "catalogue-sync.yml"
+
+
+# ── the independent schedule, by simulation (no monitor needed) ────────────
+# GitHub's queue, as the workflow's concurrency group makes it: one run at a
+# time; while one runs, at most one waits, and a newer arrival replaces the
+# waiting one (cancel-in-progress: false). Each run's due check happens when
+# it starts, against what the runs before it committed.
+def simulate(tmp_path, arrivals, *, sync_minutes=4, outcome=lambda at: "OK", start_record=None):
+    """``arrivals``: (time, event) pairs. ``outcome(at)`` says what a sync
+    starting at ``at`` leaves: "OK"/"PARTIAL" (committed, slot done),
+    "ERROR" (committed failed attempt) or "CRASH" (nothing committed).
+    Returns the start times of the syncs that read BookMyShow."""
+    f = tmp_path / "catalogue.json"
+    write_sync(f, start_record)
+    pending, free_at, reads = None, None, []
+    queue = sorted(arrivals)
+
+    def run(at, event):
+        nonlocal free_at
+        if not due.is_due(f, event, at)[0]:
+            free_at = at + timedelta(seconds=15)                  # the due job alone
+            return
+        reads.append(at)
+        result = outcome(at)
+        free_at = at + timedelta(minutes=sync_minutes)
+        if result != "CRASH":
+            f.write_text(json.dumps({"movies": [], "updated_at": None, "sync": {"hyderabad": {
+                "status": result, "at": free_at.isoformat()}}}), encoding="utf-8")
+
+    for at, event in queue:
+        if pending is not None and free_at is not None and pending[0] <= free_at <= at:
+            run(free_at, pending[1]); pending = None
+        if free_at is None or at >= free_at:
+            run(at, event)
+        else:
+            pending = (at, event)                                 # replaces any older waiting run
+    if pending is not None:
+        run(max(free_at, pending[0]), pending[1])
+    return reads
+
+
+def cron_arrivals(days, *, start=datetime(2026, 12, 5, tzinfo=UTC), drop=lambda t: False, delay=lambda t: timedelta()):
+    out = []
+    for d in range(days):
+        for t in cron_times(start + timedelta(days=d)):
+            if not drop(t):
+                out.append((t + delay(t), "schedule"))
+    return out
+
+
+def slots_of(reads):
+    return [due.slot_start(r) for r in reads]
+
+
+def test_with_no_monitor_at_all_every_slot_syncs_exactly_once(tmp_path):
+    """No worker, no dispatch: the crons alone give four syncs a day, one in
+    each slot, at the slot's first opportunity."""
+    reads = simulate(tmp_path, cron_arrivals(7))
+    assert len(reads) == 28 and len(set(slots_of(reads))) == 28
+    assert {(r.hour, r.minute) for r in reads} == {(1, 17), (7, 17), (13, 17), (19, 17)}
+
+
+def test_a_missed_first_opportunity_is_covered_by_the_second(tmp_path):
+    reads = simulate(tmp_path, cron_arrivals(3, drop=lambda t: t.minute == 17))
+    assert len(reads) == 12 and {(r.hour % 6, r.minute) for r in reads} == {(2, 47)}
+
+
+def test_a_slot_whose_three_opportunities_are_all_missed_is_skipped_not_doubled(tmp_path):
+    lost = datetime(2026, 12, 5, 7, tzinfo=UTC)
+    reads = simulate(tmp_path, cron_arrivals(1, drop=lambda t: due.slot_start(t) == lost))
+    assert slots_of(reads) == [datetime(2026, 12, 5, h, tzinfo=UTC) for h in (1, 13, 19)]
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_dropped_and_late_events_never_sync_a_slot_twice_and_never_lose_a_delivered_slot(tmp_path, seed):
+    """Half the events dropped and the rest up to 5 h 50 min late (this
+    workflow's own history: 14 of 28 a week delivered, median 3.7 h late):
+    no slot syncs twice, no two reads are under an hour apart, and every slot
+    that received any event in its own window synced — unless the read just
+    before it was still under an hour old (or finished inside it) when the
+    slot's last event arrived: its data is that fresh."""
+    import random
+
+    rng = random.Random(seed)
+    arrivals = cron_arrivals(14, drop=lambda t: rng.random() < 0.5,
+                             delay=lambda t: timedelta(minutes=rng.randint(0, 350)))
+    reads = simulate(tmp_path, arrivals)
+    assert len(slots_of(reads)) == len(set(slots_of(reads)))
+    assert all(b - a >= due.MIN_GAP for a, b in zip(reads, reads[1:]))
+    synced = set(slots_of(reads))
+    assert synced <= {due.slot_start(at) for at, _ in arrivals}
+    for slot in {due.slot_start(at) for at, _ in arrivals} - synced:
+        done = max(r for r in reads if r < slot) + timedelta(minutes=4)
+        last = max(at for at, _ in arrivals if due.slot_start(at) == slot)
+        assert done >= slot or last - done < due.MIN_GAP, (slot, done, last)
+    assert len(synced) >= 0.9 * len({due.slot_start(at) for at, _ in arrivals})
+
+
+def test_two_events_for_the_same_slot_read_bookmyshow_once(tmp_path):
+    t = datetime(2026, 12, 5, 13, 17, tzinfo=UTC)
+    assert len(simulate(tmp_path, [(t, "schedule"), (t + timedelta(hours=2), "schedule")])) == 1
+
+
+def test_an_event_arriving_while_a_sync_runs_waits_and_then_skips(tmp_path):
+    t = datetime(2026, 12, 5, 1, 17, tzinfo=UTC)
+    reads = simulate(tmp_path, [(t, "schedule"), (t + timedelta(minutes=5), "schedule"),
+                                (t + timedelta(minutes=6), "worker")], sync_minutes=20)
+    assert reads == [t]
+
+
+def test_a_run_that_dies_before_committing_is_retried_at_the_next_opportunity(tmp_path):
+    first = datetime(2026, 12, 5, 1, 17, tzinfo=UTC)
+    reads = simulate(tmp_path, cron_arrivals(1), outcome=lambda at: "CRASH" if at == first else "OK")
+    assert reads[:2] == [first, datetime(2026, 12, 5, 2, 47, tzinfo=UTC)] and len(set(slots_of(reads))) == 4
+
+
+def test_a_failed_listing_is_retried_an_hour_later_not_at_once(tmp_path):
+    first = datetime(2026, 12, 5, 1, 17, tzinfo=UTC)
+    reads = simulate(tmp_path, cron_arrivals(1) + [(first + timedelta(minutes=20), "worker")],
+                     outcome=lambda at: "ERROR" if at == first else "OK")
+    assert reads[:2] == [first, datetime(2026, 12, 5, 2, 47, tzinfo=UTC)]     # not the 01:37 dispatch
+
+
+@pytest.mark.parametrize("status", ["ERROR", "BLOCKED"])
+def test_a_failed_attempt_does_not_complete_its_slot(tmp_path, status):
+    f = tmp_path / "catalogue.json"
+    f.write_text(json.dumps({"sync": {"hyderabad": {"status": status, "at": "2026-12-05T01:20:00+00:00"}}}))
+    assert due.is_due(f, "schedule", datetime(2026, 12, 5, 2, 0, tzinfo=UTC))[0] is False      # < 1 h
+    assert due.is_due(f, "schedule", datetime(2026, 12, 5, 2, 47, tzinfo=UTC))[0] is True
+    f.write_text(json.dumps({"sync": {"hyderabad": {"status": "PARTIAL", "at": "2026-12-05T01:20:00+00:00"}}}))
+    assert due.is_due(f, "schedule", datetime(2026, 12, 5, 2, 47, tzinfo=UTC))[0] is False
+
+
+def test_the_monitor_chain_as_well_never_adds_a_read(tmp_path):
+    """Crons and a segment chain together, the chain ending a segment every
+    50 min 10 s: still one read per slot."""
+    start = datetime(2026, 12, 5, tzinfo=UTC)
+    segs, t = [], start + timedelta(minutes=13)
+    while t < start + timedelta(days=3):
+        if t.hour in worker.CATALOGUE_HOURS:
+            segs.append((t, "worker"))
+        t += timedelta(minutes=50, seconds=10)
+    reads = simulate(tmp_path, cron_arrivals(3) + segs)
+    assert len(reads) == 12 and len(set(slots_of(reads))) == 12
+
+
+def test_the_catalogue_sync_depends_on_no_monitor_state():
+    """The sync's code path reads the catalogue and BookMyShow, nothing of the
+    monitors: no monitor, an expired one or a stopped chain cannot stop it."""
+    forbidden = {"monitor.state", "monitor.store", "monitor.worker", "monitor.checker", "monitor.changes",
+                 "monitor.dispatch", "run_monitor"}
+    for path in ("sync_catalogue.py", "monitor/catalogue.py", "tools/catalogue_due.py"):
+        tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+        imported = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | {
+            a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+        assert not imported & forbidden, (path, imported & forbidden)
+    jobs = load("catalogue-sync.yml")["jobs"]
+    text = (WORKFLOWS / "catalogue-sync.yml").read_text(encoding="utf-8")
+    assert "needs" not in jobs["due"] and "MONITOR" not in text and "secrets." not in text

@@ -52,10 +52,10 @@ EXPEDITED_DISCOVERY = ["config/firestore.py", "monitor/models.py",
 #: page and queueing the session cookie's deletion. Only an explicit refusal
 #: signs out. The gate, the session module and the recovery screen's wording.
 SESSION_RESTORE_RESILIENCE = ["auth/gate.py", "auth/session.py", "ui/restoring.py"]
-#: The catalogue sync is driven by the monitor's segment chain (GitHub's
-#: scheduler creates few of its scheduled runs), gated to four slots a day and
-#: to one sync per slot; the cron stays as the fallback. The monitor workflow
-#: itself is unchanged by it.
+#: The catalogue sync runs on its own schedule, four six-hour slots a day
+#: with three cron opportunities each (GitHub's scheduler drops many), one
+#: sync per slot; the monitor's segment chain is an optional further fallback.
+#: The monitor workflow itself is unchanged by it.
 CATALOGUE_SCHEDULE = [".github/workflows/catalogue-sync.yml"]
 
 
@@ -92,7 +92,7 @@ def test_only_test_ci_can_change_on_release():
     assert changed == [".github/workflows/bookmyshow-monitor.yml", ".github/workflows/catalogue-sync.yml",
                        ".github/workflows/monitor-maintenance.yml", ".github/workflows/tests.yml"]
     catalogue = git("show", "HEAD:.github/workflows/catalogue-sync.yml")
-    assert re.findall(r'cron:\s*"([^"]+)"', catalogue) == ["17 1,7,13,19 * * *"]
+    assert re.findall(r'cron:\s*"([^"]+)"', catalogue) == ["17 1,7,13,19 * * *", "47 2,8,14,20 * * *", "37 4,10,16,22 * * *"]
     tests = git("show", "HEAD:.github/workflows/tests.yml")
     lines = tests.splitlines()
     event_block = lines.index("on:")
