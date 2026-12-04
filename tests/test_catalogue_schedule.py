@@ -162,7 +162,7 @@ def test_the_sync_runs_only_when_due_and_its_steps_are_unchanged():
     [check] = [s for s in jobs["due"]["steps"] if s.get("id") == "due"]
     assert "tools/catalogue_due.py data/catalogue.json" in check["run"] and ">> \"$GITHUB_OUTPUT\"" in check["run"]
     checkout = jobs["due"]["steps"][0]["with"]["sparse-checkout"].split()
-    assert checkout == ["data/catalogue.json", "tools/catalogue_due.py", "tools/catalogue_heartbeat.py"]
+    assert checkout == ["data/catalogue.json", "tools/catalogue_due.py"]
 
 
 def test_the_monitor_workflow_knows_nothing_of_the_catalogue():

@@ -77,10 +77,7 @@ def test_monitor_maintenance_is_manual_read_only_and_uses_only_the_worker_creden
                                                           "rules-audit.yml", "monitor-maintenance.yml"}))
 def test_no_other_workflow_touches_a_production_secret_or_environment(name):
     for job_name, job in load(name)["jobs"].items():
-        # The catalogue heartbeat's environment holds no secret: it exists
-        # only for its wait timer (an hour, without a runner).
-        expected = {("monitor-worker-relay.yml", "invoke"): "monitor-dispatch",
-                    ("catalogue-heartbeat.yml", "tick"): "catalogue-heartbeat"}.get((name, job_name))
+        expected = "monitor-dispatch" if (name, job_name) == ("monitor-worker-relay.yml", "invoke") else None
         assert job.get("environment") == expected, (name, job_name)
         assert secrets_used(job) == set(), (name, job_name)
 

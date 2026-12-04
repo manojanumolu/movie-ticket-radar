@@ -27,13 +27,6 @@ name: Catalogue sync
 # opportunity tries again. Runs never overlap: the workflow-level concurrency
 # group queues them one at a time.
 #
-# GitHub has since delivered few of this repository's scheduled runs (4 Dec:
-# none of the 07 UTC slot's three; 13:17 came 16 min late), so the crons are
-# kept but no longer relied on alone: an hourly heartbeat (catalogue-heartbeat.yml, an
-# environment wait timer, no runner while it waits) dispatches this workflow
-# with `scheduled: true`, and every run of this workflow restarts that
-# heartbeat if it has stopped (the "due" job's last step).
-#
 # The monitor's segment chain, when one is running, is a further fallback: a
 # segment ending in a slot's first hour dispatches this workflow with
 # `scheduled: true` after its own handover (monitor/worker.py,
@@ -76,9 +69,6 @@ jobs:
   due:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: write        # only to restart the heartbeat (below)
     outputs:
       due: ${{ steps.due.outputs.due }}
     steps:
@@ -87,7 +77,6 @@ jobs:
           sparse-checkout: |
             data/catalogue.json
             tools/catalogue_due.py
-            tools/catalogue_heartbeat.py
           sparse-checkout-cone-mode: false
 
       - id: due
@@ -96,15 +85,6 @@ jobs:
           # person's dispatch is always due.
           EVENT: ${{ (github.event_name == 'workflow_dispatch' && inputs.scheduled) && 'worker' || github.event_name }}
         run: python3 tools/catalogue_due.py data/catalogue.json "$EVENT" >> "$GITHUB_OUTPUT"
-
-      # The hourly heartbeat (catalogue-heartbeat.yml) is this workflow's
-      # clock when GitHub's scheduler delivers nothing: start it if no run of
-      # it is queued, waiting or running. Best-effort; never fails the job.
-      - name: Keep the catalogue heartbeat going
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 tools/catalogue_heartbeat.py seed
 
   sync:
     needs: due
