@@ -1,8 +1,7 @@
 {
   "bookmyshow:hyderabad": {
-    "at": "2026-12-05T00:06:48.189178+05:30",
-    "ok": true,
-    "message": "",
-    "movies": 41
+    "at": "2026-12-05T00:21:50.316850+05:30",
+    "ok": false,
+    "message": "Could not read the BookMyShow city listing — quickbook: HTTP 429; browse-html: HTTP 429; explore-api: HTTP 429"
   }
 }
