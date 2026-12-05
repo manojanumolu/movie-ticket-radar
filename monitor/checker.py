@@ -43,6 +43,7 @@ from config import readonly
 from config.timezone import now_ist
 from monitor.changes import Change, apply_outcome, detect_changes, mark_notified
 from monitor.discovery import DiscoveryReport, discover_siblings, pin_stored_identity, watch_identity
+from monitor import failure_alerts
 from monitor.models import (
     Availability,
     CheckOutcome,
@@ -1156,6 +1157,9 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
     outcome = outcome_for(monitor, listing, at=at)
     changes = detect_changes(monitor, outcome, ms)
     apply_outcome(outcome, ms)
+    alerting_failures = not dry_run and failure_alerts.watched(monitor)
+    if alerting_failures:
+        failure_alerts.track(ms, outcome.ok, outcome.checked_at)
 
     if outcome.ok:
         report.checked.append(monitor.id)
@@ -1260,6 +1264,13 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             mirror=mirror, at=at,
             extra={"booking_url": change.booking_url},
         )
+    if alerting_failures and state.get(monitor.id) is ms:
+        # After any ticket alert: the failure/recovery email for the ALLU
+        # Dolby watch (monitor.failure_alerts). Marked before SMTP; never raises.
+        done = failure_alerts.handle(monitor, ms, persist=lambda: _persist_now(
+            state, carry, monitor.id, mirror=mirror, park=False, gone=report.gone))
+        if done:
+            print(f"    [alert] {done}", flush=True)
     return True
 
 

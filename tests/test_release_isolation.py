@@ -60,6 +60,9 @@ CATALOGUE_SCHEDULE = [".github/workflows/catalogue-sync.yml"]
 #: The Movie catalogue card says when the next automatic sync is expected,
 #: read from that workflow's crons and due rule (display only; app.py draws it).
 CATALOGUE_NEXT_SYNC_DISPLAY = ["ui/catalogue_schedule.py"]
+#: Failure and recovery emails for the ALLU Dolby watch, after two
+#: consecutive failed checks (monitor.checker calls it after each check).
+ALLU_FAILURE_ALERTS = ["monitor/failure_alerts.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -67,7 +70,8 @@ def test_production_runtime_files_match_the_baseline():
     assert changed == sorted(ADMIN_ONLY_CREATION + SINGLE_PASS_MONITOR + OWN_INTERVALS
                              + SMTP_ACCEPTANCE + CATALOGUE_DETAIL_WARNINGS
                              + EXPEDITED_DISCOVERY + SESSION_RESTORE_RESILIENCE
-                             + CATALOGUE_SCHEDULE + CATALOGUE_NEXT_SYNC_DISPLAY), changed
+                             + CATALOGUE_SCHEDULE + CATALOGUE_NEXT_SYNC_DISPLAY
+                             + ALLU_FAILURE_ALERTS), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():

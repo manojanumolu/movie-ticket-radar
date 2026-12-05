@@ -49,7 +49,8 @@ So while something is being watched, the worker re-lists the city itself.
   Cinemas · Dolby Cinema, every five minutes); :func:`expedited_watches`
   binds it to one monitor document — its ID and owner — named only in the
   private, worker-only Firestore document :data:`EXPEDITED_CONFIG_DOC`.
-  Without a valid configuration nothing is expedited. While the bound
+  Without a valid configuration it is bound to the exact watch itself
+  (``ExpeditedWatch.by_content``). While the bound
   monitor is *naturally* due (not merely forced by "Check now") and its
   target unresolved, a successful listing is trusted for
   :data:`EXPEDITED_TTL` (4 min 30 s) instead of :data:`DISCOVERY_TTL`; every
@@ -129,16 +130,22 @@ class ExpeditedWatch:
     venue_code: str
     fmt: str               # as normalise_format renders it
     interval_minutes: int
+    #: Bound to the watch itself rather than to one document: any monitor
+    #: holding exactly this platform, city, film row, cinema, format and
+    #: interval. What :func:`expedited_watches` falls back to when no valid
+    #: private configuration names a document (see there).
+    by_content: bool = False
 
     @property
     def configured(self) -> bool:
-        return bool(self.monitor_id.strip()) and bool(self.owner_uid.strip())
+        return self.by_content or (bool(self.monitor_id.strip()) and bool(self.owner_uid.strip()))
 
     def matches(self, monitor: Monitor) -> tuple[bool, list]:
         """``(is this the monitor, its matching targets)``."""
         movie = monitor.movie
         if (not self.configured
-                or monitor.id != self.monitor_id or monitor.owner_uid != self.owner_uid
+                or (not self.by_content
+                    and (monitor.id != self.monitor_id or monitor.owner_uid != self.owner_uid))
                 or movie.platform != self.platform
                 or (movie.region_slug or "").strip().lower() != self.region_slug
                 or (movie.event_code or "").strip().upper() != self.event_code
@@ -172,28 +179,40 @@ _OWNER_UID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 def expedited_watches(loader: Callable[[str], Any] | None = None) -> tuple[ExpeditedWatch, ...]:
-    """The expedited watch bound to the document the private configuration
-    names — or none at all.
+    """The expedited watch: bound to the document the private configuration
+    names, or — when there is no valid configuration — to the watch itself.
 
-    Fail-closed: a document that is missing, cannot be read, is not exactly
-    ``{monitor_id, owner_uid}``, or whose values are not a monitor ID and a
-    UID, enables nothing, and every watch keeps the quarter-hour policy. The
-    values are never logged.
+    A valid ``{monitor_id, owner_uid}`` document narrows the watch to that
+    one monitor document, as before. Without one — missing (production
+    never had it: the 5-minute re-listing was never on), unreadable or
+    malformed — the watch is bound by content (``by_content``): a monitor
+    holding exactly Avengers: Doomsday's English row in Hyderabad, ALLU
+    Cinemas, Dolby Cinema, every five minutes. That is not a guess: the
+    whole watch must match, and it changes only how often the city listing
+    — one request per city per tick, shared by every monitor in it — is
+    re-read while that target is unresolved. The values are never logged.
     """
     try:
         raw = (loader or _load_worker_doc)(EXPEDITED_CONFIG_DOC)
-    except Exception as exc:  # noqa: BLE001 - unreadable config disables, never stops a tick
-        print(f"[discover] expedited discovery off this tick: its configuration could not be read "
-              f"({type(exc).__name__})", flush=True)
-        return ()
+    except Exception as exc:  # noqa: BLE001 - an unreadable config never stops a tick
+        print(f"[discover] expedited discovery: its configuration could not be read "
+              f"({type(exc).__name__}); using the watch itself", flush=True)
+        return (replace(EXPEDITED_WATCH, by_content=True),)
     if raw is None:
-        return ()
+        return (replace(EXPEDITED_WATCH, by_content=True),)
     if (not isinstance(raw, dict) or set(raw) != {"monitor_id", "owner_uid"}
             or not is_monitor_id(raw["monitor_id"])
             or not isinstance(raw["owner_uid"], str) or not _OWNER_UID.fullmatch(raw["owner_uid"])):
-        print("[discover] expedited discovery off: its configuration is malformed", flush=True)
-        return ()
+        print("[discover] expedited discovery: its configuration is malformed; using the watch itself",
+              flush=True)
+        return (replace(EXPEDITED_WATCH, by_content=True),)
     return (replace(EXPEDITED_WATCH, monitor_id=raw["monitor_id"], owner_uid=raw["owner_uid"]),)
+
+
+def is_expedited_watch(monitor: Monitor) -> bool:
+    """Does the monitor hold the expedited watch (by content, whatever
+    document it is)? The ALLU Dolby watch, for ``monitor.failure_alerts``."""
+    return replace(EXPEDITED_WATCH, by_content=True).matches(monitor)[0]
 
 
 def _load_worker_doc(name: str) -> Any:
@@ -387,12 +406,18 @@ def _region_key(monitor: Monitor) -> str:
     return f"{monitor.movie.platform}:{monitor.movie.region_slug}"
 
 
-def last_listed_at(region_key: str, clock: dict[str, Any]) -> tuple[datetime | None, bool]:
+def last_listed_at(region_key: str, clock: dict[str, Any], *,
+                   own_only: bool = False) -> tuple[datetime | None, bool]:
     """``(when, ok)`` for the most recent listing of a city, from either the
-    worker's own clock or the catalogue sync — whichever is later."""
+    worker's own clock or the catalogue sync — whichever is later.
+    ``own_only``: the worker's own listing alone (the expedited watch: a
+    catalogue listing stores no sibling events on monitors, so it must not
+    stand in for the five-minute re-listing)."""
     raw = clock.get(region_key)
     raw = raw if isinstance(raw, dict) else {}
     when, ok = parse_iso(raw.get("at")), bool(raw.get("ok", False))
+    if own_only:
+        return when, ok
 
     from monitor import catalogue  # local: catalogue imports platforms too
 
@@ -417,7 +442,7 @@ def _relist_marked(region_key: str, clock: dict[str, Any]) -> bool:
 
 
 def is_fresh(region_key: str, clock: dict[str, Any], at: datetime, *,
-             ttl: timedelta | None = None) -> tuple[bool, str]:
+             ttl: timedelta | None = None, own_only: bool = False) -> tuple[bool, str]:
     """Is the city's last listing still trusted at ``at``?
 
     ``ttl`` is how long a *successful* listing is trusted (default
@@ -440,7 +465,7 @@ def is_fresh(region_key: str, clock: dict[str, Any], at: datetime, *,
     # happened since (it does not store siblings on monitors): re-list.
     if own.get("relist") or region_key in _RELIST:
         return False, "events from the last listing are still to be stored"
-    when, ok = last_listed_at(region_key, clock)
+    when, ok = last_listed_at(region_key, clock, own_only=own_only)
     if when is None:
         return False, "never listed by the worker"
     age = at - when
@@ -714,7 +739,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
         if region_key in expedite:
             ttl, why = EXPEDITED_TTL, expedite[region_key]
             report.expedited.append(slug)
-        fresh, age = is_fresh(region_key, clock, at, ttl=ttl)
+        fresh, age = is_fresh(region_key, clock, at, ttl=ttl, own_only=region_key in expedite)
         if fresh and not pending_known and not age.startswith("last attempt failed"):
             fresh, age = False, f"{age}; re-listing anyway: pending work is unreadable"
         if fresh:
@@ -1031,6 +1056,7 @@ __all__ = [
     "DISCOVERY_TTL",
     "EXPEDITED_CONFIG_DOC",
     "EXPEDITED_TTL",
+    "is_expedited_watch",
     "EXPEDITED_WATCH",
     "DiscoveryReport",
     "ExpeditedWatch",
