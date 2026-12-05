@@ -308,7 +308,10 @@ def test_b3_a_newer_catalogue_sync_cannot_postpone_a_failed_save(emulator, monke
     emulator.fail_for = set()
     bms.tick_counts()
     report = tick(at + timedelta(minutes=10), sent)
-    assert report.discovery.retried == {allu.id: [(DOLBY, "Dolby Cinema")]} and bms.tick_counts()[0] == 0
+    # The catalogue listing no longer stands in for the expedited watch's own
+    # five-minute re-listing (it stores no siblings): one city request, and
+    # the stored work still lands exactly once (below).
+    assert report.discovery.retried == {allu.id: [(DOLBY, "Dolby Cinema")]} and bms.tick_counts()[0] == 1
     assert [minutes(at, w) for w, _, _ in sent] == [10]
     assert variants(emulator, allu.id).count(DOLBY) == 1
 
@@ -483,18 +486,23 @@ def test_r2_pending_work_is_valid_firestore_and_recovered_by_a_new_worker_proces
 
 
 # ── Review 2 · blocker 5: the private configuration ──────────────────────
-def test_r5_the_watch_is_bound_only_by_the_private_document(emulator, monkeypatch, at):
-    bms = BookMyShow(monkeypatch)
+def test_r5_without_a_valid_document_the_watch_itself_is_expedited_and_a_valid_one_narrows_it(
+        emulator, monkeypatch, at):
+    """Production never had the document. Missing or malformed: the exact
+    watch is expedited by its content. A valid document naming another
+    monitor narrows it away; one naming this monitor keeps it."""
+    BookMyShow(monkeypatch)
     allu = watch(at)
     emulator.store.save_monitors([allu], mirror=False)
     emulator.app.delete("worker_runtime", "expedited_discovery")          # not configured
     tick(at)
-    bms.publish_dolby()
-    assert tick(at + timedelta(minutes=5)).discovery.expedited == []
+    assert tick(at + timedelta(minutes=5)).discovery.expedited == ["hyderabad"]
     emulator.app.set("worker_runtime", "expedited_discovery", {"monitor_id": ALLU_ID})   # incomplete
-    assert tick(at + timedelta(minutes=10)).discovery.expedited == []
+    assert tick(at + timedelta(minutes=10)).discovery.expedited == ["hyderabad"]
+    emulator.app.set("worker_runtime", "expedited_discovery", {"monitor_id": "e5e5e5e5e5e5", "owner_uid": ALLU_OWNER})
+    assert tick(at + timedelta(minutes=15)).discovery.expedited == []      # another document named
     emulator.app.set("worker_runtime", "expedited_discovery", {"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER})
-    assert tick(at + timedelta(minutes=15)).discovery.expedited == ["hyderabad"]
+    assert tick(at + timedelta(minutes=20)).discovery.expedited == ["hyderabad"]
 
 
 def test_r5_real_firestore_errors_reach_no_log_with_a_document_id(emulator, capsys, at):

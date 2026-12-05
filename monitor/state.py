@@ -1734,6 +1734,15 @@ class MonitorState:
     # Preparation never changes observation or delivery state. A fresh worker can
     # recompute this alert from the previous observation and normal due time.
     prepared_alert: str = ""
+    #: Failure-episode bookkeeping for the ALLU Dolby watch only
+    #: (``monitor.failure_alerts``); written only when set, so no other
+    #: monitor's record changes. When the current run of failed checks began,
+    #: how long it is, whether its failure email is marked sent ("sent"), and
+    #: the SMTP attempts for the email currently owed.
+    failing_since: datetime | None = None
+    episode_failures: int = 0
+    failure_alert: str = ""
+    failure_alert_tries: int = 0
     # Unsaved observations stay guarded when carried to another tick. A new
     # process starts from committed state and has no unsaved records to replay.
     observation_guard: Callable[[Monitor | None], str] | None = field(default=None, repr=False, compare=False)
@@ -1784,6 +1793,10 @@ class MonitorState:
             "last_email_error": self.last_email_error,
             "targets": {k: v.to_dict() for k, v in self.targets.items()},
             **({"prepared_alert": self.prepared_alert} if self.prepared_alert else {}),
+            **({"failing_since": to_iso(self.failing_since)} if self.failing_since else {}),
+            **({"episode_failures": self.episode_failures} if self.episode_failures else {}),
+            **({"failure_alert": self.failure_alert} if self.failure_alert else {}),
+            **({"failure_alert_tries": self.failure_alert_tries} if self.failure_alert_tries else {}),
         }
 
     @classmethod
@@ -1801,6 +1814,10 @@ class MonitorState:
             last_error_kind=str(raw.get("last_error_kind", "") or ""),
             last_email_error=str(raw.get("last_email_error", "") or ""),
             prepared_alert=str(raw.get("prepared_alert", "") or ""),
+            failing_since=parse_iso(raw.get("failing_since")),
+            episode_failures=int(raw.get("episode_failures", 0) or 0),
+            failure_alert=str(raw.get("failure_alert", "") or ""),
+            failure_alert_tries=int(raw.get("failure_alert_tries", 0) or 0),
             targets={
                 k: TargetState.from_dict(v)
                 for k, v in (targets.items() if isinstance(targets, dict) else [])
