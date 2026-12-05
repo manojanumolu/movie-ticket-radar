@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-05T00:55:55.685072+05:30",
+  "updated_at": "2026-12-05T06:52:31.916048+05:30",
   "movies": {
     "bookmyshow:ET00516269": {
       "region": "hyderabad",
@@ -660,11 +660,19 @@
     },
     "bookmyshow:ET00439706": {
       "region": "hyderabad",
-      "read_at": "2026-11-30T02:44:51.188962+05:30",
+      "read_at": "2026-12-05T06:52:24.064004+05:30",
       "venues": {
+        "ACAS": [
+          "AAA Cinemas",
+          "Ameerpet"
+        ],
         "ALUC": [
           "ALLU Cinemas",
           "Kokapet"
+        ],
+        "AMBH": [
+          "AMB Cinemas",
+          "Gachibowli"
         ],
         "AACN": [
           "Aparna Cinemas",
@@ -678,6 +686,10 @@
           "ART CINEMAS",
           "Vanasthalipuram"
         ],
+        "CMMA": [
+          "Cinepolis",
+          "Mantra Mall, Attapur"
+        ],
         "CTNR": [
           "Cinepolis",
           "TNR North City, Suchitra, Hyderabad"
@@ -689,10 +701,6 @@
         "ABCS": [
           "Cinepolis",
           "DSL Virtue Mall Uppal, Hyderabad"
-        ],
-        "CMMA": [
-          "Cinepolis",
-          "Mantra Mall, Attapur"
         ],
         "CVMU": [
           "Cineverse Multiplex",
@@ -742,6 +750,18 @@
           "PVR",
           "RK Cineplex, Hyderabad"
         ],
+        "PIMH": [
+          "PVR",
+          "Irrum Manzil, Hyderabad"
+        ],
+        "PVYH": [
+          "PVR",
+          "Central Mall, Panjagutta"
+        ],
+        "PVFS": [
+          "PVR",
+          "Nexus Mall Kukatpally, Hyderabad"
+        ],
         "ILKS": [
           "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
           ""
@@ -761,6 +781,26 @@
           "",
           "259087",
           1
+        ],
+        [
+          "PRHN",
+          "20261217",
+          "0815",
+          "08:15 AM",
+          "",
+          "",
+          "259085",
+          1
+        ],
+        [
+          "PRHN",
+          "20261217",
+          "1055",
+          "10:55 AM",
+          "",
+          "",
+          "259854",
+          0
         ],
         [
           "AACN",
@@ -823,6 +863,36 @@
           1
         ],
         [
+          "CMMA",
+          "20261217",
+          "0940",
+          "09:40 AM",
+          "",
+          "",
+          "10056",
+          0
+        ],
+        [
+          "CMMA",
+          "20261217",
+          "1630",
+          "04:30 PM",
+          "",
+          "",
+          "10058",
+          0
+        ],
+        [
+          "CMMA",
+          "20261217",
+          "2320",
+          "11:20 PM",
+          "",
+          "",
+          "10060",
+          0
+        ],
+        [
           "APNS",
           "20261217",
           "0800",
@@ -865,6 +935,16 @@
         [
           "APNS",
           "20261217",
+          "2000",
+          "08:00 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "6334",
+          0
+        ],
+        [
+          "APNS",
+          "20261217",
           "2305",
           "11:05 PM",
           "Infinity Vision Dolby Atmos",
@@ -880,6 +960,16 @@
           "Infinity Vision 3D",
           "Infinity Vision 3D",
           "259079",
+          1
+        ],
+        [
+          "PRHN",
+          "20261217",
+          "0800",
+          "08:00 AM",
+          "PCX Screen",
+          "Infinity Vision 3D",
+          "259273",
           1
         ],
         [
@@ -915,6 +1005,16 @@
         [
           "PRHN",
           "20261217",
+          "1105",
+          "11:05 AM",
+          "PCX Screen",
+          "Infinity Vision 3D",
+          "259274",
+          1
+        ],
+        [
+          "PRHN",
+          "20261217",
           "1410",
           "02:10 PM",
           "Infinity Vision 3D",
@@ -925,11 +1025,31 @@
         [
           "PRHN",
           "20261217",
+          "1410",
+          "02:10 PM",
+          "PCX Screen",
+          "Infinity Vision 3D",
+          "259275",
+          1
+        ],
+        [
+          "PRHN",
+          "20261217",
           "1715",
           "05:15 PM",
           "Infinity Vision 3D",
           "Infinity Vision 3D",
           "259082",
+          1
+        ],
+        [
+          "PRHN",
+          "20261217",
+          "1715",
+          "05:15 PM",
+          "PCX Screen",
+          "Infinity Vision 3D",
+          "259276",
           1
         ],
         [
@@ -1095,11 +1215,31 @@
         [
           "CTNR",
           "20261217",
+          "0915",
+          "09:15 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19018",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
           "0930",
           "09:30 AM",
           "Macro Xe",
           "Infinity Vision 3D",
           "17693",
+          1
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "0945",
+          "09:45 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "18993",
           0
         ],
         [
@@ -1115,11 +1255,31 @@
         [
           "CTNR",
           "20261217",
+          "1240",
+          "12:40 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19019",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
           "1250",
           "12:50 PM",
           "Macro Xe",
           "Infinity Vision 3D",
           "17694",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "1310",
+          "01:10 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "18994",
           0
         ],
         [
@@ -1135,11 +1295,31 @@
         [
           "CTNR",
           "20261217",
+          "1600",
+          "04:00 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19020",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
           "1610",
           "04:10 PM",
           "Macro Xe",
           "Infinity Vision 3D",
           "17695",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "1630",
+          "04:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "18995",
           0
         ],
         [
@@ -1155,11 +1335,31 @@
         [
           "CTNR",
           "20261217",
+          "1920",
+          "07:20 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19021",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
           "1930",
           "07:30 PM",
           "Macro Xe",
           "Infinity Vision 3D",
           "17696",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "1950",
+          "07:50 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "18996",
           0
         ],
         [
@@ -1175,11 +1375,31 @@
         [
           "CTNR",
           "20261217",
+          "2240",
+          "10:40 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19022",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
           "2250",
           "10:50 PM",
           "Macro Xe",
           "Infinity Vision 3D",
           "17697",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "2310",
+          "11:10 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "18997",
           0
         ],
         [
@@ -1360,7 +1580,7 @@
           "2K Laser Dolby 7.1",
           "Infinity Vision 3D",
           "8923",
-          0
+          1
         ],
         [
           "CPMH",
@@ -1370,7 +1590,7 @@
           "2K Laser Dolby 7.1",
           "Infinity Vision 3D",
           "8924",
-          0
+          1
         ],
         [
           "ABCS",
@@ -1480,7 +1700,7 @@
           "Atmos",
           "Infinity Vision 3D",
           "43182",
-          0
+          1
         ],
         [
           "PNNG",
@@ -1500,7 +1720,7 @@
           "Atmos",
           "Infinity Vision 3D",
           "43184",
-          0
+          1
         ],
         [
           "PNNG",
@@ -1510,7 +1730,7 @@
           "Atmos",
           "Infinity Vision 3D",
           "43185",
-          0
+          1
         ],
         [
           "CMMA",
@@ -1520,7 +1740,7 @@
           "Infinity Vision 3D",
           "Infinity Vision 3D",
           "9483",
-          0
+          1
         ],
         [
           "CMMA",
@@ -1530,7 +1750,7 @@
           "Infinity Vision 3D",
           "Infinity Vision 3D",
           "9463",
-          0
+          1
         ],
         [
           "CMMA",
@@ -1640,7 +1860,7 @@
           "Atmos",
           "Infinity Vision 3D",
           "26163",
-          0
+          1
         ],
         [
           "PVTS",
@@ -1680,7 +1900,7 @@
           "Infinity Vision 3D",
           "Infinity Vision 3D",
           "35479",
-          0
+          1
         ],
         [
           "AKYJ",
@@ -1690,7 +1910,7 @@
           "Infinity Vision 3D",
           "Infinity Vision 3D",
           "35480",
-          0
+          1
         ],
         [
           "AKYJ",
@@ -1700,7 +1920,7 @@
           "Infinity Vision 3D",
           "Infinity Vision 3D",
           "35432",
-          0
+          1
         ],
         [
           "AKYJ",
@@ -1710,7 +1930,7 @@
           "Infinity Vision 3D",
           "Infinity Vision 3D",
           "35482",
-          0
+          1
         ],
         [
           "AKYJ",
@@ -1940,7 +2160,7 @@
           "Atmos",
           "Infinity Vision 3D",
           "15308",
-          0
+          1
         ],
         [
           "PRCX",
@@ -2001,12 +2221,2117 @@
           "Infinity Vision 3D",
           "26638",
           0
+        ],
+        [
+          "AMBH",
+          "20261217",
+          "1000",
+          "10:00 AM",
+          "Barco Flagship Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "123290",
+          1
+        ],
+        [
+          "AMBH",
+          "20261217",
+          "1015",
+          "10:15 AM",
+          "HDR By Barco",
+          "Infinity Vision 2D",
+          "122551",
+          1
+        ],
+        [
+          "AMBH",
+          "20261217",
+          "1305",
+          "01:05 PM",
+          "Barco Flagship Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "122552",
+          1
+        ],
+        [
+          "AMBH",
+          "20261217",
+          "1325",
+          "01:25 PM",
+          "HDR By Barco",
+          "Infinity Vision 2D",
+          "122929",
+          1
+        ],
+        [
+          "AMBH",
+          "20261217",
+          "1610",
+          "04:10 PM",
+          "Barco Flagship Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "122666",
+          1
+        ],
+        [
+          "AMBH",
+          "20261217",
+          "1635",
+          "04:35 PM",
+          "HDR By Barco",
+          "Infinity Vision 2D",
+          "122553",
+          1
+        ],
+        [
+          "AMBH",
+          "20261217",
+          "1920",
+          "07:20 PM",
+          "Barco Flagship Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "122926",
+          1
+        ],
+        [
+          "AMBH",
+          "20261217",
+          "1940",
+          "07:40 PM",
+          "HDR By Barco",
+          "Infinity Vision 2D",
+          "122554",
+          1
+        ],
+        [
+          "AMBH",
+          "20261217",
+          "2245",
+          "10:45 PM",
+          "Barco Flagship Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "122555",
+          1
+        ],
+        [
+          "ACAS",
+          "20261217",
+          "1015",
+          "10:15 AM",
+          "Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "40308",
+          1
+        ],
+        [
+          "ACAS",
+          "20261217",
+          "1320",
+          "01:20 PM",
+          "Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "40309",
+          1
+        ],
+        [
+          "ACAS",
+          "20261217",
+          "1625",
+          "04:25 PM",
+          "Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "40310",
+          1
+        ],
+        [
+          "ACAS",
+          "20261217",
+          "1930",
+          "07:30 PM",
+          "Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "40311",
+          1
+        ],
+        [
+          "ACAS",
+          "20261217",
+          "2245",
+          "10:45 PM",
+          "Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "40495",
+          1
+        ],
+        [
+          "CPMH",
+          "20261217",
+          "0940",
+          "09:40 AM",
+          "2K Laser Dolby 7.1",
+          "Infinity Vision 2D",
+          "8954",
+          1
+        ],
+        [
+          "CPMH",
+          "20261217",
+          "1245",
+          "12:45 PM",
+          "2K Laser Dolby 7.1",
+          "Infinity Vision 2D",
+          "8953",
+          1
+        ],
+        [
+          "CPMH",
+          "20261217",
+          "1605",
+          "04:05 PM",
+          "2K Laser Dolby 7.1",
+          "Infinity Vision 2D",
+          "8952",
+          0
+        ],
+        [
+          "CPMH",
+          "20261217",
+          "1925",
+          "07:25 PM",
+          "2K Laser Dolby 7.1",
+          "Infinity Vision 2D",
+          "8951",
+          1
+        ],
+        [
+          "CPMH",
+          "20261217",
+          "2245",
+          "10:45 PM",
+          "2K Laser Dolby 7.1",
+          "Infinity Vision 2D",
+          "8950",
+          1
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "0930",
+          "09:30 AM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "19052",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "1015",
+          "10:15 AM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "19047",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "1030",
+          "10:30 AM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "19055",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "1320",
+          "01:20 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "19048",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "1335",
+          "01:35 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "19056",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "1640",
+          "04:40 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "19049",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "1655",
+          "04:55 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "19057",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "1915",
+          "07:15 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "19053",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "2000",
+          "08:00 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "19050",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "2015",
+          "08:15 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "19058",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "2235",
+          "10:35 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "19054",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "2320",
+          "11:20 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "19051",
+          0
+        ],
+        [
+          "CTNR",
+          "20261217",
+          "2335",
+          "11:35 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "19059",
+          0
+        ],
+        [
+          "CVMU",
+          "20261217",
+          "0800",
+          "08:00 AM",
+          "4K Rgb Laser Large Screen Dolby 7.1",
+          "Infinity Vision 2D",
+          "5526",
+          0
+        ],
+        [
+          "CVMU",
+          "20261217",
+          "1115",
+          "11:15 AM",
+          "4K Rgb Laser Large Screen Dolby 7.1",
+          "Infinity Vision 2D",
+          "5528",
+          0
+        ],
+        [
+          "CVMU",
+          "20261217",
+          "1430",
+          "02:30 PM",
+          "4K Rgb Laser Large Screen Dolby 7.1",
+          "Infinity Vision 2D",
+          "5529",
+          0
+        ],
+        [
+          "CVMU",
+          "20261217",
+          "1745",
+          "05:45 PM",
+          "4K Rgb Laser Large Screen Dolby 7.1",
+          "Infinity Vision 2D",
+          "5530",
+          0
+        ],
+        [
+          "PIMH",
+          "20261217",
+          "0850",
+          "08:50 AM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "36911",
+          1
+        ],
+        [
+          "PIMH",
+          "20261217",
+          "1215",
+          "12:15 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "36912",
+          0
+        ],
+        [
+          "PIMH",
+          "20261217",
+          "1540",
+          "03:40 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "36913",
+          1
+        ],
+        [
+          "PIMH",
+          "20261217",
+          "1905",
+          "07:05 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "36914",
+          1
+        ],
+        [
+          "PIMH",
+          "20261217",
+          "2230",
+          "10:30 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "36915",
+          1
+        ],
+        [
+          "PVYH",
+          "20261217",
+          "0920",
+          "09:20 AM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "26337",
+          1
+        ],
+        [
+          "PVYH",
+          "20261217",
+          "1245",
+          "12:45 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "26338",
+          0
+        ],
+        [
+          "PVYH",
+          "20261217",
+          "1610",
+          "04:10 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "26339",
+          0
+        ],
+        [
+          "PVYH",
+          "20261217",
+          "1935",
+          "07:35 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "26340",
+          1
+        ],
+        [
+          "PVYH",
+          "20261217",
+          "2300",
+          "11:00 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "26341",
+          1
+        ],
+        [
+          "PRHN",
+          "20261218",
+          "1130",
+          "11:30 AM",
+          "PCX HDR By Barco",
+          "HDR By Barco",
+          "259309",
+          1
+        ],
+        [
+          "MMAH",
+          "20261217",
+          "0945",
+          "09:45 AM",
+          "Atmos + Laser",
+          "3D",
+          "64728",
+          0
+        ],
+        [
+          "MMAH",
+          "20261217",
+          "1300",
+          "01:00 PM",
+          "Atmos + Laser",
+          "3D",
+          "64729",
+          0
+        ],
+        [
+          "MMAH",
+          "20261217",
+          "1605",
+          "04:05 PM",
+          "Atmos + Laser",
+          "3D",
+          "64730",
+          0
+        ],
+        [
+          "MMAH",
+          "20261217",
+          "1915",
+          "07:15 PM",
+          "Atmos + Laser",
+          "3D",
+          "64731",
+          0
+        ],
+        [
+          "MMAH",
+          "20261217",
+          "2230",
+          "10:30 PM",
+          "Atmos + Laser",
+          "3D",
+          "64732",
+          0
+        ],
+        [
+          "ABCS",
+          "20261217",
+          "1030",
+          "10:30 AM",
+          "3D",
+          "3D",
+          "11355",
+          0
+        ],
+        [
+          "ABCS",
+          "20261217",
+          "1640",
+          "04:40 PM",
+          "3D",
+          "3D",
+          "11356",
+          0
+        ],
+        [
+          "ABCS",
+          "20261217",
+          "2000",
+          "08:00 PM",
+          "3D",
+          "3D",
+          "11357",
+          0
+        ],
+        [
+          "ABCS",
+          "20261217",
+          "2320",
+          "11:20 PM",
+          "3D",
+          "3D",
+          "11358",
+          0
+        ],
+        [
+          "PVFS",
+          "20261217",
+          "0825",
+          "08:25 AM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "48829",
+          1
+        ],
+        [
+          "PVFS",
+          "20261217",
+          "1145",
+          "11:45 AM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "48840",
+          1
+        ],
+        [
+          "PVFS",
+          "20261217",
+          "1535",
+          "03:35 PM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "48831",
+          1
+        ],
+        [
+          "PVFS",
+          "20261217",
+          "1900",
+          "07:00 PM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "48841",
+          1
+        ],
+        [
+          "PIIC",
+          "20261217",
+          "0810",
+          "08:10 AM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "35473",
+          1
+        ],
+        [
+          "PIIC",
+          "20261217",
+          "1145",
+          "11:45 AM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "35474",
+          1
+        ],
+        [
+          "PIIC",
+          "20261217",
+          "1520",
+          "03:20 PM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "35505",
+          1
+        ],
+        [
+          "PIIC",
+          "20261217",
+          "1855",
+          "06:55 PM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "35476",
+          1
+        ],
+        [
+          "PIMH",
+          "20261217",
+          "0840",
+          "08:40 AM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "36900",
+          1
+        ],
+        [
+          "PIMH",
+          "20261217",
+          "1215",
+          "12:15 PM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "36901",
+          1
+        ],
+        [
+          "PIMH",
+          "20261217",
+          "1550",
+          "03:50 PM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "36902",
+          1
+        ],
+        [
+          "PIMH",
+          "20261217",
+          "2300",
+          "11:00 PM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "36904",
+          1
+        ],
+        [
+          "PRHN",
+          "20261219",
+          "0800",
+          "08:00 AM",
+          "",
+          "",
+          "259350",
+          0
+        ],
+        [
+          "AACN",
+          "20261219",
+          "0800",
+          "08:00 AM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35146",
+          1
+        ],
+        [
+          "AACN",
+          "20261219",
+          "1100",
+          "11:00 AM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35147",
+          1
+        ],
+        [
+          "AACN",
+          "20261219",
+          "1400",
+          "02:00 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35148",
+          1
+        ],
+        [
+          "AACN",
+          "20261219",
+          "1700",
+          "05:00 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35149",
+          1
+        ],
+        [
+          "AACN",
+          "20261219",
+          "2000",
+          "08:00 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35150",
+          1
+        ],
+        [
+          "AACN",
+          "20261219",
+          "2305",
+          "11:05 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "35151",
+          1
+        ],
+        [
+          "APNS",
+          "20261219",
+          "0800",
+          "08:00 AM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "6342",
+          0
+        ],
+        [
+          "APNS",
+          "20261219",
+          "1100",
+          "11:00 AM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "6343",
+          0
+        ],
+        [
+          "APNS",
+          "20261219",
+          "1400",
+          "02:00 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "6344",
+          0
+        ],
+        [
+          "APNS",
+          "20261219",
+          "1700",
+          "05:00 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "6345",
+          0
+        ],
+        [
+          "APNS",
+          "20261219",
+          "2000",
+          "08:00 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "6346",
+          0
+        ],
+        [
+          "APNS",
+          "20261219",
+          "2305",
+          "11:05 PM",
+          "Infinity Vision Dolby Atmos",
+          "",
+          "6347",
+          0
+        ],
+        [
+          "PRHN",
+          "20261219",
+          "0800",
+          "08:00 AM",
+          "PCX Screen",
+          "Infinity Vision 3D",
+          "259424",
+          1
+        ],
+        [
+          "PRHN",
+          "20261219",
+          "0800",
+          "08:00 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "259478",
+          0
+        ],
+        [
+          "ALUC",
+          "20261219",
+          "1000",
+          "10:00 AM",
+          "Laser 4K Atmos",
+          "Infinity Vision 3D",
+          "7048",
+          1
+        ],
+        [
+          "ALUC",
+          "20261219",
+          "2300",
+          "11:00 PM",
+          "Laser 4K Atmos",
+          "Infinity Vision 3D",
+          "7051",
+          1
+        ],
+        [
+          "MMCA",
+          "20261219",
+          "1000",
+          "10:00 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "27842",
+          0
+        ],
+        [
+          "MMCA",
+          "20261219",
+          "1315",
+          "01:15 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "27843",
+          0
+        ],
+        [
+          "MMCA",
+          "20261219",
+          "1630",
+          "04:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "27844",
+          0
+        ],
+        [
+          "MMCA",
+          "20261219",
+          "1945",
+          "07:45 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "27845",
+          0
+        ],
+        [
+          "MMCA",
+          "20261219",
+          "2300",
+          "11:00 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "27846",
+          0
+        ],
+        [
+          "ACEV",
+          "20261219",
+          "1015",
+          "10:15 AM",
+          "EPIQ",
+          "Infinity Vision 3D",
+          "26259",
+          1
+        ],
+        [
+          "ACEV",
+          "20261219",
+          "1325",
+          "01:25 PM",
+          "EPIQ",
+          "Infinity Vision 3D",
+          "26570",
+          1
+        ],
+        [
+          "ACEV",
+          "20261219",
+          "1950",
+          "07:50 PM",
+          "EPIQ",
+          "Infinity Vision 3D",
+          "26262",
+          1
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "0915",
+          "09:15 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19028",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "0930",
+          "09:30 AM",
+          "Macro Xe",
+          "Infinity Vision 3D",
+          "17703",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "0945",
+          "09:45 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19003",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "1000",
+          "10:00 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "17670",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "1240",
+          "12:40 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19029",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "1310",
+          "01:10 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19004",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "1315",
+          "01:15 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "17671",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "1600",
+          "04:00 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19030",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "1610",
+          "04:10 PM",
+          "Macro Xe",
+          "Infinity Vision 3D",
+          "17705",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "1630",
+          "04:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19005",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "1635",
+          "04:35 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "17672",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "1920",
+          "07:20 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19031",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "1950",
+          "07:50 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19006",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "1955",
+          "07:55 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "17673",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "2240",
+          "10:40 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19032",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "2250",
+          "10:50 PM",
+          "Macro Xe",
+          "Infinity Vision 3D",
+          "17707",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "2310",
+          "11:10 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "19007",
+          0
+        ],
+        [
+          "CTNR",
+          "20261219",
+          "2315",
+          "11:15 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "17674",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "0800",
+          "08:00 AM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64157",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "1100",
+          "11:00 AM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64158",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "1130",
+          "11:30 AM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64164",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "1405",
+          "02:05 PM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64159",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "1715",
+          "05:15 PM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64160",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "1745",
+          "05:45 PM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64166",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "2020",
+          "08:20 PM",
+          "Laser & 7.1",
+          "Infinity Vision 3D",
+          "64161",
+          0
+        ],
+        [
+          "ILKS",
+          "20261219",
+          "0825",
+          "08:25 AM",
+          "PXL",
+          "Infinity Vision 3D",
+          "14293",
+          1
+        ],
+        [
+          "ILKS",
+          "20261219",
+          "1200",
+          "12:00 PM",
+          "PXL",
+          "Infinity Vision 3D",
+          "14294",
+          1
+        ],
+        [
+          "ILKS",
+          "20261219",
+          "1535",
+          "03:35 PM",
+          "PXL",
+          "Infinity Vision 3D",
+          "14445",
+          1
+        ],
+        [
+          "ILKS",
+          "20261219",
+          "1910",
+          "07:10 PM",
+          "PXL",
+          "Infinity Vision 3D",
+          "14295",
+          1
+        ],
+        [
+          "ILKS",
+          "20261219",
+          "2245",
+          "10:45 PM",
+          "PXL",
+          "Infinity Vision 3D",
+          "14446",
+          1
+        ],
+        [
+          "CPMH",
+          "20261219",
+          "1000",
+          "10:00 AM",
+          "2K Laser Dolby 7.1",
+          "Infinity Vision 3D",
+          "8935",
+          0
+        ],
+        [
+          "CPMH",
+          "20261219",
+          "1315",
+          "01:15 PM",
+          "2K Laser Dolby 7.1",
+          "Infinity Vision 3D",
+          "8936",
+          0
+        ],
+        [
+          "CPMH",
+          "20261219",
+          "1635",
+          "04:35 PM",
+          "2K Laser Dolby 7.1",
+          "Infinity Vision 3D",
+          "8937",
+          0
+        ],
+        [
+          "CPMH",
+          "20261219",
+          "1955",
+          "07:55 PM",
+          "2K Laser Dolby 7.1",
+          "Infinity Vision 3D",
+          "8938",
+          0
+        ],
+        [
+          "CPMH",
+          "20261219",
+          "2315",
+          "11:15 PM",
+          "2K Laser Dolby 7.1",
+          "Infinity Vision 3D",
+          "8939",
+          0
+        ],
+        [
+          "ABCS",
+          "20261219",
+          "1000",
+          "10:00 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "10726",
+          0
+        ],
+        [
+          "ABCS",
+          "20261219",
+          "1310",
+          "01:10 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "10727",
+          0
+        ],
+        [
+          "ABCS",
+          "20261219",
+          "1630",
+          "04:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "10728",
+          0
+        ],
+        [
+          "ABCS",
+          "20261219",
+          "1950",
+          "07:50 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "10729",
+          0
+        ],
+        [
+          "ABCS",
+          "20261219",
+          "2315",
+          "11:15 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "10730",
+          0
+        ],
+        [
+          "CVMU",
+          "20261219",
+          "1000",
+          "10:00 AM",
+          "4K Rgb Laser Large Screen Dolby Atmos",
+          "Infinity Vision 3D",
+          "5509",
+          0
+        ],
+        [
+          "CVMU",
+          "20261219",
+          "1630",
+          "04:30 PM",
+          "4K Rgb Laser Large Screen Dolby Atmos",
+          "Infinity Vision 3D",
+          "5511",
+          0
+        ],
+        [
+          "CVMU",
+          "20261219",
+          "1945",
+          "07:45 PM",
+          "4K Rgb Laser Large Screen Dolby Atmos",
+          "Infinity Vision 3D",
+          "5512",
+          0
+        ],
+        [
+          "CVMU",
+          "20261219",
+          "2255",
+          "10:55 PM",
+          "4K Rgb Laser Large Screen Dolby Atmos",
+          "Infinity Vision 3D",
+          "5513",
+          0
+        ],
+        [
+          "PNNG",
+          "20261219",
+          "0810",
+          "08:10 AM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "43186",
+          0
+        ],
+        [
+          "PNNG",
+          "20261219",
+          "1145",
+          "11:45 AM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "43187",
+          0
+        ],
+        [
+          "PNNG",
+          "20261219",
+          "1520",
+          "03:20 PM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "43188",
+          0
+        ],
+        [
+          "PNNG",
+          "20261219",
+          "1855",
+          "06:55 PM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "43189",
+          0
+        ],
+        [
+          "PNNG",
+          "20261219",
+          "2230",
+          "10:30 PM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "43190",
+          0
+        ],
+        [
+          "CMMA",
+          "20261219",
+          "0930",
+          "09:30 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "10066",
+          0
+        ],
+        [
+          "CMMA",
+          "20261219",
+          "1000",
+          "10:00 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "9473",
+          0
+        ],
+        [
+          "CMMA",
+          "20261219",
+          "1240",
+          "12:40 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "10067",
+          0
+        ],
+        [
+          "CMMA",
+          "20261219",
+          "1310",
+          "01:10 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "9474",
+          0
+        ],
+        [
+          "CMMA",
+          "20261219",
+          "1605",
+          "04:05 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "10068",
+          0
+        ],
+        [
+          "CMMA",
+          "20261219",
+          "1630",
+          "04:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "9475",
+          0
+        ],
+        [
+          "CMMA",
+          "20261219",
+          "1930",
+          "07:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "10069",
+          0
+        ],
+        [
+          "CMMA",
+          "20261219",
+          "1955",
+          "07:55 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "9476",
+          0
+        ],
+        [
+          "CMMA",
+          "20261219",
+          "2255",
+          "10:55 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "10070",
+          0
+        ],
+        [
+          "CMMA",
+          "20261219",
+          "2315",
+          "11:15 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "9477",
+          0
+        ],
+        [
+          "PVTS",
+          "20261219",
+          "0810",
+          "08:10 AM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "26166",
+          0
+        ],
+        [
+          "PVTS",
+          "20261219",
+          "1145",
+          "11:45 AM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "26167",
+          1
+        ],
+        [
+          "PVTS",
+          "20261219",
+          "1520",
+          "03:20 PM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "26168",
+          1
+        ],
+        [
+          "PVTS",
+          "20261219",
+          "1855",
+          "06:55 PM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "26169",
+          0
+        ],
+        [
+          "PVTS",
+          "20261219",
+          "2230",
+          "10:30 PM",
+          "Atmos",
+          "Infinity Vision 3D",
+          "26170",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261219",
+          "0810",
+          "08:10 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "35439",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261219",
+          "1520",
+          "03:20 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "35441",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261219",
+          "2230",
+          "10:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "35443",
+          0
+        ],
+        [
+          "MCSS",
+          "20261219",
+          "1000",
+          "10:00 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74163",
+          0
+        ],
+        [
+          "MCSS",
+          "20261219",
+          "1315",
+          "01:15 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74164",
+          0
+        ],
+        [
+          "MCSS",
+          "20261219",
+          "1630",
+          "04:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74165",
+          0
+        ],
+        [
+          "MCSS",
+          "20261219",
+          "1945",
+          "07:45 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74166",
+          0
+        ],
+        [
+          "MCSS",
+          "20261219",
+          "2300",
+          "11:00 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "74167",
+          0
+        ],
+        [
+          "PIIC",
+          "20261219",
+          "1550",
+          "03:50 PM",
+          "PXL",
+          "Infinity Vision 3D",
+          "35497",
+          1
+        ],
+        [
+          "PIIC",
+          "20261219",
+          "1925",
+          "07:25 PM",
+          "PXL",
+          "Infinity Vision 3D",
+          "35881",
+          1
+        ],
+        [
+          "PIIC",
+          "20261219",
+          "2300",
+          "11:00 PM",
+          "PXL",
+          "Infinity Vision 3D",
+          "35499",
+          1
+        ],
+        [
+          "MRGT",
+          "20261219",
+          "1000",
+          "10:00 AM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "40244",
+          0
+        ],
+        [
+          "MRGT",
+          "20261219",
+          "1315",
+          "01:15 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "40245",
+          0
+        ],
+        [
+          "MRGT",
+          "20261219",
+          "1630",
+          "04:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "40246",
+          0
+        ],
+        [
+          "MRGT",
+          "20261219",
+          "1945",
+          "07:45 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "40247",
+          0
+        ],
+        [
+          "MRGT",
+          "20261219",
+          "2305",
+          "11:05 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "40248",
+          0
+        ],
+        [
+          "MRRG",
+          "20261219",
+          "1310",
+          "01:10 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "26932",
+          0
+        ],
+        [
+          "MRRG",
+          "20261219",
+          "1930",
+          "07:30 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "26934",
+          0
+        ],
+        [
+          "MRRG",
+          "20261219",
+          "2240",
+          "10:40 PM",
+          "Infinity Vision 3D",
+          "Infinity Vision 3D",
+          "26935",
+          0
+        ],
+        [
+          "AMBH",
+          "20261219",
+          "1000",
+          "10:00 AM",
+          "Barco Flagship Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "123131",
+          1
+        ],
+        [
+          "AMBH",
+          "20261219",
+          "1005",
+          "10:05 AM",
+          "HDR By Barco",
+          "Infinity Vision 2D",
+          "122563",
+          1
+        ],
+        [
+          "AMBH",
+          "20261219",
+          "1305",
+          "01:05 PM",
+          "Barco Flagship Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "122565",
+          1
+        ],
+        [
+          "AMBH",
+          "20261219",
+          "1315",
+          "01:15 PM",
+          "HDR By Barco",
+          "Infinity Vision 2D",
+          "122908",
+          1
+        ],
+        [
+          "AMBH",
+          "20261219",
+          "1615",
+          "04:15 PM",
+          "Barco Flagship Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "122916",
+          1
+        ],
+        [
+          "AMBH",
+          "20261219",
+          "1925",
+          "07:25 PM",
+          "Barco Flagship Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "122917",
+          1
+        ],
+        [
+          "AMBH",
+          "20261219",
+          "1940",
+          "07:40 PM",
+          "HDR By Barco",
+          "Infinity Vision 2D",
+          "122564",
+          1
+        ],
+        [
+          "AMBH",
+          "20261219",
+          "2245",
+          "10:45 PM",
+          "Barco Flagship Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "122566",
+          1
+        ],
+        [
+          "ACAS",
+          "20261219",
+          "1015",
+          "10:15 AM",
+          "Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "40318",
+          0
+        ],
+        [
+          "ACAS",
+          "20261219",
+          "1625",
+          "04:25 PM",
+          "Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "40497",
+          0
+        ],
+        [
+          "ACAS",
+          "20261219",
+          "1930",
+          "07:30 PM",
+          "Laser Dolby Atmos",
+          "Infinity Vision 2D",
+          "40321",
+          0
+        ],
+        [
+          "CVMU",
+          "20261219",
+          "0800",
+          "08:00 AM",
+          "4K Rgb Laser Large Screen Dolby 7.1",
+          "Infinity Vision 2D",
+          "5536",
+          0
+        ],
+        [
+          "CVMU",
+          "20261219",
+          "1115",
+          "11:15 AM",
+          "4K Rgb Laser Large Screen Dolby 7.1",
+          "Infinity Vision 2D",
+          "5537",
+          0
+        ],
+        [
+          "CVMU",
+          "20261219",
+          "1430",
+          "02:30 PM",
+          "4K Rgb Laser Large Screen Dolby 7.1",
+          "Infinity Vision 2D",
+          "5538",
+          0
+        ],
+        [
+          "CVMU",
+          "20261219",
+          "1745",
+          "05:45 PM",
+          "4K Rgb Laser Large Screen Dolby 7.1",
+          "Infinity Vision 2D",
+          "5539",
+          0
+        ],
+        [
+          "PIMH",
+          "20261219",
+          "0850",
+          "08:50 AM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "36953",
+          0
+        ],
+        [
+          "PIMH",
+          "20261219",
+          "1215",
+          "12:15 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "36954",
+          0
+        ],
+        [
+          "PIMH",
+          "20261219",
+          "1540",
+          "03:40 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "36955",
+          0
+        ],
+        [
+          "PIMH",
+          "20261219",
+          "1905",
+          "07:05 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "36956",
+          0
+        ],
+        [
+          "PIMH",
+          "20261219",
+          "2230",
+          "10:30 PM",
+          "Infinity Vision 2D",
+          "Infinity Vision 2D",
+          "36957",
+          0
+        ],
+        [
+          "PRHN",
+          "20261219",
+          "1130",
+          "11:30 AM",
+          "PCX HDR By Barco",
+          "HDR By Barco",
+          "259413",
+          1
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "0945",
+          "09:45 AM",
+          "Atmos + Laser",
+          "3D",
+          "64740",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "1300",
+          "01:00 PM",
+          "Atmos + Laser",
+          "3D",
+          "64741",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "1605",
+          "04:05 PM",
+          "Atmos + Laser",
+          "3D",
+          "64742",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "1915",
+          "07:15 PM",
+          "Atmos + Laser",
+          "3D",
+          "64743",
+          0
+        ],
+        [
+          "MMAH",
+          "20261219",
+          "2230",
+          "10:30 PM",
+          "Atmos + Laser",
+          "3D",
+          "64744",
+          0
+        ],
+        [
+          "PVFS",
+          "20261219",
+          "0825",
+          "08:25 AM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "48834",
+          1
+        ],
+        [
+          "PVFS",
+          "20261219",
+          "1535",
+          "03:35 PM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "48835",
+          1
+        ],
+        [
+          "PVFS",
+          "20261219",
+          "2245",
+          "10:45 PM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "48836",
+          1
+        ],
+        [
+          "PIIC",
+          "20261219",
+          "0810",
+          "08:10 AM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "35485",
+          1
+        ],
+        [
+          "PIIC",
+          "20261219",
+          "1145",
+          "11:45 AM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "35486",
+          1
+        ],
+        [
+          "PIIC",
+          "20261219",
+          "1855",
+          "06:55 PM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "35488",
+          1
+        ],
+        [
+          "PIMH",
+          "20261219",
+          "0840",
+          "08:40 AM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "36905",
+          1
+        ],
+        [
+          "PIMH",
+          "20261219",
+          "1550",
+          "03:50 PM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "36906",
+          1
+        ],
+        [
+          "PIMH",
+          "20261219",
+          "1925",
+          "07:25 PM",
+          "4DX",
+          "Ms - Inf Vsn 4DX 3D",
+          "36907",
+          1
         ]
-      ],
-      "missing_dates": [
-        "",
-        "20261218",
-        "20261219"
       ]
     },
     "bookmyshow:ET00504904": {
