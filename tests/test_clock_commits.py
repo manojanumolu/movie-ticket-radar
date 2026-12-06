@@ -368,8 +368,10 @@ def test_a_local_relist_mark_survives_a_newer_predecessor_clock(repo, remote, is
     assert worker.git_pull() is True
     clock = json.loads((isolated_data / "discovery.json").read_text())
     assert clock[CITY] == {**json.loads(clock_text("2026-12-06T22:55:00+05:30"))[CITY], "relist": True}
-    assert worker.worth_committing(did_work=False) is True      # the mark differs from HEAD: published now
-    assert worker.git_commit_and_push("relist") == (True, True)
+    # The mark was committed before the pull touched the work tree, then
+    # rebased over the predecessor's clock: it is a local commit to push.
+    assert json.loads(git(repo, "show", "HEAD:data/discovery.json"))[CITY]["relist"] is True
+    assert worker._ahead() is True and worker._push_state(attempts=1) is True
     assert json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]["relist"] is True
 
 
@@ -403,7 +405,9 @@ def test_an_index_left_conflicted_by_an_earlier_autostash_is_recovered(repo, rem
     clock = json.loads((isolated_data / "discovery.json").read_text())
     assert clock[CITY]["at"] == "2026-12-06T22:49:00+05:30" and clock[CITY]["relist"] is True
     assert unmerged(repo) == ""
-    assert worker.git_commit_and_push("recovered") == (True, True)
+    assert worker._ahead() is True                               # the merged mark, committed
+    assert worker.publish_final_state() is True
+    assert json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]["relist"] is True
 
 
 def test_a_conflict_outside_the_clock_is_aborted_and_never_staged(repo, remote, isolated_data):
@@ -444,3 +448,125 @@ def test_an_unreadable_local_clock_keeps_the_pulled_one(repo, remote, isolated_d
 ])
 def test_merge_clocks_is_deterministic_and_never_drops_a_relist_mark(local, upstream, expected):
     assert worker.merge_clocks(local, upstream) == expected
+
+
+# ── a process killed mid-pull; publication that is verified, not assumed ──
+KILL_AT_PULL = """
+import os, sys
+from pathlib import Path
+from monitor import worker
+worker.REPO_ROOT = Path(sys.argv[1])
+real = worker._git
+def git(*args, **kw):
+    if args and args[0] == "pull":
+        os._exit(9)          # the runner kills the process mid-tick
+    return real(*args, **kw)
+worker._git = git
+worker.git_pull()
+raise SystemExit("not killed")
+"""
+
+
+def kill_during_pull(repo):
+    import os
+    import sys
+
+    result = subprocess.run([sys.executable, "-c", KILL_AT_PULL, str(repo)], cwd=ROOT, capture_output=True,
+                            text=True, env={**os.environ, "PYTHONPATH": str(ROOT), "GITHUB_REF_NAME": "main"})
+    assert result.returncode == 9, result.stderr[-2000:]
+
+
+def test_a_relist_mark_survives_a_process_killed_between_the_hold_and_the_pull(repo, remote, isolated_data):
+    """Codex's reproduction: an unpublished ``relist: true`` in the work tree,
+    the process killed after the clock was set aside and before the pull.
+    A fresh process (the workflow's final step) still publishes the mark."""
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True),
+                                                  encoding="utf-8")
+    kill_during_pull(repo)
+    # Secured before the work tree was touched: a local commit holds the mark.
+    assert json.loads(git(repo, "show", "HEAD:data/discovery.json"))[CITY]["relist"] is True
+    assert worker.publish_final_state() is True                 # a fresh process
+    assert json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]["relist"] is True
+
+
+def test_a_routine_clock_held_by_a_killed_pull_is_restored_from_disk(repo, remote, isolated_data):
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30"), encoding="utf-8")
+    kill_during_pull(repo)
+    side = worker._held_path()
+    assert side.exists()                                        # on disk, not in the dead process
+    predecessor_pushes(pred, clock_text("2026-12-06T22:44:00+05:30"))
+    assert worker.git_pull() is True and not side.exists()
+    assert json.loads((isolated_data / "discovery.json").read_text())[CITY]["at"] == "2026-12-06T22:49:00+05:30"
+    assert worker.publish_final_state() is True
+    assert json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]["at"] == "2026-12-06T22:49:00+05:30"
+
+
+def test_a_failed_push_is_reported_kept_and_retried_idempotently(repo, remote, isolated_data):
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True),
+                                                  encoding="utf-8")
+    hidden = origin.with_name("origin-offline.git")
+    origin.rename(hidden)                                       # the remote is unreachable
+    assert worker.publish_final_state(attempts=1) is False
+    assert json.loads(git(repo, "show", "HEAD:data/discovery.json"))[CITY]["relist"] is True
+    hidden.rename(origin)
+    assert worker.publish_final_state(attempts=1) is True
+    published = git(origin, "rev-parse", "main")
+    assert worker.publish_final_state(attempts=1) is True       # idempotent: nothing new
+    assert git(origin, "rev-parse", "main") == published
+    assert json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]["relist"] is True
+
+
+def test_a_push_that_claims_success_without_reaching_the_remote_is_not_believed(repo, remote, isolated_data,
+                                                                                 monkeypatch):
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True),
+                                                  encoding="utf-8")
+    real = worker._git
+    monkeypatch.setattr(worker, "_git", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")
+                        if a and a[0] == "push" else real(*a, **k))
+    assert worker.publish_final_state(attempts=1) is False
+    assert "relist" not in json.loads(git(origin, "show", "main:data/discovery.json")).get(CITY, {})
+
+
+def test_a_failed_pull_keeps_the_mark_and_a_later_publish_delivers_it(repo, remote, isolated_data):
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True),
+                                                  encoding="utf-8")
+    hidden = origin.with_name("origin-offline.git")
+    origin.rename(hidden)
+    assert worker.git_pull() is False
+    assert not worker._held_path().exists()
+    assert json.loads(git(repo, "show", "HEAD:data/discovery.json"))[CITY]["relist"] is True
+    hidden.rename(origin)
+    assert worker.publish_final_state(attempts=1) is True
+    assert json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]["relist"] is True
+
+
+# ── merge robustness (Codex's two reproductions) ───────────────────────────
+def test_a_null_local_record_never_drops_the_upstream_relist_mark():
+    upstream = {CITY: {"at": "2026-12-06T22:45:00+05:30", "ok": False, "relist": True}}
+    assert worker.merge_clocks({CITY: None}, upstream) == upstream
+    assert worker.merge_clocks(upstream, {CITY: None}) == upstream
+    assert worker.merge_clocks({CITY: "garbage"}, upstream)[CITY]["relist"] is True
+
+
+@pytest.mark.parametrize("local_at, upstream_at, winner", [
+    ("2026-12-06T22:50:00", "2026-12-06T17:15:00+00:00", "local"),      # naive = IST 22:50 > 22:45 IST
+    ("2026-12-06T22:40:00", "2026-12-06T17:15:00+00:00", "upstream"),   # naive = IST 22:40 < 22:45 IST
+    ("2026-12-06T17:20:00+00:00", "2026-12-06T22:45:00", "local"),
+])
+def test_naive_and_aware_times_compare_in_ist_without_raising(local_at, upstream_at, winner):
+    local, upstream = {CITY: {"at": local_at, "movies": 1}}, {CITY: {"at": upstream_at, "movies": 2}}
+    merged = worker.merge_clocks(local, upstream)
+    assert merged[CITY]["movies"] == (1 if winner == "local" else 2)
+
+
+@pytest.mark.parametrize("bad", [["2026"], 1733500000, None, "not a time", {"x": 1}])
+def test_a_malformed_time_never_breaks_the_merge(bad):
+    local = {CITY: {"at": bad, "movies": 1}}
+    upstream = {CITY: {"at": "2026-12-06T22:45:00+05:30", "movies": 2, "relist": True}}
+    merged = worker.merge_clocks(local, upstream)
+    assert merged[CITY]["movies"] == 2 and merged[CITY]["relist"] is True
