@@ -34,8 +34,10 @@ every issue (oldest first) and matching title and author in code.
 
 * Do not close and recreate, delete or retitle it. If two such issues exist,
   every run fails without sending until all but the oldest are retitled.
-* Edits are checked: if the body changed while a run was working, that run
-  stops without sending and the next run starts from the edited body.
+* Never edit the issue while the workflow is enabled (see below). Before
+  every write and before every email, a run re-reads the body and the
+  comments; if either changed since it read them it stops without writing or
+  sending, and the next run starts from what is there now.
 * A body the watchdog cannot parse stops every run (no email) until the JSON
   block is restored.
 
@@ -44,21 +46,54 @@ every issue (oldest first) and matching title and author in code.
 SMTP can accept a message and lose the confirmation, and a run can be stopped
 between "sending" and "confirmed". The watchdog then records the email as
 `"uncertain"` (or leaves `"sending"`), never resends it on its own, and fails
-each run with `email acceptance is uncertain` until you decide:
+each run with `email acceptance is uncertain` until you decide.
+
+**Recommended: reconcile by comment (safe at any time).**
 
 1. Search the operator mailbox, spam included, for the subject
-   `TicketRadar monitoring is interrupted` (field `outage`) or
-   `TicketRadar monitoring is checking again` (field `recovery`).
-2. Edit the issue (… → Edit) and change only that field's value inside the
-   `<!-- ticketradar-watchdog:v1 … -->` block:
-   * found → `"confirmed"`: nothing is sent again;
-   * not found → `"pending"`: the next run sends it once.
-3. Save. Leave every other line as it is.
+   `TicketRadar monitoring is interrupted` (outage) or
+   `TicketRadar monitoring is checking again` (recovery).
+2. Add a comment to the state issue with exactly one line:
 
-Valid manual transitions are `uncertain`/`sending` → `confirmed` or
-`pending`. Setting `pending` when the email did arrive sends a duplicate;
-setting `confirmed` when it did not suppresses it. When unsure, prefer
-`pending`: a duplicate is better than silence.
+       watchdog-reconcile <code> <outage|recovery> <confirmed|pending>
+
+   `<code>` is the first 8 characters of `"salt"` in the issue's JSON block.
+   `confirmed`: the email arrived, nothing is sent again. `pending`: it did
+   not, the next run sends it once.
+3. The next run applies it, logs `reconciliation comment <id>: …`, and records
+   the comment as read (`seen_comment`). Each comment is applied once.
+
+Rules: only comments by the repository owner, members and collaborators are
+obeyed (bots never); a command naming another episode's code is ignored;
+`pending` is accepted only from `sending`/`uncertain`, never once an email is
+`confirmed` (that would send a duplicate); `confirmed` is accepted from any
+unconfirmed state. A comment is never overwritten by the watchdog — unlike a
+body edit — so a run in flight cannot lose it: if it arrives while a run is
+working, that run stops before its next write or send and the following run
+applies it.
+
+**Fallback: edit the body, only with the workflow paused.**
+
+1. Actions → Monitor watchdog → ⋯ → **Disable workflow**.
+2. Wait until no Monitor watchdog run is queued or in progress (Actions tab,
+   filter by the workflow).
+3. Edit the issue and change only the `"outage"` or `"recovery"` value inside
+   the `<!-- ticketradar-watchdog:v1 … -->` block (`"confirmed"` or
+   `"pending"` as above). Keep the JSON valid.
+4. Check the edit: the block must still be valid JSON with the same fields.
+5. Actions → Monitor watchdog → **Enable workflow**. Optionally Run workflow
+   once and read its log.
+
+### What remains racy
+
+GitHub has no conditional update for issues, so a run's read-then-write is
+not atomic. A body edit that lands between a run's final re-read and its
+write (well under a second) is overwritten, and an edit that lands between
+the final re-read and the SMTP call is not seen before that email is sent.
+That is why body edits are only for a paused workflow, and why comments
+(which the watchdog never overwrites) are the supported way to reconcile. A
+comment arriving in that same sub-second window before an SMTP call can still
+be too late for that one email; it is applied by the next run.
 
 ## What is public
 

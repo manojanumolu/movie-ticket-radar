@@ -27,6 +27,7 @@ class GitHub:
         self.fail_write = None
         self.writes = []
         self.reads = []
+        self.comments = []
 
     def __call__(self, path, *, method="GET", data=None):
         if method == "GET":
@@ -38,6 +39,9 @@ class GitHub:
                 return {"workflow_runs": self.worker_runs}
             if path.startswith("/issues?"):
                 return [self.issue.copy()] if self.issue else []
+            if path.startswith("/issues/7/comments?"):
+                page = int(path.rsplit("page=", 1)[1])
+                return [dict(c) for c in self.comments[(page - 1) * 100:page * 100]]
             assert path == "/issues/7" and self.issue
             return self.issue.copy()
 
@@ -616,4 +620,204 @@ def test_the_public_record_holds_no_cause_detail_or_monitor_data(fleet):
     for secret in ("credentials", "refused", "private failure", fleet.monitor.id, fleet.monitor.movie.title):
         assert secret not in body
     assert set(json.loads(body.split(watchdog.STATE_MARKER, 1)[1].split("-->", 1)[0])) == {
-        "affected", "outage", "phase", "reason", "recovery", "salt", "started"}
+        "affected", "outage", "phase", "reason", "recovery", "salt", "seen_comment", "started"}
+
+
+# ── reconciliation by comment, and the two races Codex reproduced ──────────
+class Hooked(GitHub):
+    """Calls ``hook(n)`` before the n-th read of the issue body (1-based)."""
+
+    def __init__(self, base, hook):
+        super().__init__()
+        self.__dict__.update(base.__dict__)
+        self.hook, self.body_reads = hook, 0
+
+    def __call__(self, path, *, method="GET", data=None):
+        if method == "GET" and path == "/issues/7":
+            self.body_reads += 1
+            self.hook(self.body_reads)
+        return super().__call__(path, method=method, data=data)
+
+
+def comment(gh, text, *, association="OWNER", login="owner", kind="User"):
+    gh.comments.append({"id": 1000 + len(gh.comments), "body": text, "author_association": association,
+                        "user": {"login": login, "type": kind}})
+
+
+def command(fleet, kind, value):
+    return f"watchdog-reconcile {fleet.github.episode.code} {kind} {value}"
+
+
+def uncertain_outage(fleet):
+    fleet.stale()
+
+    def ambiguous(*_):
+        raise DeliveryUncertain("response lost")
+
+    assert not fleet.run(send=ambiguous)
+    assert fleet.github.episode.outage == "uncertain"
+
+
+def test_a_confirmed_comment_reconciles_without_a_resend(fleet):
+    uncertain_outage(fleet)
+    comment(fleet.github, command(fleet, "outage", "confirmed"))
+    assert fleet.run(send=lambda *a: pytest.fail("must not resend"))
+    assert fleet.github.episode.outage == "confirmed" and fleet.github.episode.seen_comment == 1000
+    assert fleet.run(send=lambda *a: pytest.fail("must not resend"))       # applied once
+
+
+def test_a_pending_comment_resends_exactly_once(fleet):
+    uncertain_outage(fleet)
+    comment(fleet.github, command(fleet, "outage", "pending"))
+    assert fleet.run() and len(fleet.outbox) == 1
+    assert fleet.run() and len(fleet.outbox) == 1
+    assert fleet.github.episode.outage == "confirmed"
+
+
+@pytest.mark.parametrize("who", [dict(association="NONE"), dict(association="CONTRIBUTOR"),
+                                 dict(association="OWNER", kind="Bot")])
+def test_untrusted_or_bot_comments_are_ignored(fleet, who):
+    uncertain_outage(fleet)
+    comment(fleet.github, command(fleet, "outage", "confirmed"), **who)
+    assert not fleet.run(send=lambda *a: pytest.fail("SMTP"))
+    assert fleet.github.episode.outage == "uncertain"
+
+
+def test_a_command_for_another_episode_or_a_confirmed_email_is_ignored(fleet):
+    uncertain_outage(fleet)
+    comment(fleet.github, "watchdog-reconcile 00000000 outage confirmed")
+    assert not fleet.run(send=lambda *a: pytest.fail("SMTP"))
+    comment(fleet.github, command(fleet, "outage", "confirmed"))
+    assert fleet.run()
+    comment(fleet.github, command(fleet, "outage", "pending"))             # too late: it arrived
+    assert fleet.run(send=lambda *a: pytest.fail("must not resend"))
+    assert fleet.github.episode.outage == "confirmed" and "ignored" in "\n".join(fleet.log)
+
+
+def test_race_1_a_confirmation_during_a_run_is_never_overwritten_with_uncertain(fleet):
+    """A run reads ``sending`` (its predecessor was killed mid-send). While it
+    works, the operator confirms the email. The run must not overwrite that
+    with ``uncertain``; the next run applies the confirmation."""
+    fleet.stale()
+
+    def killed(*_):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        fleet.run(send=killed)
+    assert fleet.github.episode.outage == "sending"
+    episode = fleet.github.episode
+    fleet.github = Hooked(fleet.github, lambda n: n == 2 and comment(
+        fleet.github, f"watchdog-reconcile {episode.code} outage confirmed"))
+    assert not fleet.run(send=lambda *a: pytest.fail("SMTP"))
+    assert fleet.github.episode.outage == "sending"                         # not overwritten
+    assert "reconciliation comment arrived" in fleet.log[-1]
+    assert fleet.run(send=lambda *a: pytest.fail("must not resend"))
+    assert fleet.github.episode.outage == "confirmed"
+
+
+def test_race_2_a_confirmation_after_the_send_intent_stops_the_send(fleet):
+    """A run reads ``pending`` and writes its send intent; the operator then
+    confirms the email (it did arrive). The run re-reads before sending and
+    sends nothing; the next run applies the confirmation."""
+    fleet.stale()
+
+    def refused(*_):
+        raise OSError("SMTP refused")
+
+    assert not fleet.run(send=refused) and fleet.github.episode.outage == "pending"
+    episode = fleet.github.episode
+    fleet.github = Hooked(fleet.github, lambda n: n == 3 and comment(
+        fleet.github, f"watchdog-reconcile {episode.code} outage confirmed"))
+    assert not fleet.run(send=lambda *a: pytest.fail("duplicate email sent"))
+    assert fleet.github.episode.outage == "sending"
+    assert fleet.run(send=lambda *a: pytest.fail("must not resend"))
+    assert fleet.github.episode.outage == "confirmed" and fleet.outbox == []
+
+
+def test_a_body_edit_after_the_send_intent_stops_the_send(fleet):
+    fleet.stale()
+
+    def refused(*_):
+        raise OSError("SMTP refused")
+
+    assert not fleet.run(send=refused)
+    gh = fleet.github
+
+    def edit(n):
+        if n == 3:
+            gh.issue["body"] = gh.issue["body"].replace('"outage": "sending"', '"outage": "confirmed"')
+
+    fleet.github = Hooked(gh, edit)
+    assert not fleet.run(send=lambda *a: pytest.fail("duplicate email sent"))
+    assert '"outage": "confirmed"' in fleet.github.issue["body"]
+
+
+def test_a_new_episode_does_not_rescan_old_comments(fleet):
+    uncertain_outage(fleet)
+    comment(fleet.github, command(fleet, "outage", "confirmed"))
+    assert fleet.run()
+    fleet.success(fleet.at + timedelta(minutes=1))
+    assert fleet.run(at=fleet.at + timedelta(minutes=2))                  # recovery sent
+    fleet.stale()
+    assert fleet.run(at=fleet.at + timedelta(hours=2))
+    assert fleet.github.episode.seen_comment == 1000 and len(fleet.outbox) == 2
+
+
+# ── Codex: one malformed monitor, one malformed history response ───────────
+def test_a_malformed_expiry_never_blocks_a_valid_monitor(monkeypatch, at):
+    from monitor import state, worker
+
+    good = make_watch(at)
+    bad = {**good.to_dict(), "monitor_until": "bad timestamp"}
+    good_doc = good.to_dict()
+    for doc in (bad, good_doc):
+        doc.pop("id", None)
+    docs = {"badrecord000001": bad, good.id: good_doc}
+
+    class Client:
+        def query(self, *a, **k):
+            return docs
+
+        def get(self, collection, doc_id):
+            assert doc_id == good.id
+            return {"last_check_at": (at - timedelta(minutes=30)).isoformat(),
+                    "last_success_at": (at - timedelta(minutes=30)).isoformat()}
+
+    class Store:
+        client = Client()
+
+    monkeypatch.setattr(state, "_backend", lambda: Store())
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **k: "firestore")
+    monitors, states, unknown = watchdog._read_store(at)
+    assert [m.id for m in monitors] == [good.id] and unknown == {"badrecord000001"}
+    gh, outbox, log = GitHub(), [], []
+    assert watchdog.run(read=lambda: watchdog._read_store(at), api=gh, at=at,
+                        send=lambda s, t: outbox.append(s), say=log.append, sleep=lambda _: None)
+    assert len(outbox) == 1 and "running=1 stale=1" in log[0] and "unreadable=1" in log[0]
+    assert "badrecord000001" not in "\n".join(log)
+
+
+def test_a_record_that_fails_evaluation_is_isolated_not_a_global_outage(fleet, make_monitor):
+    broken = make_monitor(interval=5, until=fleet.at + timedelta(days=1))
+    broken.id = "brokenmonitor01"
+    broken.monitor_until = "bad timestamp"                     # is_running() raises on it
+    fleet.monitors.append(broken)
+    assert fleet.run() and fleet.outbox == []
+    assert "running=1" in fleet.log[0] and "unreadable=1" in fleet.log[0]
+    fleet.stale()
+    assert fleet.run() and len(fleet.outbox) == 1
+    assert fleet.github.episode.reason == "stale"
+
+
+@pytest.mark.parametrize("runs", [
+    [{"status": "completed", "conclusion": ["success"]}],
+    [{"status": ["completed"], "conclusion": None}],
+    [{"status": "completed", "conclusion": {"x": 1}}],
+    "not a list",
+])
+def test_a_malformed_worker_history_never_blocks_detection(fleet, runs):
+    fleet.github.worker_runs = runs
+    fleet.stale()
+    assert fleet.run()
+    assert len(fleet.outbox) == 1 and "worker=unknown" in fleet.log[0]

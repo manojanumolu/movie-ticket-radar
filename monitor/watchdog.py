@@ -42,16 +42,21 @@ STATE_MARKER = "<!-- ticketradar-watchdog:v1"
 STATE_END = "-->"
 ISSUE_INTRO = (
     "Machine-managed state of the TicketRadar monitoring watchdog. Keep this issue: do not close-and-recreate, "
-    "rename or delete it, and do not add monitor details to it.\n\n"
+    "rename or delete it, do not edit it while the workflow is enabled, and do not add monitor details to it.\n\n"
     "If a workflow run reports that an email's acceptance is uncertain, check the operator mailbox "
     "(including spam) for the subject \"TicketRadar monitoring is interrupted\" (outage) or "
-    "\"TicketRadar monitoring is checking again\" (recovery). Then edit this issue and change only that "
-    "field's value below:\n\n"
-    "- `\"uncertain\"` or `\"sending\"` → `\"confirmed\"` if the email arrived (nothing is resent);\n"
-    "- `\"uncertain\"` or `\"sending\"` → `\"pending\"` if it did not (the next run sends it once).\n\n"
-    "See docs/monitor-watchdog.md.\n\n"
+    "\"TicketRadar monitoring is checking again\" (recovery). Then add a comment to this issue — "
+    "never an edit — with exactly one line:\n\n"
+    "    watchdog-reconcile <code> <outage|recovery> <confirmed|pending>\n\n"
+    "where <code> is the `salt`'s first 8 characters below: `confirmed` if the email arrived (nothing is "
+    "resent), `pending` if it did not (the next run sends it once). Only the repository's owner, members "
+    "and collaborators are obeyed. See docs/monitor-watchdog.md.\n\n"
 )
 DELIVERY = {"pending", "sending", "confirmed", "uncertain"}
+COMMAND = re.compile(r"^\s*watchdog-reconcile\s+([0-9a-f]{8})\s+(outage|recovery)\s+(confirmed|pending)\s*$",
+                     re.IGNORECASE | re.MULTILINE)
+TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
+COMMENT_PAGES = 20
 REASONS = {"stale", "store"}
 #: Extra full read attempts after the Firestore client's own retries fail
 #: transiently, and the wait before each: a blip shorter than about a minute
@@ -72,6 +77,7 @@ class Episode:
     outage: str = "pending"
     recovery: str = "pending"
     phase: str = "active"
+    seen_comment: int = 0              # the newest issue comment already read for commands
 
     @classmethod
     def start(cls, at: datetime, reason: str) -> Episode:
@@ -79,6 +85,11 @@ class Episode:
 
     def fingerprint(self, monitor_id: str) -> str:
         return hashlib.sha256(f"{self.salt}:{monitor_id}".encode()).hexdigest()
+
+    @property
+    def code(self) -> str:
+        """The episode's public code, named in reconciliation comments."""
+        return self.salt[:8]
 
 
 def _timestamp(value: str) -> datetime:
@@ -133,7 +144,9 @@ def _episode_from_body(body: str) -> Episode:
                 or episode.phase not in {"active", "recovered", "ended"}
                 or episode.reason not in REASONS
                 or episode.outage not in DELIVERY or episode.recovery not in DELIVERY
-                or not isinstance(episode.affected, dict)):
+                or not isinstance(episode.affected, dict)
+                or not isinstance(episode.seen_comment, int) or isinstance(episode.seen_comment, bool)
+                or episode.seen_comment < 0):
             raise ValueError
         for fingerprint, since in episode.affected.items():
             if re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
@@ -149,6 +162,7 @@ class IssueStore:
         self.api = api
         self.number: int | None = None
         self.body: str | None = None        # the body as last read or written
+        self.episode: Episode | None = None  # the episode as last read or written
 
     @staticmethod
     def _is_record(issue: dict) -> bool:
@@ -182,7 +196,46 @@ class IssueStore:
         if not isinstance(issue, dict) or not self._is_record(issue):
             raise StateUnavailable("episode record changed identity")
         self.number, self.body = issue["number"], _normalise(issue.get("body"))
-        return _episode_from_body(self.body)
+        self.episode = _episode_from_body(self.body)
+        return self.episode
+
+    def commands(self, episode: Episode) -> tuple[list[tuple[int, str, str]], int]:
+        """Reconciliation commands for ``episode`` in comments newer than
+        ``episode.seen_comment``, oldest first, and the newest comment id."""
+        if self.number is None:
+            return [], episode.seen_comment
+        found, newest = [], episode.seen_comment
+        for page in range(1, COMMENT_PAGES + 1):
+            comments = self.api(f"/issues/{self.number}/comments?per_page=100&page={page}")
+            if not isinstance(comments, list) or not all(isinstance(c, dict) for c in comments):
+                raise StateUnavailable("unknown comment list")
+            for comment in comments:
+                cid = comment.get("id")
+                if not isinstance(cid, int) or isinstance(cid, bool) or cid <= episode.seen_comment:
+                    continue
+                newest = max(newest, cid)
+                user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+                if comment.get("author_association") not in TRUSTED or user.get("type") == "Bot":
+                    continue
+                for code, kind, value in COMMAND.findall(str(comment.get("body") or "")):
+                    if code.lower() == episode.code:
+                        found.append((cid, kind.lower(), value.lower()))
+            if len(comments) < 100:
+                return found, newest
+        raise StateUnavailable("comment lookup exceeded its page limit")
+
+    def unchanged(self, episode: Episode) -> None:
+        """Before any write or send: the body is still what this run last read
+        or wrote, and no reconciliation command arrived since. Not atomic —
+        GitHub has no conditional issue update — but nothing is ever sent or
+        written on a snapshot older than these two reads."""
+        if self.number is None:
+            return
+        current = self.api(f"/issues/{self.number}")
+        if not isinstance(current, dict) or _normalise(current.get("body")) != self.body:
+            raise StateUnavailable("episode record changed during this run; nothing was sent or written")
+        if self.commands(episode)[0]:
+            raise StateUnavailable("a reconciliation comment arrived during this run; the next run applies it")
 
     def save(self, episode: Episode) -> None:
         body = _issue_body(episode)
@@ -190,34 +243,33 @@ class IssueStore:
             # A lost response is resolved by the next invocation's lookup.
             saved = self.api("/issues", method="POST", data={"title": ISSUE_TITLE, "body": body})
         else:
-            # Not a transaction (GitHub has no conditional issue update), but
-            # a manual edit or another writer since this run read the record
-            # stops the run before it can be overwritten or acted on.
-            current = self.api(f"/issues/{self.number}")
-            if not isinstance(current, dict) or _normalise(current.get("body")) != self.body:
-                raise StateUnavailable("episode record changed during this run; nothing was sent")
+            self.unchanged(episode)
             saved = self.api(f"/issues/{self.number}", method="PATCH", data={"body": body})
         if not isinstance(saved, dict) or not self._is_record(saved) or _normalise(saved.get("body")) != body:
             raise StateUnavailable("episode save could not be confirmed")
-        self.number, self.body = saved["number"], body
+        self.number, self.body, self.episode = saved["number"], body, episode
 
 
 def _worker_status(api: Api) -> str:
-    """Diagnostic only: never decides anything, so its failure is logged."""
+    """Diagnostic only: never decides anything. Any failure or malformed
+    field reads as ``unknown`` and the run carries on."""
     try:
         data = api(f"/actions/workflows/{WORKER_WORKFLOW}/runs?per_page=5")
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - optional diagnostics never stop the check
         return f"unknown ({type(exc).__name__})"
-    if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list) or not all(
-            isinstance(run, dict) for run in data["workflow_runs"]):
+    if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
         return "unknown"
     runs = data["workflow_runs"]
+    for run in runs:
+        if (not isinstance(run, dict) or not isinstance(run.get("status"), str)
+                or not isinstance(run.get("conclusion"), (str, type(None)))):
+            return "unknown"
     for status in ("in_progress", "queued", "waiting", "pending", "requested"):
-        if any(run.get("status") == status for run in runs):
+        if any(run["status"] == status for run in runs):
             return status
     if not runs:
         return "no_runs"
-    conclusion = runs[0].get("conclusion")
+    conclusion = runs[0]["conclusion"]
     return conclusion if conclusion in {"success", "failure", "cancelled", "timed_out"} else "no_active_run"
 
 
@@ -243,7 +295,11 @@ def _deliver(store: IssueStore, episode: Episode, kind: str, send: Callable[[str
         say(f"::error::[watchdog] {kind} email acceptance is uncertain; check the state issue and mailbox")
         return False
 
-    store.save(replace(episode, **{kind: "sending"}))
+    intent = replace(episode, **{kind: "sending"})
+    store.save(intent)
+    # Never send on a stale snapshot: re-read the body and the comments now
+    # that the intent is written. An edit or a reconciliation since stops it.
+    store.unchanged(intent)
     subject = ("TicketRadar monitoring is interrupted" if kind == "outage"
                else "TicketRadar monitoring is checking again")
     try:
@@ -262,18 +318,41 @@ def _deliver(store: IssueStore, episode: Episode, kind: str, send: Callable[[str
     return True
 
 
+def _evaluate(monitor, state, at: datetime) -> tuple[bool, bool, bool]:
+    """``(running, stale, failed)`` for one monitor. Raises on a record whose
+    values cannot be evaluated (a malformed expiry, interval or time)."""
+    if not monitor.is_running(at):
+        return False, False, False
+    limit = stale_after(monitor.interval_minutes)
+    since = (state.last_check_at if state else None) or monitor.created_at
+    if since is not None and not isinstance(since, datetime):
+        raise TypeError("check time")
+    if monitor.created_at is not None:
+        at - monitor.created_at                     # comparable with an aware time
+    stale = since is None or at - since > limit
+    if state is not None and state.last_success_at is not None:
+        at - state.last_success_at
+    return True, stale, bool(not stale and state and state.consecutive_errors)
+
+
 def _observe(monitors: list, states: dict, unknown: set[str], at: datetime) -> tuple[dict, set[str], int]:
-    running = {monitor.id: monitor for monitor in monitors
-               if monitor.id not in unknown and monitor.is_running(at)}
-    stale = set()
-    failed = 0
-    for monitor_id, monitor in running.items():
-        state = states.get(monitor_id)
-        since = (state.last_check_at if state else None) or monitor.created_at
-        if since is None or at - since > stale_after(monitor.interval_minutes):
-            stale.add(monitor_id)
-        elif state and state.consecutive_errors:
-            failed += 1
+    """Each monitor is evaluated inside its own error boundary: one that
+    cannot be evaluated joins ``unknown`` (never stopped, stale or
+    recovered) and the others are evaluated as usual."""
+    running, stale, failed = {}, set(), 0
+    for monitor in monitors:
+        monitor_id = getattr(monitor, "id", None)
+        if not isinstance(monitor_id, str) or monitor_id in unknown:
+            continue
+        try:
+            is_running, is_stale, is_failed = _evaluate(monitor, states.get(monitor_id), at)
+        except Exception:  # noqa: BLE001 - isolate the record, never the run
+            unknown.add(monitor_id)
+            continue
+        if is_running:
+            running[monitor_id] = monitor
+            stale |= {monitor_id} if is_stale else set()
+            failed += int(is_failed)
     return running, stale, failed
 
 
@@ -357,10 +436,40 @@ def _snapshot(read: Callable, sleep: Callable[[float], None], say: Callable) -> 
     return monitors, states, unknown
 
 
+def _start(at: datetime, reason: str, previous: Episode | None) -> Episode:
+    # Comments already read stay read: a new episode never re-scans them.
+    return replace(Episode.start(at, reason), seen_comment=previous.seen_comment if previous else 0)
+
+
+def _apply_commands(store: IssueStore, episode: Episode | None, say: Callable) -> Episode | None:
+    """Apply reconciliation comments posted since the last run, in order.
+    ``confirmed``: the email arrived, never resend it. ``pending``: it did not
+    (allowed only from ``sending``/``uncertain``): send it once more."""
+    if episode is None:
+        return None
+    commands, newest = store.commands(episode)
+    if not commands and newest == episode.seen_comment:
+        return episode
+    updated = episode
+    for comment_id, kind, value in commands:
+        current = getattr(updated, kind)
+        if value == "confirmed" and current != "confirmed":
+            updated = replace(updated, **{kind: "confirmed"})
+        elif value == "pending" and current in {"sending", "uncertain"}:
+            updated = replace(updated, **{kind: "pending"})
+        else:
+            say(f"::warning::[watchdog] reconciliation comment {comment_id} ignored: {kind} is {current}")
+            continue
+        say(f"[watchdog] reconciliation comment {comment_id}: {kind} {current} -> {value}")
+    updated = replace(updated, seen_comment=newest)
+    store.save(updated)
+    return updated
+
+
 def _check(read: Callable, api: Api, send: Callable, at: datetime, say: Callable,
            sleep: Callable[[float], None] = time.sleep) -> bool:
     store = IssueStore(api)
-    episode = store.load()
+    episode = _apply_commands(store, store.load(), say)
     worker = _worker_status(api)
     if episode is not None and episode.phase == "active" and episode.recovery == "confirmed":
         # Mailbox reconciliation can confirm a send interrupted before closure.
@@ -373,7 +482,7 @@ def _check(read: Callable, api: Api, send: Callable, at: datetime, say: Callable
     except Exception as exc:
         say(f"[watchdog] Firestore read failed ({type(exc).__name__}) after retries")
         if episode is None or episode.phase != "active":
-            episode = Episode.start(at, "store")
+            episode = _start(at, "store", episode)
             store.save(episode)
         if episode.recovery != "pending":
             return False
@@ -395,7 +504,7 @@ def _check(read: Callable, api: Api, send: Callable, at: datetime, say: Callable
             return _handle_active(store, episode, updated, progress, send, say)
     if not stale:
         return True
-    episode = Episode.start(at, "stale")
+    episode = _start(at, "stale", episode)
     episode = replace(episode, affected={episode.fingerprint(monitor_id): episode.started
                                          for monitor_id in stale})
     store.save(episode)
@@ -454,20 +563,26 @@ def _read_store(at: datetime | None = None) -> tuple[list, dict, set[str]]:
     states = {}
     unknown: set[str] = set()
     for monitor_id, doc in docs.items():
+        # Everything about one record — decoding, expiry, interval — is
+        # judged inside its own boundary: a malformed record is set apart and
+        # the others are read as usual. Only a failure of the store itself
+        # (the query, a state read) leaves this function.
         try:
             if not isinstance(doc, dict) or policy.unknown_fields(doc):
                 raise ValueError
             monitor = Monitor.from_dict({**doc, "id": monitor_id})
-        except (KeyError, TypeError, ValueError, AttributeError):
+            running = monitor.is_running(at)
+            stale_after(monitor.interval_minutes)
+        except Exception:  # noqa: BLE001 - any malformed value isolates the record
             unknown.add(monitor_id)
             continue
         monitors.append(monitor)
-        if monitor.is_running(at):
+        if running:
             raw = store.client.get(state.STATES, monitor.id)
             if raw is not None:
                 try:
                     states[monitor.id] = state.MonitorState.from_dict(raw)
-                except (KeyError, TypeError, ValueError, AttributeError):
+                except Exception:  # noqa: BLE001
                     unknown.add(monitor.id)
     return monitors, states, unknown
 
