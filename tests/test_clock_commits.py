@@ -458,7 +458,7 @@ from monitor import worker
 worker.REPO_ROOT = Path(sys.argv[1])
 real = worker._git
 def git(*args, **kw):
-    if args and args[0] == "pull":
+    if args and args[0] in ("pull", "fetch", "rebase"):
         os._exit(9)          # the runner kills the process mid-tick
     return real(*args, **kw)
 worker._git = git
@@ -570,3 +570,143 @@ def test_a_malformed_time_never_breaks_the_merge(bad):
     upstream = {CITY: {"at": "2026-12-06T22:45:00+05:30", "movies": 2, "relist": True}}
     merged = worker.merge_clocks(local, upstream)
     assert merged[CITY]["movies"] == 2 and merged[CITY]["relist"] is True
+
+
+# ── adversarial review: interrupted rebase, concurrent remote, rewound remote ──
+
+def test_a_rebase_left_by_a_killed_pull_is_settled_before_the_held_clock_returns(repo, remote, isolated_data):
+    """A pull killed mid-rebase (no conflict) leaves a rebase directory and a
+    held clock. Previously the index read as clean, the held clock was merged
+    into the stopped rebase's tree and deleted, and the abort that followed
+    reset it away. The rebase is now settled first."""
+    origin, pred = remote
+    # a local unpushed commit (e.g. a relist commit) and an upstream commit
+    (isolated_data / "catalogue.json").write_text('{"local": 1}\n')
+    git(repo, "commit", "-qam", "local work")
+    (pred / "data" / "showtimes.json").write_text('{"x": 1}\n')
+    git(pred, "add", "data"); git(pred, "commit", "-qm", "upstream"); git(pred, "push", "-q", "origin", "HEAD:main")
+    git(repo, "fetch", "-q", "origin")
+    # the worker had held a newer routine clock, then the pull was killed mid-rebase
+    worker._held_path().write_text(clock_text("2026-12-06T23:59:00+05:30"))
+    subprocess.run(["git", "-C", str(repo), "-c", "core.editor=true", "rebase", "--exec", "false", "origin/main"],
+                   capture_output=True)
+    assert worker._rebase_in_progress()
+    assert worker.git_pull() is True
+    clock = json.loads((isolated_data / "discovery.json").read_text())
+    assert clock.get(CITY, {}).get("at") == "2026-12-06T23:59:00+05:30"
+
+
+def test_final_publication_survives_the_remote_advancing_during_the_push(repo, remote, isolated_data, monkeypatch):
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True))
+    real = worker._git
+    raced = []
+
+    def racing(*args, **kw):
+        if args and args[0] == "push" and not raced:
+            raced.append(1)
+            (pred / "data" / "showtimes.json").write_text('{"race": 1}\n')
+            git(pred, "add", "data"); git(pred, "commit", "-qm", "race"); git(pred, "push", "-q", "origin", "HEAD:main")
+        return real(*args, **kw)
+
+    monkeypatch.setattr(worker, "_git", racing)
+    assert worker.publish_final_state(attempts=2) is True
+    assert json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]["relist"] is True
+    assert json.loads(git(origin, "show", "main:data/showtimes.json")) == {"race": 1}
+
+
+def test_final_publication_with_a_conflicting_data_file_reports_failure_and_leaves_no_rebase(repo, remote, isolated_data):
+    origin, pred = remote
+    (isolated_data / "catalogue.json").write_text('{"local": 1}\n')
+    (pred / "data" / "catalogue.json").write_text('{"remote": 1}\n')
+    git(pred, "commit", "-qam", "remote"); git(pred, "push", "-q", "origin", "HEAD:main")
+    assert worker.publish_final_state(attempts=1) is False
+    assert not worker._rebase_in_progress() and git(repo, "ls-files", "--unmerged") == ""
+
+
+def test_a_recovery_commit_rewound_off_the_remote_is_replayed_not_dropped(repo, remote, isolated_data):
+    """The remote is rewound after a recovery commit was pushed. ``git pull
+    --rebase`` would compute a fork point from the tracking reflog and drop
+    the commit, and verification against the then-local state would pass.
+    The worker rebases onto the fetched head and verifies what it set out to
+    publish, so the mark is replayed and delivered."""
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True))
+    git(repo, "commit", "-qam", "relist"); git(repo, "push", "-q", "origin", "HEAD:main")
+    git(repo, "fetch", "-q", "origin")
+    base = git(repo, "rev-parse", "HEAD~1").strip()
+    git(repo, "push", "-q", "-f", "origin", f"{base}:main")       # someone rewinds main
+    assert worker.publish_final_state(attempts=1) is True
+    assert json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]["relist"] is True
+
+
+def test_a_mark_lost_during_the_rebase_is_never_reported_published(repo, remote, isolated_data, monkeypatch):
+    """Whatever drops the local commit (a Git behaviour change, a hook), the
+    final step verifies the marks it set out to publish — read before any Git
+    operation — not the local copy as it is afterwards."""
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True))
+    git(repo, "commit", "-qam", "relist (not yet pushed)")
+    real = worker._git
+
+    def dropping(*args, **kw):
+        if args and args[0] == "rebase" and "--abort" not in args:
+            return real("reset", "--hard", "--quiet", "FETCH_HEAD")   # the commit vanishes
+        return real(*args, **kw)
+
+    monkeypatch.setattr(worker, "_git", dropping)
+    assert worker.publish_final_state(attempts=1) is False
+
+
+# ── a kill at every Git step of a pull ─────────────────────────────────────
+KILL_AT_STEP = """
+import os, sys
+from pathlib import Path
+from monitor import worker
+worker.REPO_ROOT = Path(sys.argv[1])
+limit, calls = int(sys.argv[2]), []
+real = worker._git
+def git(*args, **kw):
+    calls.append(args)
+    if len(calls) == limit:
+        os._exit(9)
+    return real(*args, **kw)
+worker._git = git
+worker.git_pull()
+print(len(calls))
+"""
+
+
+def pull_killed_at(repo, step):
+    import os
+    import sys
+
+    return subprocess.run([sys.executable, "-c", KILL_AT_STEP, str(repo), str(step)], cwd=ROOT,
+                          capture_output=True, text=True,
+                          env={**os.environ, "PYTHONPATH": str(ROOT), "GITHUB_REF_NAME": "main"})
+
+
+@pytest.mark.parametrize("relist", [True, False])
+def test_a_kill_at_any_git_step_of_a_pull_loses_neither_the_mark_nor_the_clock(repo, remote, isolated_data,
+                                                                               relist):
+    """Kills a real worker process at each Git call of a pull in turn (the
+    predecessor's clock is upstream, so the pull rebases), then publishes
+    from a fresh process: the newest listing time and any re-list mark reach
+    the remote every time."""
+    origin, pred = remote
+    newest = "2026-12-06T22:49:00+05:30"
+    predecessor_pushes(pred, clock_text("2026-12-06T22:44:00+05:30"))
+    (isolated_data / "discovery.json").write_text(clock_text(newest, relist=relist), encoding="utf-8")
+    total = int(pull_killed_at(repo, 10_000).stdout.strip().splitlines()[-1])     # a full pull, unkilled
+    assert total >= 8
+    for step in range(1, total + 1):
+        git(repo, "reset", "--hard", "--quiet", "HEAD")                            # fresh run each step
+        git(repo, "push", "-q", "-f", "origin", f"{git(pred, 'rev-parse', 'HEAD').strip()}:main")
+        git(repo, "reset", "--hard", "--quiet", git(pred, "rev-parse", "HEAD~1").strip())
+        side = worker._held_path()
+        side.unlink(missing_ok=True)
+        (isolated_data / "discovery.json").write_text(clock_text(newest, relist=relist), encoding="utf-8")
+        assert pull_killed_at(repo, step).returncode == 9, step
+        assert worker.publish_final_state(attempts=1) is True, step
+        published = json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]
+        assert published["at"] == newest and published.get("relist", False) is relist, step

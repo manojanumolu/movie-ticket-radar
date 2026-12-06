@@ -427,16 +427,19 @@ def _finish_rebase() -> bool:
 
 
 def _recover_index() -> bool:
-    """Leave no unresolved path behind from an earlier pull. A conflicted
+    """Leave no unresolved state behind from an earlier pull. A rebase left
+    by a killed pull is finished when it stopped only on the clock, otherwise
+    aborted (back to the branch as it was, autostash re-applied); a conflicted
     clock is merged; anything else is reported and blocks staging."""
+    if _rebase_in_progress():
+        if not (_unmerged_paths() == {DISCOVERY_PATH} and _finish_rebase()):
+            _git("rebase", "--abort")
+        if _rebase_in_progress():
+            print("::error::worker Git rebase could not be finished or aborted; state will not be staged")
+            return False
     unmerged = _unmerged_paths()
     if unmerged == set():
         return True
-    if unmerged is not None and _rebase_in_progress():
-        if _finish_rebase():
-            return True
-        _git("rebase", "--abort")
-        return _unmerged_paths() == set()
     if unmerged == {DISCOVERY_PATH} and _merge_conflicted_clock():
         # A conflicted stash application: the merged clock stays a work-tree
         # change, like any other uncommitted clock.
@@ -564,16 +567,28 @@ def git_pull() -> bool:
     set aside, and merged back after the pull (:func:`merge_clocks`), so a
     clock committed meanwhile — the previous segment's final commit, which
     lands after it starts this one — can never leave a conflict, and a
-    process killed mid-pull loses nothing. A rebase of a local commit that
-    conflicts on the clock is merged the same way; any other conflict is
-    aborted. Returns False when nothing was pulled.
+    process killed mid-pull loses nothing. The pull is a fetch and a rebase
+    onto exactly what was fetched (never ``git pull``'s fork-point guess). A
+    rebase of a local commit that conflicts on the clock is merged the same
+    way; any other conflict is aborted. Returns False when nothing was pulled.
     """
     try:
-        _restore_held()                   # a previous pull was killed
-        if not _recover_index() or not _secure_recovery_state():
+        # A previous pull was killed: settle its rebase first (an abort resets
+        # the work tree), then merge back the clock it held.
+        if not _recover_index():
+            return False
+        _restore_held()
+        if not _secure_recovery_state():
             return False
         _hold_clock()
-        result = _git("pull", "--rebase", "--autostash", "--quiet", "origin", _branch())
+        # Fetch, then rebase onto exactly what was fetched. Not ``git pull
+        # --rebase``: it computes a fork point from the remote-tracking reflog
+        # and silently drops a local commit that was once pushed and then
+        # rewound off the remote. An explicit upstream replays every local
+        # commit whose change is not already upstream.
+        result = _git("fetch", "--quiet", "origin", _branch())
+        if result.returncode == 0:
+            result = _git("rebase", "--autostash", "--quiet", "FETCH_HEAD")
         if result.returncode != 0 and not (_rebase_in_progress() and _finish_rebase()):
             print(f"[worker] git pull failed: {(result.stderr or result.stdout).strip()[:300]}")
             if _rebase_in_progress():
@@ -656,10 +671,21 @@ def git_commit_and_push(message: str, attempts: int = 3) -> tuple[bool, bool]:
         return False, False
 
 
-def _remote_has_everything() -> bool:
+def _local_relist() -> set[str] | None:
+    try:
+        return _relist_regions((REPO_ROOT / DISCOVERY_PATH).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError):
+        return None
+
+
+def _remote_has_everything(intended: set[str] | None = None) -> bool:
     """Verified, not assumed: fetch the branch, then require that HEAD is
     contained in it, that nothing under data/ is left uncommitted, and that
-    every re-list mark in the local clock is in the remote clock."""
+    every re-list mark in the local clock — and every one this publication
+    set out to deliver (``intended``, read before any Git operation could
+    change the local copy) — is in the remote clock."""
     if _git("fetch", "--quiet", "origin", _branch()).returncode:
         print("::error::[worker] could not fetch the branch to verify the publication")
         return False
@@ -669,11 +695,8 @@ def _remote_has_everything() -> bool:
     if data_changes() != set():
         print("::error::[worker] uncommitted monitoring state remains under data/")
         return False
-    try:
-        local = _relist_regions((REPO_ROOT / DISCOVERY_PATH).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        local = set()
-    except (OSError, ValueError):
+    local = _local_relist()
+    if local is None:
         print("::error::[worker] the local discovery clock is unreadable; publication not verified")
         return False
     remote = _git("show", f"FETCH_HEAD:{DISCOVERY_PATH}")
@@ -681,7 +704,7 @@ def _remote_has_everything() -> bool:
         published = _relist_regions(remote.stdout) if remote.returncode == 0 else set()
     except ValueError:
         published = set()
-    if not local <= published:
+    if not (local | (intended or set())) <= published:
         print("::error::[worker] a re-list mark is missing from the remote clock")
         return False
     return True
@@ -695,9 +718,12 @@ def publish_final_state(attempts: int = 3) -> bool:
     Idempotent: a second call commits and pushes nothing. Never raises."""
     try:
         git_configure()
-        _restore_held()
         if not _recover_index():
             return False
+        _restore_held()
+        # What this publication must deliver, fixed before any rebase could
+        # alter the local copy.
+        intended = _local_relist()
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
         committed, pushed = git_commit_and_push(f"chore: monitoring state {stamp} [skip ci]", attempts)
         if not committed and not pushed:
@@ -705,7 +731,7 @@ def publish_final_state(attempts: int = 3) -> bool:
         if not pushed or _ahead():
             if not _push_state(attempts):
                 return False
-        if not _remote_has_everything():
+        if not _remote_has_everything(intended):
             return False
         print("[worker] monitoring state verified on the remote")
         return True
