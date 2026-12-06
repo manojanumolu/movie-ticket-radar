@@ -26,9 +26,11 @@ class GitHub:
         self.fail_read = None
         self.fail_write = None
         self.writes = []
+        self.reads = []
 
     def __call__(self, path, *, method="GET", data=None):
         if method == "GET":
+            self.reads.append(path)
             if self.fail_read and self.fail_read in path:
                 raise urllib.error.HTTPError("https://api.github.com", 429, "rate limited", {}, None)
             if path.startswith("/actions/"):
@@ -72,6 +74,8 @@ class Fleet:
         self.states = {monitor.id: MonitorState()}
         self.success(at - timedelta(minutes=2))
         self.error = None
+        self.unknown = set()
+        self.sleeps = []
         self.github = GitHub()
         self.outbox = []
         self.log = []
@@ -88,13 +92,14 @@ class Fleet:
 
     def read(self):
         if self.error:
-            raise self.error
-        return self.monitors, self.states
+            error, self.error = self.error, (None if getattr(self, "error_once", False) else self.error)
+            raise error
+        return self.monitors, self.states, set(self.unknown)
 
     def run(self, *, send=None, at=None):
         return watchdog.run(read=self.read, api=self.github, at=at or self.at,
                             send=send or (lambda subject, text: self.outbox.append((subject, text))),
-                            say=self.log.append)
+                            say=self.log.append, sleep=self.sleeps.append)
 
 
 @pytest.fixture
@@ -169,7 +174,7 @@ def test_confirmed_outage_survives_failed_cancelled_and_missing_watchdog_runs(fl
     assert len(fleet.outbox) == 3 and fleet.github.episode.started != prior.started
 
 
-@pytest.mark.parametrize("path", ["/issues?", "/issues/7", "/actions/"])
+@pytest.mark.parametrize("path", ["/issues?", "/issues/7"])
 def test_api_error_during_recovery_keeps_confirmed_state(fleet, path):
     fleet.stale()
     assert fleet.run()
@@ -191,9 +196,11 @@ def test_unknown_issue_list_or_duplicate_record_blocks_send(fleet):
         assert not watchdog.run(read=fleet.read, api=api, at=fleet.at,
                                 send=lambda *args: pytest.fail("SMTP"), say=fleet.log.append)
     assert fleet.run()
-    api = lambda path, **kwargs: [gh.issue, gh.issue]
+    twin = {**gh.issue, "number": 8}
+    api = lambda path, **kwargs: [gh.issue, twin]
     assert not watchdog.run(read=fleet.read, api=api, at=fleet.at,
                             send=lambda *args: pytest.fail("SMTP"), say=fleet.log.append)
+    assert "#7, #8" in fleet.log[-1] and "retitle all but the oldest" in fleet.log[-1]
 
 
 def test_corrupt_or_missing_episode_body_cannot_clear_the_alert(fleet):
@@ -204,12 +211,15 @@ def test_corrupt_or_missing_episode_body_cannot_clear_the_alert(fleet):
     assert len(fleet.outbox) == 1
 
 
-@pytest.mark.parametrize("status,reason", [(503, "store_unavailable"), (403, "credentials_refused")])
-def test_firestore_failure_creates_an_outage_and_cannot_clear_it(fleet, status, reason):
+@pytest.mark.parametrize("status,detail,sleeps", [(503, "service unavailable", [20, 40]),
+                                                  (403, "credentials refused", [])])
+def test_firestore_failure_creates_an_outage_and_cannot_clear_it(fleet, status, detail, sleeps):
     fleet.error = fs.FirestoreError("private failure details", status)
     assert fleet.run()
     episode = fleet.github.episode
-    assert episode.reason == reason and episode.outage == "confirmed"
+    assert episode.reason == "store" and episode.outage == "confirmed"
+    assert fleet.sleeps == sleeps and detail in fleet.outbox[0][1]
+    assert detail not in fleet.github.issue["body"]
     assert fleet.run()
     assert fleet.github.episode == episode and len(fleet.outbox) == 1
     fleet.error = None
@@ -389,7 +399,221 @@ def test_real_reads_use_the_worker_store_without_provider_calls_or_writes(monkey
     gets = []
     real_get = client.get
     monkeypatch.setattr(client, "get", lambda *a, **k: (gets.append(a), real_get(*a, **k))[1])
-    monitors, states = watchdog._read_store(at)
+    monitors, states, unknown = watchdog._read_store(at)
+    assert unknown == set()
     assert [monitor.id for monitor in monitors] == [allu.id]
     assert list(states) == [allu.id] and gets == [(state.STATES, allu.id)]
     assert bms.tick_counts() == (0, [])
+
+
+# ── the state issue: exact lookup, duplicates, concurrent edits ────────────
+def other_issue(number, **extra):
+    return {"number": number, "title": f"Issue {number}", "body": "", "user": {"login": "someone", "type": "User"},
+            **extra}
+
+
+def test_the_issue_lookup_uses_this_exact_query_with_no_server_side_creator_filter(fleet):
+    assert fleet.run()
+    lookup = [path for path in fleet.github.reads if path.startswith("/issues?")]
+    assert lookup == ["/issues?state=all&sort=created&direction=asc&per_page=100&page=1"]
+    assert all("creator" not in path for path in fleet.github.reads)
+
+
+class Paged(GitHub):
+    """A real-shaped listing: other issues and pull requests around the record."""
+
+    def __init__(self, pages):
+        super().__init__()
+        self.pages = pages
+
+    def __call__(self, path, *, method="GET", data=None):
+        if method == "GET" and path.startswith("/issues?"):
+            self.reads.append(path)
+            page = int(path.rsplit("page=", 1)[1])
+            items = self.pages[page - 1] if page <= len(self.pages) else []
+            return [self.issue.copy() if item == "RECORD" else item for item in items]
+        return super().__call__(path, method=method, data=data)
+
+
+def test_the_record_is_found_past_a_full_page_and_counted_once_when_pages_shift(fleet):
+    fleet.stale()
+    assert fleet.run()                                         # creates the record (#7)
+    noise = [other_issue(n, pull_request={}) if n % 2 else other_issue(n) for n in range(100, 200)]
+    paged = Paged([noise[:99] + ["RECORD"], ["RECORD", other_issue(300)]])
+    paged.issue = fleet.github.issue
+    fleet.github = paged
+    assert fleet.run(at=fleet.at + timedelta(minutes=30))
+    assert [p.rsplit("=", 1)[1] for p in paged.reads if p.startswith("/issues?")] == ["1", "2"]
+    assert len(fleet.outbox) == 1                              # the existing episode: not resent
+
+
+def test_a_human_issue_or_pull_request_with_the_same_title_is_not_the_record(fleet):
+    fleet.stale()
+    assert fleet.run()
+    record = fleet.github.issue
+    impostors = [{**record, "number": 1, "user": {"login": "someone", "type": "User"}},
+                 {**record, "number": 2, "pull_request": {}},
+                 {**record, "number": 3, "user": {"login": ISSUE_BOT_NAME, "type": "User"}}]
+    paged = Paged([impostors + ["RECORD"]])
+    paged.issue = record
+    fleet.github = paged
+    assert fleet.run(at=fleet.at + timedelta(minutes=30)) and len(fleet.outbox) == 1
+
+
+ISSUE_BOT_NAME = watchdog.ISSUE_BOT
+
+
+def test_an_endless_listing_fails_closed_without_sending(fleet):
+    fleet.stale()
+    full = [other_issue(n) for n in range(100)]
+    paged = Paged([full] * (watchdog.ISSUE_PAGES + 1))
+    fleet.github = paged
+    assert not fleet.run(send=lambda *a: pytest.fail("SMTP"))
+    assert "page limit" in fleet.log[-1] and paged.writes == []
+
+
+def test_an_edit_during_a_run_stops_it_before_anything_is_sent_or_overwritten(fleet):
+    """Concurrent writers: the workflow's concurrency group serialises runs,
+    and a manual edit (or any other writer) between this run's read and its
+    write is detected: the run stops, nothing is sent, the edit survives."""
+    fleet.stale()
+
+    def refuse(*args):
+        raise OSError("SMTP down")
+
+    assert not fleet.run(send=refuse) and fleet.github.episode.outage == "pending"
+    real = fleet.github.__call__
+    edited, gets = {}, []
+
+    def racing(path, *, method="GET", data=None):
+        if method == "GET" and path == "/issues/7":
+            gets.append(path)
+        if len(gets) == 2 and not edited:                         # after this run's read, before its write
+            edited["body"] = fleet.github.issue["body"].replace('"recovery": "pending"', '"recovery": "confirmed"')
+            fleet.github.issue["body"] = edited["body"]            # someone saves an edit mid-run
+        return real(path, method=method, data=data)
+
+    fleet.github.__class__ = type("Racing", (GitHub,), {"__call__": lambda self, p, **k: racing(p, **k)})
+    assert not fleet.run(send=lambda *a: pytest.fail("SMTP"))
+    assert fleet.github.issue["body"] == edited["body"] and "changed during this run" in fleet.log[-1]
+
+
+def test_a_manual_edit_with_browser_line_endings_reconciles_without_a_resend(fleet):
+    fleet.stale()
+
+    def uncertain(*_):
+        raise DeliveryUncertain("response lost")
+
+    assert not fleet.run(send=uncertain)
+    body = fleet.github.issue["body"]
+    assert '"outage": "uncertain"' in body and "docs/monitor-watchdog.md" in body
+    fleet.github.issue["body"] = body.replace('"outage": "uncertain"', '"outage": "confirmed"').replace("\n", "\r\n")
+    assert fleet.run(send=lambda *a: pytest.fail("must not resend"))
+    assert fleet.github.episode.outage == "confirmed"
+    fleet.success(fleet.at + timedelta(minutes=1))
+    assert fleet.run(at=fleet.at + timedelta(minutes=2)) and fleet.github.episode.phase == "recovered"
+
+
+def test_a_broken_manual_edit_fails_closed(fleet):
+    fleet.stale()
+    assert fleet.run()
+    fleet.github.issue["body"] = fleet.github.issue["body"].replace('"outage": "confirmed"', '"outage": confirmed')
+    assert not fleet.run(send=lambda *a: pytest.fail("SMTP"))
+    assert "restore the JSON block" in fleet.log[-1]
+
+
+# ── Firestore blips, unreadable records, worker history ────────────────────
+def test_a_single_transient_read_failure_sends_nothing(fleet):
+    fleet.error, fleet.error_once = fs.FirestoreError("blip", 503), True
+    assert fleet.run()
+    assert fleet.outbox == [] and fleet.github.writes == [] and fleet.sleeps == [20]
+
+
+@pytest.mark.parametrize("error", [OSError("connection reset"), urllib.error.URLError("timeout")])
+def test_network_errors_are_retried_before_an_outage(fleet, error):
+    fleet.error = error
+    assert fleet.run()
+    assert fleet.sleeps == [20, 40] and len(fleet.outbox) == 1
+
+
+def test_an_unreadable_record_does_not_silence_the_watchdog(fleet, make_monitor):
+    fleet.unknown = {"broken-record-id"}
+    assert fleet.run() and fleet.outbox == []
+    assert "unreadable=1" in fleet.log[0] and "broken-record-id" not in "\n".join(fleet.log)
+    fleet.stale()
+    assert fleet.run() and len(fleet.outbox) == 1             # the readable monitor still alerts
+
+
+def test_an_affected_monitor_that_becomes_unreadable_is_never_reported_recovered(fleet):
+    fleet.stale()
+    assert fleet.run()
+    affected = fleet.monitor
+    fleet.monitors, fleet.unknown = [], {affected.id}
+    assert not fleet.run(at=fleet.at + timedelta(minutes=2))
+    assert fleet.github.episode.phase == "active" and len(fleet.outbox) == 1
+    assert "recovery cannot be confirmed" in fleet.log[-1]
+    fleet.monitors, fleet.unknown = [affected], set()
+    fleet.success(fleet.at + timedelta(minutes=3))
+    assert fleet.run(at=fleet.at + timedelta(minutes=4))
+    assert fleet.github.episode.phase == "recovered" and len(fleet.outbox) == 2
+
+
+def test_an_unreadable_record_counts_as_affected_after_a_store_outage(fleet):
+    fleet.error = fs.FirestoreError("down", 503)
+    assert fleet.run() and len(fleet.outbox) == 1
+    fleet.error = None
+    fleet.unknown = {"broken-record-id"}
+    fleet.success(fleet.at + timedelta(minutes=1))
+    assert not fleet.run(at=fleet.at + timedelta(minutes=2))
+    assert fleet.github.episode.phase == "active" and len(fleet.outbox) == 1
+
+
+def test_the_real_store_read_isolates_a_malformed_record(monkeypatch, at):
+    from monitor import state, worker
+
+    good = make_watch(at)
+    docs = {good.id: good.to_dict(), "brokenrecord0001": {**good.to_dict(), "injected": True},
+            "brokenrecord0002": {"status": "ACTIVE"}}
+    docs[good.id].pop("id", None)
+
+    class Client:
+        def query(self, *a, **k):
+            return docs
+
+        def get(self, collection, doc_id):
+            return {"last_check_at": at.isoformat()}
+
+    class Store:
+        client = Client()
+
+    monkeypatch.setattr(state, "_backend", lambda: Store())
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **k: "firestore")
+    monitors, states, unknown = watchdog._read_store(at)
+    assert [m.id for m in monitors] == [good.id] and unknown == {"brokenrecord0001", "brokenrecord0002"}
+
+
+def make_watch(at):
+    from tests.test_expedited_dolby_discovery import watch
+
+    return watch(at)
+
+
+@pytest.mark.parametrize("failure", ["http", "shape"])
+def test_worker_history_failure_never_blocks_detection_or_notification(fleet, failure):
+    fleet.stale()
+    if failure == "http":
+        fleet.github.fail_read = "/actions/"
+    else:
+        fleet.github.worker_runs = [None]
+    assert fleet.run()
+    assert len(fleet.outbox) == 1 and "worker=unknown" in fleet.log[0]
+
+
+def test_the_public_record_holds_no_cause_detail_or_monitor_data(fleet):
+    fleet.error = fs.FirestoreError("private failure details", 403)
+    assert fleet.run()
+    body = fleet.github.issue["body"]
+    for secret in ("credentials", "refused", "private failure", fleet.monitor.id, fleet.monitor.movie.title):
+        assert secret not in body
+    assert set(json.loads(body.split(watchdog.STATE_MARKER, 1)[1].split("-->", 1)[0])) == {
+        "affected", "outage", "phase", "reason", "recovery", "salt", "started"}

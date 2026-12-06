@@ -4,7 +4,12 @@ Firestore access is read-only. A bot-owned GitHub issue stores the notification
 episode across failed, cancelled and missing workflow runs. GitHub and SMTP
 cannot atomically agree on delivery. If acceptance is ambiguous or a run stops
 between the durable send intent and confirmation, report the uncertainty and
-wait for mailbox reconciliation. Automatic retries apply to definite failures.
+wait for mailbox reconciliation (``docs/monitor-watchdog.md``). Automatic
+retries apply to definite failures only.
+
+The repository is public, so the issue is too: it holds no monitor data, only
+a per-episode salt, salted hashes of monitor IDs, ISO times and delivery
+states. GitHub keeps every revision of the body in its public edit history.
 """
 
 from __future__ import annotations
@@ -14,6 +19,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, replace
@@ -26,16 +32,31 @@ from config.timezone import now_ist
 WORKER_WORKFLOW = "bookmyshow-monitor.yml"
 ISSUE_TITLE = "TicketRadar watchdog notification state (managed)"
 ISSUE_BOT = "github-actions[bot]"
-ISSUE_PREFIX = (
-    "Machine-managed TicketRadar watchdog state. Preserve this issue across runs.\n"
-    "For a sending or uncertain notification, check the operator mailbox. "
-    "Set that field to confirmed if received, or pending to authorize a retry.\n"
-    "Do not copy monitor details into this issue.\n\n"
-    "<!-- ticketradar-watchdog:v1\n"
+#: The exact issue listing: every issue and pull request, oldest first (new
+#: ones are appended, so pagination never skips one), filtered in code by
+#: title and author. No server-side creator filter: GitHub answers an
+#: unmatched filter with an empty list, indistinguishable from "no record".
+ISSUE_QUERY = "/issues?state=all&sort=created&direction=asc&per_page=100&page={page}"
+ISSUE_PAGES = 20
+STATE_MARKER = "<!-- ticketradar-watchdog:v1"
+STATE_END = "-->"
+ISSUE_INTRO = (
+    "Machine-managed state of the TicketRadar monitoring watchdog. Keep this issue: do not close-and-recreate, "
+    "rename or delete it, and do not add monitor details to it.\n\n"
+    "If a workflow run reports that an email's acceptance is uncertain, check the operator mailbox "
+    "(including spam) for the subject \"TicketRadar monitoring is interrupted\" (outage) or "
+    "\"TicketRadar monitoring is checking again\" (recovery). Then edit this issue and change only that "
+    "field's value below:\n\n"
+    "- `\"uncertain\"` or `\"sending\"` → `\"confirmed\"` if the email arrived (nothing is resent);\n"
+    "- `\"uncertain\"` or `\"sending\"` → `\"pending\"` if it did not (the next run sends it once).\n\n"
+    "See docs/monitor-watchdog.md.\n\n"
 )
-ISSUE_SUFFIX = "\n-->"
 DELIVERY = {"pending", "sending", "confirmed", "uncertain"}
-REASONS = {"stale", "store_unavailable", "credentials_refused"}
+REASONS = {"stale", "store"}
+#: Extra full read attempts after the Firestore client's own retries fail
+#: transiently, and the wait before each: a blip shorter than about a minute
+#: never becomes an outage email (nor, later, a recovery email).
+READ_RETRY_WAITS = (20, 40)
 
 
 class StateUnavailable(Exception):
@@ -90,16 +111,29 @@ def github(token: str, repo: str) -> Api:
     return request
 
 
+def _normalise(body: str) -> str:
+    return (body or "").replace("\r\n", "\n")
+
+
+def _issue_body(episode: Episode) -> str:
+    record = json.dumps(asdict(episode), sort_keys=True, indent=2)
+    return f"{ISSUE_INTRO}{STATE_MARKER}\n{record}\n{STATE_END}\n"
+
+
 def _episode_from_body(body: str) -> Episode:
     try:
-        if not body.startswith(ISSUE_PREFIX) or not body.endswith(ISSUE_SUFFIX):
+        text = _normalise(body)
+        start = text.index(STATE_MARKER) + len(STATE_MARKER)
+        record = json.loads(text[start:text.index(STATE_END, start)])
+        if not isinstance(record, dict):
             raise ValueError
-        episode = Episode(**json.loads(body[len(ISSUE_PREFIX):-len(ISSUE_SUFFIX)]))
+        episode = Episode(**record)
         _timestamp(episode.started)
         if (re.fullmatch(r"[0-9a-f]{32}", episode.salt) is None
                 or episode.phase not in {"active", "recovered", "ended"}
                 or episode.reason not in REASONS
-                or episode.outage not in DELIVERY or episode.recovery not in DELIVERY):
+                or episode.outage not in DELIVERY or episode.recovery not in DELIVERY
+                or not isinstance(episode.affected, dict)):
             raise ValueError
         for fingerprint, since in episode.affected.items():
             if re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
@@ -107,61 +141,79 @@ def _episode_from_body(body: str) -> Episode:
             _timestamp(since)
         return episode
     except (AttributeError, TypeError, ValueError) as exc:
-        raise StateUnavailable("invalid episode record") from exc
+        raise StateUnavailable("invalid episode record: restore the JSON block in the state issue") from exc
 
 
 class IssueStore:
     def __init__(self, api: Api):
         self.api = api
         self.number: int | None = None
+        self.body: str | None = None        # the body as last read or written
 
     @staticmethod
     def _is_record(issue: dict) -> bool:
-        return (issue.get("title") == ISSUE_TITLE and
-                (issue.get("user") or {}).get("login") == ISSUE_BOT and "pull_request" not in issue)
+        user = issue.get("user") or {}
+        return (issue.get("title") == ISSUE_TITLE and user.get("login") == ISSUE_BOT
+                and user.get("type", "Bot") == "Bot" and "pull_request" not in issue)
+
+    def _records(self) -> list[dict]:
+        seen: dict[int, dict] = {}
+        for page in range(1, ISSUE_PAGES + 1):
+            issues = self.api(ISSUE_QUERY.format(page=page))
+            if not isinstance(issues, list) or not all(isinstance(issue, dict) for issue in issues):
+                raise StateUnavailable("unknown issue list")
+            for issue in issues:
+                if self._is_record(issue):
+                    seen[issue["number"]] = issue          # an issue seen on two pages counts once
+            if len(issues) < 100:
+                return [seen[number] for number in sorted(seen)]
+        raise StateUnavailable("episode lookup exceeded its page limit")
 
     def load(self) -> Episode | None:
-        matches = []
-        # Use the repository issue list rather than the search index. Fail
-        # closed if the capped scan cannot establish a unique record.
-        for page in range(1, 4):
-            issues = self.api(f"/issues?state=all&creator=github-actions%5Bbot%5D&per_page=100&page={page}")
-            if not isinstance(issues, list):
-                raise StateUnavailable("unknown issue list")
-            matches.extend(issue for issue in issues if self._is_record(issue))
-            if len(issues) < 100:
-                break
-        else:
-            raise StateUnavailable("episode lookup exceeded its page limit")
+        matches = self._records()
         if not matches:
             return None
         if len(matches) != 1:
-            raise StateUnavailable("multiple episode records")
+            # Never guess which one holds the episode: a wrong guess resends
+            # or suppresses an email. Retitle every duplicate but the oldest.
+            numbers = ", ".join(f"#{issue['number']}" for issue in matches)
+            raise StateUnavailable(f"multiple episode records ({numbers}); retitle all but the oldest")
         issue = self.api(f"/issues/{matches[0]['number']}")
-        if not self._is_record(issue):
+        if not isinstance(issue, dict) or not self._is_record(issue):
             raise StateUnavailable("episode record changed identity")
-        self.number = issue["number"]
-        return _episode_from_body(issue["body"])
+        self.number, self.body = issue["number"], _normalise(issue.get("body"))
+        return _episode_from_body(self.body)
 
     def save(self, episode: Episode) -> None:
-        body = ISSUE_PREFIX + json.dumps(asdict(episode), sort_keys=True, separators=(",", ":")) + ISSUE_SUFFIX
+        body = _issue_body(episode)
         if self.number is None:
             # A lost response is resolved by the next invocation's lookup.
             saved = self.api("/issues", method="POST", data={"title": ISSUE_TITLE, "body": body})
         else:
+            # Not a transaction (GitHub has no conditional issue update), but
+            # a manual edit or another writer since this run read the record
+            # stops the run before it can be overwritten or acted on.
+            current = self.api(f"/issues/{self.number}")
+            if not isinstance(current, dict) or _normalise(current.get("body")) != self.body:
+                raise StateUnavailable("episode record changed during this run; nothing was sent")
             saved = self.api(f"/issues/{self.number}", method="PATCH", data={"body": body})
-        if not self._is_record(saved) or saved.get("body") != body:
+        if not isinstance(saved, dict) or not self._is_record(saved) or _normalise(saved.get("body")) != body:
             raise StateUnavailable("episode save could not be confirmed")
-        self.number = saved["number"]
+        self.number, self.body = saved["number"], body
 
 
 def _worker_status(api: Api) -> str:
-    data = api(f"/actions/workflows/{WORKER_WORKFLOW}/runs?per_page=5")
-    if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
-        raise StateUnavailable("unknown worker history")
+    """Diagnostic only: never decides anything, so its failure is logged."""
+    try:
+        data = api(f"/actions/workflows/{WORKER_WORKFLOW}/runs?per_page=5")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return f"unknown ({type(exc).__name__})"
+    if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list) or not all(
+            isinstance(run, dict) for run in data["workflow_runs"]):
+        return "unknown"
     runs = data["workflow_runs"]
     for status in ("in_progress", "queued", "waiting", "pending", "requested"):
-        if any(run["status"] == status for run in runs):
+        if any(run.get("status") == status for run in runs):
             return status
     if not runs:
         return "no_runs"
@@ -210,8 +262,9 @@ def _deliver(store: IssueStore, episode: Episode, kind: str, send: Callable[[str
     return True
 
 
-def _observe(monitors: list, states: dict, at: datetime) -> tuple[dict, set[str], int]:
-    running = {monitor.id: monitor for monitor in monitors if monitor.is_running(at)}
+def _observe(monitors: list, states: dict, unknown: set[str], at: datetime) -> tuple[dict, set[str], int]:
+    running = {monitor.id: monitor for monitor in monitors
+               if monitor.id not in unknown and monitor.is_running(at)}
     stale = set()
     failed = 0
     for monitor_id, monitor in running.items():
@@ -224,16 +277,22 @@ def _observe(monitors: list, states: dict, at: datetime) -> tuple[dict, set[str]
     return running, stale, failed
 
 
-def _observe_episode(episode: Episode, running: dict, states: dict, stale: set[str],
+def _observe_episode(episode: Episode, running: dict, unknown: set[str], states: dict, stale: set[str],
                      at: datetime) -> tuple[Episode, str]:
+    """``active``, ``recovered``, ``ended`` (nothing affected is still
+    watched) or ``unknown`` (an affected monitor's record cannot be read:
+    neither recovered nor ended)."""
     affected = dict(episode.affected)
-    fingerprints = {episode.fingerprint(monitor_id): monitor_id for monitor_id in running}
+    present = set(running) | set(unknown)
+    fingerprints = {episode.fingerprint(monitor_id): monitor_id for monitor_id in present}
     if episode.reason != "stale" and not affected:
         # The store was unreadable when the episode began. A new monitor
-        # cannot supply evidence for monitoring that existed at that time.
+        # cannot supply evidence for monitoring that existed at that time; an
+        # unreadable one might have existed, so it counts as affected.
         started = _timestamp(episode.started)
         for fingerprint, monitor_id in fingerprints.items():
-            if running[monitor_id].created_at <= started:
+            created = running[monitor_id].created_at if monitor_id in running else None
+            if monitor_id in unknown or created is None or created <= started:
                 affected[fingerprint] = episode.started
     eligible = {fingerprint: monitor_id for fingerprint, monitor_id in fingerprints.items()
                 if fingerprint in affected}
@@ -244,6 +303,8 @@ def _observe_episode(episode: Episode, running: dict, states: dict, stale: set[s
     episode = replace(episode, affected=affected)
     if stale:
         return episode, "active"
+    if any(monitor_id in unknown for monitor_id in eligible.values()):
+        return episode, "unknown"
     for fingerprint, monitor_id in eligible.items():
         state = states.get(monitor_id)
         success = state.last_success_at if state else None
@@ -252,15 +313,52 @@ def _observe_episode(episode: Episode, running: dict, states: dict, stale: set[s
     return episode, "recovered"
 
 
-def _outage_text(episode: Episode) -> str:
-    if episode.reason == "credentials_refused":
-        return "The TicketRadar watchdog's Firestore credentials were refused. Monitor progress is unknown."
-    if episode.reason == "store_unavailable":
-        return "The TicketRadar watchdog could not read Firestore. Monitor progress is unknown."
-    return f"TicketRadar detected stale checks for {len(episode.affected)} monitor(s) in this episode."
+def _outage_text(episode: Episode, detail: str = "") -> str:
+    if episode.reason == "store":
+        return ("The TicketRadar watchdog could not read monitoring data from Firestore"
+                f"{f' ({detail})' if detail else ''}. Monitor progress is unknown: this is not a "
+                "'no tickets' result.")
+    return (f"TicketRadar detected stale checks for {len(episode.affected)} monitor(s) in this episode. "
+            "Ticket availability for them is unknown: this is not a 'no tickets' result.")
 
 
-def _check(read: Callable, api: Api, send: Callable, at: datetime, say: Callable) -> bool:
+def _store_detail(exc: BaseException) -> str:
+    status = getattr(exc, "status", 0)
+    return "credentials refused" if status in (401, 403) else "service unavailable"
+
+
+def _transient(exc: BaseException) -> bool:
+    status = getattr(exc, "status", None)
+    if status in (401, 403):
+        return False
+    transient = getattr(exc, "transient", None)
+    if transient is not None:
+        return bool(transient)
+    return isinstance(exc, (OSError, TimeoutError, urllib.error.URLError)) or status in (429, 500, 502, 503, 504)
+
+
+def _snapshot(read: Callable, sleep: Callable[[float], None], say: Callable) -> tuple[list, dict, set[str]]:
+    """Read, retrying a transient failure after :data:`READ_RETRY_WAITS`."""
+    waits = list(READ_RETRY_WAITS)
+    while True:
+        try:
+            snapshot = read()
+            break
+        except StateUnavailable:
+            raise
+        except Exception as exc:
+            if not waits or not _transient(exc):
+                raise
+            wait = waits.pop(0)
+            say(f"[watchdog] Firestore read failed ({type(exc).__name__}); retrying in {wait}s")
+            sleep(wait)
+    monitors, states = snapshot[0], snapshot[1]
+    unknown = set(snapshot[2]) if len(snapshot) > 2 else set()
+    return monitors, states, unknown
+
+
+def _check(read: Callable, api: Api, send: Callable, at: datetime, say: Callable,
+           sleep: Callable[[float], None] = time.sleep) -> bool:
     store = IssueStore(api)
     episode = store.load()
     worker = _worker_status(api)
@@ -269,23 +367,27 @@ def _check(read: Callable, api: Api, send: Callable, at: datetime, say: Callable
         episode = replace(episode, phase="recovered")
         store.save(episode)
     try:
-        monitors, states = read()
+        monitors, states, unknown = _snapshot(read, sleep, say)
     except StateUnavailable:
         raise
     except Exception as exc:
-        say(f"[watchdog] Firestore read failed ({type(exc).__name__})")
+        say(f"[watchdog] Firestore read failed ({type(exc).__name__}) after retries")
         if episode is None or episode.phase != "active":
-            reason = "credentials_refused" if getattr(exc, "status", 0) in (401, 403) else "store_unavailable"
-            episode = Episode.start(at, reason)
+            episode = Episode.start(at, "store")
             store.save(episode)
         if episode.recovery != "pending":
             return False
-        return _deliver(store, episode, "outage", send, _outage_text(episode), say)
+        return _deliver(store, episode, "outage", send, _outage_text(episode, _store_detail(exc)), say)
 
-    running, stale, provider_failures = _observe(monitors, states, at)
-    say(f"[watchdog] running={len(running)} stale={len(stale)} failed_checks={provider_failures} worker={worker}")
+    running, stale, provider_failures = _observe(monitors, states, unknown, at)
+    say(f"[watchdog] running={len(running)} stale={len(stale)} failed_checks={provider_failures} "
+        f"unreadable={len(unknown)} worker={worker}")
+    if unknown:
+        # Counted, never named: the IDs stay out of this public log.
+        say(f"::warning::[watchdog] {len(unknown)} ACTIVE monitor record(s) could not be read; "
+            "they are not counted as checked, stopped or recovered")
     if episode is not None and episode.phase == "active":
-        updated, progress = _observe_episode(episode, running, states, stale, at)
+        updated, progress = _observe_episode(episode, running, unknown, states, stale, at)
         if progress == "ended":
             store.save(replace(updated, phase="ended"))
             say("[watchdog] outage episode closed: affected monitoring ended")
@@ -306,6 +408,11 @@ def _handle_active(store: IssueStore, episode: Episode, updated: Episode, progre
         store.save(updated)
     if progress == "active":
         return _deliver(store, updated, "outage", send, _outage_text(updated), say)
+    if progress == "unknown":
+        if updated.outage != "confirmed":
+            return _deliver(store, updated, "outage", send, _outage_text(updated), say)
+        say("::warning::[watchdog] recovery cannot be confirmed: an affected monitor's record is unreadable")
+        return False
     if updated.outage == "pending":
         # The outage ended before a definite successful outage send.
         store.save(replace(updated, phase="recovered"))
@@ -318,17 +425,23 @@ def _handle_active(store: IssueStore, episode: Episode, updated: Episode, progre
 
 
 def run(*, read: Callable, api: Api, send: Callable | None = None,
-        at: datetime | None = None, say: Callable[[str], None] = print) -> bool:
+        at: datetime | None = None, say: Callable[[str], None] = print,
+        sleep: Callable[[float], None] = time.sleep) -> bool:
     """Return whether this invocation completed without a notification or state fault."""
     try:
-        return _check(read, api, send or _send, at or now_ist(), say)
+        return _check(read, api, send or _send, at or now_ist(), say, sleep)
     except Exception as exc:
         status = exc.code if isinstance(exc, urllib.error.HTTPError) else ""
-        say(f"::error::[watchdog] could not verify monitor or notification state ({type(exc).__name__} {status})")
+        detail = f": {exc}" if isinstance(exc, StateUnavailable) else ""
+        say(f"::error::[watchdog] could not verify monitor or notification state "
+            f"({type(exc).__name__} {status}){detail}")
         return False
 
 
-def _read_store(at: datetime | None = None) -> tuple[list, dict]:
+def _read_store(at: datetime | None = None) -> tuple[list, dict, set[str]]:
+    """ACTIVE monitors, the check state of each running one, and the IDs of
+    records that could not be interpreted (skipped, as the worker skips them,
+    but kept apart so they are never taken for stopped or recovered)."""
     from monitor import policy, state
     from monitor.models import Monitor, MonitorStatus
     from monitor.worker import require_worker_backend
@@ -339,23 +452,24 @@ def _read_store(at: datetime | None = None) -> tuple[list, dict]:
     at = at or now_ist()
     monitors = []
     states = {}
+    unknown: set[str] = set()
     for monitor_id, doc in docs.items():
-        # A malformed ACTIVE record cannot be counted as stopped or deleted.
         try:
-            if policy.unknown_fields(doc):
+            if not isinstance(doc, dict) or policy.unknown_fields(doc):
                 raise ValueError
             monitor = Monitor.from_dict({**doc, "id": monitor_id})
-        except (KeyError, TypeError, ValueError) as exc:
-            raise StateUnavailable("invalid active monitor") from exc
+        except (KeyError, TypeError, ValueError, AttributeError):
+            unknown.add(monitor_id)
+            continue
         monitors.append(monitor)
         if monitor.is_running(at):
             raw = store.client.get(state.STATES, monitor.id)
             if raw is not None:
                 try:
                     states[monitor.id] = state.MonitorState.from_dict(raw)
-                except (KeyError, TypeError, ValueError) as exc:
-                    raise StateUnavailable("invalid monitor check state") from exc
-    return monitors, states
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    unknown.add(monitor.id)
+    return monitors, states, unknown
 
 
 def main() -> int:
