@@ -1,16 +1,4 @@
-"""No bot commit for a discovery-clock timestamp; discovery itself unchanged.
-
-Production, 5–6 Dec 2026: after PR #22 the expedited ALLU Dolby watch
-re-lists the city on every five-minute check, each listing moves the
-``"at"`` timestamp in data/discovery.json, and the worker committed and
-pushed data/ after every tick that checked a monitor — about 288 commits a
-day, each changing only that timestamp (93–96 a day before PR #22, also
-timestamp-only). Inside a segment the clock is read from the file on disk;
-across segments the workflow's end-of-job "Commit state" step carries it.
-So a clock-only change is no longer committed during a segment
-(``worker.CLOCK_ONLY``). These tests use a real git repository for the
-change detection and the worker's real loop and discovery.
-"""
+"""Clock telemetry, discovery recovery, and Git state across worker segments."""
 
 from __future__ import annotations
 
@@ -22,14 +10,19 @@ from pathlib import Path
 import pytest
 import yaml
 
-from monitor import worker
+from config import firestore as fs, store
+from monitor import discovery, worker
 from platforms.base import PlatformError
 from tests.test_expedited_dolby_discovery import (  # noqa: F401 - fixtures are used by name
     DOLBY,
     BookMyShow,
+    _catalogue_sync_at,
+    _doc,
+    _resolve_from_known_events,
     _seed,
     bound_watch,
     firestore,
+    tick,
     watch,
     worker_view,
 )
@@ -197,3 +190,104 @@ def test_the_per_tick_pull_still_works_with_the_clock_left_uncommitted(tmp_path,
     assert worker.git_pull() is True
     assert json.loads((a / "data" / "catalogue.json").read_text()) == {"synced": True}   # pulled
     assert json.loads((a / "data" / "discovery.json").read_text()) == {"at": "later"}    # kept
+
+
+def test_publish_relist_changes_even_without_check_work(repo, isolated_data):
+    path = isolated_data / "discovery.json"
+    path.write_text('{"bookmyshow:hyderabad": {"at": "later", "relist": true}}')
+    assert worker.worth_committing(did_work=False)
+    git(repo, "commit", "-qam", "relist required")
+    path.write_text('{"bookmyshow:hyderabad": {"at": "latest", "relist": true}}')
+    assert not worker.worth_committing()
+    path.write_text('{"bookmyshow:hyderabad": {"at": "latest", "relist": false}}')
+    assert worker.worth_committing(did_work=False)
+
+
+def test_successor_recovers_relist_after_both_writes_fail_and_worker_crashes(
+        repo, firestore, monkeypatch, at, isolated_data):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    _seed(firestore, allu)
+    tick(at)
+    git(repo, "commit", "-qam", "previous clock")
+    bms.publish_dolby()
+    firestore.fail_conditional = 503
+
+    def fail_pending(_pending):
+        raise fs.FirestoreError("unavailable", 503, "UNAVAILABLE")
+
+    origin = repo / "origin.git"
+    git(repo, "init", "-q", "--bare", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-q", "origin", "HEAD:main")
+    monkeypatch.setenv("GITHUB_REF_NAME", "main")
+    with monkeypatch.context() as failed:
+        failed.setattr(discovery, "_save_pending", fail_pending)
+        segment(at + timedelta(minutes=5), 1)
+
+    published = json.loads(git(origin, "show", "main:data/discovery.json"))
+    assert published["bookmyshow:hyderabad"]["relist"] is True
+    _resolve_from_known_events(allu, at + timedelta(minutes=5))
+    _catalogue_sync_at(monkeypatch, at + timedelta(minutes=6))
+    firestore.fail_conditional = 0
+
+    # A fresh worker has only the remote clock and persisted monitor state.
+    (isolated_data / "discovery.json").write_text(json.dumps(published), encoding="utf-8")
+    discovery._RELIST.clear()
+    report = tick(at + timedelta(minutes=10))
+    assert report.discovery.listed == ["hyderabad"]
+    assert DOLBY in [code for code, _ in _doc(firestore, allu)["movie"]["variants"]]
+    assert "relist" not in store.load_discovery()["bookmyshow:hyderabad"]
+
+
+def test_failed_recovery_push_retries_without_staging_routine_telemetry(
+        repo, isolated_data, monkeypatch, at):
+    calls = []
+    monkeypatch.setattr(worker, "git_configure", lambda: None)
+
+    # Mark the simulated commit as published locally before the next tick.
+    def commit(_):
+        git(repo, "commit", "-qam", "recovery")
+        calls.append("commit")
+        return True, False
+
+    def retry(attempts):
+        calls.append("retry")
+        return True
+
+    def next_tick(**kwargs):
+        (isolated_data / "discovery.json").write_text(
+            '{"city": {"relist": true, "at": "later"}}' if calls else '{"city": {"relist": true}}')
+        return worker.RunReport(started_at=kwargs['at'])
+
+    monkeypatch.setattr(worker, "git_commit_and_push", commit)
+    monkeypatch.setattr(worker, "_push_state", retry)
+    monkeypatch.setattr(worker, "run_once", next_tick)
+    monkeypatch.setattr(worker, "seconds_until_next_due", lambda *a, **kw: 30)
+    segment(at, 1)
+    assert calls == ["commit", "retry"]
+
+
+def test_same_clock_path_autostash_conflict_is_preserved_and_cannot_be_staged(
+        repo, isolated_data, monkeypatch):
+    origin = repo / "origin.git"
+    git(repo, "init", "-q", "--bare", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-q", "origin", "HEAD:main")
+    other = repo / "other"
+    git(repo, "clone", "-q", "-b", "main", str(origin), str(other))
+    git(other, "config", "user.name", "Review")
+    git(other, "config", "user.email", "review@example.com")
+    (other / "data" / "discovery.json").write_text('{"city": {"at": "remote"}}')
+    git(other, "commit", "-qam", "remote clock")
+    git(other, "push", "-q")
+    (isolated_data / "discovery.json").write_text('{"city": {"relist": true}}')
+
+    monkeypatch.setenv("GITHUB_REF_NAME", "main")
+    assert worker.git_pull() is False
+    original_conflict = git(repo, "ls-files", "--unmerged")
+    assert "data/discovery.json" in original_conflict
+    assert json.loads(git(repo, "show", "stash@{0}:data/discovery.json"))["city"]["relist"]
+    assert worker.git_commit_and_push("do not commit a conflict") == (False, False)
+    assert git(repo, "ls-files", "--unmerged") == original_conflict
+    assert git(repo, "rev-parse", "HEAD") == git(other, "rev-parse", "HEAD")

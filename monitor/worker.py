@@ -36,6 +36,7 @@ the commit in place and is retried on the next tick, and the workflow's final
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import threading
@@ -289,33 +290,32 @@ def git_configure() -> None:
     _git("config", "user.email", "github-actions[bot]@users.noreply.github.com")
 
 
-def git_pull() -> bool:
-    """Bring in anything the UI committed since the last tick. Never raises.
-
-    ``--autostash``: the discovery clock is now left uncommitted during a
-    segment (:data:`CLOCK_ONLY`), and a rebase refuses a dirty work tree. The
-    clock is set aside, the pull applied and the clock put back; only this
-    worker writes it, so the re-apply cannot conflict with what was pulled."""
-    try:
-        result = _git("pull", "--rebase", "--autostash", "-X", "ours", "--quiet", "origin", _branch())
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f"[worker] git pull failed: {exc}")
-        return False
-    if result.returncode != 0:
-        print(f"[worker] git pull failed: {(result.stderr or result.stdout).strip()[:300]}")
-        _git("rebase", "--abort")
+def _index_is_resolved() -> bool:
+    result = _git("ls-files", "--unmerged")
+    if result.returncode or result.stdout:
+        print("::error::worker Git index could not be verified as resolved; state will not be staged")
         return False
     return True
 
 
-#: Files under data/ whose changes alone never justify a commit during a
-#: segment: the discovery clock (``monitor.discovery``) moves its timestamp
-#: on every city listing — every five minutes while the expedited ALLU
-#: Dolby watch is unresolved (PR #22), i.e. ~288 commits a day of nothing
-#: but a new ``"at"``. Inside a segment the clock is read from this file on
-#: disk, so a commit adds nothing; across segments it is carried by the
-#: workflow's own end-of-job "Commit state" step (one commit per segment).
-CLOCK_ONLY = frozenset({"data/discovery.json"})
+def git_pull() -> bool:
+    """Pull with the routine dirty clock stashed, keeping conflicts recoverable."""
+    try:
+        if not _index_is_resolved():
+            return False
+        result = _git("pull", "--rebase", "--autostash", "--quiet", "origin", _branch())
+        if result.returncode != 0:
+            print(f"[worker] git pull failed: {(result.stderr or result.stdout).strip()[:300]}")
+            _git("rebase", "--abort")
+            return False
+        # The rebase may exit zero after a conflicted autostash application.
+        return _index_is_resolved()
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[worker] git pull failed: {exc}")
+        return False
+
+
+DISCOVERY_PATH = "data/discovery.json"
 
 
 def data_changes() -> set[str] | None:
@@ -330,31 +330,60 @@ def data_changes() -> set[str] | None:
     return {line[3:].strip().strip('"') for line in result.stdout.splitlines() if len(line) > 3}
 
 
-def worth_committing() -> bool:
-    """Should a tick's data/ changes be committed now? Not when the only
-    change is the discovery clock (see :data:`CLOCK_ONLY`)."""
+def _relist_regions(raw: str) -> set[str]:
+    clock = json.loads(raw)
+    if not isinstance(clock, dict):
+        raise ValueError("invalid discovery clock")
+    return {region for region, entry in clock.items()
+            if isinstance(entry, dict) and entry.get("relist") is True}
+
+
+def worth_committing(*, did_work: bool = True) -> bool:
+    """Publish changes to the durable re-list flag as soon as they happen."""
     changed = data_changes()
     if changed is None:
+        return did_work
+    if did_work and changed - {DISCOVERY_PATH}:
         return True
-    return bool(changed - CLOCK_ONLY)
+    if DISCOVERY_PATH not in changed:
+        return False
+    try:
+        previous = _git("show", f"HEAD:{DISCOVERY_PATH}")
+        current = (REPO_ROOT / DISCOVERY_PATH).read_text(encoding="utf-8")
+        return _relist_regions(previous.stdout if previous.returncode == 0 else "{}") != _relist_regions(current)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # Discovery can replace unreadable JSON on a later tick.
+        return False
+
+
+def _push_state(attempts: int = 3) -> bool:
+    try:
+        for attempt in range(1, attempts + 1):
+            if git_pull() and _git("push", "--quiet", "origin", f"HEAD:{_branch()}").returncode == 0:
+                return True
+            if attempt < attempts:
+                time.sleep(attempt * 3)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[worker] git push failed: {exc}")
+    print("[worker] could not push state; the commit stays local and is retried next tick")
+    return False
 
 
 def git_commit_and_push(message: str, attempts: int = 3) -> tuple[bool, bool]:
     """Commit data/ and push. Returns (committed, pushed). Never raises."""
     try:
-        _git("add", "data/")
-        if _git("diff", "--cached", "--quiet").returncode == 0:
-            return False, True  # nothing new on disk
+        if not _index_is_resolved() or _git("add", "data/").returncode:
+            return False, False
+        diff = _git("diff", "--cached", "--quiet").returncode
+        if diff == 0:
+            return False, True
+        if diff != 1:
+            return False, False
         commit = _git("commit", "--quiet", "-m", message)
         if commit.returncode != 0:
             print(f"[worker] git commit failed: {(commit.stderr or commit.stdout).strip()[:300]}")
             return False, False
-        for attempt in range(1, attempts + 1):
-            if git_pull() and _git("push", "--quiet", "origin", f"HEAD:{_branch()}").returncode == 0:
-                return True, True
-            time.sleep(attempt * 3)
-        print("[worker] could not push state; the commit stays local and is retried next tick")
-        return True, False
+        return True, _push_state(attempts)
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"[worker] git failed: {exc}")
         return False, False
@@ -523,6 +552,7 @@ def run_loop(
     carry: dict[str, MonitorState] = {}
     failures_in_a_row = 0
     permanent_in_a_row = 0
+    retry_push = False
     # Whatever goes wrong inside the loop, the segment's last act is to decide
     # about its successor. Before this, an exception in any tick left the
     # function by the nearest exit and the handover below was never reached.
@@ -530,7 +560,10 @@ def run_loop(
         while True:
             try:
                 if not first and use_git:
-                    git_pull()
+                    if retry_push:
+                        retry_push = not _push_state(attempts=1)
+                    else:
+                        git_pull()
 
                 at = clock()
                 report = run_once(
@@ -584,10 +617,12 @@ def run_loop(
             loop.reports.append(report)
             first = False
 
-            if use_git and report_did_work(report) and worth_committing():
+            if use_git and worth_committing(did_work=report_did_work(report)):
                 committed, pushed = git_commit_and_push(
                     f"chore: monitoring state {at.strftime('%Y-%m-%dT%H:%M')} IST [skip ci]"
                 )
+                if committed:
+                    retry_push = not pushed
                 loop.commits += int(committed)
                 loop.push_failures += int(committed and not pushed)
 

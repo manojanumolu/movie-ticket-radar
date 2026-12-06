@@ -121,13 +121,16 @@ jobs:
           python run_monitor.py --loop --max-minutes 50 --poll-seconds 30 "${args[@]}"
 
       - name: Commit state
-        # The segment commits after every check; this is the net under it. It
-        # runs even if the segment failed, so an observation is never lost and
-        # anything that failed to notify stays un-notified for the next run.
+        # Publish deferred clock telemetry or retry a local commit.
         if: ${{ !cancelled() }}
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          unmerged="$(git ls-files --unmerged)"
+          if [ -n "$unmerged" ]; then
+            echo "::error::Git index has unresolved paths; monitoring state was not staged"
+            exit 1
+          fi
           git add data/
           if ! git diff --cached --quiet; then
             git commit -m "chore: monitoring state $(date -u +'%Y-%m-%dT%H:%MZ') [skip ci]"
@@ -139,9 +142,18 @@ jobs:
           # main may have moved while this run executed (the Streamlit app
           # saving a monitor, or a manual push). Rebase on top and retry.
           for attempt in 1 2 3; do
-            if git pull --rebase -X ours origin "${GITHUB_REF_NAME}" && git push; then
-              echo "State pushed"
-              exit 0
+            if git pull --rebase origin "${GITHUB_REF_NAME}"; then
+              unmerged="$(git ls-files --unmerged)"
+              if [ -n "$unmerged" ]; then
+                echo "::error::Git pull left unresolved paths; monitoring state was not pushed"
+                exit 1
+              fi
+              if git push; then
+                echo "State pushed"
+                exit 0
+              fi
+            else
+              git rebase --abort || true
             fi
             echo "push attempt $attempt failed, retrying…"
             sleep $((attempt * 5))
