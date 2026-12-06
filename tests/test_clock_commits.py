@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import subprocess
 from datetime import timedelta
@@ -156,8 +157,6 @@ def test_no_workflow_is_started_by_the_clock_or_its_commit():
     only, never the clock."""
     monitor = load("bookmyshow-monitor.yml")["on"]["push"]
     assert monitor["paths"] == ["data/monitors.json"]
-    import inspect
-
     assert "[skip ci]" in inspect.getsource(worker.run_loop)
     for name in ("catalogue-sync.yml", "tests.yml"):
         on = load(name)["on"]
@@ -203,8 +202,9 @@ def test_publish_relist_changes_even_without_check_work(repo, isolated_data):
     assert worker.worth_committing(did_work=False)
 
 
+@pytest.mark.parametrize("late_failure", [False, True])
 def test_successor_recovers_relist_after_both_writes_fail_and_worker_crashes(
-        repo, firestore, monkeypatch, at, isolated_data):
+        repo, firestore, monkeypatch, at, isolated_data, late_failure):
     bms = BookMyShow(monkeypatch)
     allu = watch(at)
     _seed(firestore, allu)
@@ -221,8 +221,16 @@ def test_successor_recovers_relist_after_both_writes_fail_and_worker_crashes(
     git(repo, "remote", "add", "origin", str(origin))
     git(repo, "push", "-q", "origin", "HEAD:main")
     monkeypatch.setenv("GITHUB_REF_NAME", "main")
+    run_once = worker.run_once
+
+    def fail_after_discovery(**kwargs):
+        run_once(**kwargs)
+        raise fs.FirestoreError("monitor state could not be saved", 503, "UNAVAILABLE")
+
     with monkeypatch.context() as failed:
         failed.setattr(discovery, "_save_pending", fail_pending)
+        if late_failure:
+            failed.setattr(worker, "run_once", fail_after_discovery)
         segment(at + timedelta(minutes=5), 1)
 
     published = json.loads(git(origin, "show", "main:data/discovery.json"))

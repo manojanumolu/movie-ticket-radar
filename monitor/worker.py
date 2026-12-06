@@ -553,6 +553,19 @@ def run_loop(
     failures_in_a_row = 0
     permanent_in_a_row = 0
     retry_push = False
+    at = started
+
+    def publish_tick_state(at: datetime, *, did_work: bool) -> None:
+        nonlocal retry_push
+        if use_git and worth_committing(did_work=did_work):
+            committed, pushed = git_commit_and_push(
+                f"chore: monitoring state {at.strftime('%Y-%m-%dT%H:%M')} IST [skip ci]"
+            )
+            if committed:
+                retry_push = not pushed
+            loop.commits += int(committed)
+            loop.push_failures += int(committed and not pushed)
+
     # Whatever goes wrong inside the loop, the segment's last act is to decide
     # about its successor. Before this, an exception in any tick left the
     # function by the nearest exit and the handover below was never reached.
@@ -595,6 +608,9 @@ def run_loop(
                 print(f"::warning::worker tick {loop.ticks} failed ({describe_failure(exc)}); "
                       f"{len(carry)} unsaved state record(s) kept in memory — the segment continues",
                       flush=True)
+                # Discovery can have saved a re-list flag before a later
+                # failed monitor-state write prevented a report from returning.
+                publish_tick_state(at, did_work=False)
                 if dry_run:
                     loop.stopped_reason = "dry run: one pass"
                     break
@@ -617,14 +633,7 @@ def run_loop(
             loop.reports.append(report)
             first = False
 
-            if use_git and worth_committing(did_work=report_did_work(report)):
-                committed, pushed = git_commit_and_push(
-                    f"chore: monitoring state {at.strftime('%Y-%m-%dT%H:%M')} IST [skip ci]"
-                )
-                if committed:
-                    retry_push = not pushed
-                loop.commits += int(committed)
-                loop.push_failures += int(committed and not pushed)
+            publish_tick_state(at, did_work=report_did_work(report))
 
             wait = seconds_until_next_due(clock(), poll_seconds,
                                           monitors=report.monitors, state=report.state,
