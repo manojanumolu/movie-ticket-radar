@@ -224,7 +224,7 @@ class IssueStore:
                 return found, newest
         raise StateUnavailable("comment lookup exceeded its page limit")
 
-    def unchanged(self, episode: Episode) -> None:
+    def unchanged(self, episode: Episode, *, comments: bool = True) -> None:
         """Before any write or send: the body is still what this run last read
         or wrote, and no reconciliation command arrived since. Not atomic —
         GitHub has no conditional issue update — but nothing is ever sent or
@@ -234,16 +234,20 @@ class IssueStore:
         current = self.api(f"/issues/{self.number}")
         if not isinstance(current, dict) or _normalise(current.get("body")) != self.body:
             raise StateUnavailable("episode record changed during this run; nothing was sent or written")
-        if self.commands(episode)[0]:
+        if comments and self.commands(episode)[0]:
             raise StateUnavailable("a reconciliation comment arrived during this run; the next run applies it")
 
-    def save(self, episode: Episode) -> None:
+    def save(self, episode: Episode, *, comments: bool = True) -> None:
+        """``comments=False`` only for the record of an SMTP outcome this run
+        just observed: that is the newest fact there is, a comment posted
+        during the send is still applied by the next run (on top of it), and
+        aborting would leave ``sending`` behind for a delivered email."""
         body = _issue_body(episode)
         if self.number is None:
             # A lost response is resolved by the next invocation's lookup.
             saved = self.api("/issues", method="POST", data={"title": ISSUE_TITLE, "body": body})
         else:
-            self.unchanged(episode)
+            self.unchanged(episode, comments=comments)
             saved = self.api(f"/issues/{self.number}", method="PATCH", data={"body": body})
         if not isinstance(saved, dict) or not self._is_record(saved) or _normalise(saved.get("body")) != body:
             raise StateUnavailable("episode save could not be confirmed")
@@ -251,12 +255,15 @@ class IssueStore:
 
 
 def _worker_status(api: Api) -> str:
-    """Diagnostic only: never decides anything. Any failure or malformed
-    field reads as ``unknown`` and the run carries on."""
+    """Diagnostic only: never decides anything. Any failure, malformed or
+    missing field reads as ``unknown`` and the run carries on."""
     try:
-        data = api(f"/actions/workflows/{WORKER_WORKFLOW}/runs?per_page=5")
+        return _worker_status_of(api(f"/actions/workflows/{WORKER_WORKFLOW}/runs?per_page=5"))
     except Exception as exc:  # noqa: BLE001 - optional diagnostics never stop the check
         return f"unknown ({type(exc).__name__})"
+
+
+def _worker_status_of(data: Any) -> str:
     if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
         return "unknown"
     runs = data["workflow_runs"]
@@ -265,11 +272,11 @@ def _worker_status(api: Api) -> str:
                 or not isinstance(run.get("conclusion"), (str, type(None)))):
             return "unknown"
     for status in ("in_progress", "queued", "waiting", "pending", "requested"):
-        if any(run["status"] == status for run in runs):
+        if any(run.get("status") == status for run in runs):
             return status
     if not runs:
         return "no_runs"
-    conclusion = runs[0]["conclusion"]
+    conclusion = runs[0].get("conclusion")
     return conclusion if conclusion in {"success", "failure", "cancelled", "timed_out"} else "no_active_run"
 
 
@@ -305,15 +312,15 @@ def _deliver(store: IssueStore, episode: Episode, kind: str, send: Callable[[str
     try:
         send(subject, text)
     except DeliveryUncertain:
-        store.save(replace(episode, **{kind: "uncertain"}))
+        store.save(replace(episode, **{kind: "uncertain"}), comments=False)
         say(f"::error::[watchdog] {kind} email acceptance is uncertain; check the state issue and mailbox")
         return False
     except Exception as exc:
-        store.save(replace(episode, **{kind: "pending"}))
+        store.save(replace(episode, **{kind: "pending"}), comments=False)
         say(f"::error::[watchdog] {kind} email failed ({type(exc).__name__}); eligible to retry")
         return False
     phase = "recovered" if kind == "recovery" else episode.phase
-    store.save(replace(episode, phase=phase, **{kind: "confirmed"}))
+    store.save(replace(episode, phase=phase, **{kind: "confirmed"}), comments=False)
     say(f"[watchdog] {kind} email accepted by SMTP")
     return True
 
@@ -444,7 +451,10 @@ def _start(at: datetime, reason: str, previous: Episode | None) -> Episode:
 def _apply_commands(store: IssueStore, episode: Episode | None, say: Callable) -> Episode | None:
     """Apply reconciliation comments posted since the last run, in order.
     ``confirmed``: the email arrived, never resend it. ``pending``: it did not
-    (allowed only from ``sending``/``uncertain``): send it once more."""
+    (allowed only from ``sending``/``uncertain``, never once confirmed): send
+    it once more. An email accepted while a comment arrives is recorded as
+    ``confirmed`` regardless (see ``IssueStore.save``), so a ``pending``
+    posted during a send can never trigger a second one."""
     if episode is None:
         return None
     commands, newest = store.commands(episode)
@@ -500,6 +510,11 @@ def _check(read: Callable, api: Api, send: Callable, at: datetime, say: Callable
         if progress == "ended":
             store.save(replace(updated, phase="ended"))
             say("[watchdog] outage episode closed: affected monitoring ended")
+        elif progress == "active" and stale and updated.recovery in {"sending", "uncertain"}:
+            # A recovery email may have reached the operator: a new stop is
+            # a new outage to announce, not a continuation to keep quiet about.
+            store.save(replace(updated, phase="ended"))
+            say("[watchdog] previous episode closed: its recovery email may have been delivered")
         else:
             return _handle_active(store, episode, updated, progress, send, say)
     if not stale:
@@ -547,6 +562,32 @@ def run(*, read: Callable, api: Api, send: Callable | None = None,
         return False
 
 
+#: Times the deserialisers read leniently (a malformed value becomes None,
+#: or "now" for created_at). The watchdog must not: a monitor whose expiry or
+#: creation time is garbage, or a state whose check times are garbage, would
+#: otherwise look never-checked (a false outage) or freshly created (a
+#: silent one). Present-but-unreadable makes the record unreadable.
+MONITOR_TIMES = ("monitor_until", "created_at", "stopped_at", "first_check_requested_at")
+STATE_TIMES = ("last_check_at", "last_success_at")
+
+
+def _times_readable(raw: dict, keys: tuple[str, ...]) -> bool:
+    from config.timezone import parse_iso
+
+    for key in keys:
+        value = raw.get(key)
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str):
+            return False
+        try:
+            if parse_iso(value) is None:
+                return False
+        except (TypeError, ValueError, OverflowError):
+            return False
+    return True
+
+
 def _read_store(at: datetime | None = None) -> tuple[list, dict, set[str]]:
     """ACTIVE monitors, the check state of each running one, and the IDs of
     records that could not be interpreted (skipped, as the worker skips them,
@@ -568,7 +609,7 @@ def _read_store(at: datetime | None = None) -> tuple[list, dict, set[str]]:
         # the others are read as usual. Only a failure of the store itself
         # (the query, a state read) leaves this function.
         try:
-            if not isinstance(doc, dict) or policy.unknown_fields(doc):
+            if not isinstance(doc, dict) or policy.unknown_fields(doc) or not _times_readable(doc, MONITOR_TIMES):
                 raise ValueError
             monitor = Monitor.from_dict({**doc, "id": monitor_id})
             running = monitor.is_running(at)
@@ -581,6 +622,8 @@ def _read_store(at: datetime | None = None) -> tuple[list, dict, set[str]]:
             raw = store.client.get(state.STATES, monitor.id)
             if raw is not None:
                 try:
+                    if not isinstance(raw, dict) or not _times_readable(raw, STATE_TIMES):
+                        raise ValueError
                     states[monitor.id] = state.MonitorState.from_dict(raw)
                 except Exception:  # noqa: BLE001
                     unknown.add(monitor.id)

@@ -821,3 +821,195 @@ def test_a_malformed_worker_history_never_blocks_detection(fleet, runs):
     fleet.stale()
     assert fleet.run()
     assert len(fleet.outbox) == 1 and "worker=unknown" in fleet.log[0]
+
+
+# ── adversarial review: sends, stored times, a recovery that may be out ────
+
+def test_a_second_pending_comment_during_a_send_never_causes_a_duplicate(fleet):
+    uncertain_outage(fleet)
+    code = fleet.github.episode.code
+    comment(fleet.github, f"watchdog-reconcile {code} outage pending")
+
+    def send(subject, text):
+        fleet.outbox.append(subject)
+        comment(fleet.github, f"watchdog-reconcile {code} outage pending")   # impatient double post
+
+    for _ in range(3):
+        fleet.run(send=send)
+    assert len(fleet.outbox) == 1, fleet.outbox        # previously 3 identical outage emails
+    assert fleet.github.episode.outage == "confirmed"
+
+
+def test_a_confirmation_posted_during_a_send_is_recorded_without_uncertainty(fleet):
+    uncertain_outage(fleet)
+    code = fleet.github.episode.code
+    comment(fleet.github, f"watchdog-reconcile {code} outage pending")
+
+    def send(subject, text):
+        fleet.outbox.append(subject)
+        comment(fleet.github, f"watchdog-reconcile {code} outage confirmed")
+
+    fleet.run(send=send)
+    assert fleet.github.episode.outage == "confirmed"
+
+
+@pytest.mark.parametrize("state_doc", [{"last_check_at": "garbage", "last_success_at": "garbage"},
+                                       {"last_check_at": 12345}, ["not", "a", "map"]])
+def test_a_malformed_stored_check_time_is_unreadable_not_an_outage(monkeypatch, at, state_doc):
+    from monitor import state, worker
+    good = make_watch(at)
+    doc = good.to_dict(); doc.pop("id", None)
+
+    class Client:
+        def query(self, *a, **k):
+            return {good.id: doc}
+        def get(self, collection, doc_id):
+            return state_doc
+
+    class Store:
+        client = Client()
+
+    monkeypatch.setattr(state, "_backend", lambda: Store())
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **k: "firestore")
+    gh, outbox, log = GitHub(), [], []
+    assert watchdog.run(read=lambda: watchdog._read_store(at), api=gh, at=at,
+                        send=lambda s, t: outbox.append(s), say=log.append, sleep=lambda _: None)
+    assert outbox == [] and "unreadable=1" in log[0]
+
+
+def test_a_new_outage_after_a_possibly_delivered_recovery_is_announced(fleet):
+    fleet.stale()
+    assert fleet.run() and len(fleet.outbox) == 1
+    fleet.success(fleet.at + timedelta(minutes=1))
+
+    def ambiguous(s, t):
+        fleet.outbox.append(s)
+        raise DeliveryUncertain("lost")
+
+    fleet.run(at=fleet.at + timedelta(minutes=2), send=ambiguous)     # recovery maybe delivered
+    assert fleet.github.episode.recovery == "uncertain"
+    fleet.state.last_check_at = fleet.at + timedelta(minutes=1)
+    later = fleet.at + timedelta(hours=3)                                 # stops again for hours
+    fleet.run(at=later)
+    assert len(fleet.outbox) == 3, [s for s in fleet.outbox]
+
+
+def test_a_pending_after_a_stopped_send_resends_exactly_once(fleet):
+    """A run stopped mid-send leaves ``sending``; the operator's ``pending``
+    resends once, and a repeated ``pending`` after delivery is refused."""
+    fleet.stale()
+
+    def killed(*_):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        fleet.run(send=killed)
+    code = fleet.github.episode.code
+    comment(fleet.github, f"watchdog-reconcile {code} outage pending")
+    assert fleet.run() and len(fleet.outbox) == 1                       # settled, then resent once
+    comment(fleet.github, f"watchdog-reconcile {code} outage pending")
+    assert fleet.run(send=lambda *a: pytest.fail("duplicate")) and fleet.github.episode.outage == "confirmed"
+
+
+@pytest.mark.parametrize("field, value", [("monitor_until", "bad timestamp"), ("created_at", "garbage"),
+                                          ("monitor_until", 12345), ("stopped_at", ["x"]),
+                                          ("interval_minutes", "five"), ("targets", "not a list"),
+                                          ("movie", None)])
+def test_each_malformed_monitor_field_isolates_only_that_record(monkeypatch, at, field, value):
+    from monitor import state, worker
+
+    good = make_watch(at)
+    good_doc, bad = good.to_dict(), {**good.to_dict(), field: value}
+    good_doc.pop("id", None)
+    bad.pop("id", None)
+
+    class Client:
+        def query(self, *a, **k):
+            return {"badrecord000001": bad, good.id: good_doc}
+
+        def get(self, collection, doc_id):
+            assert doc_id == good.id
+            stale = (at - timedelta(minutes=30)).isoformat()
+            return {"last_check_at": stale, "last_success_at": stale}
+
+    class Store:
+        client = Client()
+
+    monkeypatch.setattr(state, "_backend", lambda: Store())
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **k: "firestore")
+    monitors, states, unknown = watchdog._read_store(at)
+    assert [m.id for m in monitors] == [good.id] and unknown == {"badrecord000001"}
+
+
+def test_a_valid_monitor_with_only_required_fields_is_evaluated(monkeypatch, at):
+    from monitor import state, worker
+
+    good = make_watch(at)
+    minimal = {k: v for k, v in good.to_dict().items()
+               if k in {"movie", "targets", "interval_minutes", "monitor_until", "status", "created_at"}}
+
+    class Client:
+        def query(self, *a, **k):
+            return {good.id: minimal}
+
+        def get(self, collection, doc_id):
+            return None                                                  # never checked yet
+
+    class Store:
+        client = Client()
+
+    monkeypatch.setattr(state, "_backend", lambda: Store())
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **k: "firestore")
+    monitors, states, unknown = watchdog._read_store(at)
+    assert [m.id for m in monitors] == [good.id] and unknown == set() and states == {}
+
+
+@pytest.mark.parametrize("runs", [
+    {"workflow_runs": [{"status": "completed"}]},                       # conclusion missing
+    {"workflow_runs": [{"status": None, "conclusion": None}]},
+    {"workflow_runs": [{"status": 3, "conclusion": "success"}]},
+    {"workflow_runs": [None]},
+    {"workflow_runs": "x"},
+    {"total_count": 1},
+    [],
+    None,
+])
+def test_more_malformed_worker_history_shapes_are_diagnostic_only(fleet, runs):
+    fleet.github.__class__ = type("Shaped", (GitHub,), {
+        "__call__": lambda self, path, **k: runs if path.startswith("/actions/") else GitHub.__call__(self, path, **k)})
+    fleet.stale()
+    assert fleet.run(), fleet.log
+    assert len(fleet.outbox) == 1 and "worker=" in fleet.log[0]
+
+
+def test_a_command_on_a_later_comment_page_is_applied(fleet):
+    uncertain_outage(fleet)
+    for _ in range(100):
+        comment(fleet.github, "chatter, not a command")
+    comment(fleet.github, command(fleet, "outage", "confirmed"))
+    assert fleet.run(send=lambda *a: pytest.fail("must not resend"))
+    assert fleet.github.episode.outage == "confirmed" and fleet.github.episode.seen_comment == 1100
+
+
+@pytest.mark.parametrize("reply", [None, {"message": "Not Found"}, [None]])
+def test_an_unreadable_comment_list_fails_closed_without_sending(fleet, reply):
+    uncertain_outage(fleet)
+    base = fleet.github
+    fleet.github = type("Broken", (GitHub,), {
+        "__call__": lambda self, path, **k: reply if "/comments?" in path else GitHub.__call__(self, path, **k)})()
+    fleet.github.__dict__.update({k: v for k, v in base.__dict__.items()})
+    assert not fleet.run(send=lambda *a: pytest.fail("SMTP"))
+    assert fleet.github.episode.outage == "uncertain"
+
+
+def test_a_failed_issue_creation_sends_nothing(fleet):
+    fleet.stale()
+
+    def refuse(path, *, method="GET", data=None):
+        if method == "POST":
+            raise urllib.error.HTTPError("https://api.github.com", 403, "Resource not accessible", {}, None)
+        return GitHub.__call__(fleet.github, path, method=method, data=data)
+
+    fleet.github.__class__ = type("NoIssues", (GitHub,), {"__call__": lambda self, p, **k: refuse(p, **k)})
+    assert not fleet.run(send=lambda *a: pytest.fail("SMTP without a durable record"))
+    assert "403" in fleet.log[-1]

@@ -20,10 +20,16 @@ and its API. If GitHub Actions itself is down, nothing here can tell you.
 
 Not outages: a check that found no tickets; checks that run but fail at
 BookMyShow (the worker's own failure email covers those); stopped, expired or
-deleted monitors. An ACTIVE record the watchdog cannot interpret is skipped,
-counted in a `::warning::`, and never treated as stopped or recovered: while
-an affected monitor's record is unreadable the episode stays open and each run
-fails with a warning.
+deleted monitors. An ACTIVE record the watchdog cannot interpret — including
+an expiry, creation or check time that is present but unreadable — is
+skipped, counted in a `::warning::`, and never treated as stopped, checked or
+recovered: while an affected monitor's record is unreadable the episode stays
+open and each run fails with a warning. The worker skips such a record too,
+so it is not being checked; the watchdog reports it only in the run log.
+
+If running monitors stop again after a recovery email whose delivery is
+uncertain, that is a new episode with a new outage email: the operator may
+already believe monitoring recovered.
 
 ## The state issue
 
@@ -70,7 +76,11 @@ obeyed (bots never); a command naming another episode's code is ignored;
 unconfirmed state. A comment is never overwritten by the watchdog — unlike a
 body edit — so a run in flight cannot lose it: if it arrives while a run is
 working, that run stops before its next write or send and the following run
-applies it.
+applies it. The one exception is the record of an SMTP outcome the run has
+just observed (accepted, refused, uncertain): it is always written, because
+it is the newest fact, and a comment that arrived during the send is applied
+on top of it by the next run — so a `pending` posted while an email was being
+accepted can never cause a second email.
 
 **Fallback: edit the body, only with the workflow paused.**
 
