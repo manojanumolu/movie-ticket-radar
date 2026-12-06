@@ -63,6 +63,9 @@ CATALOGUE_NEXT_SYNC_DISPLAY = ["ui/catalogue_schedule.py"]
 #: Failure and recovery emails for the ALLU Dolby watch, after two
 #: consecutive failed checks (monitor.checker calls it after each check).
 ALLU_FAILURE_ALERTS = ["monitor/failure_alerts.py"]
+#: The monitoring watchdog: is the worker still checking the running monitors?
+#: Read-only, run by its own scheduled workflow (monitor-watchdog.yml).
+MONITOR_WATCHDOG = ["monitor/watchdog.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -71,7 +74,7 @@ def test_production_runtime_files_match_the_baseline():
                              + SMTP_ACCEPTANCE + CATALOGUE_DETAIL_WARNINGS
                              + EXPEDITED_DISCOVERY + SESSION_RESTORE_RESILIENCE
                              + CATALOGUE_SCHEDULE + CATALOGUE_NEXT_SYNC_DISPLAY
-                             + ALLU_FAILURE_ALERTS), changed
+                             + ALLU_FAILURE_ALERTS + MONITOR_WATCHDOG), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
@@ -96,8 +99,10 @@ def test_only_test_ci_can_change_on_release():
     # bookmyshow-monitor.yml is the baseline segment loop with one change (see above).
     # bookmyshow-monitor.yml: only the monitor ID's route out of the step env
     # (test_single_pass_monitor pins the exact change).
+    # monitor-watchdog.yml: the read-only monitoring watchdog (monitor/watchdog.py).
     assert changed == [".github/workflows/bookmyshow-monitor.yml", ".github/workflows/catalogue-sync.yml",
-                       ".github/workflows/monitor-maintenance.yml", ".github/workflows/tests.yml"]
+                       ".github/workflows/monitor-maintenance.yml", ".github/workflows/monitor-watchdog.yml",
+                       ".github/workflows/tests.yml"]
     catalogue = git("show", "HEAD:.github/workflows/catalogue-sync.yml")
     assert re.findall(r'cron:\s*"([^"]+)"', catalogue) == ["17 1,7,13,19 * * *", "47 2,8,14,20 * * *", "37 4,10,16,22 * * *"]
     tests = git("show", "HEAD:.github/workflows/tests.yml")

@@ -1,0 +1,65 @@
+name: Monitor watchdog
+
+# Is the worker still checking the running monitors? (monitor/watchdog.py)
+#
+# Independent of the worker chain it watches: its own schedule, its own
+# concurrency group, nothing dispatched by the worker. Each run reads the
+# ACTIVE monitors and the state document of each running one (a few
+# Firestore reads), plus the worker workflow's latest runs (GitHub API,
+# read-only). No BookMyShow request, no Firestore write, no dispatch, no
+# commit. It emails the configured Gmail address once when a running
+# monitor's last check is too old (three intervals, at least 20 minutes)
+# or Firestore cannot be read, and once when checks are seen again. A
+# healthy check that found no tickets, a stopped or expired monitor, and
+# BookMyShow refusals (the worker emails those itself) are not outages.
+#
+# Whether an alert is out is the previous run's step "Outage alert
+# active" (ran or skipped), so no state is written anywhere.
+#
+# Cost: one short job (about 30 s) at most twice an hour — GitHub's
+# scheduler delivers far fewer of this repository's scheduled runs, so that
+# is an upper bound.
+on:
+  schedule:
+    - cron: "11,41 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: monitor-watchdog
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read     # the worker's and its own previous runs
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: production
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install --require-hashes -r ci/requirements-worker.lock
+
+      - name: Check that monitoring is progressing
+        id: watch
+        env:
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          GITHUB_TOKEN: ${{ github.token }}
+          TZ: Asia/Kolkata
+        run: python -m monitor.watchdog
+
+      - name: Outage alert active
+        if: ${{ steps.watch.outputs.alert == 'active' }}
+        run: echo "An outage alert is out; the next run sends the recovery email once checks resume."
