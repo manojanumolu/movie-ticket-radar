@@ -145,10 +145,12 @@ def load(name):
     return doc
 
 
-def test_the_end_of_job_step_still_commits_data_once_per_segment():
+def test_the_end_of_job_step_publishes_through_the_worker_git_code():
     [step] = [s for s in load("bookmyshow-monitor.yml")["jobs"]["check"]["steps"] if s.get("name") == "Commit state"]
     assert step["if"] == "${{ !cancelled() }}"
-    assert "git add data/" in step["run"] and "[skip ci]" in step["run"]
+    assert "from monitor.worker import publish_final_state" in step["run"]
+    assert "sys.exit(0 if publish_final_state() else 1)" in step["run"]
+    assert "[skip ci]" in inspect.getsource(worker.publish_final_state)
 
 
 def test_no_workflow_is_started_by_the_clock_or_its_commit():
@@ -276,26 +278,169 @@ def test_failed_recovery_push_retries_without_staging_routine_telemetry(
     assert calls == ["commit", "retry"]
 
 
-def test_same_clock_path_autostash_conflict_is_preserved_and_cannot_be_staged(
-        repo, isolated_data, monkeypatch):
+# ── the handover: a successor starts one commit short of the clock ─────────
+CITY = "bookmyshow:hyderabad"
+
+
+def clock_text(at, *, relist=False, ok=True):
+    record = {"at": at.isoformat() if hasattr(at, "isoformat") else at, "ok": ok, "message": "", "movies": 40}
+    if relist:
+        record["relist"] = True
+    return json.dumps({CITY: record}, indent=2) + "\n"
+
+
+@pytest.fixture
+def remote(repo, monkeypatch):
+    """``repo`` (the worker's checkout) with a bare origin and a second clone,
+    ``pred``, standing in for the previous segment's final step."""
     origin = repo / "origin.git"
-    git(repo, "init", "-q", "--bare", str(origin))
+    git(repo, "init", "-q", "--bare", "-b", "main", str(origin))
     git(repo, "remote", "add", "origin", str(origin))
     git(repo, "push", "-q", "origin", "HEAD:main")
-    other = repo / "other"
-    git(repo, "clone", "-q", "-b", "main", str(origin), str(other))
-    git(other, "config", "user.name", "Review")
-    git(other, "config", "user.email", "review@example.com")
-    (other / "data" / "discovery.json").write_text('{"city": {"at": "remote"}}')
-    git(other, "commit", "-qam", "remote clock")
-    git(other, "push", "-q")
-    (isolated_data / "discovery.json").write_text('{"city": {"relist": true}}')
-
+    git(repo, "fetch", "-q", "origin")
+    pred = repo / "pred"
+    git(repo, "clone", "-q", "-b", "main", str(origin), str(pred))
+    git(pred, "config", "user.name", "pred")
+    git(pred, "config", "user.email", "pred@example.com")
     monkeypatch.setenv("GITHUB_REF_NAME", "main")
+    monkeypatch.setattr(worker, "git_configure", lambda: None)
+    return origin, pred
+
+
+def predecessor_pushes(pred, text, message="predecessor final clock"):
+    (pred / "data" / "discovery.json").write_text(text, encoding="utf-8")
+    git(pred, "commit", "-qam", message)
+    git(pred, "push", "-q", "origin", "HEAD:main")
+
+
+def unmerged(repo):
+    return git(repo, "ls-files", "--unmerged")
+
+
+def test_review_reproduction_successor_pulls_the_predecessor_clock_before_listing(
+        repo, remote, firestore, monkeypatch, at, isolated_data):
+    """The production order: segment N dispatches N+1 (whose checkout is
+    pinned to that moment's commit), then N's final step pushes its clock.
+    N+1's first tick must see that clock: it pulls before any work, so the
+    city listed a minute ago is not listed again, and no conflict can arise.
+    Before the fix the first tick listed on the stale checkout clock and the
+    second tick's pull left data/discovery.json unmerged for the segment."""
+    origin, pred = remote
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    _seed(firestore, allu)
+    (isolated_data / "discovery.json").write_text(clock_text(at - timedelta(minutes=50)), encoding="utf-8")
+    git(repo, "commit", "-qam", "clock at dispatch time")
+    git(repo, "push", "-q", "origin", "HEAD:main")
+    git(pred, "pull", "-q", "origin", "main")
+    predecessor_pushes(pred, clock_text(at - timedelta(minutes=1)))   # lands after the successor's checkout
+
+    loop = segment(at, 6)
+    listings, _ = bms.tick_counts()
+    assert listings == 1                                        # at +5 min, not on the first tick
+    assert unmerged(repo) == "" and loop.commits == 0           # routine clock: still deferred
+    assert worker.publish_final_state() is True                 # the workflow's final step
+    published = json.loads(git(origin, "show", "main:data/discovery.json"))
+    assert published[CITY]["at"] > (at - timedelta(minutes=1)).isoformat()
+    assert git(repo, "stash", "list") == ""
+    assert worker.publish_final_state() is True                 # nothing left: still a success
+
+
+def test_a_tick_that_listed_before_its_pull_is_merged_not_conflicted(repo, remote, isolated_data):
+    """The safety net under the first-tick pull (it can fail on the network):
+    an uncommitted clock meets the predecessor's committed one. The newest
+    listing time wins per city and the predecessor's re-list mark is kept."""
+    origin, pred = remote
+    predecessor_pushes(pred, clock_text("2026-12-06T22:44:00+05:30", relist=True))
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30"), encoding="utf-8")
+    assert worker.git_pull() is True
+    clock = json.loads((isolated_data / "discovery.json").read_text())
+    assert clock[CITY]["at"] == "2026-12-06T22:49:00+05:30" and clock[CITY]["relist"] is True
+    assert unmerged(repo) == "" and git(repo, "stash", "list") == ""
+    assert worker.data_changes() == {"data/discovery.json"}     # still an uncommitted clock
+
+
+def test_a_local_relist_mark_survives_a_newer_predecessor_clock(repo, remote, isolated_data):
+    origin, pred = remote
+    predecessor_pushes(pred, clock_text("2026-12-06T22:55:00+05:30"))
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True),
+                                                  encoding="utf-8")
+    assert worker.git_pull() is True
+    clock = json.loads((isolated_data / "discovery.json").read_text())
+    assert clock[CITY] == {**json.loads(clock_text("2026-12-06T22:55:00+05:30"))[CITY], "relist": True}
+    assert worker.worth_committing(did_work=False) is True      # the mark differs from HEAD: published now
+    assert worker.git_commit_and_push("relist") == (True, True)
+    assert json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]["relist"] is True
+
+
+def test_an_unpushed_relist_commit_is_rebased_over_a_clock_conflict(repo, remote, isolated_data):
+    """A tick committed a re-list mark and its push failed (retried next
+    tick). Meanwhile the clock moved upstream: the rebase merges the clock
+    instead of aborting forever."""
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True),
+                                                  encoding="utf-8")
+    git(repo, "commit", "-qam", "relist (push failed)")
+    predecessor_pushes(pred, clock_text("2026-12-06T22:54:00+05:30"))
+    assert worker._push_state(attempts=1) is True
+    published = json.loads(git(origin, "show", "main:data/discovery.json"))
+    assert published[CITY]["at"] == "2026-12-06T22:54:00+05:30" and published[CITY]["relist"] is True
+    assert unmerged(repo) == "" and not worker._rebase_in_progress()
+
+
+def test_an_index_left_conflicted_by_an_earlier_autostash_is_recovered(repo, remote, isolated_data):
+    """The state the review reproduced (left by the previous code): an
+    unmerged clock and an autostash entry. The next pull merges it and the
+    worker carries on instead of failing every later tick."""
+    origin, pred = remote
+    predecessor_pushes(pred, clock_text("2026-12-06T22:44:00+05:30"))
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True),
+                                                  encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "pull", "-q", "--rebase", "--autostash", "origin", "main"],
+                   capture_output=True, text=True)
+    assert "data/discovery.json" in unmerged(repo)
+    assert worker.git_pull() is True
+    clock = json.loads((isolated_data / "discovery.json").read_text())
+    assert clock[CITY]["at"] == "2026-12-06T22:49:00+05:30" and clock[CITY]["relist"] is True
+    assert unmerged(repo) == ""
+    assert worker.git_commit_and_push("recovered") == (True, True)
+
+
+def test_a_conflict_outside_the_clock_is_aborted_and_never_staged(repo, remote, isolated_data):
+    origin, pred = remote
+    (isolated_data / "catalogue.json").write_text('{"local": 1}\n')
+    git(repo, "commit", "-qam", "local catalogue")
+    (pred / "data" / "catalogue.json").write_text('{"remote": 1}\n')
+    git(pred, "commit", "-qam", "remote catalogue")
+    git(pred, "push", "-q", "origin", "HEAD:main")
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True),
+                                                  encoding="utf-8")
     assert worker.git_pull() is False
-    original_conflict = git(repo, "ls-files", "--unmerged")
-    assert "data/discovery.json" in original_conflict
-    assert json.loads(git(repo, "show", "stash@{0}:data/discovery.json"))["city"]["relist"]
-    assert worker.git_commit_and_push("do not commit a conflict") == (False, False)
-    assert git(repo, "ls-files", "--unmerged") == original_conflict
-    assert git(repo, "rev-parse", "HEAD") == git(other, "rev-parse", "HEAD")
+    assert unmerged(repo) == "" and not worker._rebase_in_progress()
+    assert json.loads((isolated_data / "discovery.json").read_text())[CITY]["relist"] is True  # kept
+    assert "<<<<<<<" not in (isolated_data / "catalogue.json").read_text()
+    assert worker.publish_final_state() is False               # reported, not claimed
+
+
+def test_an_unreadable_local_clock_keeps_the_pulled_one(repo, remote, isolated_data):
+    origin, pred = remote
+    predecessor_pushes(pred, clock_text("2026-12-06T22:44:00+05:30", relist=True))
+    (isolated_data / "discovery.json").write_text("{ not json", encoding="utf-8")
+    assert worker.git_pull() is True
+    assert json.loads((isolated_data / "discovery.json").read_text())[CITY]["relist"] is True
+
+
+@pytest.mark.parametrize("local, upstream, expected", [
+    ({"c": {"at": "2026-12-06T22:50:00+05:30", "ok": True}},
+     {"c": {"at": "2026-12-06T22:45:00+05:30", "ok": False, "relist": True}},
+     {"c": {"at": "2026-12-06T22:50:00+05:30", "ok": True, "relist": True}}),
+    ({"c": {"at": "2026-12-06T22:40:00+05:30", "ok": True}},
+     {"c": {"at": "2026-12-06T22:45:00+05:30", "ok": True}},
+     {"c": {"at": "2026-12-06T22:45:00+05:30", "ok": True}}),
+    ({"c": {"at": "same", "ok": True, "movies": 1}}, {"c": {"at": "same", "ok": True, "movies": 2}},
+     {"c": {"at": "same", "ok": True, "movies": 1}}),
+    ({"a": {"at": "2026-12-06T22:40:00+05:30"}}, {"b": {"at": "2026-12-06T22:41:00+05:30", "relist": True}},
+     {"a": {"at": "2026-12-06T22:40:00+05:30"}, "b": {"at": "2026-12-06T22:41:00+05:30", "relist": True}}),
+])
+def test_merge_clocks_is_deterministic_and_never_drops_a_relist_mark(local, upstream, expected):
+    assert worker.merge_clocks(local, upstream) == expected
