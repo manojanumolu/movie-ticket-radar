@@ -37,7 +37,7 @@ def secrets_used(job: dict) -> set[str]:
 
 def test_the_watchdog_reads_with_the_worker_credential_and_mails_with_the_existing_sender():
     doc = load("monitor-watchdog.yml")
-    assert doc["permissions"] == {"contents": "read", "actions": "read"}
+    assert doc["permissions"] == {"contents": "read", "actions": "read", "issues": "write"}
     (job,) = doc["jobs"].values()
     assert job["environment"] == "production"
     assert secrets_used(job) == {"FIREBASE_SERVICE_ACCOUNT", "FIREBASE_PROJECT_ID", "GMAIL_ADDRESS",
