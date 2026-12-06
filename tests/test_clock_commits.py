@@ -1,0 +1,199 @@
+"""No bot commit for a discovery-clock timestamp; discovery itself unchanged.
+
+Production, 5–6 Dec 2026: after PR #22 the expedited ALLU Dolby watch
+re-lists the city on every five-minute check, each listing moves the
+``"at"`` timestamp in data/discovery.json, and the worker committed and
+pushed data/ after every tick that checked a monitor — about 288 commits a
+day, each changing only that timestamp (93–96 a day before PR #22, also
+timestamp-only). Inside a segment the clock is read from the file on disk;
+across segments the workflow's end-of-job "Commit state" step carries it.
+So a clock-only change is no longer committed during a segment
+(``worker.CLOCK_ONLY``). These tests use a real git repository for the
+change detection and the worker's real loop and discovery.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+import yaml
+
+from monitor import worker
+from platforms.base import PlatformError
+from tests.test_expedited_dolby_discovery import (  # noqa: F401 - fixtures are used by name
+    DOLBY,
+    BookMyShow,
+    _seed,
+    bound_watch,
+    firestore,
+    watch,
+    worker_view,
+)
+from tests.test_scheduling import Clock
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+
+@pytest.fixture
+def repo(tmp_path, isolated_data, monkeypatch):
+    """The suite's throwaway data/ directory as a committed git repository."""
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "config", "user.email", "t@example.com")
+    git(tmp_path, "config", "user.name", "t")
+    (isolated_data / "discovery.json").write_text("{}\n", encoding="utf-8")
+    (isolated_data / "catalogue.json").write_text("{}\n", encoding="utf-8")
+    git(tmp_path, "add", "data")
+    git(tmp_path, "commit", "-q", "-m", "baseline")
+    monkeypatch.setattr(worker, "REPO_ROOT", tmp_path)
+    return tmp_path
+
+
+@pytest.fixture
+def commits(monkeypatch):
+    made: list[str] = []
+    monkeypatch.setattr(worker, "git_configure", lambda: None)
+    monkeypatch.setattr(worker, "git_pull", lambda: True)
+    monkeypatch.setattr(worker, "git_commit_and_push", lambda message: (made.append(message), (True, True))[1])
+    return made
+
+
+def segment(at, minutes, *, notifier=None):
+    clock = Clock(at)
+    return worker.run_loop(max_minutes=minutes, poll_seconds=30, use_git=True, chain=False, clock=clock,
+                           sleeper=clock.sleep, notifier=notifier or (lambda m, c: None))
+
+
+# ── the decision ───────────────────────────────────────────────────────────
+def test_a_clock_only_change_is_not_worth_a_commit(repo, isolated_data):
+    (isolated_data / "discovery.json").write_text('{"bookmyshow:hyderabad": {"at": "x", "ok": true}}\n')
+    assert worker.data_changes() == {"data/discovery.json"}
+    assert worker.worth_committing() is False
+
+
+@pytest.mark.parametrize("name", ["state.json", "monitors.json", "history.json", "something-new.json"])
+def test_any_other_data_change_is_still_committed(repo, isolated_data, name):
+    (isolated_data / "discovery.json").write_text('{"changed": true}\n')
+    (isolated_data / name).write_text('{"x": 1}\n')
+    assert worker.worth_committing() is True
+
+
+def test_when_git_cannot_say_the_tick_commits_as_before(monkeypatch):
+    monkeypatch.setattr(worker, "data_changes", lambda: None)
+    assert worker.worth_committing() is True
+
+
+def test_nothing_changed_means_nothing_to_commit(repo):
+    assert worker.data_changes() == set() and worker.worth_committing() is False
+
+
+# ── a whole segment of expedited discovery ─────────────────────────────────
+def test_a_segment_relists_every_five_minutes_and_makes_no_commit(repo, firestore, commits, monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    _seed(firestore, allu)
+    loop = segment(at, 50)
+    listings, _ = bms.tick_counts()
+    assert loop.ticks > 0 and listings == 10                        # one listing per five-minute check
+    assert commits == []                                             # none for the clock
+    assert worker.data_changes() == {"data/discovery.json"}         # left on disk for the end-of-job step
+
+
+def test_a_new_dolby_event_is_found_after_a_handover_even_if_the_clock_was_never_committed(
+        repo, firestore, commits, monkeypatch, at, isolated_data):
+    """Segment 1 lists every five minutes; its clock is left uncommitted and,
+    worst case, lost (the job killed before its end-of-job commit). The
+    successor starts from the committed clock, lists on its first check and
+    finds the Dolby event published meanwhile — alerted in that check."""
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    _seed(firestore, allu)
+    segment(at, 50)
+    bms.publish_dolby()
+    git(repo, "checkout", "--", "data/discovery.json")              # the uncommitted clock is gone
+    bms.tick_counts()
+    sent: list = []
+    segment(at + timedelta(minutes=50, seconds=10), 6, notifier=lambda m, c: sent.append(c))
+    listings, requests = bms.tick_counts()
+    assert listings >= 1 and DOLBY in requests and len(sent) == 1
+    assert commits == []
+
+
+def test_a_failed_listing_is_recorded_on_disk_and_retried_without_commits(repo, firestore, commits, monkeypatch,
+                                                                       at, isolated_data):
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at)
+    _seed(firestore, allu)
+    bms.listing_error = PlatformError("HTTP 429")
+    segment(at, 4)
+    clock = json.loads((isolated_data / "discovery.json").read_text())
+    assert clock["bookmyshow:hyderabad"]["ok"] is False             # the failure is recorded
+    bms.listing_error = None
+    bms.tick_counts()
+    segment(at + timedelta(minutes=5), 6)                             # retried after DISCOVERY_RETRY
+    listings, _ = bms.tick_counts()
+    assert listings >= 1
+    assert json.loads((isolated_data / "discovery.json").read_text())["bookmyshow:hyderabad"]["ok"] is True
+    assert commits == []
+
+
+# ── the workflow still carries the clock, and bot commits start nothing ────
+def load(name):
+    doc = yaml.safe_load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
+    doc["on"] = doc.pop(True, doc.get("on"))
+    return doc
+
+
+def test_the_end_of_job_step_still_commits_data_once_per_segment():
+    [step] = [s for s in load("bookmyshow-monitor.yml")["jobs"]["check"]["steps"] if s.get("name") == "Commit state"]
+    assert step["if"] == "${{ !cancelled() }}"
+    assert "git add data/" in step["run"] and "[skip ci]" in step["run"]
+
+
+def test_no_workflow_is_started_by_the_clock_or_its_commit():
+    """Worker pushes use GITHUB_TOKEN (GitHub starts no workflow from them)
+    and carry [skip ci]; the monitor's own push trigger is data/monitors.json
+    only, never the clock."""
+    monitor = load("bookmyshow-monitor.yml")["on"]["push"]
+    assert monitor["paths"] == ["data/monitors.json"]
+    import inspect
+
+    assert "[skip ci]" in inspect.getsource(worker.run_loop)
+    for name in ("catalogue-sync.yml", "tests.yml"):
+        on = load(name)["on"]
+        assert "workflow_run" not in on                              # nothing chains off the worker
+
+
+def test_the_per_tick_pull_still_works_with_the_clock_left_uncommitted(tmp_path, monkeypatch):
+    """Before each tick the worker pulls (catalogue commits land meanwhile).
+    A rebase refuses a dirty work tree; --autostash keeps the clock."""
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    a, b = tmp_path / "a", tmp_path / "b"
+    for clone in (a, b):
+        subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True, capture_output=True)
+        git(clone, "config", "user.email", "t@example.com")
+        git(clone, "config", "user.name", "t")
+    (a / "data").mkdir()
+    (a / "data" / "discovery.json").write_text("{}\n")
+    (a / "data" / "catalogue.json").write_text("{}\n")
+    git(a, "add", "data")
+    git(a, "commit", "-q", "-m", "baseline")
+    git(a, "push", "-q", "origin", "HEAD:main")
+    git(b, "pull", "-q", "origin", "main")
+    (b / "data" / "catalogue.json").write_text('{"synced": true}\n')      # a catalogue sync elsewhere
+    git(b, "commit", "-qam", "catalogue")
+    git(b, "push", "-q", "origin", "HEAD:main")
+    (a / "data" / "discovery.json").write_text('{"at": "later"}\n')       # the worker's uncommitted clock
+    monkeypatch.setattr(worker, "REPO_ROOT", a)
+    monkeypatch.setenv("GITHUB_REF_NAME", "main")
+    assert worker.git_pull() is True
+    assert json.loads((a / "data" / "catalogue.json").read_text()) == {"synced": True}   # pulled
+    assert json.loads((a / "data" / "discovery.json").read_text()) == {"at": "later"}    # kept

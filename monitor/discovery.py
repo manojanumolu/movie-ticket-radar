@@ -30,7 +30,9 @@ So while something is being watched, the worker re-lists the city itself.
   (a failed attempt retries after :data:`DISCOVERY_RETRY`). A catalogue sync
   counts as a listing too, so a manual refresh doesn't trigger a redundant one.
   The clock lives in ``data/discovery.json`` so it survives across worker
-  segments, and nothing is listed while nothing is being watched.
+  segments — committed once per segment by the workflow's end-of-job step,
+  never on its own during a segment (``monitor.worker.CLOCK_ONLY``) — and
+  nothing is listed while nothing is being watched.
 * **Never destructive.** Siblings are only ever *added* to a monitor. A listing
   strategy that answers with fewer siblings, a movie missing from the listing,
   or a blocked request leaves every monitor exactly as it was.

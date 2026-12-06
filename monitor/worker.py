@@ -290,9 +290,14 @@ def git_configure() -> None:
 
 
 def git_pull() -> bool:
-    """Bring in anything the UI committed since the last tick. Never raises."""
+    """Bring in anything the UI committed since the last tick. Never raises.
+
+    ``--autostash``: the discovery clock is now left uncommitted during a
+    segment (:data:`CLOCK_ONLY`), and a rebase refuses a dirty work tree. The
+    clock is set aside, the pull applied and the clock put back; only this
+    worker writes it, so the re-apply cannot conflict with what was pulled."""
     try:
-        result = _git("pull", "--rebase", "-X", "ours", "--quiet", "origin", _branch())
+        result = _git("pull", "--rebase", "--autostash", "-X", "ours", "--quiet", "origin", _branch())
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"[worker] git pull failed: {exc}")
         return False
@@ -301,6 +306,37 @@ def git_pull() -> bool:
         _git("rebase", "--abort")
         return False
     return True
+
+
+#: Files under data/ whose changes alone never justify a commit during a
+#: segment: the discovery clock (``monitor.discovery``) moves its timestamp
+#: on every city listing — every five minutes while the expedited ALLU
+#: Dolby watch is unresolved (PR #22), i.e. ~288 commits a day of nothing
+#: but a new ``"at"``. Inside a segment the clock is read from this file on
+#: disk, so a commit adds nothing; across segments it is carried by the
+#: workflow's own end-of-job "Commit state" step (one commit per segment).
+CLOCK_ONLY = frozenset({"data/discovery.json"})
+
+
+def data_changes() -> set[str] | None:
+    """Paths under data/ that differ from HEAD (staged or not, new files
+    included). None when git cannot say — the caller then commits as before."""
+    try:
+        result = _git("status", "--porcelain", "--untracked-files=all", "--", "data/")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return {line[3:].strip().strip('"') for line in result.stdout.splitlines() if len(line) > 3}
+
+
+def worth_committing() -> bool:
+    """Should a tick's data/ changes be committed now? Not when the only
+    change is the discovery clock (see :data:`CLOCK_ONLY`)."""
+    changed = data_changes()
+    if changed is None:
+        return True
+    return bool(changed - CLOCK_ONLY)
 
 
 def git_commit_and_push(message: str, attempts: int = 3) -> tuple[bool, bool]:
@@ -548,7 +584,7 @@ def run_loop(
             loop.reports.append(report)
             first = False
 
-            if use_git and report_did_work(report):
+            if use_git and report_did_work(report) and worth_committing():
                 committed, pushed = git_commit_and_push(
                     f"chore: monitoring state {at.strftime('%Y-%m-%dT%H:%M')} IST [skip ci]"
                 )
@@ -610,6 +646,7 @@ __all__ = [
     "hand_over",
     "is_permanent",
     "report_did_work",
+    "worth_committing",
     "run_loop",
     "seconds_until_next_due",
     "start_catalogue_sync",
