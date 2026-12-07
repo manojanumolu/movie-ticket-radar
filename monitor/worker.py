@@ -507,6 +507,22 @@ def _record_intended() -> None:
         _atomic_write(_git_dir_file(INTENDED_CLOCK), json.dumps(clock, indent=2, ensure_ascii=False) + "\n")
 
 
+def _learn_into_intended() -> None:
+    """After a settled pull: the pending intended clock takes every newer
+    valid listing time (and mark) the pull taught the work tree, written
+    atomically, so verification asks the remote for the newest known state.
+    Only while a publication is pending (the file exists)."""
+    intended = _load_intended()
+    if intended is None:
+        return
+    current = _working_clock()
+    if current is None:
+        return
+    learned = merge_clocks(intended, current)
+    if learned != intended:
+        _atomic_write(_git_dir_file(INTENDED_CLOCK), json.dumps(learned, indent=2, ensure_ascii=False) + "\n")
+
+
 def _reapply_intended() -> None:
     """Bring the work tree's clock up to the intended one: newest listing
     time per city, every intended re-list mark (``merge_clocks``)."""
@@ -661,6 +677,7 @@ def git_pull() -> bool:
             _restore_held()
             if not _rebase_in_progress() and _unmerged_paths() == set():
                 _reapply_intended()
+                _learn_into_intended()
         except (OSError, subprocess.SubprocessError) as exc:
             print(f"::warning::[worker] the held discovery clock stays on disk until the next pull ({exc})")
 
@@ -805,7 +822,6 @@ def publish_final_state(attempts: int = 3) -> bool:
         _restore_held()
         _reapply_intended()
         _record_intended()
-        intended = _load_intended()
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
         # A pull can re-apply the intended clock over what it fetched; that
         # re-application is committed and pushed in the next round.
@@ -815,8 +831,10 @@ def publish_final_state(attempts: int = 3) -> bool:
             # pull and push: the pull is what re-applies the intended clock
             # over a remote that lost part of it.
             committed, pushed = git_commit_and_push(f"chore: monitoring state {stamp} [skip ci]", 1)
+            # Verified against the intended clock as it is now — including
+            # newer times learned while reconciling — never an earlier copy.
             if (committed or pushed) and _push_state(1) and data_changes() == set() \
-                    and _remote_has_everything(intended):
+                    and _remote_has_everything(_load_intended() or {}):
                 _git_dir_file(INTENDED_CLOCK).unlink(missing_ok=True)
                 print("[worker] monitoring state verified on the remote")
                 return True

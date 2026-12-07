@@ -793,3 +793,34 @@ def test_the_intended_clock_is_kept_until_the_remote_is_verified(repo, remote, i
     hidden.rename(origin)
     assert worker.publish_final_state(attempts=1) is True
     assert not intended.exists()                                            # removed only once verified
+
+
+# ── final review: a newer time learned during publication is what is verified ──
+def test_a_timestamp_learned_during_publication_is_verified_and_kept_until_published(repo, remote, isolated_data,
+                                                                                     monkeypatch):
+    """The worker intends 22:49; reconciling with upstream during publication
+    teaches it 22:55; before final verification another clone pushes a
+    descendant restoring 22:49 with the same mark. Verification must be
+    against 22:55: publication fails, the intended clock keeps 22:55, and a
+    later publication delivers it."""
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True))
+    predecessor_pushes(pred, clock_text("2026-12-06T22:55:00+05:30", relist=True), "upstream knows 22:55")
+    real_verify, raced = worker._remote_has_everything, []
+
+    def verify_after_a_rollback(*args, **kwargs):
+        if not raced:
+            raced.append(1)
+            git(pred, "pull", "-q", "origin", "main")
+            predecessor_pushes(pred, clock_text("2026-12-06T22:49:00+05:30", relist=True), "descendant at 22:49")
+        return real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "_remote_has_everything", verify_after_a_rollback)
+    assert worker.publish_final_state(attempts=1) is False
+    kept = json.loads(worker._git_dir_file(worker.INTENDED_CLOCK).read_text())[CITY]
+    assert kept["at"] == "2026-12-06T22:55:00+05:30" and kept["relist"] is True
+    monkeypatch.setattr(worker, "_remote_has_everything", real_verify)
+    assert worker.publish_final_state(attempts=1) is True
+    published = json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]
+    assert published["at"] == "2026-12-06T22:55:00+05:30" and published["relist"] is True
+    assert not worker._git_dir_file(worker.INTENDED_CLOCK).exists()
