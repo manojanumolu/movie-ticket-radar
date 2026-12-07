@@ -102,6 +102,9 @@ def no_git(monkeypatch):
     monkeypatch.setattr(worker, "git_configure", lambda: None)
     monkeypatch.setattr(worker, "git_pull", lambda: True)
     monkeypatch.setattr(worker, "git_commit_and_push", lambda message: (False, True))
+    # Nothing local is ever ahead of the remote here: the loop's own push after
+    # a pull must not depend on the state of whatever checkout runs the tests.
+    monkeypatch.setattr(worker, "_ahead", lambda: False)
 
 
 @pytest.mark.parametrize("branch", ["claude/some-feature", "main"])
