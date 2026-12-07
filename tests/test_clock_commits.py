@@ -824,3 +824,83 @@ def test_a_timestamp_learned_during_publication_is_verified_and_kept_until_publi
     published = json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]
     assert published["at"] == "2026-12-06T22:55:00+05:30" and published["relist"] is True
     assert not worker._git_dir_file(worker.INTENDED_CLOCK).exists()
+
+
+# ── a failed intended-clock journal refresh never counts as reconciled ──────
+def test_a_failed_journal_refresh_fails_publication_and_keeps_the_journal(repo, remote, isolated_data,
+                                                                         monkeypatch):
+    """The worker intends 22:49 and learns 22:55 from upstream during a
+    settled pull; persisting 22:55 to the intended-clock journal fails with
+    ENOSPC, and meanwhile another clone pushes a descendant restoring 22:49.
+    The pull must not count as reconciled: publication fails, the journal
+    stays on disk (never replaced by an older snapshot), and a retry with
+    space again publishes 22:55. On the previous code the warning was
+    swallowed and publication verified 22:49 and deleted the journal."""
+    import errno
+
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True))
+    predecessor_pushes(pred, clock_text("2026-12-06T22:55:00+05:30", relist=True), "upstream knows 22:55")
+    journal = worker._git_dir_file(worker.INTENDED_CLOCK)
+    real_write, raced = worker._atomic_write, []
+
+    def disk_full(path, text):
+        if Path(path) == journal and "22:55" in text:
+            if not raced:
+                raced.append(1)
+                git(pred, "pull", "-q", "origin", "main")
+                predecessor_pushes(pred, clock_text("2026-12-06T22:49:00+05:30", relist=True),
+                                   "descendant at 22:49")
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(path, text)
+
+    monkeypatch.setattr(worker, "_atomic_write", disk_full)
+    assert worker.publish_final_state(attempts=1) is False
+    assert raced and journal.exists()                                      # retained
+    assert json.loads(journal.read_text())[CITY]["relist"] is True
+    assert json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]["at"] == "2026-12-06T22:49:00+05:30"
+    monkeypatch.setattr(worker, "_atomic_write", real_write)               # space again
+    assert worker.publish_final_state(attempts=1) is True
+    published = json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]
+    assert published["at"] == "2026-12-06T22:55:00+05:30" and published["relist"] is True
+    assert not journal.exists()
+
+
+def test_a_failed_journal_refresh_makes_the_pull_fail(repo, remote, isolated_data, monkeypatch):
+    import errno
+
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True))
+    worker._record_intended()
+    predecessor_pushes(pred, clock_text("2026-12-06T22:55:00+05:30", relist=True))
+    journal = worker._git_dir_file(worker.INTENDED_CLOCK)
+    real_write = worker._atomic_write
+
+    def disk_full(path, text):
+        if Path(path) == journal and "22:55" in text:                   # only the refresh after the pull
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(path, text)
+
+    monkeypatch.setattr(worker, "_atomic_write", disk_full)
+    assert worker.git_pull() is False
+    assert json.loads(journal.read_text())[CITY]["at"] == "2026-12-06T22:49:00+05:30"   # not replaced
+    assert not list(journal.parent.glob("ticketradar-*.tmp"))                         # no debris
+
+
+def test_a_failed_atomic_write_keeps_the_old_journal_and_leaves_no_temporary(repo, isolated_data, monkeypatch):
+    import errno
+    import os
+
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True))
+    worker._record_intended()
+    journal = worker._git_dir_file(worker.INTENDED_CLOCK)
+    before = journal.read_text()
+
+    def full(_fd):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", full)
+    with pytest.raises(OSError):
+        worker._atomic_write(journal, clock_text("2026-12-06T22:55:00+05:30", relist=True))
+    assert journal.read_text() == before
+    assert not list(journal.parent.glob("ticketradar-*.tmp"))

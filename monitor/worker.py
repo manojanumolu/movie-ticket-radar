@@ -359,11 +359,16 @@ def _atomic_write(path: Path, text: str) -> None:
     # The temporary file lives in the Git directory (same file system, never
     # staged by ``git add data/`` if a kill leaves it behind).
     tmp = _held_path().with_name(f"ticketradar-{path.name}.{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(text)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        # The old file is untouched; leave no partial temporary behind.
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _write_clock(clock: dict) -> None:
@@ -646,40 +651,58 @@ def git_pull() -> bool:
     rebase of a local commit that conflicts on the clock is merged the same
     way; any other conflict is aborted. Returns False when nothing was pulled.
     """
+    pulled = False
     try:
         # A previous pull was killed: settle its rebase first (an abort resets
         # the work tree), then merge back the clock it held.
-        if not _recover_index():
-            return False
-        _restore_held()
-        if not _secure_recovery_state():
-            return False
-        _hold_clock()
-        # Fetch, then rebase onto exactly what was fetched. Not ``git pull
-        # --rebase``: it computes a fork point from the remote-tracking reflog
-        # and silently drops a local commit that was once pushed and then
-        # rewound off the remote. An explicit upstream replays every local
-        # commit whose change is not already upstream.
-        result = _git("fetch", "--quiet", "origin", _branch())
-        if result.returncode == 0:
-            result = _git("rebase", "--autostash", "--quiet", "FETCH_HEAD")
-        if result.returncode != 0 and not (_rebase_in_progress() and _finish_rebase()):
-            print(f"[worker] git pull failed: {(result.stderr or result.stdout).strip()[:300]}")
-            if _rebase_in_progress():
-                _git("rebase", "--abort")
-            return False
-        return _recover_index()
+        if _recover_index():
+            _restore_held()
+            if _secure_recovery_state():
+                _hold_clock()
+                # Fetch, then rebase onto exactly what was fetched. Not ``git
+                # pull --rebase``: it computes a fork point from the
+                # remote-tracking reflog and silently drops a local commit that
+                # was once pushed and then rewound off the remote. An explicit
+                # upstream replays every local commit whose change is not
+                # already upstream.
+                result = _git("fetch", "--quiet", "origin", _branch())
+                if result.returncode == 0:
+                    result = _git("rebase", "--autostash", "--quiet", "FETCH_HEAD")
+                if result.returncode != 0 and not (_rebase_in_progress() and _finish_rebase()):
+                    print(f"[worker] git pull failed: {(result.stderr or result.stdout).strip()[:300]}")
+                    if _rebase_in_progress():
+                        _git("rebase", "--abort")
+                else:
+                    pulled = _recover_index()
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"[worker] git pull failed: {exc}")
+        pulled = False
+    # Settling the pull is part of the pull: the held clock goes back, the
+    # intended clock is re-applied, and every newer time it taught is written
+    # to the pending journal. If any of that cannot be written (a full disk),
+    # the pull is not reconciled: it fails, so no caller (the final step
+    # above all) verifies against a journal older than what it learned. The
+    # journal on disk is left as it was, never replaced by an older copy.
+    try:
+        _restore_held()
+        if not _rebase_in_progress() and _unmerged_paths() == set():
+            _reapply_intended()
+            _learn_into_intended()
+    except (OSError, subprocess.SubprocessError) as exc:
+        global _UNRECONCILED
+        _UNRECONCILED = True
+        print(f"::warning::[worker] pull not reconciled: discovery state could not be written ({exc}); "
+              "the held and intended clocks stay on disk for the next attempt")
         return False
-    finally:
-        try:
-            _restore_held()
-            if not _rebase_in_progress() and _unmerged_paths() == set():
-                _reapply_intended()
-                _learn_into_intended()
-        except (OSError, subprocess.SubprocessError) as exc:
-            print(f"::warning::[worker] the held discovery clock stays on disk until the next pull ({exc})")
+    return pulled
+
+
+#: Set when a pull could not write what it learned (the held clock back, the
+#: re-applied clock, the refreshed intended journal). Within one final
+#: publication it is sticky: a later pull can overwrite the work tree (a
+#: fast-forward to an older descendant) and leave nothing newer to refresh,
+#: so nothing after an unreconciled pull may verify or succeed.
+_UNRECONCILED = False
 
 
 def data_changes() -> set[str] | None:
@@ -815,6 +838,8 @@ def publish_final_state(attempts: int = 3) -> bool:
     is kept on disk until then, so a retry re-applies whatever a rebase
     dropped or the remote lost. Idempotent: a verified state commits and
     pushes nothing more. Never raises."""
+    global _UNRECONCILED
+    _UNRECONCILED = False
     try:
         git_configure()
         if not _recover_index():
@@ -831,15 +856,22 @@ def publish_final_state(attempts: int = 3) -> bool:
             # pull and push: the pull is what re-applies the intended clock
             # over a remote that lost part of it.
             committed, pushed = git_commit_and_push(f"chore: monitoring state {stamp} [skip ci]", 1)
+            if _UNRECONCILED:
+                break
             # Verified against the intended clock as it is now — including
             # newer times learned while reconciling — never an earlier copy.
-            if (committed or pushed) and _push_state(1) and data_changes() == set() \
+            if (committed or pushed) and _push_state(1) and not _UNRECONCILED and data_changes() == set() \
                     and _remote_has_everything(_load_intended() or {}):
                 _git_dir_file(INTENDED_CLOCK).unlink(missing_ok=True)
                 print("[worker] monitoring state verified on the remote")
                 return True
+            if _UNRECONCILED:
+                break
             if round_ < rounds:
                 time.sleep(round_ * 3)
+        if _UNRECONCILED:
+            print("::error::[worker] a pull could not record what it learned; publication not verified — "
+                  "the intended clock stays on disk for the retry")
         return False
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"[worker] final publish failed: {exc}")
