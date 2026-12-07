@@ -43,17 +43,19 @@ STATE_END = "-->"
 ISSUE_INTRO = (
     "Machine-managed state of the TicketRadar monitoring watchdog. Keep this issue: do not close-and-recreate, "
     "rename or delete it, do not edit it while the workflow is enabled, and do not add monitor details to it.\n\n"
-    "If a workflow run reports that an email's acceptance is uncertain, check the operator mailbox "
-    "(including spam) for the subject \"TicketRadar monitoring is interrupted\" (outage) or "
-    "\"TicketRadar monitoring is checking again\" (recovery). Then add a comment to this issue — "
-    "never an edit — with exactly one line:\n\n"
-    "    watchdog-reconcile <code> <outage|recovery> <confirmed|pending>\n\n"
-    "where <code> is the `salt`'s first 8 characters below: `confirmed` if the email arrived (nothing is "
-    "resent), `pending` if it did not (the next run sends it once). Only the repository's owner, members "
-    "and collaborators are obeyed. See docs/monitor-watchdog.md.\n\n"
+    "If a workflow run reports that an email attempt's acceptance is uncertain, wait for the run that records it "
+    "as `\"uncertain\"` below, then check the operator mailbox (including spam) for the subject "
+    "\"TicketRadar monitoring is interrupted\" (outage) or \"TicketRadar monitoring is checking again\" "
+    "(recovery). Then add a comment to this issue — never an edit — with exactly one line:\n\n"
+    "    watchdog-reconcile <code> <outage|recovery> <attempt> <confirmed|pending>\n\n"
+    "where <code> is the `salt`'s first 8 characters and <attempt> the `outage_attempt` or `recovery_attempt` "
+    "value below: `confirmed` if that attempt's email arrived (nothing is resent), `pending` if it did not (the "
+    "next run sends one new attempt; accepted only for an attempt already recorded `uncertain`). Only the "
+    "repository's owner, members and collaborators are obeyed. See docs/monitor-watchdog.md.\n\n"
 )
 DELIVERY = {"pending", "sending", "confirmed", "uncertain"}
-COMMAND = re.compile(r"^\s*watchdog-reconcile\s+([0-9a-f]{8})\s+(outage|recovery)\s+(confirmed|pending)\s*$",
+COMMAND = re.compile(r"^\s*watchdog-reconcile\s+([0-9a-f]{8})\s+(outage|recovery)\s+([1-9][0-9]{0,5})\s+"
+                     r"(confirmed|pending)\s*$",
                      re.IGNORECASE | re.MULTILINE)
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 COMMENT_PAGES = 20
@@ -68,6 +70,10 @@ class StateUnavailable(Exception):
     """A snapshot or state record could not be interpreted safely."""
 
 
+class CommandArrived(StateUnavailable):
+    """A reconciliation comment arrived after this run read the record."""
+
+
 @dataclass(frozen=True)
 class Episode:
     started: str
@@ -78,6 +84,14 @@ class Episode:
     recovery: str = "pending"
     phase: str = "active"
     seen_comment: int = 0              # the newest issue comment already read for commands
+    # Delivery attempts: each send intent is a new numbered attempt. A
+    # reconciliation names the attempt it is about. ``*_mark`` is the newest
+    # comment id when that attempt was durably recorded ``uncertain``: only a
+    # later comment can authorise its retry.
+    outage_attempt: int = 0
+    recovery_attempt: int = 0
+    outage_mark: int = 0
+    recovery_mark: int = 0
 
     @classmethod
     def start(cls, at: datetime, reason: str) -> Episode:
@@ -145,8 +159,9 @@ def _episode_from_body(body: str) -> Episode:
                 or episode.reason not in REASONS
                 or episode.outage not in DELIVERY or episode.recovery not in DELIVERY
                 or not isinstance(episode.affected, dict)
-                or not isinstance(episode.seen_comment, int) or isinstance(episode.seen_comment, bool)
-                or episode.seen_comment < 0):
+                or any(not isinstance(value, int) or isinstance(value, bool) or value < 0
+                       for value in (episode.seen_comment, episode.outage_attempt, episode.recovery_attempt,
+                                     episode.outage_mark, episode.recovery_mark))):
             raise ValueError
         for fingerprint, since in episode.affected.items():
             if re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
@@ -199,7 +214,7 @@ class IssueStore:
         self.episode = _episode_from_body(self.body)
         return self.episode
 
-    def commands(self, episode: Episode) -> tuple[list[tuple[int, str, str]], int]:
+    def commands(self, episode: Episode) -> tuple[list[tuple[int, str, int, str]], int]:
         """Reconciliation commands for ``episode`` in comments newer than
         ``episode.seen_comment``, oldest first, and the newest comment id."""
         if self.number is None:
@@ -217,9 +232,9 @@ class IssueStore:
                 user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
                 if comment.get("author_association") not in TRUSTED or user.get("type") == "Bot":
                     continue
-                for code, kind, value in COMMAND.findall(str(comment.get("body") or "")):
+                for code, kind, attempt, value in COMMAND.findall(str(comment.get("body") or "")):
                     if code.lower() == episode.code:
-                        found.append((cid, kind.lower(), value.lower()))
+                        found.append((cid, kind.lower(), int(attempt), value.lower()))
             if len(comments) < 100:
                 return found, newest
         raise StateUnavailable("comment lookup exceeded its page limit")
@@ -235,7 +250,7 @@ class IssueStore:
         if not isinstance(current, dict) or _normalise(current.get("body")) != self.body:
             raise StateUnavailable("episode record changed during this run; nothing was sent or written")
         if comments and self.commands(episode)[0]:
-            raise StateUnavailable("a reconciliation comment arrived during this run; the next run applies it")
+            raise CommandArrived("a reconciliation comment arrived during this run; the next run applies it")
 
     def save(self, episode: Episode, *, comments: bool = True) -> None:
         """``comments=False`` only for the record of an SMTP outcome this run
@@ -289,38 +304,56 @@ def _send(subject: str, text: str) -> None:
     send_email(address, subject, f"<p>{escape(text)}</p>", text)
 
 
+def _uncertain(store: IssueStore, episode: Episode, kind: str) -> Episode:
+    """``episode`` with its current ``kind`` attempt recorded uncertain, and
+    the newest existing comment id as its mark: a comment posted before (or
+    while) the attempt was being sent can never authorise its retry."""
+    newest = store.commands(episode)[1] if store.number is not None else episode.seen_comment
+    return replace(episode, **{kind: "uncertain", f"{kind}_mark": newest})
+
+
 def _deliver(store: IssueStore, episode: Episode, kind: str, send: Callable[[str, str], None],
              text: str, say: Callable[[str], None]) -> bool:
     from notifications.email import DeliveryUncertain
 
     state = getattr(episode, kind)
+    attempt = getattr(episode, f"{kind}_attempt")
     if state == "confirmed":
         return True
     if state in {"sending", "uncertain"}:
         if state == "sending":
-            store.save(replace(episode, **{kind: "uncertain"}))
-        say(f"::error::[watchdog] {kind} email acceptance is uncertain; check the state issue and mailbox")
+            # A run stopped between this attempt's intent and its outcome.
+            store.save(_uncertain(store, episode, kind))
+        say(f"::error::[watchdog] {kind} email attempt {attempt} acceptance is uncertain; "
+            "check the mailbox and reconcile by comment")
         return False
 
-    intent = replace(episode, **{kind: "sending"})
+    intent = replace(episode, **{kind: "sending", f"{kind}_attempt": attempt + 1})
     store.save(intent)
     # Never send on a stale snapshot: re-read the body and the comments now
     # that the intent is written. An edit or a reconciliation since stops it.
-    store.unchanged(intent)
+    try:
+        store.unchanged(intent)
+    except CommandArrived:
+        # Nothing was sent: put the record back as it was before the intent
+        # (the body is still this run's own write), so the next run applies
+        # the comment to the attempt it names.
+        store.save(episode, comments=False)
+        raise
     subject = ("TicketRadar monitoring is interrupted" if kind == "outage"
                else "TicketRadar monitoring is checking again")
     try:
         send(subject, text)
     except DeliveryUncertain:
-        store.save(replace(episode, **{kind: "uncertain"}), comments=False)
+        store.save(_uncertain(store, intent, kind), comments=False)
         say(f"::error::[watchdog] {kind} email acceptance is uncertain; check the state issue and mailbox")
         return False
     except Exception as exc:
-        store.save(replace(episode, **{kind: "pending"}), comments=False)
+        store.save(replace(intent, **{kind: "pending"}), comments=False)
         say(f"::error::[watchdog] {kind} email failed ({type(exc).__name__}); eligible to retry")
         return False
     phase = "recovered" if kind == "recovery" else episode.phase
-    store.save(replace(episode, phase=phase, **{kind: "confirmed"}), comments=False)
+    store.save(replace(intent, phase=phase, **{kind: "confirmed"}), comments=False)
     say(f"[watchdog] {kind} email accepted by SMTP")
     return True
 
@@ -449,35 +482,75 @@ def _start(at: datetime, reason: str, previous: Episode | None) -> Episode:
 
 
 def _apply_commands(store: IssueStore, episode: Episode | None, say: Callable) -> Episode | None:
-    """Apply reconciliation comments posted since the last run, in order.
-    ``confirmed``: the email arrived, never resend it. ``pending``: it did not
-    (allowed only from ``sending``/``uncertain``, never once confirmed): send
-    it once more. An email accepted while a comment arrives is recorded as
-    ``confirmed`` regardless (see ``IssueStore.save``), so a ``pending``
-    posted during a send can never trigger a second one."""
+    """Apply reconciliation comments posted since the last run, in order,
+    each to the delivery attempt it names (any other attempt: ignored).
+    ``confirmed``: that attempt's email arrived, never resend it.
+    ``pending``: it did not; accepted only once the attempt is durably
+    ``uncertain`` and only from a comment posted after that was recorded
+    (``*_mark``), so a ``pending`` posted during a send, or replayed for an
+    earlier attempt, can never authorise a resend."""
     if episode is None:
         return None
     commands, newest = store.commands(episode)
     if not commands and newest == episode.seen_comment:
         return episode
     updated = episode
-    for comment_id, kind, value in commands:
+    for comment_id, kind, attempt, value in commands:
         current = getattr(updated, kind)
+        current_attempt = getattr(updated, f"{kind}_attempt")
+        if attempt != current_attempt:
+            say(f"::warning::[watchdog] reconciliation comment {comment_id} ignored: it names {kind} attempt "
+                f"{attempt}, the current one is {current_attempt}")
+            continue
         if value == "confirmed" and current != "confirmed":
             updated = replace(updated, **{kind: "confirmed"})
-        elif value == "pending" and current in {"sending", "uncertain"}:
+        elif (value == "pending" and current == "uncertain"
+              and comment_id > getattr(updated, f"{kind}_mark")):
             updated = replace(updated, **{kind: "pending"})
         else:
-            say(f"::warning::[watchdog] reconciliation comment {comment_id} ignored: {kind} is {current}")
+            say(f"::warning::[watchdog] reconciliation comment {comment_id} ignored: {kind} attempt "
+                f"{attempt} is {current}" + (" (a retry needs a comment posted after it was marked uncertain)"
+                                              if value == "pending" else ""))
             continue
-        say(f"[watchdog] reconciliation comment {comment_id}: {kind} {current} -> {value}")
+        say(f"[watchdog] reconciliation comment {comment_id}: {kind} attempt {attempt} {current} -> {value}")
     updated = replace(updated, seen_comment=newest)
     store.save(updated)
     return updated
 
 
+def _account_for_missing(episode: Episode, monitors: list, unknown: set[str],
+                         census: Callable[[], dict] | None, say: Callable) -> bool:
+    """Affected monitors absent from the ACTIVE query: stopped, expired or
+    deleted (the episode may end) — or a status the watchdog cannot accept,
+    which must never read as any of those. Adds the latter to ``unknown``.
+    Returns False when the census could not be read (nothing may end)."""
+    known = {episode.fingerprint(monitor.id) for monitor in monitors} | {
+        episode.fingerprint(monitor_id) for monitor_id in unknown}
+    missing = set(episode.affected) - known
+    if not missing or census is None:
+        return True
+    try:
+        statuses = census()
+        if not isinstance(statuses, dict):
+            raise TypeError("census")
+    except Exception as exc:  # noqa: BLE001 - absence cannot be explained: nothing ends
+        say(f"::warning::[watchdog] could not read monitor statuses ({type(exc).__name__}); "
+            "affected monitors missing from the ACTIVE list are not treated as ended")
+        return False
+    odd = 0
+    for monitor_id, status in statuses.items():
+        if isinstance(monitor_id, str) and episode.fingerprint(monitor_id) in missing \
+                and status not in ("STOPPED", "EXPIRED"):
+            unknown.add(monitor_id)
+            odd += 1
+    if odd:
+        say(f"::warning::[watchdog] {odd} affected monitor record(s) have an unreadable status; "
+            "they are not treated as stopped, expired, deleted or recovered")
+    return True
+
+
 def _check(read: Callable, api: Api, send: Callable, at: datetime, say: Callable,
-           sleep: Callable[[float], None] = time.sleep) -> bool:
+           sleep: Callable[[float], None] = time.sleep, census: Callable[[], dict] | None = None) -> bool:
     store = IssueStore(api)
     episode = _apply_commands(store, store.load(), say)
     worker = _worker_status(api)
@@ -491,6 +564,12 @@ def _check(read: Callable, api: Api, send: Callable, at: datetime, say: Callable
         raise
     except Exception as exc:
         say(f"[watchdog] Firestore read failed ({type(exc).__name__}) after retries")
+        if episode is not None and episode.phase == "active" and episode.recovery in {"sending", "uncertain"}:
+            # A recovery email may have reached the operator: this failure is
+            # a new outage to announce (once), not part of the old one.
+            store.save(replace(episode, phase="ended"))
+            say("[watchdog] previous episode closed: its recovery email may have been delivered")
+            episode = replace(episode, phase="ended")
         if episode is None or episode.phase != "active":
             episode = _start(at, "store", episode)
             store.save(episode)
@@ -506,7 +585,10 @@ def _check(read: Callable, api: Api, send: Callable, at: datetime, say: Callable
         say(f"::warning::[watchdog] {len(unknown)} ACTIVE monitor record(s) could not be read; "
             "they are not counted as checked, stopped or recovered")
     if episode is not None and episode.phase == "active":
+        explained = _account_for_missing(episode, monitors, unknown, census, say)
         updated, progress = _observe_episode(episode, running, unknown, states, stale, at)
+        if not explained and progress in ("ended", "recovered"):
+            progress = "unknown"
         if progress == "ended":
             store.save(replace(updated, phase="ended"))
             say("[watchdog] outage episode closed: affected monitoring ended")
@@ -550,10 +632,10 @@ def _handle_active(store: IssueStore, episode: Episode, updated: Episode, progre
 
 def run(*, read: Callable, api: Api, send: Callable | None = None,
         at: datetime | None = None, say: Callable[[str], None] = print,
-        sleep: Callable[[float], None] = time.sleep) -> bool:
+        sleep: Callable[[float], None] = time.sleep, census: Callable[[], dict] | None = None) -> bool:
     """Return whether this invocation completed without a notification or state fault."""
     try:
-        return _check(read, api, send or _send, at or now_ist(), say, sleep)
+        return _check(read, api, send or _send, at or now_ist(), say, sleep, census)
     except Exception as exc:
         status = exc.code if isinstance(exc, urllib.error.HTTPError) else ""
         detail = f": {exc}" if isinstance(exc, StateUnavailable) else ""
@@ -630,13 +712,25 @@ def _read_store(at: datetime | None = None) -> tuple[list, dict, set[str]]:
     return monitors, states, unknown
 
 
+def _census() -> dict:
+    """Every stored monitor's status (one unfiltered read of the collection,
+    made only when an affected monitor is missing from the ACTIVE query)."""
+    from monitor import state
+    from monitor.worker import require_worker_backend
+
+    require_worker_backend(in_actions=True)
+    docs = state._backend().client.query(state.MONITORS)
+    return {monitor_id: (doc.get("status") if isinstance(doc, dict) else None)
+            for monitor_id, doc in docs.items()}
+
+
 def main() -> int:
     token, repo = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
     if not token or not repo:
         print("::error::[watchdog] GitHub credentials or repository not configured")
         return 1
     at = now_ist()
-    return 0 if run(read=lambda: _read_store(at), api=github(token, repo), at=at) else 1
+    return 0 if run(read=lambda: _read_store(at), api=github(token, repo), at=at, census=_census) else 1
 
 
 if __name__ == "__main__":

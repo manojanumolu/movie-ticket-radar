@@ -50,37 +50,47 @@ every issue (oldest first) and matching title and author in code.
 ### Reconciling an uncertain email
 
 SMTP can accept a message and lose the confirmation, and a run can be stopped
-between "sending" and "confirmed". The watchdog then records the email as
-`"uncertain"` (or leaves `"sending"`), never resends it on its own, and fails
-each run with `email acceptance is uncertain` until you decide.
+between "sending" and "confirmed". Every send is a numbered **attempt**
+(`outage_attempt` / `recovery_attempt` in the issue's JSON block). An attempt
+whose outcome is unknown is recorded `"uncertain"` — by the run that saw the
+ambiguous SMTP answer, or by the next run when one stopped mid-send — and is
+never resent on its own: each run fails with `email attempt <n> acceptance is
+uncertain` until you decide.
 
-**Recommended: reconcile by comment (safe at any time).**
+**Recommended: reconcile by comment.**
 
-1. Search the operator mailbox, spam included, for the subject
+1. Wait until the issue's JSON block shows the email as `"uncertain"` (not
+   `"sending"`), and note its attempt number.
+2. Search the operator mailbox, spam included, for the subject
    `TicketRadar monitoring is interrupted` (outage) or
    `TicketRadar monitoring is checking again` (recovery).
-2. Add a comment to the state issue with exactly one line:
+3. Add a comment to the state issue with exactly one line:
 
-       watchdog-reconcile <code> <outage|recovery> <confirmed|pending>
+       watchdog-reconcile <code> <outage|recovery> <attempt> <confirmed|pending>
 
-   `<code>` is the first 8 characters of `"salt"` in the issue's JSON block.
-   `confirmed`: the email arrived, nothing is sent again. `pending`: it did
-   not, the next run sends it once.
-3. The next run applies it, logs `reconciliation comment <id>: …`, and records
+   `<code>` is the first 8 characters of `"salt"`; `<attempt>` is the number
+   from step 1. `confirmed`: the email arrived, nothing is sent again.
+   `pending`: it did not; the next run sends it once, as a new attempt.
+4. The next run applies it, logs `reconciliation comment <id>: …`, and records
    the comment as read (`seen_comment`). Each comment is applied once.
 
-Rules: only comments by the repository owner, members and collaborators are
-obeyed (bots never); a command naming another episode's code is ignored;
-`pending` is accepted only from `sending`/`uncertain`, never once an email is
-`confirmed` (that would send a duplicate); `confirmed` is accepted from any
-unconfirmed state. A comment is never overwritten by the watchdog — unlike a
-body edit — so a run in flight cannot lose it: if it arrives while a run is
-working, that run stops before its next write or send and the following run
-applies it. The one exception is the record of an SMTP outcome the run has
-just observed (accepted, refused, uncertain): it is always written, because
-it is the newest fact, and a comment that arrived during the send is applied
-on top of it by the next run — so a `pending` posted while an email was being
-accepted can never cause a second email.
+Rules, all enforced by the watchdog:
+
+* Only comments by the repository owner, members and collaborators count;
+  bots never do. A command naming another episode's code is ignored.
+* A command applies only to the attempt it names. It is never carried over to
+  a later attempt, and replaying an old one does nothing.
+* `confirmed` is accepted for the current attempt in any unconfirmed state.
+* `pending` is accepted only for an attempt already recorded `"uncertain"`,
+  and only from a comment posted **after** that was recorded (the attempt's
+  `*_mark` is the newest comment id at that moment). A `pending` posted while
+  the email was being sent, or before the run recorded the uncertainty, can
+  never authorise a resend — post a new one.
+* The watchdog never overwrites a comment. A comment that arrives while a run
+  is working stops that run before its next write or send (an unsent attempt
+  is put back as it was), and the following run applies it. The record of an
+  SMTP outcome the run has just observed (accepted, refused, uncertain) is
+  always written, because it is the newest fact.
 
 **Fallback: edit the body, only with the workflow paused.**
 
@@ -89,7 +99,8 @@ accepted can never cause a second email.
    filter by the workflow).
 3. Edit the issue and change only the `"outage"` or `"recovery"` value inside
    the `<!-- ticketradar-watchdog:v1 … -->` block (`"confirmed"` or
-   `"pending"` as above). Keep the JSON valid.
+   `"pending"` as above; leave the attempt and mark numbers alone). Keep the
+   JSON valid.
 4. Check the edit: the block must still be valid JSON with the same fields.
 5. Actions → Monitor watchdog → **Enable workflow**. Optionally Run workflow
    once and read its log.
@@ -103,7 +114,15 @@ the final re-read and the SMTP call is not seen before that email is sent.
 That is why body edits are only for a paused workflow, and why comments
 (which the watchdog never overwrites) are the supported way to reconcile. A
 comment arriving in that same sub-second window before an SMTP call can still
-be too late for that one email; it is applied by the next run.
+be too late for that one email; it is applied by the next run. SMTP itself
+offers no idempotency key: if the outcome record cannot be written after SMTP
+accepted a message, the attempt stays `"sending"` and is recorded
+`"uncertain"` next run — never resent without a new `pending` for it.
+
+If an affected monitor disappears from the ACTIVE list, the watchdog reads
+every monitor's status once: `STOPPED`, `EXPIRED` or a deleted record may end
+the episode; any other status (or a status it cannot read) keeps it open,
+neither recovered nor ended.
 
 ## What is public
 

@@ -79,6 +79,7 @@ class Fleet:
         self.success(at - timedelta(minutes=2))
         self.error = None
         self.unknown = set()
+        self.extra_statuses = {}
         self.sleeps = []
         self.github = GitHub()
         self.outbox = []
@@ -100,10 +101,15 @@ class Fleet:
             raise error
         return self.monitors, self.states, set(self.unknown)
 
+    def census(self):
+        """Every stored monitor's status, as the unfiltered collection read
+        reports it (ACTIVE query results plus records it filters out)."""
+        return {**{m.id: m.status.value for m in self.monitors}, **self.extra_statuses}
+
     def run(self, *, send=None, at=None):
         return watchdog.run(read=self.read, api=self.github, at=at or self.at,
                             send=send or (lambda subject, text: self.outbox.append((subject, text))),
-                            say=self.log.append, sleep=self.sleeps.append)
+                            say=self.log.append, sleep=self.sleeps.append, census=self.census)
 
 
 @pytest.fixture
@@ -620,7 +626,8 @@ def test_the_public_record_holds_no_cause_detail_or_monitor_data(fleet):
     for secret in ("credentials", "refused", "private failure", fleet.monitor.id, fleet.monitor.movie.title):
         assert secret not in body
     assert set(json.loads(body.split(watchdog.STATE_MARKER, 1)[1].split("-->", 1)[0])) == {
-        "affected", "outage", "phase", "reason", "recovery", "salt", "seen_comment", "started"}
+        "affected", "outage", "phase", "reason", "recovery", "salt", "seen_comment", "started",
+        "outage_attempt", "recovery_attempt", "outage_mark", "recovery_mark"}
 
 
 # ── reconciliation by comment, and the two races Codex reproduced ──────────
@@ -644,8 +651,14 @@ def comment(gh, text, *, association="OWNER", login="owner", kind="User"):
                         "user": {"login": login, "type": kind}})
 
 
+def cmd(episode, kind, value, attempt=None):
+    """The documented command: episode code, email, delivery attempt, decision."""
+    attempt = getattr(episode, f"{kind}_attempt") if attempt is None else attempt
+    return f"watchdog-reconcile {episode.code} {kind} {attempt} {value}"
+
+
 def command(fleet, kind, value):
-    return f"watchdog-reconcile {fleet.github.episode.code} {kind} {value}"
+    return cmd(fleet.github.episode, kind, value)
 
 
 def uncertain_outage(fleet):
@@ -685,7 +698,7 @@ def test_untrusted_or_bot_comments_are_ignored(fleet, who):
 
 def test_a_command_for_another_episode_or_a_confirmed_email_is_ignored(fleet):
     uncertain_outage(fleet)
-    comment(fleet.github, "watchdog-reconcile 00000000 outage confirmed")
+    comment(fleet.github, "watchdog-reconcile 00000000 outage 1 confirmed")
     assert not fleet.run(send=lambda *a: pytest.fail("SMTP"))
     comment(fleet.github, command(fleet, "outage", "confirmed"))
     assert fleet.run()
@@ -708,7 +721,7 @@ def test_race_1_a_confirmation_during_a_run_is_never_overwritten_with_uncertain(
     assert fleet.github.episode.outage == "sending"
     episode = fleet.github.episode
     fleet.github = Hooked(fleet.github, lambda n: n == 2 and comment(
-        fleet.github, f"watchdog-reconcile {episode.code} outage confirmed"))
+        fleet.github, cmd(episode, "outage", "confirmed")))
     assert not fleet.run(send=lambda *a: pytest.fail("SMTP"))
     assert fleet.github.episode.outage == "sending"                         # not overwritten
     assert "reconciliation comment arrived" in fleet.log[-1]
@@ -728,9 +741,10 @@ def test_race_2_a_confirmation_after_the_send_intent_stops_the_send(fleet):
     assert not fleet.run(send=refused) and fleet.github.episode.outage == "pending"
     episode = fleet.github.episode
     fleet.github = Hooked(fleet.github, lambda n: n == 3 and comment(
-        fleet.github, f"watchdog-reconcile {episode.code} outage confirmed"))
+        fleet.github, cmd(episode, "outage", "confirmed")))
     assert not fleet.run(send=lambda *a: pytest.fail("duplicate email sent"))
-    assert fleet.github.episode.outage == "sending"
+    # Nothing was sent, so the record is put back as it was before the intent.
+    assert fleet.github.episode.outage == "pending" and fleet.github.episode.outage_attempt == 1
     assert fleet.run(send=lambda *a: pytest.fail("must not resend"))
     assert fleet.github.episode.outage == "confirmed" and fleet.outbox == []
 
@@ -828,11 +842,11 @@ def test_a_malformed_worker_history_never_blocks_detection(fleet, runs):
 def test_a_second_pending_comment_during_a_send_never_causes_a_duplicate(fleet):
     uncertain_outage(fleet)
     code = fleet.github.episode.code
-    comment(fleet.github, f"watchdog-reconcile {code} outage pending")
+    comment(fleet.github, cmd(fleet.github.episode, "outage", "pending", 1))
 
     def send(subject, text):
         fleet.outbox.append(subject)
-        comment(fleet.github, f"watchdog-reconcile {code} outage pending")   # impatient double post
+        comment(fleet.github, cmd(fleet.github.episode, "outage", "pending", 1))   # impatient double post
 
     for _ in range(3):
         fleet.run(send=send)
@@ -843,11 +857,11 @@ def test_a_second_pending_comment_during_a_send_never_causes_a_duplicate(fleet):
 def test_a_confirmation_posted_during_a_send_is_recorded_without_uncertainty(fleet):
     uncertain_outage(fleet)
     code = fleet.github.episode.code
-    comment(fleet.github, f"watchdog-reconcile {code} outage pending")
+    comment(fleet.github, cmd(fleet.github.episode, "outage", "pending", 1))
 
     def send(subject, text):
         fleet.outbox.append(subject)
-        comment(fleet.github, f"watchdog-reconcile {code} outage confirmed")
+        comment(fleet.github, cmd(fleet.github.episode, "outage", "confirmed"))
 
     fleet.run(send=send)
     assert fleet.github.episode.outage == "confirmed"
@@ -895,8 +909,9 @@ def test_a_new_outage_after_a_possibly_delivered_recovery_is_announced(fleet):
 
 
 def test_a_pending_after_a_stopped_send_resends_exactly_once(fleet):
-    """A run stopped mid-send leaves ``sending``; the operator's ``pending``
-    resends once, and a repeated ``pending`` after delivery is refused."""
+    """A run stopped mid-send leaves ``sending``. A ``pending`` posted before
+    the attempt is durably ``uncertain`` is refused; one posted after it
+    resends exactly once, and a repeat after delivery is refused."""
     fleet.stale()
 
     def killed(*_):
@@ -904,10 +919,12 @@ def test_a_pending_after_a_stopped_send_resends_exactly_once(fleet):
 
     with pytest.raises(KeyboardInterrupt):
         fleet.run(send=killed)
-    code = fleet.github.episode.code
-    comment(fleet.github, f"watchdog-reconcile {code} outage pending")
-    assert fleet.run() and len(fleet.outbox) == 1                       # settled, then resent once
-    comment(fleet.github, f"watchdog-reconcile {code} outage pending")
+    comment(fleet.github, cmd(fleet.github.episode, "outage", "pending"))     # too early
+    assert not fleet.run(send=lambda *a: pytest.fail("pending posted before uncertainty"))
+    assert fleet.github.episode.outage == "uncertain"
+    comment(fleet.github, cmd(fleet.github.episode, "outage", "pending"))     # after uncertainty
+    assert fleet.run() and len(fleet.outbox) == 1
+    comment(fleet.github, cmd(fleet.github.episode, "outage", "pending", 1))
     assert fleet.run(send=lambda *a: pytest.fail("duplicate")) and fleet.github.episode.outage == "confirmed"
 
 
@@ -1013,3 +1030,136 @@ def test_a_failed_issue_creation_sends_nothing(fleet):
     fleet.github.__class__ = type("NoIssues", (GitHub,), {"__call__": lambda self, p, **k: refuse(p, **k)})
     assert not fleet.run(send=lambda *a: pytest.fail("SMTP without a durable record"))
     assert "403" in fleet.log[-1]
+
+
+# ── Codex blockers 4–6 ─────────────────────────────────────────────────────
+def test_blocker4_a_store_failure_after_an_uncertain_recovery_opens_one_new_outage(fleet):
+    fleet.stale()
+    assert fleet.run() and len(fleet.outbox) == 1                        # outage sent
+    fleet.success(fleet.at + timedelta(minutes=1))
+
+    def ambiguous(subject, text):
+        fleet.outbox.append(subject)
+        raise DeliveryUncertain("lost")
+
+    fleet.run(at=fleet.at + timedelta(minutes=2), send=ambiguous)        # recovery: maybe delivered
+    assert fleet.github.episode.recovery == "uncertain" and len(fleet.outbox) == 2
+    first = fleet.github.episode
+    fleet.error = fs.FirestoreError("down", 503)
+    for minutes in (30, 60, 90):
+        fleet.run(at=fleet.at + timedelta(minutes=minutes))
+    assert len(fleet.outbox) == 3                                         # exactly one new outage
+    episode = fleet.github.episode
+    assert episode.salt != first.salt and episode.reason == "store" and episode.outage == "confirmed"
+
+
+def test_blocker5_a_pending_posted_during_a_send_never_authorises_a_resend(fleet):
+    """SMTP accepts the email; the operator posts ``pending`` while it is
+    sent; the GitHub confirmation write fails. The next runs must not resend.
+    A retry needs a new, attempt-specific ``pending`` posted after the
+    attempt was durably marked uncertain."""
+    fleet.stale()
+    real_write = fleet.github.fail_write
+
+    def accepted(subject, text):
+        fleet.outbox.append(subject)
+        comment(fleet.github, cmd(fleet.github.episode, "outage", "pending"))   # during the send
+        fleet.github.fail_write = lambda e: e.outage == "confirmed"           # confirmation PATCH fails
+
+    assert not fleet.run(send=accepted)
+    fleet.github.fail_write = real_write
+    assert fleet.github.episode.outage == "sending" and len(fleet.outbox) == 1
+    for _ in range(3):
+        fleet.run(send=lambda *a: pytest.fail("duplicate email from a pending posted during the send"))
+    episode = fleet.github.episode
+    assert episode.outage == "uncertain" and len(fleet.outbox) == 1
+    # The valid procedure: after the attempt is durably uncertain, an explicit
+    # pending for that attempt authorises exactly one retry.
+    comment(fleet.github, cmd(episode, "outage", "pending"))
+    assert fleet.run() and len(fleet.outbox) == 2
+    comment(fleet.github, cmd(episode, "outage", "pending"))                  # replay of the old attempt
+    assert fleet.run(send=lambda *a: pytest.fail("replayed authorisation")) and len(fleet.outbox) == 2
+
+
+def test_blocker5_an_authorisation_never_carries_over_to_a_later_attempt(fleet):
+    uncertain_outage(fleet)
+    episode = fleet.github.episode
+    comment(fleet.github, cmd(episode, "outage", "pending", episode.outage_attempt + 1))  # not yet an attempt
+    assert not fleet.run(send=lambda *a: pytest.fail("SMTP"))
+    assert fleet.github.episode.outage == "uncertain"
+
+
+def test_blocker6_a_status_turned_unknown_never_closes_the_outage(fleet):
+    fleet.stale()
+    assert fleet.run() and len(fleet.outbox) == 1
+    affected = fleet.monitor
+    fleet.monitors = []                                       # no longer returned by the ACTIVE query
+    fleet.extra_statuses = {affected.id: "UNKNOWN"}
+    for minutes in (30, 60):
+        assert not fleet.run(at=fleet.at + timedelta(minutes=minutes), send=lambda *a: pytest.fail("SMTP"))
+        assert fleet.github.episode.phase == "active"
+    assert affected.id not in "\n".join(fleet.log) + fleet.github.issue["body"]
+
+
+@pytest.mark.parametrize("how", ["stopped", "expired", "deleted"])
+def test_blocker6_a_genuine_stop_expiry_or_deletion_still_ends_the_outage(fleet, how):
+    fleet.stale()
+    assert fleet.run() and len(fleet.outbox) == 1
+    affected = fleet.monitor
+    fleet.monitors = []
+    if how != "deleted":
+        fleet.extra_statuses = {affected.id: how.upper()}
+    assert fleet.run(at=fleet.at + timedelta(minutes=30))
+    assert fleet.github.episode.phase == "ended" and len(fleet.outbox) == 1
+
+
+def test_blocker6_an_unreadable_census_never_ends_the_outage(fleet):
+    fleet.stale()
+    assert fleet.run()
+    fleet.monitors = []
+
+    def broken():
+        raise fs.FirestoreError("down", 503)
+
+    fleet.census = broken
+    assert not fleet.run(at=fleet.at + timedelta(minutes=30))
+    assert fleet.github.episode.phase == "active"
+
+
+def test_blocker6_the_real_census_reads_every_status_without_writing(monkeypatch, at):
+    from monitor import state, worker
+
+    class Client:
+        def query(self, collection, *, equals=None, limit=0):
+            assert collection == state.MONITORS and not equals
+            return {"a": {"status": "ACTIVE"}, "b": {"status": "UNKNOWN"}, "c": None}
+
+        def commit(self, *a, **k):
+            pytest.fail("write")
+
+        set = commit
+
+    class Store:
+        client = Client()
+
+    monkeypatch.setattr(state, "_backend", lambda: Store())
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **k: "firestore")
+    assert watchdog._census() == {"a": "ACTIVE", "b": "UNKNOWN", "c": None}
+
+
+def test_blocker5_a_pending_posted_during_an_ambiguous_send_is_not_an_authorisation(fleet):
+    """SMTP leaves acceptance unknown while the operator posts ``pending``
+    for that very attempt. The comment predates the uncertainty it would be
+    answering, so it authorises nothing; a later one does."""
+    fleet.stale()
+
+    def ambiguous(subject, text):
+        fleet.outbox.append(subject)
+        comment(fleet.github, cmd(fleet.github.episode, "outage", "pending"))
+        raise DeliveryUncertain("response lost")
+
+    assert not fleet.run(send=ambiguous)
+    assert fleet.github.episode.outage == "uncertain"
+    assert not fleet.run(send=lambda *a: pytest.fail("authorised by a comment posted during the send"))
+    comment(fleet.github, cmd(fleet.github.episode, "outage", "pending"))
+    assert fleet.run() and len(fleet.outbox) == 2
