@@ -30,7 +30,12 @@ def test_permissions_are_declared_and_narrow(path):
     assert block, f"{path.name} declares no top-level permissions"
     grants = dict(re.findall(r"^  ([a-z-]+):\s*(\w+)", block.group(1), re.M))
     assert grants and set(grants.values()) <= {"read", "write", "none"}
-    assert set(grants) <= {"contents", "actions"}, grants          # nothing beyond what the jobs use
+    if path.name == "monitor-watchdog.yml":
+        # Persist the watchdog's episode in its bot-owned issue. The token
+        # must still be unable to write repository contents or start workers.
+        assert grants == {"contents": "read", "actions": "read", "issues": "write"}
+    else:
+        assert set(grants) <= {"contents", "actions"}, grants
 
 
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
