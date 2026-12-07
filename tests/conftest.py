@@ -12,6 +12,7 @@ Two rules drive everything here:
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -650,3 +651,30 @@ def hyd_detail(payload: dict) -> list[dict]:
     a show now keeps (``Showtime.event_format``) beside its screen's name.
     """
     return [build_payload([]) if sibling else payload for sibling in _HYD_SIBLING_READS]
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# No network Git, for pytest and every process it starts
+# ──────────────────────────────────────────────────────────────────────────
+#: Git honours ``GIT_ALLOW_PROTOCOL`` in every command and every process that
+#: inherits the environment — the worker's ``_git``, a raw ``subprocess``
+#: call, a child Python — so with only ``file`` allowed, push, fetch, pull,
+#: clone and ls-remote over https/ssh/git are refused inside Git, before any
+#: connection, whatever repository or URL they name. Local paths and
+#: ``file://`` remotes (the temporary bare repositories the Git tests use)
+#: keep working, and read-only commands (``remote -v``, ``status``, ``log``)
+#: are untouched. A segment test once pushed a checkout's HEAD to the real
+#: main branch; this is what makes that impossible.
+GIT_GUARD = {"GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0"}
+
+
+def pytest_configure(config):
+    os.environ.update(GIT_GUARD)
+
+
+@pytest.fixture(autouse=True)
+def no_network_git(monkeypatch):
+    """Re-applied for every test, so a test that edits the environment
+    cannot carry a weakened guard into the next one."""
+    for name, value in GIT_GUARD.items():
+        monkeypatch.setenv(name, value)
