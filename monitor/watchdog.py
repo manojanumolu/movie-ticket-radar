@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sys
 import time
 import urllib.error
@@ -47,15 +48,17 @@ ISSUE_INTRO = (
     "as `\"uncertain\"` below, then check the operator mailbox (including spam) for the subject "
     "\"TicketRadar monitoring is interrupted\" (outage) or \"TicketRadar monitoring is checking again\" "
     "(recovery). Then add a comment to this issue — never an edit — with exactly one line:\n\n"
-    "    watchdog-reconcile <code> <outage|recovery> <attempt> <confirmed|pending>\n\n"
-    "where <code> is the `salt`'s first 8 characters and <attempt> the `outage_attempt` or `recovery_attempt` "
-    "value below: `confirmed` if that attempt's email arrived (nothing is resent), `pending` if it did not (the "
-    "next run sends one new attempt; accepted only for an attempt already recorded `uncertain`). Only the "
-    "repository's owner, members and collaborators are obeyed. See docs/monitor-watchdog.md.\n\n"
+    "    watchdog-reconcile <code> <outage|recovery> <attempt> confirmed\n"
+    "    watchdog-reconcile <code> <outage|recovery> <attempt> pending <token>\n\n"
+    "where <code> is the `salt`'s first 8 characters, <attempt> the `outage_attempt` or `recovery_attempt` "
+    "value and <token> the `outage_token` or `recovery_token` value below: `confirmed` if that attempt's email "
+    "arrived (nothing is resent), `pending <token>` if it did not (the next run sends one new attempt; accepted "
+    "only for an attempt recorded `uncertain`, with the token published in that record). Only the repository's "
+    "owner, members and collaborators are obeyed. See docs/monitor-watchdog.md.\n\n"
 )
 DELIVERY = {"pending", "sending", "confirmed", "uncertain"}
 COMMAND = re.compile(r"^\s*watchdog-reconcile\s+([0-9a-f]{8})\s+(outage|recovery)\s+([1-9][0-9]{0,5})\s+"
-                     r"(confirmed|pending)\s*$",
+                     r"(confirmed|pending)(?:\s+([0-9a-f]{16}))?\s*$",
                      re.IGNORECASE | re.MULTILINE)
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 COMMENT_PAGES = 20
@@ -92,6 +95,13 @@ class Episode:
     recovery_attempt: int = 0
     outage_mark: int = 0
     recovery_mark: int = 0
+    # A fresh, unpredictable token, written in the same issue update that
+    # records the attempt ``uncertain``. A ``pending`` must quote it: nobody
+    # can, before that update is durable — so a comment racing the update
+    # (posted after the mark was sampled, before the PATCH landed) cannot
+    # authorise a retry.
+    outage_token: str = ""
+    recovery_token: str = ""
 
     @classmethod
     def start(cls, at: datetime, reason: str) -> Episode:
@@ -161,7 +171,9 @@ def _episode_from_body(body: str) -> Episode:
                 or not isinstance(episode.affected, dict)
                 or any(not isinstance(value, int) or isinstance(value, bool) or value < 0
                        for value in (episode.seen_comment, episode.outage_attempt, episode.recovery_attempt,
-                                     episode.outage_mark, episode.recovery_mark))):
+                                     episode.outage_mark, episode.recovery_mark))
+                or any(not isinstance(token, str) or (token and re.fullmatch(r"[0-9a-f]{16}", token) is None)
+                       for token in (episode.outage_token, episode.recovery_token))):
             raise ValueError
         for fingerprint, since in episode.affected.items():
             if re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
@@ -214,7 +226,7 @@ class IssueStore:
         self.episode = _episode_from_body(self.body)
         return self.episode
 
-    def commands(self, episode: Episode) -> tuple[list[tuple[int, str, int, str]], int]:
+    def commands(self, episode: Episode) -> tuple[list[tuple[int, str, int, str, str]], int]:
         """Reconciliation commands for ``episode`` in comments newer than
         ``episode.seen_comment``, oldest first, and the newest comment id."""
         if self.number is None:
@@ -232,9 +244,9 @@ class IssueStore:
                 user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
                 if comment.get("author_association") not in TRUSTED or user.get("type") == "Bot":
                     continue
-                for code, kind, attempt, value in COMMAND.findall(str(comment.get("body") or "")):
+                for code, kind, attempt, value, token in COMMAND.findall(str(comment.get("body") or "")):
                     if code.lower() == episode.code:
-                        found.append((cid, kind.lower(), int(attempt), value.lower()))
+                        found.append((cid, kind.lower(), int(attempt), value.lower(), token.lower()))
             if len(comments) < 100:
                 return found, newest
         raise StateUnavailable("comment lookup exceeded its page limit")
@@ -309,7 +321,8 @@ def _uncertain(store: IssueStore, episode: Episode, kind: str) -> Episode:
     the newest existing comment id as its mark: a comment posted before (or
     while) the attempt was being sent can never authorise its retry."""
     newest = store.commands(episode)[1] if store.number is not None else episode.seen_comment
-    return replace(episode, **{kind: "uncertain", f"{kind}_mark": newest})
+    return replace(episode, **{kind: "uncertain", f"{kind}_mark": newest,
+                               f"{kind}_token": secrets.token_hex(8)})
 
 
 def _deliver(store: IssueStore, episode: Episode, kind: str, send: Callable[[str, str], None],
@@ -495,7 +508,7 @@ def _apply_commands(store: IssueStore, episode: Episode | None, say: Callable) -
     if not commands and newest == episode.seen_comment:
         return episode
     updated = episode
-    for comment_id, kind, attempt, value in commands:
+    for comment_id, kind, attempt, value, token in commands:
         current = getattr(updated, kind)
         current_attempt = getattr(updated, f"{kind}_attempt")
         if attempt != current_attempt:
@@ -505,12 +518,13 @@ def _apply_commands(store: IssueStore, episode: Episode | None, say: Callable) -
         if value == "confirmed" and current != "confirmed":
             updated = replace(updated, **{kind: "confirmed"})
         elif (value == "pending" and current == "uncertain"
-              and comment_id > getattr(updated, f"{kind}_mark")):
-            updated = replace(updated, **{kind: "pending"})
+              and comment_id > getattr(updated, f"{kind}_mark")
+              and getattr(updated, f"{kind}_token") and token == getattr(updated, f"{kind}_token")):
+            updated = replace(updated, **{kind: "pending", f"{kind}_token": ""})
         else:
             say(f"::warning::[watchdog] reconciliation comment {comment_id} ignored: {kind} attempt "
-                f"{attempt} is {current}" + (" (a retry needs a comment posted after it was marked uncertain)"
-                                              if value == "pending" else ""))
+                f"{attempt} is {current}" + (" (a retry needs a comment quoting the retry token published "
+                                              "when it was recorded uncertain)" if value == "pending" else ""))
             continue
         say(f"[watchdog] reconciliation comment {comment_id}: {kind} attempt {attempt} {current} -> {value}")
     updated = replace(updated, seen_comment=newest)

@@ -60,17 +60,20 @@ uncertain` until you decide.
 **Recommended: reconcile by comment.**
 
 1. Wait until the issue's JSON block shows the email as `"uncertain"` (not
-   `"sending"`), and note its attempt number.
+   `"sending"`), and note its attempt number and its retry token
+   (`outage_token` / `recovery_token`).
 2. Search the operator mailbox, spam included, for the subject
    `TicketRadar monitoring is interrupted` (outage) or
    `TicketRadar monitoring is checking again` (recovery).
 3. Add a comment to the state issue with exactly one line:
 
-       watchdog-reconcile <code> <outage|recovery> <attempt> <confirmed|pending>
+       watchdog-reconcile <code> <outage|recovery> <attempt> confirmed
+       watchdog-reconcile <code> <outage|recovery> <attempt> pending <token>
 
-   `<code>` is the first 8 characters of `"salt"`; `<attempt>` is the number
-   from step 1. `confirmed`: the email arrived, nothing is sent again.
-   `pending`: it did not; the next run sends it once, as a new attempt.
+   `<code>` is the first 8 characters of `"salt"`; `<attempt>` and `<token>`
+   are the values from step 1. `confirmed`: the email arrived, nothing is
+   sent again. `pending <token>`: it did not; the next run sends it once, as a
+   new attempt.
 4. The next run applies it, logs `reconciliation comment <id>: …`, and records
    the comment as read (`seen_comment`). Each comment is applied once.
 
@@ -82,10 +85,13 @@ Rules, all enforced by the watchdog:
   a later attempt, and replaying an old one does nothing.
 * `confirmed` is accepted for the current attempt in any unconfirmed state.
 * `pending` is accepted only for an attempt already recorded `"uncertain"`,
-  and only from a comment posted **after** that was recorded (the attempt's
-  `*_mark` is the newest comment id at that moment). A `pending` posted while
-  the email was being sent, or before the run recorded the uncertainty, can
-  never authorise a resend — post a new one.
+  only from a comment newer than the attempt's `*_mark` (the newest comment
+  id when the uncertainty was recorded), and only if it quotes the attempt's
+  retry token. The token is a fresh random value written in the same issue
+  update that records `"uncertain"`, so no comment can quote it before that
+  record is durable: a `pending` posted while the email was being sent, or
+  while the uncertainty was still being written, can never authorise a
+  resend. A token works once; a later uncertain attempt gets a new one.
 * The watchdog never overwrites a comment. A comment that arrives while a run
   is working stops that run before its next write or send (an unsent attempt
   is put back as it was), and the following run applies it. The record of an

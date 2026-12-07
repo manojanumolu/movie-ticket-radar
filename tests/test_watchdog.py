@@ -627,7 +627,7 @@ def test_the_public_record_holds_no_cause_detail_or_monitor_data(fleet):
         assert secret not in body
     assert set(json.loads(body.split(watchdog.STATE_MARKER, 1)[1].split("-->", 1)[0])) == {
         "affected", "outage", "phase", "reason", "recovery", "salt", "seen_comment", "started",
-        "outage_attempt", "recovery_attempt", "outage_mark", "recovery_mark"}
+        "outage_attempt", "recovery_attempt", "outage_mark", "recovery_mark", "outage_token", "recovery_token"}
 
 
 # ── reconciliation by comment, and the two races Codex reproduced ──────────
@@ -651,10 +651,14 @@ def comment(gh, text, *, association="OWNER", login="owner", kind="User"):
                         "user": {"login": login, "type": kind}})
 
 
-def cmd(episode, kind, value, attempt=None):
-    """The documented command: episode code, email, delivery attempt, decision."""
+def cmd(episode, kind, value, attempt=None, token=None):
+    """The documented command: episode code, email, delivery attempt,
+    decision and, for ``pending``, the retry token published with the
+    uncertainty (taken from ``episode`` as the operator would read it)."""
     attempt = getattr(episode, f"{kind}_attempt") if attempt is None else attempt
-    return f"watchdog-reconcile {episode.code} {kind} {attempt} {value}"
+    token = getattr(episode, f"{kind}_token") if token is None else token
+    suffix = f" {token}" if value == "pending" and token else ""
+    return f"watchdog-reconcile {episode.code} {kind} {attempt} {value}{suffix}"
 
 
 def command(fleet, kind, value):
@@ -1163,3 +1167,115 @@ def test_blocker5_a_pending_posted_during_an_ambiguous_send_is_not_an_authorisat
     assert not fleet.run(send=lambda *a: pytest.fail("authorised by a comment posted during the send"))
     comment(fleet.github, cmd(fleet.github.episode, "outage", "pending"))
     assert fleet.run() and len(fleet.outbox) == 2
+
+
+# ── final review: a retry needs the token published with the uncertainty ───
+def stopped_mid_send(fleet):
+    fleet.stale()
+
+    def killed(*_):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        fleet.run(send=killed)                                   # attempt 1 left "sending"
+
+
+def racing_uncertainty_patch(fleet, text_for):
+    """Posts a comment immediately before the PATCH that records
+    ``uncertain`` (after the mark was sampled, before the write lands)."""
+    real = GitHub.__call__
+
+    def racing(self, path, *, method="GET", data=None):
+        if method == "PATCH" and '"outage": "uncertain"' in data["body"] and not getattr(self, "raced", False):
+            self.raced = True
+            comment(self, text_for(self.episode))
+        return real(self, path, method=method, data=data)
+
+    fleet.github.__class__ = type("Racing", (GitHub,), {"__call__": racing})
+
+
+@pytest.mark.parametrize("token", ["", "0123456789abcdef"])
+def test_a_pending_posted_just_before_the_uncertainty_patch_never_authorises_a_retry(fleet, token):
+    """Reproduces the final review's race. Without the token the previous
+    head resent the email on the next run."""
+    stopped_mid_send(fleet)
+    racing_uncertainty_patch(fleet, lambda e: cmd(e, "outage", "pending", 1, token=token or ""))
+    assert not fleet.run(send=lambda *a: pytest.fail("SMTP"))            # records uncertain + token
+    episode = fleet.github.episode
+    assert episode.outage == "uncertain" and len(episode.outage_token) == 16
+    assert not fleet.run(send=lambda *a: pytest.fail("resent on a comment that predates the token"))
+    comment(fleet.github, cmd(fleet.github.episode, "outage", "pending"))   # quotes the published token
+    assert fleet.run() and len(fleet.outbox) == 1
+
+
+def test_a_failed_uncertainty_patch_publishes_no_usable_token(fleet):
+    stopped_mid_send(fleet)
+    lost = {}
+
+    def fail_uncertain(e):
+        if e.outage == "uncertain" and "token" not in lost:
+            lost["token"] = e.outage_token
+            return True
+        return False
+
+    fleet.github.fail_write = fail_uncertain
+    assert not fleet.run(send=lambda *a: pytest.fail("SMTP"))
+    fleet.github.fail_write = None
+    assert fleet.github.episode.outage == "sending"                    # nothing durable was written
+    comment(fleet.github, cmd(fleet.github.episode, "outage", "pending", 1, token=lost["token"]))
+    assert not fleet.run(send=lambda *a: pytest.fail("token that was never published"))
+    published = fleet.github.episode.outage_token
+    assert published and published != lost["token"]
+    comment(fleet.github, cmd(fleet.github.episode, "outage", "pending"))
+    assert fleet.run() and len(fleet.outbox) == 1
+
+
+def test_an_ambiguous_smtp_outcome_publishes_a_token_and_only_it_authorises(fleet):
+    fleet.stale()
+
+    def ambiguous(subject, text):
+        fleet.outbox.append(subject)
+        raise DeliveryUncertain("lost")
+
+    assert not fleet.run(send=ambiguous)
+    episode = fleet.github.episode
+    assert episode.outage == "uncertain" and len(episode.outage_token) == 16
+    comment(fleet.github, cmd(episode, "outage", "pending", token=""))         # no token
+    comment(fleet.github, cmd(episode, "outage", "pending", token="f" * 16))   # wrong token
+    assert not fleet.run(send=lambda *a: pytest.fail("SMTP"))
+    comment(fleet.github, cmd(fleet.github.episode, "outage", "pending"))
+    assert fleet.run() and len(fleet.outbox) == 2
+
+
+def test_old_tokens_replays_other_episodes_attempts_and_authors_never_authorise(fleet):
+    fleet.stale()
+
+    def ambiguous(subject, text):
+        fleet.outbox.append(subject)
+        raise DeliveryUncertain("lost")
+
+    assert not fleet.run(send=ambiguous)
+    first = fleet.github.episode                                            # attempt 1, token A
+    good = cmd(first, "outage", "pending")
+    comment(fleet.github, good)
+    assert not fleet.run(send=ambiguous)                                     # attempt 2 also uncertain
+    second = fleet.github.episode
+    assert second.outage_attempt == 2 and second.outage_token != first.outage_token
+    sent = len(fleet.outbox)
+    for text, who in [
+        (good, {}),                                                          # replay of attempt 1's command
+        (cmd(second, "outage", "pending", token=first.outage_token), {}),    # old token, current attempt
+        (cmd(second, "outage", "pending", attempt=1), {}),                   # current token, old attempt
+        (cmd(second, "outage", "pending", attempt=3), {}),                   # an attempt that does not exist
+        (f"watchdog-reconcile 00000000 outage 2 pending {second.outage_token}", {}),   # another episode
+        (cmd(second, "outage", "pending"), dict(association="NONE")),        # unauthorised author
+        (cmd(second, "outage", "pending"), dict(association="CONTRIBUTOR")),
+        (cmd(second, "outage", "pending"), dict(kind="Bot")),                # a bot
+    ]:
+        comment(fleet.github, text, **who)
+    assert not fleet.run(send=lambda *a: pytest.fail("unauthorised retry"))
+    assert fleet.github.episode.outage == "uncertain" and len(fleet.outbox) == sent
+    comment(fleet.github, cmd(second, "outage", "pending"))
+    assert fleet.run() and len(fleet.outbox) == sent + 1
+    comment(fleet.github, cmd(second, "outage", "pending"))                  # replay after use
+    assert fleet.run(send=lambda *a: pytest.fail("replayed retry")) and len(fleet.outbox) == sent + 1
