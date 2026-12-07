@@ -18,10 +18,13 @@ cadence:
    :func:`monitor.checker.run_once` every ``poll_seconds``. ``run_once``
    already skips monitors that aren't due, so a 10-minute monitor is checked
    about every 10 minutes and a 30-minute one about every 30 — the intervals
-   the user picked actually mean something. Between ticks the segment pulls
-   ``main`` so a monitor created or stopped in the UI mid-segment is picked
-   up on the next tick, and it commits every observation immediately so the
-   UI's "Last checked" is never an hour stale.
+   the user picked actually mean something. Before every tick (the first
+   one included) the segment pulls ``main`` so a monitor created or stopped
+   in the UI mid-segment is picked up on the next tick. It commits a tick's
+   changes under ``data/`` at once, except the routine discovery listing
+   time, which the workflow's final step publishes once per segment
+   (:func:`publish_final_state`). The clock is merged, never conflicted, when
+   a pull brings in another copy of it (:func:`merge_clocks`).
 
 When the segment's time is up and something is still being watched, it
 dispatches the next segment before exiting. The workflow's concurrency group
@@ -36,16 +39,18 @@ the commit in place and is retried on the next tick, and the workflow's final
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Callable
 
 from config.store import MONITOR_WORKFLOW, REPO_ROOT, dispatch_workflow, running_in_actions
-from config.timezone import fmt_datetime, now_ist
+from config.timezone import fmt_datetime, now_ist, parse_iso
 from monitor.checker import RunReport, run_once
 from monitor.models import Monitor
 from monitor.state import (
@@ -289,39 +294,556 @@ def git_configure() -> None:
     _git("config", "user.email", "github-actions[bot]@users.noreply.github.com")
 
 
-def git_pull() -> bool:
-    """Bring in anything the UI committed since the last tick. Never raises."""
+DISCOVERY_PATH = "data/discovery.json"
+
+
+def _parse_clock(raw: str | None) -> dict | None:
+    if raw is None:
+        return None
     try:
-        result = _git("pull", "--rebase", "-X", "ours", "--quiet", "origin", _branch())
+        clock = json.loads(raw)
+    except ValueError:
+        return None
+    return clock if isinstance(clock, dict) else None
+
+
+def _clock_time(record: dict) -> datetime | None:
+    """A city record's listing time, read as the rest of the project reads
+    times (``config.timezone.parse_iso``: a naive time is IST), or None when
+    it is missing or malformed — never an exception."""
+    value = record.get("at")
+    if not isinstance(value, str):
+        return None
+    try:
+        return parse_iso(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def merge_clocks(local: dict, upstream: dict) -> dict:
+    """One discovery clock from two versions of it, deterministically.
+
+    Per city the record with the newer ``at`` wins (the local one on a tie or
+    when a time cannot be read: it is this process's own, newest knowledge).
+    A ``relist`` mark on *either* side is kept: it means a listing's events
+    were never stored, and only a listing that stores them clears it — so a
+    merge never forgets one. At worst it costs one extra listing.
+    """
+    merged: dict = {}
+    for key in sorted(set(local) | set(upstream)):
+        mine, theirs = local.get(key), upstream.get(key)
+        if not isinstance(mine, dict) or not isinstance(theirs, dict):
+            # A malformed (null, non-object) copy carries nothing; the valid
+            # copy — and any re-list mark in it — is kept whole.
+            if isinstance(mine, dict):
+                merged[key] = dict(mine)
+            elif isinstance(theirs, dict):
+                merged[key] = dict(theirs)
+            else:
+                merged[key] = mine if key in local else theirs
+            continue
+        mine_at, theirs_at = _clock_time(mine), _clock_time(theirs)
+        newer = theirs if (mine_at is None and theirs_at is not None) or (
+            mine_at is not None and theirs_at is not None and theirs_at > mine_at) else mine
+        record = dict(newer)
+        if mine.get("relist") is True or theirs.get("relist") is True:
+            record["relist"] = True
+        merged[key] = record
+    return merged
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """Write-then-rename, flushed to disk: a process killed mid-write leaves
+    either the old file or the new one, never a truncated one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # The temporary file lives in the Git directory (same file system, never
+    # staged by ``git add data/`` if a kill leaves it behind).
+    tmp = _held_path().with_name(f"ticketradar-{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _write_clock(clock: dict) -> None:
+    # The format config.store.write_json uses, so a merge adds no noise.
+    _atomic_write(REPO_ROOT / DISCOVERY_PATH, json.dumps(clock, indent=2, ensure_ascii=False) + "\n")
+
+
+def _unmerged_paths() -> set[str] | None:
+    result = _git("ls-files", "--unmerged")
+    if result.returncode:
+        return None
+    return {line.split("\t", 1)[1] for line in result.stdout.splitlines() if "\t" in line}
+
+
+def _rebase_in_progress() -> bool:
+    for name in ("rebase-merge", "rebase-apply"):
+        result = _git("rev-parse", "--git-path", name)
+        if result.returncode == 0 and result.stdout.strip():
+            path = Path(result.stdout.strip())
+            if (path if path.is_absolute() else REPO_ROOT / path).exists():
+                return True
+    return False
+
+
+def _merge_conflicted_clock() -> bool:
+    """Resolve an unmerged ``data/discovery.json`` from its two sides (index
+    stages 2 and 3) with :func:`merge_clocks`. Only the clock: any other
+    unmerged path is left alone and reported as unresolved."""
+    if _unmerged_paths() != {DISCOVERY_PATH}:
+        return False
+    sides = [_parse_clock(r.stdout) if r.returncode == 0 else None
+             for r in (_git("show", f":2:{DISCOVERY_PATH}"), _git("show", f":3:{DISCOVERY_PATH}"))]
+    if sides[0] is None and sides[1] is None:
+        return False
+    two, three = (side if side is not None else {} for side in sides)
+    # Stage 3 is the side being applied (this worker's own commit or its
+    # stashed clock); stage 2 is what it is applied onto.
+    _write_clock(merge_clocks(three, two))
+    print("::warning::[worker] data/discovery.json conflicted; merged deterministically "
+          "(newest listing time per city, every re-list mark kept)")
+    return True
+
+
+def _finish_rebase() -> bool:
+    """Carry a rebase that stopped on a clock conflict through to the end."""
+    for _ in range(50):                       # one round per replayed commit
+        if not _rebase_in_progress():
+            return _unmerged_paths() == set()
+        if not _merge_conflicted_clock():
+            return False
+        if _git("add", "--", DISCOVERY_PATH).returncode:
+            return False
+        step = _git("-c", "core.editor=true", "rebase", "--continue")
+        if step.returncode and _unmerged_paths() == set() and _rebase_in_progress():
+            # The merged clock equals what the commit is replayed onto: the
+            # commit has nothing left to add.
+            step = _git("rebase", "--skip")
+        if step.returncode and _unmerged_paths() != {DISCOVERY_PATH}:
+            return False
+    return False
+
+
+def _recover_index() -> bool:
+    """Leave no unresolved state behind from an earlier pull. A rebase left
+    by a killed pull is finished when it stopped only on the clock, otherwise
+    aborted (back to the branch as it was, autostash re-applied); a conflicted
+    clock is merged; anything else is reported and blocks staging."""
+    if _rebase_in_progress():
+        if not (_unmerged_paths() == {DISCOVERY_PATH} and _finish_rebase()):
+            _git("rebase", "--abort")
+        if _rebase_in_progress():
+            print("::error::worker Git rebase could not be finished or aborted; state will not be staged")
+            return False
+    unmerged = _unmerged_paths()
+    if unmerged == set():
+        return True
+    if unmerged == {DISCOVERY_PATH} and _merge_conflicted_clock():
+        # A conflicted stash application: the merged clock stays a work-tree
+        # change, like any other uncommitted clock.
+        return _git("reset", "--quiet", "--", DISCOVERY_PATH).returncode == 0 and _unmerged_paths() == set()
+    print("::error::worker Git index could not be verified as resolved; state will not be staged")
+    return False
+
+
+def _index_is_resolved() -> bool:
+    if _unmerged_paths() == set():
+        return True
+    print("::error::worker Git index could not be verified as resolved; state will not be staged")
+    return False
+
+
+#: Where an uncommitted clock is kept while a pull runs: inside the Git
+#: directory, so it survives this process (a killed pull) and is merged back
+#: by the next pull or by the workflow's final step on the same runner.
+HELD_CLOCK = "ticketradar-held-discovery.json"
+
+
+#: The clock this worker means to publish: per city its newest listing time
+#: and its re-list mark, recorded at every point where the worker commits a
+#: clock change (and at the start of the final step). It lives beside the
+#: held clock and is removed only once a fetched remote is verified to hold
+#: all of it, so a local commit that a rebase drops (patch-equivalent
+#: upstream, a rewound remote) or a remote that later moves backwards is
+#: re-applied rather than forgotten.
+INTENDED_CLOCK = "ticketradar-intended-discovery.json"
+
+
+def _git_dir_file(name: str) -> Path:
+    result = _git("rev-parse", "--git-path", name)
+    if result.returncode or not result.stdout.strip():
+        raise subprocess.SubprocessError("no git directory")
+    path = Path(result.stdout.strip())
+    return path if path.is_absolute() else REPO_ROOT / path
+
+
+def _held_path() -> Path:
+    return _git_dir_file(HELD_CLOCK)
+
+
+def _load_intended() -> dict | None:
+    path = _git_dir_file(INTENDED_CLOCK)
+    try:
+        return _parse_clock(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def _working_clock() -> dict | None:
+    try:
+        return _parse_clock((REPO_ROOT / DISCOVERY_PATH).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return None
+
+
+def _record_intended() -> None:
+    """The work tree's clock is now what this worker means to publish."""
+    clock = _working_clock()
+    if clock is not None:
+        _atomic_write(_git_dir_file(INTENDED_CLOCK), json.dumps(clock, indent=2, ensure_ascii=False) + "\n")
+
+
+def _learn_into_intended() -> None:
+    """After a settled pull: the pending intended clock takes every newer
+    valid listing time (and mark) the pull taught the work tree, written
+    atomically, so verification asks the remote for the newest known state.
+    Only while a publication is pending (the file exists)."""
+    intended = _load_intended()
+    if intended is None:
+        return
+    current = _working_clock()
+    if current is None:
+        return
+    learned = merge_clocks(intended, current)
+    if learned != intended:
+        _atomic_write(_git_dir_file(INTENDED_CLOCK), json.dumps(learned, indent=2, ensure_ascii=False) + "\n")
+
+
+def _reapply_intended() -> None:
+    """Bring the work tree's clock up to the intended one: newest listing
+    time per city, every intended re-list mark (``merge_clocks``)."""
+    intended = _load_intended()
+    if not intended:
+        return
+    current = _working_clock()
+    merged = merge_clocks(current, intended) if current is not None else intended
+    if merged != current:
+        _write_clock(merged)
+        print("[worker] re-applied the intended discovery clock over the pulled one")
+
+
+def _unpublished_relist() -> bool | None:
+    """Does the work tree's clock carry re-list marks that HEAD does not
+    (or lack ones it has)? None when it cannot be read."""
+    try:
+        previous = _git("show", f"HEAD:{DISCOVERY_PATH}")
+        current = (REPO_ROOT / DISCOVERY_PATH).read_text(encoding="utf-8")
+        return _relist_regions(previous.stdout if previous.returncode == 0 else "{}") != _relist_regions(current)
+    except FileNotFoundError:
+        return False
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _secure_recovery_state() -> bool:
+    """Commit a re-list change before a pull may touch the work tree, so it
+    is never only in the work tree (or in this process) when the pull runs.
+    The commit is pushed straight after the pull. False: it could not be
+    secured, and the pull must not run."""
+    changed = data_changes()
+    if changed is None:
+        return False
+    if DISCOVERY_PATH not in changed:
+        return True
+    unpublished = _unpublished_relist()
+    if unpublished is False:
+        return True                      # routine telemetry: held, not committed
+    if unpublished is None:
+        # Unreadable: discovery reads it as empty and rewrites it. Nothing in
+        # it can be recovered, but it is not discarded either: it is held.
+        return True
+    _record_intended()
+    commit = _git("commit", "--quiet", "-m", "chore: discovery recovery state [skip ci]", "--", DISCOVERY_PATH)
+    if commit.returncode:
+        print(f"::warning::[worker] re-list change could not be committed; not pulling this tick "
+              f"({(commit.stderr or commit.stdout).strip()[:200]})")
+        return False
+    return True
+
+
+def _hold_clock() -> bool:
+    """Take an uncommitted clock out of the work tree before a pull, so the
+    pull can never conflict on it. The copy is written to disk (``HELD_CLOCK``)
+    *before* the work tree is touched. Returns whether a clock is held."""
+    changed = data_changes()
+    if not changed or DISCOVERY_PATH not in changed:
+        return False
+    path = REPO_ROOT / DISCOVERY_PATH
+    try:
+        held = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    _atomic_write(_held_path(), held)
+    if _git("cat-file", "-e", f"HEAD:{DISCOVERY_PATH}").returncode == 0:
+        if _git("checkout", "HEAD", "--", DISCOVERY_PATH).returncode:
+            raise subprocess.SubprocessError("could not set the clock aside")
+    else:
+        path.unlink(missing_ok=True)
+    return True
+
+
+def _restore_held() -> None:
+    """Merge a held clock back into the work tree (after a pull, or after a
+    process that held one was killed) and only then remove the held copy.
+    Idempotent: merging the same copy twice changes nothing."""
+    side = _held_path()
+    if not side.exists():
+        return
+    if _rebase_in_progress() or _unmerged_paths() != set():
+        # The work tree belongs to an unfinished rebase: merging into it and
+        # deleting the copy would let a later abort reset the clock away.
+        # Kept until the rebase is finished or aborted (the next pull or the
+        # final step settles it first).
+        return
+    held = side.read_text(encoding="utf-8")
+    mine = _parse_clock(held)
+    path = REPO_ROOT / DISCOVERY_PATH
+    try:
+        current = _parse_clock(path.read_text(encoding="utf-8"))
+    except OSError:
+        current = None
+    if mine is None:
+        # Unreadable before the pull: discovery would have read it as empty
+        # and rewritten it. Nothing in it can be recovered; keep the pulled one.
+        print("::warning::[worker] uncommitted data/discovery.json was unreadable; kept the pulled clock")
+        if current is None:
+            _atomic_write(path, held)
+    else:
+        _write_clock(merge_clocks(mine, current) if current is not None else mine)
+    side.unlink()
+
+
+def _ahead() -> bool:
+    result = _git("rev-list", "--count", f"origin/{_branch()}..HEAD")
+    return result.returncode == 0 and result.stdout.strip() not in ("", "0")
+
+
+def git_pull() -> bool:
+    """Bring in what landed on main since the last tick. Never raises.
+
+    The discovery clock is usually uncommitted (routine listing times are
+    published once per segment). A re-list change in it is committed first
+    (:func:`_secure_recovery_state`); the routine rest is copied to disk,
+    set aside, and merged back after the pull (:func:`merge_clocks`), so a
+    clock committed meanwhile — the previous segment's final commit, which
+    lands after it starts this one — can never leave a conflict, and a
+    process killed mid-pull loses nothing. The pull is a fetch and a rebase
+    onto exactly what was fetched (never ``git pull``'s fork-point guess). A
+    rebase of a local commit that conflicts on the clock is merged the same
+    way; any other conflict is aborted. Returns False when nothing was pulled.
+    """
+    try:
+        # A previous pull was killed: settle its rebase first (an abort resets
+        # the work tree), then merge back the clock it held.
+        if not _recover_index():
+            return False
+        _restore_held()
+        if not _secure_recovery_state():
+            return False
+        _hold_clock()
+        # Fetch, then rebase onto exactly what was fetched. Not ``git pull
+        # --rebase``: it computes a fork point from the remote-tracking reflog
+        # and silently drops a local commit that was once pushed and then
+        # rewound off the remote. An explicit upstream replays every local
+        # commit whose change is not already upstream.
+        result = _git("fetch", "--quiet", "origin", _branch())
+        if result.returncode == 0:
+            result = _git("rebase", "--autostash", "--quiet", "FETCH_HEAD")
+        if result.returncode != 0 and not (_rebase_in_progress() and _finish_rebase()):
+            print(f"[worker] git pull failed: {(result.stderr or result.stdout).strip()[:300]}")
+            if _rebase_in_progress():
+                _git("rebase", "--abort")
+            return False
+        return _recover_index()
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"[worker] git pull failed: {exc}")
         return False
+    finally:
+        try:
+            _restore_held()
+            if not _rebase_in_progress() and _unmerged_paths() == set():
+                _reapply_intended()
+                _learn_into_intended()
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"::warning::[worker] the held discovery clock stays on disk until the next pull ({exc})")
+
+
+def data_changes() -> set[str] | None:
+    """Paths under data/ that differ from HEAD (staged or not, new files
+    included). None when git cannot say — the caller then commits as before."""
+    try:
+        result = _git("status", "--porcelain", "--untracked-files=all", "--", "data/")
+    except (OSError, subprocess.SubprocessError):
+        return None
     if result.returncode != 0:
-        print(f"[worker] git pull failed: {(result.stderr or result.stdout).strip()[:300]}")
-        _git("rebase", "--abort")
+        return None
+    return {line[3:].strip().strip('"') for line in result.stdout.splitlines() if len(line) > 3}
+
+
+def _relist_regions(raw: str) -> set[str]:
+    clock = json.loads(raw)
+    if not isinstance(clock, dict):
+        raise ValueError("invalid discovery clock")
+    return {region for region, entry in clock.items()
+            if isinstance(entry, dict) and entry.get("relist") is True}
+
+
+def worth_committing(*, did_work: bool = True) -> bool:
+    """Publish changes to the durable re-list flag as soon as they happen."""
+    changed = data_changes()
+    if changed is None:
+        return did_work
+    if did_work and changed - {DISCOVERY_PATH}:
+        return True
+    if DISCOVERY_PATH not in changed:
         return False
-    return True
+    # Unreadable (None): discovery replaces unreadable JSON on a later tick.
+    return _unpublished_relist() is True
+
+
+def _push_state(attempts: int = 3) -> bool:
+    try:
+        for attempt in range(1, attempts + 1):
+            if git_pull() and _git("push", "--quiet", "origin", f"HEAD:{_branch()}").returncode == 0:
+                return True
+            if attempt < attempts:
+                time.sleep(attempt * 3)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[worker] git push failed: {exc}")
+    print("[worker] could not push state; the commit stays local and is retried next tick")
+    return False
 
 
 def git_commit_and_push(message: str, attempts: int = 3) -> tuple[bool, bool]:
     """Commit data/ and push. Returns (committed, pushed). Never raises."""
     try:
-        _git("add", "data/")
-        if _git("diff", "--cached", "--quiet").returncode == 0:
-            return False, True  # nothing new on disk
+        if not _index_is_resolved() or _git("add", "data/").returncode:
+            return False, False
+        diff = _git("diff", "--cached", "--quiet").returncode
+        if diff == 0:
+            return False, True
+        if diff != 1:
+            return False, False
+        if DISCOVERY_PATH in (data_changes() or set()) or _git(
+                "diff", "--cached", "--quiet", "--", DISCOVERY_PATH).returncode == 1:
+            _record_intended()
         commit = _git("commit", "--quiet", "-m", message)
         if commit.returncode != 0:
             print(f"[worker] git commit failed: {(commit.stderr or commit.stdout).strip()[:300]}")
             return False, False
-        for attempt in range(1, attempts + 1):
-            if git_pull() and _git("push", "--quiet", "origin", f"HEAD:{_branch()}").returncode == 0:
-                return True, True
-            time.sleep(attempt * 3)
-        print("[worker] could not push state; the commit stays local and is retried next tick")
-        return True, False
+        return True, _push_state(attempts)
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"[worker] git failed: {exc}")
         return False, False
+
+
+def _local_relist() -> set[str] | None:
+    try:
+        return _relist_regions((REPO_ROOT / DISCOVERY_PATH).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError):
+        return None
+
+
+def _remote_has_everything(intended: dict | None = None) -> bool:
+    """Verified, not assumed: fetch the branch, then require that HEAD is
+    contained in it, that nothing under data/ is left uncommitted, and that
+    every re-list mark in the local clock — and every one this publication
+    set out to deliver (``intended``, read before any Git operation could
+    change the local copy) — is in the remote clock."""
+    if _git("fetch", "--quiet", "origin", _branch()).returncode:
+        print("::error::[worker] could not fetch the branch to verify the publication")
+        return False
+    if _git("merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD").returncode:
+        print("::error::[worker] local monitoring state is not on the remote")
+        return False
+    if data_changes() != set():
+        print("::error::[worker] uncommitted monitoring state remains under data/")
+        return False
+    local = _local_relist()
+    if local is None:
+        print("::error::[worker] the local discovery clock is unreadable; publication not verified")
+        return False
+    remote = _git("show", f"FETCH_HEAD:{DISCOVERY_PATH}")
+    try:
+        published = _relist_regions(remote.stdout) if remote.returncode == 0 else set()
+    except ValueError:
+        published = set()
+    if intended is None:
+        intended = _working_clock() or {}
+    wanted = {city for city, record in (intended or {}).items()
+              if isinstance(record, dict) and record.get("relist") is True}
+    if not (local | wanted) <= published:
+        print("::error::[worker] a re-list mark is missing from the remote clock")
+        return False
+    remote_clock = _parse_clock(remote.stdout) if remote.returncode == 0 else None
+    for city, record in (intended or {}).items():
+        when = _clock_time(record) if isinstance(record, dict) else None
+        if when is None:
+            continue
+        theirs = (remote_clock or {}).get(city)
+        remote_when = _clock_time(theirs) if isinstance(theirs, dict) else None
+        if remote_when is None or remote_when < when:
+            # Counted, not named: the city key is harmless but stays terse.
+            print("::error::[worker] the remote clock is missing or older than a listing time to publish")
+            return False
+    return True
+
+
+def publish_final_state(attempts: int = 3) -> bool:
+    """The workflow's final step: commit what is left under data/ (the
+    deferred discovery clock, and a clock held by a pull that was killed) and
+    push it along with any commit an earlier tick could not push. Returns
+    True only after :func:`_remote_has_everything` has verified, against a
+    fresh fetch, that the remote holds the intended clock: every re-list mark
+    and each city's newest listing time (or a newer one). The intended clock
+    is kept on disk until then, so a retry re-applies whatever a rebase
+    dropped or the remote lost. Idempotent: a verified state commits and
+    pushes nothing more. Never raises."""
+    try:
+        git_configure()
+        if not _recover_index():
+            return False
+        _restore_held()
+        _reapply_intended()
+        _record_intended()
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+        # A pull can re-apply the intended clock over what it fetched; that
+        # re-application is committed and pushed in the next round.
+        rounds = max(2, attempts)
+        for round_ in range(1, rounds + 1):
+            # Commit what is local (nothing, when nothing changed), then always
+            # pull and push: the pull is what re-applies the intended clock
+            # over a remote that lost part of it.
+            committed, pushed = git_commit_and_push(f"chore: monitoring state {stamp} [skip ci]", 1)
+            # Verified against the intended clock as it is now — including
+            # newer times learned while reconciling — never an earlier copy.
+            if (committed or pushed) and _push_state(1) and data_changes() == set() \
+                    and _remote_has_everything(_load_intended() or {}):
+                _git_dir_file(INTENDED_CLOCK).unlink(missing_ok=True)
+                print("[worker] monitoring state verified on the remote")
+                return True
+            if round_ < rounds:
+                time.sleep(round_ * 3)
+        return False
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[worker] final publish failed: {exc}")
+        return False
 
 
 def hand_over(attempts: int = HANDOVER_ATTEMPTS) -> bool:
@@ -487,14 +1009,35 @@ def run_loop(
     carry: dict[str, MonitorState] = {}
     failures_in_a_row = 0
     permanent_in_a_row = 0
+    retry_push = False
+    at = started
+
+    def publish_tick_state(at: datetime, *, did_work: bool) -> None:
+        nonlocal retry_push
+        if use_git and worth_committing(did_work=did_work):
+            committed, pushed = git_commit_and_push(
+                f"chore: monitoring state {at.strftime('%Y-%m-%dT%H:%M')} IST [skip ci]"
+            )
+            if committed:
+                retry_push = not pushed
+            loop.commits += int(committed)
+            loop.push_failures += int(committed and not pushed)
+
     # Whatever goes wrong inside the loop, the segment's last act is to decide
     # about its successor. Before this, an exception in any tick left the
     # function by the nearest exit and the handover below was never reached.
     try:
         while True:
             try:
-                if not first and use_git:
-                    git_pull()
+                # Every tick pulls first, the first one included: the next
+                # segment is started before this one's final commit lands,
+                # so its checkout is one commit short of the clock.
+                if use_git:
+                    if retry_push:
+                        retry_push = not _push_state(attempts=1)
+                    elif git_pull() and _ahead():
+                        # Recovery state the pull committed first: publish it now.
+                        retry_push = _git("push", "--quiet", "origin", f"HEAD:{_branch()}").returncode != 0
 
                 at = clock()
                 report = run_once(
@@ -526,6 +1069,9 @@ def run_loop(
                 print(f"::warning::worker tick {loop.ticks} failed ({describe_failure(exc)}); "
                       f"{len(carry)} unsaved state record(s) kept in memory — the segment continues",
                       flush=True)
+                # Discovery can have saved a re-list flag before a later
+                # failed monitor-state write prevented a report from returning.
+                publish_tick_state(at, did_work=False)
                 if dry_run:
                     loop.stopped_reason = "dry run: one pass"
                     break
@@ -548,12 +1094,7 @@ def run_loop(
             loop.reports.append(report)
             first = False
 
-            if use_git and report_did_work(report):
-                committed, pushed = git_commit_and_push(
-                    f"chore: monitoring state {at.strftime('%Y-%m-%dT%H:%M')} IST [skip ci]"
-                )
-                loop.commits += int(committed)
-                loop.push_failures += int(committed and not pushed)
+            publish_tick_state(at, did_work=report_did_work(report))
 
             wait = seconds_until_next_due(clock(), poll_seconds,
                                           monitors=report.monitors, state=report.state,
@@ -610,6 +1151,9 @@ __all__ = [
     "hand_over",
     "is_permanent",
     "report_did_work",
+    "worth_committing",
+    "merge_clocks",
+    "publish_final_state",
     "run_loop",
     "seconds_until_next_due",
     "start_catalogue_sync",

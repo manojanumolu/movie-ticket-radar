@@ -53,20 +53,17 @@ MONITOR_ID_FROM_EVENT = b"""          # Dispatch inputs reach the shell as varia
 
 
 def test_the_monitor_workflow_is_the_proven_baseline_segment_loop():
-    """The five-minute cadence comes from the baseline's self-handing-over
-    segment (``run_monitor.py --loop``), not from GitHub's schedule, which
-    this repository receives only a few times a day. The file is the
-    production baseline's, byte for byte (1f46501: 512 checking passes on
-    23–25 Nov, median gap 4.99 min)."""
+    """Keep the production triggers, setup and segment execution identical."""
     baseline = subprocess.check_output(
         ["git", "show", "1f4650104bc153a8bab794ddd82d55da8cb86e70:.github/workflows/bookmyshow-monitor.yml"],
         cwd=ROOT)
-    # The one deliberate change since: the dispatched monitor ID no longer
-    # passes through the step's env (printed in the public log); the worker
-    # reads, masks and validates it from the event file. Everything else is
-    # the baseline, byte for byte.
-    assert (WORKFLOWS / "bookmyshow-monitor.yml").read_bytes() == baseline.replace(
-        MONITOR_ID_IN_ENV_BASELINE, MONITOR_ID_FROM_EVENT)
+    # The two authorized differences are event-file monitor ID handling and
+    # the final Git publication step. Everything before publication is fixed.
+    publication = b"      - name: Commit state\n"
+    current = (WORKFLOWS / "bookmyshow-monitor.yml").read_text(encoding="utf-8").encode()
+    assert publication in current and publication in baseline
+    assert current.split(publication, 1)[0] == baseline.replace(
+        MONITOR_ID_IN_ENV_BASELINE, MONITOR_ID_FROM_EVENT).split(publication, 1)[0]
     wf = load("bookmyshow-monitor.yml")
     assert wf["concurrency"] == {"group": "bookmyshow-monitor", "cancel-in-progress": False}
     assert wf["permissions"] == {"contents": "write", "actions": "write"}
