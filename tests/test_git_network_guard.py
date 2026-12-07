@@ -32,13 +32,16 @@ def snapshot() -> dict:
     real checkout: HEAD, the remote-tracking ref, the remotes, the work tree,
     .git/config, and the worker's own state files in the Git directory."""
     git_dir = Path(git("-C", str(ROOT), "rev-parse", "--absolute-git-dir").stdout.strip())
+    # In a worktree (CI's candidate job runs in one) the per-worktree Git
+    # directory holds the worker's files; config lives in the common one.
+    common = Path(git("-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
     return {
         "head": git("-C", str(ROOT), "rev-parse", "HEAD").stdout,
         "origin_main": git("-C", str(ROOT), "rev-parse", "--verify", "-q", "refs/remotes/origin/main").stdout,
         "remotes": git("-C", str(ROOT), "remote", "-v").stdout,
         "status": git("-C", str(ROOT), "status", "--porcelain").stdout,
-        "config": hashlib.sha256((git_dir / "config").read_bytes()).hexdigest(),
-        "worker_files": sorted(p.name for p in git_dir.glob("ticketradar-*")),
+        "config": hashlib.sha256((common / "config").read_bytes()).hexdigest(),
+        "worker_files": sorted({str(p) for d in (git_dir, common) for p in d.glob("ticketradar-*")}),
     }
 
 
