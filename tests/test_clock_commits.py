@@ -710,3 +710,86 @@ def test_a_kill_at_any_git_step_of_a_pull_loses_neither_the_mark_nor_the_clock(r
         assert worker.publish_final_state(attempts=1) is True, step
         published = json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]
         assert published["at"] == newest and published.get("relist", False) is relist, step
+
+
+# ── Codex blockers: patch-equivalent drop, timeout mid-rebase, older remote ──
+def test_blocker1_a_patch_equivalent_recovery_commit_is_reapplied_not_lost(repo, remote, isolated_data):
+    """Upstream independently applies the same change as the local recovery
+    commit and then reverts it: rebase drops the local commit as
+    patch-equivalent. Publication must re-apply the saved mark against the
+    fetched remote, and no attempt may report success without it."""
+    origin, pred = remote
+    marked = clock_text("2026-12-06T22:49:00+05:30", relist=True)
+    (isolated_data / "discovery.json").write_text(marked, encoding="utf-8")
+    git(repo, "commit", "-qam", "recovery (local, unpushed)")
+    (pred / "data" / "discovery.json").write_text(marked, encoding="utf-8")
+    git(pred, "commit", "-qam", "same patch upstream")
+    git(pred, "revert", "--no-edit", "HEAD")
+    git(pred, "push", "-q", "origin", "HEAD:main")
+    for attempt in (1, 2):
+        ok = worker.publish_final_state(attempts=1)
+        remote_clock = json.loads(git(origin, "show", "main:data/discovery.json"))
+        has_mark = (remote_clock.get(CITY) or {}).get("relist") is True
+        assert not ok or has_mark, f"attempt {attempt} reported success without the mark"
+    assert ok and has_mark
+
+
+TIMEOUT_AT_CONTINUE = """
+import subprocess, sys
+from pathlib import Path
+from monitor import worker
+worker.REPO_ROOT = Path(sys.argv[1])
+real = worker._git
+def git(*args, **kw):
+    if "--continue" in args:
+        raise subprocess.TimeoutExpired(["git", *args], 1)
+    return real(*args, **kw)
+worker._git = git
+print(worker.git_pull())
+"""
+
+
+def test_blocker2_a_timeout_during_rebase_continue_never_loses_the_held_clock(repo, remote, isolated_data):
+    import os
+    import sys
+
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:45:00+05:30", relist=True))
+    git(repo, "commit", "-qam", "local recovery commit (unpushed)")
+    newest = "2026-12-06T22:49:00+05:30"
+    (isolated_data / "discovery.json").write_text(clock_text(newest, relist=True))   # routine, held
+    predecessor_pushes(pred, clock_text("2026-12-06T22:44:00+05:30"))                  # conflicts with it
+    result = subprocess.run([sys.executable, "-c", TIMEOUT_AT_CONTINUE, str(repo)], cwd=ROOT, capture_output=True,
+                            text=True, env={**os.environ, "PYTHONPATH": str(ROOT), "GITHUB_REF_NAME": "main"})
+    assert result.stdout.strip().splitlines()[-1] == "False", result.stderr[-1500:]
+    # A fresh process recovers and publishes the newest timestamp.
+    assert worker.publish_final_state(attempts=1) is True
+    published = json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]
+    assert published["at"] == newest and published["relist"] is True
+
+
+def test_blocker3_a_remote_clock_moved_backwards_is_not_accepted_and_retry_restores_it(repo, remote,
+                                                                                       isolated_data):
+    origin, pred = remote
+    newest = "2026-12-06T22:49:00+05:30"
+    (isolated_data / "discovery.json").write_text(clock_text(newest, relist=True))
+    assert worker.publish_final_state(attempts=1) is True
+    git(pred, "pull", "-q", "origin", "main")
+    predecessor_pushes(pred, clock_text("2026-12-06T22:44:00+05:30", relist=True), "older clock, descendant")
+    assert worker._remote_has_everything() is False                   # the remote went backwards
+    assert worker.publish_final_state(attempts=1) is True              # retry restores the newest
+    assert json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]["at"] == newest
+    assert worker._remote_has_everything() is True
+
+
+def test_the_intended_clock_is_kept_until_the_remote_is_verified(repo, remote, isolated_data):
+    origin, pred = remote
+    (isolated_data / "discovery.json").write_text(clock_text("2026-12-06T22:49:00+05:30", relist=True))
+    intended = worker._git_dir_file(worker.INTENDED_CLOCK)
+    hidden = origin.with_name("origin-offline.git")
+    origin.rename(hidden)
+    assert worker.publish_final_state(attempts=1) is False
+    assert json.loads(intended.read_text())[CITY]["relist"] is True        # kept for the retry
+    hidden.rename(origin)
+    assert worker.publish_final_state(attempts=1) is True
+    assert not intended.exists()                                            # removed only once verified
