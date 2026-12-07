@@ -650,3 +650,32 @@ def hyd_detail(payload: dict) -> list[dict]:
     a show now keeps (``Showtime.event_format``) beside its screen's name.
     """
     return [build_payload([]) if sibling else payload for sibling in _HYD_SIBLING_READS]
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Never touch the real Git remote
+# ──────────────────────────────────────────────────────────────────────────
+#: Network Git verbs. A test that runs the worker's Git code against the
+#: repository it runs in (``worker.REPO_ROOT`` left as is) must never reach
+#: ``origin``: a segment test with ``GITHUB_REF_NAME=main`` once pushed a
+#: local checkout's HEAD to the real main branch. Tests that exercise Git use
+#: their own temporary repositories and remotes, which this leaves alone.
+_REMOTE_GIT = {"push", "fetch", "pull", "ls-remote", "remote"}
+
+
+@pytest.fixture(autouse=True)
+def never_touch_the_real_git_remote(monkeypatch):
+    import subprocess
+
+    from monitor import worker
+
+    real_root = Path(__file__).resolve().parents[1]
+    real_git = worker._git
+
+    def guarded(*args, **kwargs):
+        if Path(worker.REPO_ROOT).resolve() == real_root and _REMOTE_GIT & set(args):
+            return subprocess.CompletedProcess(["git", *args], 128, "",
+                                               "blocked in tests: the real remote is never contacted")
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "_git", guarded)

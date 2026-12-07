@@ -824,3 +824,13 @@ def test_a_timestamp_learned_during_publication_is_verified_and_kept_until_publi
     published = json.loads(git(origin, "show", "main:data/discovery.json"))[CITY]
     assert published["at"] == "2026-12-06T22:55:00+05:30" and published["relist"] is True
     assert not worker._git_dir_file(worker.INTENDED_CLOCK).exists()
+
+
+def test_no_test_can_reach_the_real_remote():
+    """The guard in conftest: with the real repository as REPO_ROOT, every
+    network Git verb is refused without contacting origin."""
+    for args in (("push", "--quiet", "origin", "HEAD:main"), ("fetch", "--quiet", "origin", "main"),
+                 ("-c", "x=y", "pull", "origin", "main")):
+        result = worker._git(*args)
+        assert result.returncode == 128 and "blocked in tests" in result.stderr
+    assert worker.publish_final_state(attempts=1) is False
