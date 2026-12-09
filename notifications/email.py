@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import smtplib
+import ssl
 import threading
 import time
 from collections import deque
@@ -31,6 +32,9 @@ from monitor.policy import InvalidRecipient, normalise_recipient
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
+#: Gmail's submission port. Tried when 465 fails before login: same server,
+#: same credential, STARTTLS instead of implicit TLS.
+SMTP_STARTTLS_PORT = 587
 SMTP_TIMEOUT = 30
 SENDER_NAME = "Movie Ticket Radar"
 
@@ -64,15 +68,15 @@ def credentials() -> tuple[str, str]:
     but there is no file-based or hard-coded path — if neither is configured
     this raises rather than silently not sending.
     """
-    address = os.environ.get("GMAIL_ADDRESS", "").strip()
-    password = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
+    address = _clean_address(os.environ.get("GMAIL_ADDRESS", ""))
+    password = _clean_password(os.environ.get("GMAIL_APP_PASSWORD", ""))
 
     if not (address and password):
         try:
             import streamlit as st
 
-            address = address or str(st.secrets.get("GMAIL_ADDRESS", "")).strip()
-            password = password or str(st.secrets.get("GMAIL_APP_PASSWORD", "")).strip()
+            address = address or _clean_address(str(st.secrets.get("GMAIL_ADDRESS", "")))
+            password = password or _clean_password(str(st.secrets.get("GMAIL_APP_PASSWORD", "")))
         except Exception:
             pass
 
@@ -82,6 +86,27 @@ def credentials() -> tuple[str, str]:
             "(GitHub Actions secrets for the worker, Streamlit secrets for the app)."
         )
     return address, password
+
+
+#: Characters a copy from a web page or a password manager can carry along
+#: invisibly. None of them can be part of an address or an app password.
+_INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"))
+
+
+def _clean_address(raw: str) -> str:
+    return raw.translate(_INVISIBLE).strip().strip("\"'").strip()
+
+
+def _clean_password(raw: str) -> str:
+    """Google shows an app password as four groups of four letters
+    ("abcd efgh ijkl mnop"); the spaces are display only. Stored with them —
+    or with a non-breaking space from the copy — it is still the same 16
+    letters, so send exactly those. Anything else is passed through as typed."""
+    value = raw.translate(_INVISIBLE).strip()
+    squeezed = "".join(value.split())
+    if len(squeezed) == 16 and squeezed.isascii() and squeezed.isalpha():
+        return squeezed
+    return value
 
 
 def is_configured() -> bool:
@@ -108,7 +133,11 @@ CONNECT_RETRY_PAUSE = 3.0
 _sleep = time.sleep
 
 
-class _DeliverySMTP(smtplib.SMTP_SSL):
+def _tls_context() -> ssl.SSLContext:
+    return ssl.create_default_context()
+
+
+class _Tracking:
     """Track when the server has invited us to transmit the message body,
     and what it last refused — so a dropped connection can say why."""
 
@@ -164,6 +193,23 @@ class _DeliverySMTP(smtplib.SMTP_SSL):
         return code, reply
 
 
+class _DeliverySMTP(_Tracking, smtplib.SMTP_SSL):
+    """Implicit TLS on 465 — the route that delivered every alert so far."""
+
+    def secure(self) -> None:
+        pass
+
+
+class _DeliverySTARTTLS(_Tracking, smtplib.SMTP):
+    """Plain connection on 587 upgraded with STARTTLS before any credential
+    is sent. A server that will not upgrade fails here, before login."""
+
+    def secure(self) -> None:
+        self.ehlo()
+        self.starttls(context=_tls_context())
+        self.ehlo()
+
+
 class _BeforeLogin(NotificationError):
     """Failed before any credential was offered — safe to connect once more."""
 
@@ -217,15 +263,29 @@ def _failure(exc: OSError, stage: str, server: _DeliverySMTP | None) -> Notifica
     return error(f"Could not send mail: {name} — {detail}.")
 
 
-def _deliver(msg: EmailMessage, address: str, password: str) -> None:
+def _route(route: str) -> type:
+    # Looked up at call time, so a test can stand in for either.
+    return _DeliverySMTP if route == "ssl" else _DeliverySTARTTLS
+
+
+def _port(route: str) -> int:
+    return SMTP_PORT if route == "ssl" else SMTP_STARTTLS_PORT
+
+
+def _deliver(msg: EmailMessage | None, address: str, password: str, route: str = "ssl") -> None:
     accepted = False
     uncertain = None
     server = None
     stage = "connect"
     try:
-        with _DeliverySMTP(SMTP_HOST, SMTP_PORT, timeout=SMTP_TIMEOUT) as server:
+        with _route(route)(SMTP_HOST, _port(route), timeout=SMTP_TIMEOUT) as server:
             stage = "login"
+            server.secure()
             server.login(address, password)
+            if msg is None:
+                # A login check: QUIT on the way out, no message.
+                accepted = True
+                return
             stage = "send"
             try:
                 server.send_message(msg)
@@ -238,7 +298,8 @@ def _deliver(msg: EmailMessage, address: str, password: str) -> None:
         # The context manager sends QUIT after DATA was accepted. A failed
         # teardown must not re-arm an alert that Gmail already accepted.
         if accepted:
-            print(f"[email] SMTP cleanup failed after acceptance ({type(exc).__name__})")
+            if msg is not None:
+                print(f"[email] SMTP cleanup failed after acceptance ({type(exc).__name__})")
             return
         if uncertain is not None:
             raise DeliveryUncertain(f"SMTP acceptance is unknown ({uncertain})") from None
@@ -256,7 +317,7 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
     except InvalidRecipient as exc:
         raise NotificationError(str(exc)) from None
 
-    address, password = credentials()
+    address, password = _usable_credentials()
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = formataddr((SENDER_NAME, address))
@@ -264,18 +325,44 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
     msg.set_content(text)
     msg.add_alternative(html, subtype="html")
 
+    _over_either_port(msg, address, password)
+    print(f"[email] sent '{subject}' to {_mask(to)}")
+
+
+def _usable_credentials() -> tuple[str, str]:
+    address, password = credentials()
+    if not password.isascii():
+        # smtplib would fail with UnicodeEncodeError mid-login; an app
+        # password is 16 ASCII letters, so this one cannot be right.
+        raise NotificationError(
+            "GMAIL_APP_PASSWORD contains characters a Gmail app password never has. "
+            "Paste the 16-letter app password again.")
+    return address, password
+
+
+def _over_either_port(msg: EmailMessage | None, address: str, password: str) -> str:
+    """465 first; if that fails before any credential was offered, 587 with
+    STARTTLS. Nothing after AUTH is retried here — the caller owns that."""
     try:
-        _deliver(msg, address, password)
+        _deliver(msg, address, password, "ssl")
+        return f"{SMTP_HOST}:{SMTP_PORT}"
     except _BeforeLogin as first:
-        print(f"[email] {first} Connecting once more.")
+        print(f"[email] {first} Trying port {SMTP_STARTTLS_PORT} (STARTTLS).")
         _sleep(CONNECT_RETRY_PAUSE)
         try:
-            _deliver(msg, address, password)
+            _deliver(msg, address, password, "starttls")
         except _BeforeLogin as second:
             # Callers see a plain NotificationError, as before.
-            raise NotificationError(str(second)) from None
+            raise NotificationError(f"{second} (Port {SMTP_PORT} first: {first})") from None
+        return f"{SMTP_HOST}:{SMTP_STARTTLS_PORT}"
 
-    print(f"[email] sent '{subject}' to {_mask(to)}")
+
+def verify_login() -> str:
+    """Log in to Gmail and QUIT — no message, no recipient. Returns the route
+    that worked, or raises :class:`NotificationError` saying exactly why not.
+    This is how the worker proves its credential without sending anything."""
+    address, password = _usable_credentials()
+    return _over_either_port(None, address, password)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -691,6 +778,9 @@ def send_test_email(to: str) -> None:
 if __name__ == "__main__":  # pragma: no cover
     import sys
 
+    if sys.argv[1:] == ["--check-login"]:
+        print(f"[email] Gmail login OK via {verify_login()} — no message sent")
+        raise SystemExit(0)
     recipient = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("GMAIL_ADDRESS", "")
     send_test_email(recipient)
 
@@ -705,4 +795,5 @@ __all__ = [
     "send_change_email",
     "send_email",
     "send_test_email",
+    "verify_login",
 ]

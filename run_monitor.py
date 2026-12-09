@@ -128,6 +128,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.loop:
+            # Production worker only (see notifications.fallback.enabled):
+            # prove the Gmail credential with a login, no message, off the
+            # check path. A failure opens a GitHub issue, which notifies the owner.
+            from notifications import fallback
+
+            fallback.check_login_in_background()
             loop = run_loop(
                 max_minutes=max(1, args.max_minutes),
                 poll_seconds=max(5, args.poll_seconds),

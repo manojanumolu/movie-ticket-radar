@@ -95,6 +95,7 @@ def test_a_greeting_refusal_reports_gmails_code(monkeypatch):
     monkeypatch.setenv("GMAIL_ADDRESS", "sender@example.com")
     monkeypatch.setenv("GMAIL_APP_PASSWORD", PASSWORD)
     monkeypatch.setattr(mail, "_DeliverySMTP", refuse)
+    monkeypatch.setattr(mail, "_DeliverySTARTTLS", refuse)
     with pytest.raises(mail.NotificationError, match="Gmail answered CONNECT with SMTP 421"):
         send()
 
@@ -122,9 +123,10 @@ def test_the_auth_exchange_is_never_recorded(monkeypatch):
 def test_a_failure_before_login_is_retried_once_and_delivers_once(monkeypatch, capsys, first):
     smtp = install_smtp(monkeypatch, [first, "confirmed"])
     send()
-    assert smtp.connections == 2
+    assert smtp.connections == 2 and smtp.ports == [465, 587]      # then Gmail's STARTTLS port
+    assert smtp.tls_upgrades == 1
     assert smtp.accepted == 1 and smtp.commands.count("BODY") == 1
-    assert "Connecting once more" in capsys.readouterr().out
+    assert "Trying port 587 (STARTTLS)" in capsys.readouterr().out
 
 
 def test_the_reconnect_happens_at_most_once(monkeypatch):
@@ -240,3 +242,101 @@ def test_the_test_button_has_no_recipient_but_the_account(monkeypatch):
     with pytest.raises(mail.NotificationError, match="no usable email"):
         mail.send_account_test_email("uid-1", "")
     assert smtp.connections == 0
+
+
+# ── Port 587 with STARTTLS ───────────────────────────────────────────────
+def test_on_587_the_credential_is_sent_only_after_the_tls_upgrade(monkeypatch):
+    smtp = install_smtp(monkeypatch, ["greeting_close", "confirmed"])
+    send()
+    second = smtp.commands[smtp.commands.index("EHLO"):]
+    assert second[:4] == ["EHLO", "STARTTLS", "EHLO", "AUTH"]
+    assert smtp.tls_upgrades == 1
+
+
+def test_a_587_server_that_refuses_starttls_never_sees_the_credential(monkeypatch):
+    smtp = install_smtp(monkeypatch, ["greeting_close", "starttls_refused"])
+    with pytest.raises(mail.NotificationError) as error:
+        send()
+    assert "AUTH" not in smtp.commands and smtp.auth_lines == []
+    assert "Port 465 first" in str(error.value)
+
+
+def test_both_ports_failing_reports_both(monkeypatch):
+    smtp = install_smtp(monkeypatch, ["ehlo_421", "greeting_close"])
+    with pytest.raises(mail.NotificationError) as error:
+        send()
+    assert smtp.ports == [465, 587]
+    assert "SMTP 421" in str(error.value) and "closed the connection while connecting" in str(error.value)
+
+
+def test_a_timeout_before_login_falls_back_to_587(monkeypatch):
+    smtp = install_smtp(monkeypatch, ["greeting_timeout", "confirmed"])
+    send()
+    assert smtp.ports == [465, 587] and smtp.accepted == 1
+
+
+def test_a_timeout_after_the_body_is_uncertain_and_not_retried(monkeypatch):
+    smtp = install_smtp(monkeypatch, ["final_reply_timeout", "confirmed"])
+    with pytest.raises(mail.DeliveryUncertain):
+        send()
+    assert smtp.ports == [465]
+
+
+# ── The stored credential, as pasted ─────────────────────────────────────
+def _plain_password(smtp) -> str:
+    line = smtp.auth_lines[0].split()[2]
+    return base64.b64decode(line).split(b"\0")[2].decode()
+
+
+@pytest.mark.parametrize("stored", [
+    "abcd efgh ijkl mnop", "abcdefghijklmnop", " abcd\u00a0efgh\u00a0ijkl\u00a0mnop ",
+    "\u200babcdefghijklmnop\ufeff", "abcd efgh ijkl mnop\n",
+])
+def test_an_app_password_is_sent_as_its_16_letters_however_it_was_pasted(monkeypatch, stored):
+    smtp = install_smtp(monkeypatch, "confirmed")
+    monkeypatch.setenv("GMAIL_APP_PASSWORD", stored)
+    send()
+    assert _plain_password(smtp) == "abcdefghijklmnop"
+
+
+def test_a_password_that_is_not_an_app_password_is_sent_as_typed(monkeypatch):
+    smtp = install_smtp(monkeypatch, "confirmed")
+    monkeypatch.setenv("GMAIL_APP_PASSWORD", "  my pass word ")
+    send()
+    assert _plain_password(smtp) == "my pass word"
+
+
+def test_a_non_ascii_password_is_refused_before_connecting(monkeypatch):
+    smtp = install_smtp(monkeypatch, "confirmed")
+    monkeypatch.setenv("GMAIL_APP_PASSWORD", "abcdéfghijklmnop")
+    with pytest.raises(mail.NotificationError, match="16-letter app password"):
+        send()
+    assert smtp.connections == 0
+
+
+@pytest.mark.parametrize("stored", ['"sender@example.com"', " sender@example.com\u200b", "'sender@example.com'"])
+def test_a_quoted_or_padded_sender_address_is_cleaned(monkeypatch, stored):
+    smtp = install_smtp(monkeypatch, "confirmed")
+    monkeypatch.setenv("GMAIL_ADDRESS", stored)
+    send()
+    assert b"<sender@example.com>" in smtp.message.split(b"\r\n\r\n")[0]
+
+
+# ── Login check: proves the credential without sending anything ─────────
+def test_verify_login_authenticates_and_sends_no_message(monkeypatch):
+    smtp = install_smtp(monkeypatch, "confirmed")
+    assert mail.verify_login() == "smtp.gmail.com:465"
+    assert smtp.commands == ["EHLO", "AUTH", "QUIT"]
+    assert smtp.accepted == 0 and smtp.message == b""
+
+
+def test_verify_login_reports_a_rejected_credential(monkeypatch):
+    install_smtp(monkeypatch, "auth_reject_close")
+    with pytest.raises(mail.NotificationError, match=r"rejected the login \(SMTP 535"):
+        mail.verify_login()
+
+
+def test_verify_login_uses_587_when_465_is_refused(monkeypatch):
+    smtp = install_smtp(monkeypatch, ["ehlo_421", "confirmed"])
+    assert mail.verify_login() == "smtp.gmail.com:587"
+    assert "MAIL" not in smtp.commands and smtp.accepted == 0

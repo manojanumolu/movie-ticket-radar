@@ -22,17 +22,26 @@ class SMTPProtocol:
         self.outcome = self._sequence[0] if self._sequence else outcome
         self.commands = []
         self.connections = 0
+        #: The port each connection went to (465 implicit TLS, 587 STARTTLS).
+        self.ports = []
+        self.tls_upgrades = 0
+        #: Raw AUTH lines — fixture credentials only, for asserting what was sent.
+        self.auth_lines = []
         self.accepted = 0
         self.message = b""
         self._reset()
 
     def _reset(self):
-        greeting = b"" if self.outcome == "greeting_close" else b"220 fixture.example ESMTP\r\n"
+        greeting = (b"" if self.outcome == "greeting_close"
+                    else TimeoutError("waiting for greeting") if self.outcome == "greeting_timeout"
+                    else b"220 fixture.example ESMTP\r\n")
         self.replies = deque([greeting])
         self._body_next = False
         self.closed = False
 
-    def connect(self, _host, _port, _timeout):
+    def connect(self, _host, port, _timeout):
+        self.ports.append(port)
+        self.port = port
         if self._sequence:
             self.outcome = self._sequence.popleft() if len(self._sequence) > 1 else self._sequence[0]
         self.connections += 1
@@ -79,9 +88,17 @@ class SMTPProtocol:
             elif self.outcome.startswith("auth_"):
                 # Gmail advertises both; smtplib tries PLAIN, then LOGIN.
                 self.replies.extend([b"250-fixture.example\r\n", b"250 AUTH LOGIN PLAIN\r\n"])
+            elif getattr(self, "port", 465) == 587:
+                self.replies.extend([b"250-fixture.example\r\n", b"250-STARTTLS\r\n", b"250 AUTH PLAIN\r\n"])
             else:
                 self.replies.extend([b"250-fixture.example\r\n", b"250 AUTH PLAIN\r\n"])
+        elif command == "STARTTLS":
+            if self.outcome == "starttls_refused":
+                self.replies.append(b"454 4.7.0 TLS not available fixture\r\n")
+            else:
+                self.replies.append(b"220 ready to start TLS\r\n")
         elif command == "AUTH":
+            self.auth_lines.append(data)
             if self.outcome == "auth_reject":
                 self.replies.append(GMAIL_535)
             elif self.outcome == "auth_reject_close":
@@ -126,9 +143,26 @@ class SMTPProtocol:
         pass
 
 
+class _FixtureTLS:
+    """Stands in for ssl.SSLContext: the STARTTLS upgrade keeps the same
+    scripted socket (the handshake itself is the standard library's job)."""
+
+    def __init__(self, transport):
+        self.transport = transport
+
+    def wrap_socket(self, sock, server_hostname=None):
+        assert server_hostname == "smtp.gmail.com"
+        self.transport.tls_upgrades += 1
+        return sock
+
+
 def install_smtp(monkeypatch, outcome):
+    from notifications import email
+
     transport = SMTPProtocol(outcome)
     monkeypatch.setenv("GMAIL_ADDRESS", "sender@example.com")
     monkeypatch.setenv("GMAIL_APP_PASSWORD", "fixture-password")
     monkeypatch.setattr(SMTP_SSL, "_get_socket", staticmethod(transport.connect))
+    monkeypatch.setattr(smtplib.SMTP, "_get_socket", staticmethod(transport.connect))
+    monkeypatch.setattr(email, "_tls_context", lambda: _FixtureTLS(transport))
     return transport

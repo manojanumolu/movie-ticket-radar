@@ -52,6 +52,13 @@ MONITOR_ID_FROM_EVENT = b"""          # Dispatch inputs reach the shell as varia
           fi"""
 
 
+#: The third authorized difference: the token may open the GitHub issue that
+#: carries a ticket alert Gmail could not confirm (notifications.fallback).
+ISSUES_BASELINE = b"  actions: write    # dispatch the next segment\n"
+ISSUES_GRANTED = ISSUES_BASELINE + (
+    b"  issues: write     # email safeguard: a ticket alert Gmail could not confirm goes to a GitHub issue\n")
+
+
 def test_the_monitor_workflow_is_the_proven_baseline_segment_loop():
     """Keep the production triggers, setup and segment execution identical."""
     baseline = subprocess.check_output(
@@ -63,10 +70,11 @@ def test_the_monitor_workflow_is_the_proven_baseline_segment_loop():
     current = (WORKFLOWS / "bookmyshow-monitor.yml").read_text(encoding="utf-8").encode()
     assert publication in current and publication in baseline
     assert current.split(publication, 1)[0] == baseline.replace(
-        MONITOR_ID_IN_ENV_BASELINE, MONITOR_ID_FROM_EVENT).split(publication, 1)[0]
+        MONITOR_ID_IN_ENV_BASELINE, MONITOR_ID_FROM_EVENT).replace(
+        ISSUES_BASELINE, ISSUES_GRANTED).split(publication, 1)[0]
     wf = load("bookmyshow-monitor.yml")
     assert wf["concurrency"] == {"group": "bookmyshow-monitor", "cancel-in-progress": False}
-    assert wf["permissions"] == {"contents": "write", "actions": "write"}
+    assert wf["permissions"] == {"contents": "write", "actions": "write", "issues": "write"}
     [job] = wf["jobs"].values()
     assert job["environment"] == "production"
     [run] = [s for s in job["steps"] if "run_monitor.py" in s.get("run", "")]
