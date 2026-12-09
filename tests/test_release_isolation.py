@@ -66,6 +66,11 @@ ALLU_FAILURE_ALERTS = ["monitor/failure_alerts.py"]
 #: The monitoring watchdog: is the worker still checking the running monitors?
 #: Read-only, run by its own scheduled workflow (monitor-watchdog.yml).
 MONITOR_WATCHDOG = ["monitor/watchdog.py"]
+#: A ticket alert Gmail could not confirm also goes to a GitHub issue, and
+#: each worker segment proves its Gmail login without sending (the monitor
+#: workflow's `issues: write`; email.py, checker.py, run_monitor.py and the
+#: workflow are already listed above).
+EMAIL_SAFEGUARDS = ["notifications/fallback.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -74,7 +79,8 @@ def test_production_runtime_files_match_the_baseline():
                              + SMTP_ACCEPTANCE + CATALOGUE_DETAIL_WARNINGS
                              + EXPEDITED_DISCOVERY + SESSION_RESTORE_RESILIENCE
                              + CATALOGUE_SCHEDULE + CATALOGUE_NEXT_SYNC_DISPLAY
-                             + ALLU_FAILURE_ALERTS + MONITOR_WATCHDOG), changed
+                             + ALLU_FAILURE_ALERTS + MONITOR_WATCHDOG
+                             + EMAIL_SAFEGUARDS), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
