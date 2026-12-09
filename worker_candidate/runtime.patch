@@ -525,21 +525,13 @@ index d277f83..43346b8 100644
      """The worker's read: on Firestore, only ACTIVE monitors (see the store);
      on JSON, the file. Never cached — the worker has no session to cache in,
 diff --git a/notifications/email.py b/notifications/email.py
-index 68cf771..214f1c1 100644
+index 3faa619..9965a5d 100644
 --- a/notifications/email.py
 +++ b/notifications/email.py
-@@ -16,6 +16,7 @@ from __future__ import annotations
- import os
- import re
- import smtplib
-+import ssl
- import threading
- import time
- from collections import deque
-@@ -257,12 +258,7 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
+@@ -318,12 +318,7 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
          raise NotificationError(str(exc)) from None
  
-     address, password = credentials()
+     address, password = _usable_credentials()
 -    msg = EmailMessage()
 -    msg["Subject"] = subject
 -    msg["From"] = formataddr((SENDER_NAME, address))
@@ -548,10 +540,10 @@ index 68cf771..214f1c1 100644
 -    msg.add_alternative(html, subtype="html")
 +    msg = _message(address, to, subject, html, text)
  
-     try:
-         _deliver(msg, address, password)
-@@ -278,6 +274,64 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
+     _over_either_port(msg, address, password)
      print(f"[email] sent '{subject}' to {_mask(to)}")
+@@ -365,6 +360,64 @@ def verify_login() -> str:
+     return _over_either_port(None, address, password)
  
  
 +def _message(address, to, subject, html, text):
