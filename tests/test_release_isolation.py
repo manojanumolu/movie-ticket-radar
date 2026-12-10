@@ -71,6 +71,9 @@ MONITOR_WATCHDOG = ["monitor/watchdog.py"]
 #: workflow's `issues: write`; email.py, checker.py, run_monitor.py and the
 #: workflow are already listed above).
 EMAIL_SAFEGUARDS = ["notifications/fallback.py"]
+#: Each segment's end starts a supervisor that waits for the successor's first
+#: check and restarts the chain if none comes (7–8 Dec: 9 h 32 min unchecked).
+HANDOVER_SUPERVISOR = ["monitor/supervisor.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -80,7 +83,7 @@ def test_production_runtime_files_match_the_baseline():
                              + EXPEDITED_DISCOVERY + SESSION_RESTORE_RESILIENCE
                              + CATALOGUE_SCHEDULE + CATALOGUE_NEXT_SYNC_DISPLAY
                              + ALLU_FAILURE_ALERTS + MONITOR_WATCHDOG
-                             + EMAIL_SAFEGUARDS), changed
+                             + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
@@ -106,9 +109,10 @@ def test_only_test_ci_can_change_on_release():
     # bookmyshow-monitor.yml: only the monitor ID's route out of the step env
     # (test_single_pass_monitor pins the exact change).
     # monitor-watchdog.yml: the read-only monitoring watchdog (monitor/watchdog.py).
+    # monitor-supervisor.yml: the handover supervisor (monitor/supervisor.py).
     assert changed == [".github/workflows/bookmyshow-monitor.yml", ".github/workflows/catalogue-sync.yml",
-                       ".github/workflows/monitor-maintenance.yml", ".github/workflows/monitor-watchdog.yml",
-                       ".github/workflows/tests.yml"]
+                       ".github/workflows/monitor-maintenance.yml", ".github/workflows/monitor-supervisor.yml",
+                       ".github/workflows/monitor-watchdog.yml", ".github/workflows/tests.yml"]
     catalogue = git("show", "HEAD:.github/workflows/catalogue-sync.yml")
     assert re.findall(r'cron:\s*"([^"]+)"', catalogue) == ["17 1,7,13,19 * * *", "47 2,8,14,20 * * *", "37 4,10,16,22 * * *"]
     tests = git("show", "HEAD:.github/workflows/tests.yml")
