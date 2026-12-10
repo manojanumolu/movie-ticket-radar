@@ -355,6 +355,11 @@ def no_smtp(monkeypatch):
         raise AssertionError("a test tried to open a real SMTP connection")
 
     monkeypatch.setattr(smtplib.SMTP_SSL, "_get_socket", explode)
+    monkeypatch.setattr(smtplib.SMTP, "_get_socket", explode)
+    # The one reconnect after a pre-login failure waits a few seconds; never in a test.
+    from notifications import email
+
+    monkeypatch.setattr(email, "_sleep", lambda seconds: None)
 
 
 # ──────────────────────────────────────────────────────────────────────────

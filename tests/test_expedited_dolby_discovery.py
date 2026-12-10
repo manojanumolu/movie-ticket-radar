@@ -2423,6 +2423,152 @@ def test_lost_smtp_confirmation_does_not_resend_the_alert(firestore, monkeypatch
     assert smtp.accepted == 1
 
 
+# ── Dec 2026: the real TICKETS_LIVE email through Gmail's failure modes ──
+# The Settings page showed "Could not send mail: SMTPServerDisconnected".
+# These drive the worker's own path — AVAILABLE read from BookMyShow, the
+# TICKETS_LIVE change, the reservation, real smtplib against a scripted
+# Gmail — and assert the alert is delivered exactly once, to the monitor's
+# recipient, whatever Gmail did first.
+def _notified(firestore, monitor_id):
+    return firestore.docs[("monitor_state", monitor_id)]["targets"][ALLU_DOLBY.key].get("notified_availability")
+
+
+@pytest.mark.parametrize("first", ["auth_reject_close", "auth_534_close", "mail_disconnect", "data_reject"])
+def test_a_failed_tickets_live_send_is_rearmed_and_delivered_once_next_check(firestore, monkeypatch, at, first):
+    from tests.smtp_protocol import install_smtp
+
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu, _ = _allu_with_prior_state(firestore, at)
+    smtp = install_smtp(monkeypatch, [first, "confirmed"])
+
+    report = checker.run_once(at=at, mirror=False)
+    assert report.emails_sent == 0 and smtp.accepted == 0
+    assert report.email_errors                                                  # reported, not swallowed
+    assert _notified(firestore, allu.id) != Availability.AVAILABLE.value       # not marked as delivered
+    assert firestore.docs[("monitor_state", allu.id)]["last_email_error"]      # the reason is kept
+
+    report = checker.run_once(at=at + timedelta(minutes=5), mirror=False)
+    assert report.emails_sent == 1 and smtp.accepted == 1
+    assert b"To: watcher@example.com" in smtp.message                          # the monitor's recipient
+    assert b"AVAILABLE" in smtp.message or b"LIVE" in smtp.message
+    assert _notified(firestore, allu.id) == Availability.AVAILABLE.value
+    assert firestore.docs[("monitor_state", allu.id)]["last_email_error"] == ""
+
+    for step in (10, 15, 20):                                                 # never again while it stays open
+        checker.run_once(at=at + timedelta(minutes=step), mirror=False)
+    assert smtp.accepted == 1 and smtp.commands.count("BODY") == 1
+
+
+@pytest.mark.parametrize("first", ["ehlo_421", "greeting_close", "connect_failure"])
+def test_a_tickets_live_send_dropped_before_login_is_delivered_in_the_same_check(firestore, monkeypatch, at, first):
+    from tests.smtp_protocol import install_smtp
+
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu, _ = _allu_with_prior_state(firestore, at)
+    smtp = install_smtp(monkeypatch, [first, "confirmed"])
+
+    report = checker.run_once(at=at, mirror=False)
+    assert report.emails_sent == 1 and not report.email_errors
+    assert smtp.connections == 2 and smtp.accepted == 1
+    assert _notified(firestore, allu.id) == Availability.AVAILABLE.value
+    checker.run_once(at=at + timedelta(minutes=5), mirror=False)
+    assert smtp.accepted == 1
+
+
+@pytest.fixture
+def github_issues(monkeypatch):
+    """The fallback channel, enabled as in production, against a fake API."""
+    from notifications import fallback
+    from tests.test_email_fallback import FakeGitHub
+
+    api = FakeGitHub()
+    monkeypatch.setattr(fallback, "_announced", set())
+    monkeypatch.setattr(fallback, "_default_api", lambda: api)
+    return api
+
+
+def test_a_tickets_live_alert_gmail_refuses_reaches_github_once_and_email_later(
+        firestore, monkeypatch, at, github_issues):
+    from tests.smtp_protocol import install_smtp
+
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu, _ = _allu_with_prior_state(firestore, at)
+    smtp = install_smtp(monkeypatch, ["auth_reject_close", "auth_reject_close", "confirmed"])
+    checker.run_once(at=at, mirror=False)
+    checker.run_once(at=at + timedelta(minutes=5), mirror=False)
+    [issue] = github_issues.posts                                        # one issue, not one per check
+    assert "TICKETS ARE LIVE" in issue["title"] and ALLU_DOLBY.venue_name in issue["title"]
+    assert "https://in.bookmyshow.com/" in issue["body"]
+    assert "retries it at every check" in issue["body"]
+    assert allu.id not in issue["title"] + issue["body"]                 # the repository is public:
+    assert "watcher@example.com" not in issue["title"] + issue["body"]   # no monitor ID, no recipient
+    assert smtp.accepted == 0
+    checker.run_once(at=at + timedelta(minutes=10), mirror=False)
+    assert smtp.accepted == 1 and b"To: watcher@example.com" in smtp.message
+    assert len(github_issues.posts) == 1
+
+
+def test_an_uncertain_tickets_live_send_also_goes_to_github(firestore, monkeypatch, at, github_issues):
+    from tests.smtp_protocol import install_smtp
+
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    _allu_with_prior_state(firestore, at)
+    smtp = install_smtp(monkeypatch, "body_disconnect")
+    checker.run_once(at=at, mirror=False)
+    [issue] = github_issues.posts
+    assert "may or may not have reached you" in issue["body"]
+    checker.run_once(at=at + timedelta(minutes=5), mirror=False)
+    assert smtp.commands.count("BODY") == 1 and len(github_issues.posts) == 1   # still never resent
+
+
+def test_a_delivered_tickets_live_alert_opens_no_issue(firestore, monkeypatch, at, github_issues):
+    from tests.smtp_protocol import install_smtp
+
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    _allu_with_prior_state(firestore, at)
+    smtp = install_smtp(monkeypatch, "confirmed")
+    checker.run_once(at=at, mirror=False)
+    assert smtp.accepted == 1 and github_issues.posts == []
+
+
+def test_a_github_outage_does_not_disturb_the_email_retry(firestore, monkeypatch, at):
+    from notifications import fallback
+    from tests.smtp_protocol import install_smtp
+    from tests.test_email_fallback import FakeGitHub
+
+    monkeypatch.setattr(fallback, "_announced", set())
+    monkeypatch.setattr(fallback, "_default_api", lambda: FakeGitHub(fail=True))
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    _allu_with_prior_state(firestore, at)
+    smtp = install_smtp(monkeypatch, ["mail_disconnect", "confirmed"])
+    checker.run_once(at=at, mirror=False)
+    checker.run_once(at=at + timedelta(minutes=5), mirror=False)
+    assert smtp.accepted == 1
+
+
+def test_an_uncertain_tickets_live_send_stays_marked_and_is_not_resent(firestore, monkeypatch, at):
+    """Gmail may have accepted it: resending risks a duplicate, so the mark
+    stands and the uncertainty is recorded (unchanged behaviour)."""
+    from tests.smtp_protocol import install_smtp
+
+    bms = BookMyShow(monkeypatch)
+    bms.publish_dolby()
+    allu, _ = _allu_with_prior_state(firestore, at)
+    smtp = install_smtp(monkeypatch, ["body_disconnect", "confirmed"])
+    report = checker.run_once(at=at, mirror=False)
+    assert report.emails_sent == 0
+    assert _notified(firestore, allu.id) == Availability.AVAILABLE.value
+    assert "unknown" in firestore.docs[("monitor_state", allu.id)]["last_email_error"]
+    checker.run_once(at=at + timedelta(minutes=5), mirror=False)
+    assert smtp.connections == 1 and smtp.commands.count("BODY") == 1
+
+
 # ══════════════════════════════════════════════════════════════════════════
 # Dec 2026 — the five-minute re-listing without the private configuration
 # ══════════════════════════════════════════════════════════════════════════

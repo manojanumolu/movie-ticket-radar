@@ -61,6 +61,7 @@ concurrency:
 permissions:
   contents: write   # commit data/
   actions: write    # dispatch the next segment
+  issues: write     # email safeguard: a ticket alert Gmail could not confirm goes to a GitHub issue
 
 jobs:
   check:

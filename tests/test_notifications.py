@@ -96,7 +96,8 @@ def test_missing_credentials_raise_rather_than_silently_not_sending(monkeypatch)
 def test_credentials_come_from_the_environment_only(monkeypatch):
     monkeypatch.setenv("GMAIL_ADDRESS", "me@gmail.com")
     monkeypatch.setenv("GMAIL_APP_PASSWORD", "abcd efgh ijkl mnop")
-    assert mail.credentials() == ("me@gmail.com", "abcd efgh ijkl mnop")
+    # Google displays app passwords in groups of four; the spaces are not part of it.
+    assert mail.credentials() == ("me@gmail.com", "abcdefghijklmnop")
 
 
 def test_rendered_email_never_contains_the_password(change, monkeypatch):
@@ -173,6 +174,9 @@ def test_auth_failure_message_does_not_leak_the_credential(monkeypatch):
 
         def __exit__(self, *a):
             return False
+
+        def secure(self):
+            pass
 
         def login(self, *a):
             raise smtplib.SMTPAuthenticationError(535, b"Bad credentials supersecretpw123")

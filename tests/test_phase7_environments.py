@@ -109,7 +109,8 @@ def test_the_environment_lines_change_nothing_else_about_the_worker():
     assert set(triggers) == {"push", "schedule", "workflow_dispatch"}
     assert triggers["push"] == {"branches": ["main"], "paths": ["data/monitors.json"]}
     assert worker["concurrency"] == {"group": "bookmyshow-monitor", "cancel-in-progress": False}
-    assert worker["permissions"] == {"contents": "write", "actions": "write"}
+    # issues: the email safeguard's fallback issue (notifications.fallback).
+    assert worker["permissions"] == {"contents": "write", "actions": "write", "issues": "write"}
     job = worker["jobs"]["check"]
     assert "needs" not in job and "outputs" not in job
     admin = load("grant-admin.yml")

@@ -1151,6 +1151,7 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
     before = MonitorState.from_dict(ms.loaded_as or {})
     before.prepared_alert = ""
     ms.prepared_alert = ""
+    from notifications import fallback
     from notifications.email import DeliveryUncertain
     print(f"[checker] {short_id(monitor.id)} — {monitor.movie.title} "
           f"({len(monitor.targets)} target(s))")
@@ -1243,6 +1244,9 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             ms.last_email_error = str(exc)
             print(f"::warning::monitor {short_id(monitor.id)}: {exc}; delivery will not be retried", flush=True)
             _keep_notification(before, ms, change.target_key)
+            # Not re-sent (it may have arrived), but not left to chance either:
+            # the alert also goes to GitHub, which notifies the owner.
+            fallback.alert_undelivered(monitor, change, str(exc), uncertain=True)
             continue
         except Exception as exc:  # noqa: BLE001 - retried on the next tick
             # Rearm for the next eligible check. A lost SMTP reply can leave acceptance ambiguous.
@@ -1250,6 +1254,9 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             report.email_errors.append(f"{short_id(monitor.id)}: {exc}")
             ms.last_email_error = f"{type(exc).__name__}: {exc}"[:300]
             print(f"    email failed ({exc}) — will retry next check")
+            # While Gmail is failing, the alert still reaches the owner via GitHub
+            # (one issue per alert; the email keeps being retried).
+            fallback.alert_undelivered(monitor, change, str(exc), uncertain=False)
             if _persist_now(state, carry, monitor.id, mirror=mirror, gone=report.gone) != "stored":
                 print("::error::an alert that failed to send could not be re-queued in the store; "
                       "the end-of-run save retries it", flush=True)
