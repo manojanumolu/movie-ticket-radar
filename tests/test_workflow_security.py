@@ -34,6 +34,10 @@ def test_permissions_are_declared_and_narrow(path):
         # Persist the watchdog's episode in its bot-owned issue. The token
         # must still be unable to write repository contents or start workers.
         assert grants == {"contents": "read", "actions": "read", "issues": "write"}
+    elif path.name == "monitor-supervisor.yml":
+        # Read the worker's runs, restart the chain (bounded) and keep the
+        # outage issue. It can never write repository contents.
+        assert grants == {"contents": "read", "actions": "write", "issues": "write"}
     elif path.name == "bookmyshow-monitor.yml":
         # Commit state, dispatch the next segment, and open the GitHub issue
         # for a ticket alert Gmail could not confirm. Nothing more.

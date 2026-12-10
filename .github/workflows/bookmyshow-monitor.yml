@@ -129,3 +129,24 @@ jobs:
         # Runs even if the segment failed, so an observation is never lost.
         if: ${{ !cancelled() }}
         run: python -c "import sys; from monitor.worker import publish_final_state; sys.exit(0 if publish_final_state() else 1)"
+
+      - name: Start the handover supervisor
+        # A dispatch GitHub accepts is not a segment that runs: on 7 Dec the
+        # successor ended in startup_failure and nothing checked for 9 h 32 min.
+        # The supervisor (monitor/supervisor.py) waits for the next segment's
+        # first check and restarts the chain if none comes. It runs on every
+        # outcome of this job, failed and cancelled included, and needs only
+        # the runner's own gh CLI, so a broken setup above cannot stop it.
+        if: ${{ always() && github.ref == 'refs/heads/main' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3; do
+            if gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/monitor-supervisor.yml/dispatches" \
+                 -f ref=main -f "inputs[after_run_id]=${GITHUB_RUN_ID}" --silent; then
+              echo "[worker] handover supervisor: dispatched"; exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+          echo "::warning::handover supervisor not dispatched; the supervisor's schedule and the watchdog remain"

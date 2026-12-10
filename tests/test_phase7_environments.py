@@ -46,6 +46,17 @@ def test_the_watchdog_reads_with_the_worker_credential_and_mails_with_the_existi
     assert checkout["with"]["persist-credentials"] is False
 
 
+def test_the_supervisor_reads_with_the_worker_credential_and_mails_with_the_existing_sender():
+    doc = load("monitor-supervisor.yml")
+    assert doc["permissions"] == {"contents": "read", "actions": "write", "issues": "write"}
+    (job,) = doc["jobs"].values()
+    assert job["environment"] == "production"
+    assert secrets_used(job) == {"FIREBASE_SERVICE_ACCOUNT", "FIREBASE_PROJECT_ID", "GMAIL_ADDRESS",
+                                 "GMAIL_APP_PASSWORD"} & set(PRODUCTION_SECRETS)
+    checkout = next(step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout["with"]["persist-credentials"] is False
+
+
 def test_the_worker_job_runs_in_the_production_environment():
     jobs = load("bookmyshow-monitor.yml")["jobs"]
     assert list(jobs) == ["check"]
@@ -86,7 +97,8 @@ def test_monitor_maintenance_is_manual_read_only_and_uses_only_the_worker_creden
 
 @pytest.mark.parametrize("name", sorted(set(WORKFLOWS) - {"bookmyshow-monitor.yml", "grant-admin.yml",
                                                           "rules-audit.yml", "monitor-maintenance.yml",
-                                                          "monitor-watchdog.yml"}))
+                                                          "monitor-watchdog.yml",
+                                                          "monitor-supervisor.yml"}))
 def test_no_other_workflow_touches_a_production_secret_or_environment(name):
     for job_name, job in load(name)["jobs"].items():
         expected = "monitor-dispatch" if (name, job_name) == ("monitor-worker-relay.yml", "invoke") else None

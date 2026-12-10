@@ -1,0 +1,454 @@
+"""The handover supervisor against a simulated GitHub and Firestore.
+
+The clock is simulated: ``sleep`` advances it and plays the scenario's events
+(a run starting, a check being recorded). No network, no real issue, no email.
+The first scenario is the 7–8 Dec incident: the handover's dispatch is
+accepted, the successor ends in ``startup_failure`` and no check is recorded.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from monitor import supervisor as sup
+
+T0 = datetime(2026, 12, 7, 19, 15, 27, tzinfo=timezone.utc)      # #1182 ended (UTC, as GitHub reports)
+
+
+def iso(t: datetime) -> str:
+    return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Monitor:
+    def __init__(self, monitor_id="allu", interval=5, email="watcher@example.com", running=True):
+        self.id, self.interval_minutes, self.notify_email = monitor_id, interval, email
+        self.created_at = T0 - timedelta(days=10)
+        self._running = running
+
+    def is_running(self, at):
+        return self._running
+
+
+class World:
+    """GitHub's run list and issues, Firestore's check times, and a clock."""
+
+    def __init__(self, *, pred_status="completed", monitors=None, last_check=T0 - timedelta(minutes=4)):
+        self.now = T0 + timedelta(seconds=20)            # the supervisor starts a little after the run ends
+        self.events: list[tuple[datetime, callable]] = []
+        self.next_id = 2000
+        self.pred = self.add_run(number=1182, status=pred_status, conclusion="success",
+                                 created=T0 - timedelta(minutes=50), updated=T0)
+        self.monitors = monitors if monitors is not None else [Monitor()]
+        self.states = {m.id: SimpleNamespace(last_check_at=last_check) for m in self.monitors}
+        self.dispatches: list[datetime] = []
+        self.on_dispatch = None                          # scenario hook: what a recovery dispatch leads to
+        self.issues: list[dict] = []
+        self.comments: list[tuple[int, str]] = []
+        self.mail: list[tuple[str, str]] = []
+        self.log: list[str] = []
+        self.fail_runs_api = False
+        self.fail_store = False
+        self.fail_issues = False
+
+    # runs and events
+    def add_run(self, *, number, status, conclusion=None, created=None, updated=None, event="workflow_dispatch"):
+        self.next_id += 1
+        run = {"id": self.next_id, "run_number": number, "status": status, "conclusion": conclusion,
+               "created_at": iso(created or self.now), "updated_at": iso(updated or created or self.now),
+               "event": event}
+        self.runs = [run] + getattr(self, "runs", [])
+        return run
+
+    def at(self, delay: timedelta, action):
+        self.events.append((self.now + delay, action))
+
+    def check(self, monitor_id="allu"):
+        self.states[monitor_id].last_check_at = self.now
+
+    def sleep(self, seconds):
+        self.now += timedelta(seconds=seconds)
+        for event in sorted([e for e in self.events if e[0] <= self.now], key=lambda e: e[0]):
+            self.events.remove(event)
+            event[1]()
+
+    # GitHub
+    def api(self, path, *, method="GET", data=None):
+        if path.startswith("/actions/runs/"):
+            run_id = int(path.rsplit("/", 1)[1])
+            return dict(next(r for r in self.runs if r["id"] == run_id))
+        if path.startswith("/actions/workflows/") and method == "GET":
+            if self.fail_runs_api:
+                raise OSError("fixture GitHub down")
+            return {"workflow_runs": [dict(r) for r in self.runs]}
+        if path.endswith("/dispatches"):
+            assert data == {"ref": "main", "inputs": sup.DISPATCH_INPUTS}
+            self.dispatches.append(self.now)
+            if self.on_dispatch:
+                self.on_dispatch()
+            return None
+        if self.fail_issues:
+            raise OSError("fixture issues down")
+        if path.startswith("/issues?state=open"):
+            return [i for i in self.issues if i["state"] == "open"]
+        if path == "/issues" and method == "POST":
+            issue = {"number": 100 + len(self.issues), "title": data["title"], "body": data["body"], "state": "open"}
+            self.issues.append(issue)
+            return issue
+        if path.endswith("/comments"):
+            self.comments.append((int(path.split("/")[2]), data["body"]))
+            return {}
+        if method == "PATCH":
+            number = int(path.split("/")[2])
+            next(i for i in self.issues if i["number"] == number)["state"] = data["state"]
+            return {}
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    def read(self):
+        if self.fail_store:
+            raise OSError("fixture Firestore down")
+        return self.monitors, dict(self.states), set()
+
+    def notify(self, to, subject, text):
+        self.mail.append((to, subject))
+
+    def supervise(self, after_run_id="pred"):
+        run_id = self.pred["id"] if after_run_id == "pred" else after_run_id
+        return sup.supervise(after_run_id=run_id, api=self.api, read=self.read, notify=self.notify,
+                             operator=lambda: "operator@example.com", now=lambda: self.now,
+                             sleep=self.sleep, say=self.log.append)
+
+    # scenario building blocks
+    def successor(self, *, start_after, first_check_after=None, conclusion_after=None, conclusion=None,
+                  number=1183):
+        """A successor created at the handover; starts, checks or ends as told."""
+        run = self.add_run(number=number, status="queued", created=T0 - timedelta(seconds=9))
+
+        def start():
+            run["status"] = "in_progress"
+        self.at(start_after, start)
+        if first_check_after is not None:
+            self.at(first_check_after, self.check)
+        if conclusion_after is not None:
+            def end():
+                run["status"], run["conclusion"] = "completed", conclusion
+            self.at(conclusion_after, end)
+        return run
+
+    def recovery_that_checks(self, start=timedelta(seconds=40), check=timedelta(minutes=2)):
+        def dispatched():
+            run = self.add_run(number=1184 + len(self.dispatches), status="queued")
+            self.at(start, lambda: run.update(status="in_progress"))
+            self.at(check, self.check)
+        self.on_dispatch = dispatched
+
+
+@pytest.fixture(autouse=True)
+def not_the_alu_watch(monkeypatch):
+    # Recipient lookup: only the test that asks treats a monitor as the expedited ALLU watch.
+    monkeypatch.setattr("monitor.failure_alerts.watched", lambda monitor: getattr(monitor, "expedited", False))
+
+
+# ── The 7–8 Dec incident ─────────────────────────────────────────────────
+def test_the_incident_dispatch_accepted_successor_startup_failure_is_recovered():
+    """#1182 hands over; #1183 is created, never starts, ends startup_failure
+    three minutes later; nothing checks. The supervisor dispatches once and
+    the recovery segment's first check ends the episode."""
+    world = World()
+    world.successor(start_after=timedelta(days=1), conclusion_after=timedelta(minutes=3),
+                    conclusion="startup_failure")
+    world.recovery_that_checks()
+    outcome = world.supervise()
+    assert outcome.verdict == "recovered" and outcome.recoveries == 1
+    assert len(world.dispatches) == 1
+    # Dispatched as soon as the failed successor is visible, not before it ended.
+    ended = T0 + timedelta(seconds=20) + timedelta(minutes=3)
+    assert ended <= world.dispatches[0] <= ended + sup.POLL
+    assert world.issues == [] and world.mail == []                     # recovered in minutes: no outage noise
+    assert any("recovery dispatch 1 of 2" in line for line in world.log)
+
+
+def test_the_incident_without_recovery_alerts_instead_of_staying_silent():
+    """Even when the recovery dispatches also fail to start, the gap is
+    reported within the window — not discovered 9 h later."""
+    world = World()
+    world.successor(start_after=timedelta(days=1), conclusion_after=timedelta(minutes=3),
+                    conclusion="startup_failure")
+
+    def dead_on_arrival():
+        run = world.add_run(number=1190 + len(world.dispatches), status="queued")
+        world.at(timedelta(minutes=2), lambda: run.update(status="completed", conclusion="startup_failure"))
+    world.on_dispatch = dead_on_arrival
+    outcome = world.supervise()
+    assert outcome.verdict == "outage"
+    assert outcome.recoveries <= sup.MAX_RECOVERIES and len(world.dispatches) <= sup.MAX_RECOVERIES
+    [issue] = world.issues
+    assert issue["title"] == sup.OUTAGE_TITLE and issue["state"] == "open"
+    assert "UNKNOWN" in issue["body"] and "#1183" in issue["body"]
+    assert "allu" not in issue["body"] and "@" not in issue["body"]    # public: no IDs, no addresses
+    assert [to for to, _ in world.mail] == ["operator@example.com"]
+    assert world.now - T0 <= sup.WINDOW + sup.RECOVERY_WAIT * sup.MAX_RECOVERIES + timedelta(minutes=2)
+    assert any("MONITORING HAS STOPPED" in line for line in world.log)
+
+
+# ── Healthy and delayed handovers are left alone ─────────────────────────
+def test_a_healthy_handover_is_confirmed_by_a_check_and_never_duplicated():
+    world = World()
+    world.successor(start_after=timedelta(seconds=30), first_check_after=timedelta(minutes=1, seconds=30))
+    outcome = world.supervise()
+    assert outcome.verdict == "healthy" and world.dispatches == [] and world.issues == []
+
+
+def test_a_delayed_runner_is_waited_for_not_raced():
+    """Queued for eight minutes (a slow runner), then checks: no dispatch."""
+    world = World()
+    world.successor(start_after=timedelta(minutes=8), first_check_after=timedelta(minutes=9))
+    outcome = world.supervise()
+    assert outcome.verdict == "healthy" and world.dispatches == []
+
+
+def test_a_successor_still_queued_at_the_deadline_alerts_but_is_not_duplicated():
+    world = World()
+    world.successor(start_after=timedelta(hours=2))
+    outcome = world.supervise()
+    assert outcome.verdict == "outage" and world.dispatches == []
+    assert len(world.issues) == 1
+
+
+def test_the_supervisor_waits_for_the_supervised_run_to_finish():
+    world = World(pred_status="in_progress")
+    world.at(timedelta(minutes=1), lambda: world.pred.update(status="completed", updated_at=iso(world.now)))
+    world.successor(start_after=timedelta(minutes=1, seconds=20), first_check_after=timedelta(minutes=3))
+    assert world.supervise().verdict == "healthy" and world.dispatches == []
+
+
+def test_a_supervised_run_that_never_finishes_is_never_raced():
+    """Its commit step hangs past the wait: it still holds the queue, so no
+    dispatch is made beside it; the silence is reported instead."""
+    world = World(pred_status="in_progress")
+    outcome = world.supervise()
+    assert world.dispatches == [] and outcome.verdict == "outage"
+
+
+@pytest.mark.parametrize("interval", [5, 30])
+def test_a_predecessor_still_in_progress_is_never_taken_for_a_healthy_successor(interval):
+    """Dispatched by the worker's final step, the supervisor still sees that
+    run in_progress after PREDECESSOR_WAIT, and nothing has checked since.
+    The supervised run is not a successor: it must not read as 'healthy'
+    (even while no monitor is due a check), and nothing is dispatched
+    beside it while it holds the queue."""
+    world = World(pred_status="in_progress", monitors=[Monitor(interval=interval)],
+                  last_check=T0 - timedelta(minutes=1))
+    outcome = world.supervise()
+    assert outcome.verdict == "outage"
+    assert not any("healthy" in line for line in world.log)
+    assert world.dispatches == []
+    assert len(world.issues) == 1
+
+
+def test_a_successor_running_beside_a_hung_predecessor_still_counts():
+    """The same hung predecessor, but a real successor is in progress and
+    no monitor is due yet: that successor (not the predecessor) is the
+    evidence, so this is healthy."""
+    world = World(pred_status="in_progress", monitors=[Monitor(interval=30)], last_check=T0 - timedelta(minutes=1))
+    world.successor(start_after=timedelta(seconds=30))
+    assert world.supervise().verdict == "healthy"
+    assert world.dispatches == []
+
+
+# ── Missing, failed and stalled successors ───────────────────────────────
+def test_a_missing_successor_is_dispatched_after_the_grace_period():
+    world = World()                                    # the handover dispatch never created a run
+    world.recovery_that_checks()
+    outcome = world.supervise()
+    assert outcome.verdict == "recovered" and len(world.dispatches) == 1
+    assert world.dispatches[0] - T0 >= sup.GRACE
+
+
+def test_a_successor_that_fails_before_its_first_check_is_replaced():
+    world = World()
+    world.successor(start_after=timedelta(seconds=30), conclusion_after=timedelta(minutes=1, seconds=30),
+                    conclusion="failure")
+    world.recovery_that_checks()
+    outcome = world.supervise()
+    assert outcome.verdict == "recovered" and len(world.dispatches) == 1
+
+
+def test_a_successor_that_runs_but_never_checks_is_reported_not_duplicated():
+    world = World()
+    world.successor(start_after=timedelta(seconds=30))          # in progress forever, no check
+    outcome = world.supervise()
+    assert outcome.verdict == "outage" and world.dispatches == []
+
+
+def test_recovery_attempts_are_bounded():
+    world = World()
+    world.on_dispatch = lambda: None                            # dispatch accepted, nothing ever appears
+    outcome = world.supervise()
+    assert outcome.verdict == "outage"
+    assert len(world.dispatches) == sup.MAX_RECOVERIES
+    gaps = [b - a for a, b in zip(world.dispatches, world.dispatches[1:])]
+    assert all(gap >= sup.GRACE for gap in gaps)
+
+
+def test_a_crash_loop_is_not_fed_more_dispatches():
+    world = World()
+    for n in range(3):
+        world.add_run(number=1170 + n, status="completed", conclusion="failure",
+                      created=T0 - timedelta(minutes=10 * (n + 1)))
+    outcome = world.supervise()
+    assert outcome.verdict == "outage" and world.dispatches == []
+    assert "not dispatching into a broken workflow" in world.issues[0]["body"]
+
+
+# ── Errors on the way ────────────────────────────────────────────────────
+def test_a_github_outage_never_triggers_a_blind_dispatch():
+    world = World()
+    world.fail_runs_api = True
+    outcome = world.supervise()
+    assert world.dispatches == [] and outcome.verdict == "outage"
+
+
+def test_an_unreadable_store_still_recovers_on_github_evidence():
+    world = World()
+    world.fail_store = True
+    world.successor(start_after=timedelta(days=1), conclusion_after=timedelta(minutes=3),
+                    conclusion="startup_failure")
+    outcome = world.supervise()
+    assert len(world.dispatches) >= 1                           # the missing successor is still replaced
+    assert outcome.verdict == "outage"                          # but without a recorded check, it says so
+    assert "could not be read" in world.issues[0]["body"]
+
+
+def test_an_issue_api_failure_still_emails():
+    world = World()
+    world.fail_issues = True
+    world.successor(start_after=timedelta(hours=2))
+    assert world.supervise().verdict == "outage"
+    assert [to for to, _ in world.mail] == ["operator@example.com"]
+
+
+# ── Alerts: one per outage, resolved on recovery ─────────────────────────
+def test_an_open_outage_is_not_emailed_twice():
+    world = World()
+    world.successor(start_after=timedelta(hours=5))
+    world.supervise()
+    first = list(world.mail)
+    world.pred = world.add_run(number=1185, status="completed", conclusion="success",
+                               created=world.now - timedelta(minutes=50), updated=world.now)
+    world.supervise()
+    assert len(world.issues) == 1 and world.mail == first
+
+
+def test_recovery_closes_the_outage_issue_and_says_so_once():
+    world = World()
+    world.successor(start_after=timedelta(hours=5))
+    world.supervise()
+    world.pred = world.add_run(number=1185, status="completed", conclusion="success",
+                               created=world.now - timedelta(minutes=50), updated=world.now)
+    world.successor(start_after=timedelta(seconds=30), first_check_after=timedelta(minutes=2), number=1186)
+    world.runs = [r for r in world.runs if r["run_number"] != 1183]
+    assert world.supervise().verdict == "healthy"
+    assert world.issues[0]["state"] == "closed"
+    assert "checking BookMyShow again" in world.comments[0][1]
+    assert [s for _, s in world.mail][-1] == "TicketRadar monitoring is checking again"
+
+
+def test_the_expedited_watch_owner_is_emailed_with_the_operator():
+    allu = Monitor()
+    allu.expedited = True
+    world = World(monitors=[allu, Monitor("other", email="someone-else@example.com")])
+    world.successor(start_after=timedelta(hours=2))
+    world.supervise()
+    assert sorted(to for to, _ in world.mail) == ["operator@example.com", "watcher@example.com"]
+
+
+# ── Nothing to supervise; monitors not yet due ───────────────────────────
+def test_nothing_running_is_idle_and_quiet():
+    world = World(monitors=[Monitor(running=False)])
+    assert world.supervise().verdict == "idle"
+    assert world.dispatches == [] and world.issues == [] and world.mail == []
+
+
+def test_a_monitor_that_expires_during_supervision_is_not_an_outage():
+    world = World()
+    world.at(timedelta(minutes=3), lambda: setattr(world.monitors[0], "_running", False))
+    assert world.supervise().verdict == "idle" and world.issues == []
+
+
+def test_a_long_interval_monitor_not_yet_due_is_healthy_once_the_successor_runs():
+    """A 30-minute monitor checked 2 minutes ago has nothing to record for
+    28 minutes; a running successor is all the evidence there can be."""
+    world = World(monitors=[Monitor(interval=30)], last_check=T0 - timedelta(minutes=2))
+    world.successor(start_after=timedelta(seconds=40))
+    outcome = world.supervise()
+    assert outcome.verdict == "healthy" and world.dispatches == [] and world.issues == []
+
+
+# ── Scheduled backstop (no supervised run) ──────────────────────────────
+def test_a_scheduled_run_with_fresh_checks_exits_at_once():
+    world = World(last_check=T0)
+    start = world.now
+    assert world.supervise(after_run_id=None).verdict == "healthy"
+    assert world.now == start and world.dispatches == []
+
+
+def test_a_scheduled_run_recovers_a_chain_that_died_without_its_last_step():
+    world = World(last_check=T0 - timedelta(hours=3))
+    world.recovery_that_checks()
+    outcome = world.supervise(after_run_id=None)
+    assert outcome.verdict == "recovered" and len(world.dispatches) == 1
+
+
+def test_an_isolated_failed_check_is_progress_not_an_outage():
+    """A failed check still records last_check_at: the worker is alive. Its
+    own failure email (two in a row) is monitor.failure_alerts' business."""
+    world = World()
+    world.successor(start_after=timedelta(seconds=30), first_check_after=timedelta(minutes=2))
+    world.states["allu"].consecutive_errors = 1
+    assert world.supervise().verdict == "healthy" and world.mail == [] and world.issues == []
+
+
+# ── Workflows ────────────────────────────────────────────────────────────
+WF = Path(".github/workflows")
+
+
+def test_every_worker_run_on_main_starts_the_supervisor_whatever_its_outcome():
+    worker = yaml.safe_load((WF / "bookmyshow-monitor.yml").read_text())
+    steps = worker["jobs"]["check"]["steps"]
+    last = steps[-1]
+    assert last["name"] == "Start the handover supervisor"
+    assert last["if"] == "${{ always() && github.ref == 'refs/heads/main' }}"
+    assert last["continue-on-error"] is True
+    assert "monitor-supervisor.yml/dispatches" in last["run"] and "${GITHUB_RUN_ID}" in last["run"]
+    assert "uses" not in last and "python" not in last["run"]          # no dependency on the job's setup
+    assert steps[-2]["name"] == "Commit state"                         # after the publication step
+
+
+def test_the_supervisor_workflow_is_its_own_queue_with_narrow_rights():
+    wf = yaml.safe_load((WF / "monitor-supervisor.yml").read_text())
+    assert wf["concurrency"] == {"group": "monitor-supervisor", "cancel-in-progress": False}
+    assert wf["permissions"] == {"contents": "read", "actions": "write", "issues": "write"}
+    (job,) = wf["jobs"].values()
+    assert job["environment"] == "production"
+    step = job["steps"][-1]
+    assert step["run"] == "python -m monitor.supervisor"
+    assert step["env"]["AFTER_RUN_ID"] == "${{ inputs.after_run_id }}"      # through env, never the script
+    assert job["timeout-minutes"] * 60 > sup.MAX_SUPERVISE.total_seconds() + 300
+    triggers = wf.get("on", wf.get(True))
+    assert set(triggers) == {"workflow_dispatch", "schedule"}
+
+
+def test_main_reads_the_run_id_only_when_it_is_a_number(monkeypatch):
+    seen = {}
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    monkeypatch.setattr(sup, "supervise", lambda **kw: seen.update(kw) or sup.Outcome("healthy"))
+    for raw, expected in (("47890377448", 47890377448), ("", None), ("1; rm -rf /", None)):
+        monkeypatch.setenv("AFTER_RUN_ID", raw)
+        assert sup.main() == 0
+        assert seen["after_run_id"] == expected
