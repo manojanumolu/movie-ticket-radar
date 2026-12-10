@@ -401,6 +401,8 @@ def test_expired_monitor_can_be_extended(make_monitor):
     run()
     app = run("My Monitors")
     app.button(key=f"m_ext_{monitor.id}").click().run()
+    assert get_monitor(monitor.id).status is MonitorStatus.EXPIRED     # choosing is not confirming
+    app.button(key=f"m_extok_{monitor.id}").click().run()
     assert get_monitor(monitor.id).status is MonitorStatus.ACTIVE
 
 

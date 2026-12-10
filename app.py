@@ -51,6 +51,7 @@ from config.store import (  # noqa: E402
     github_token,
     sync_from_github,
 )
+from datetime import datetime, timedelta  # noqa: E402
 from config.timezone import fmt_datetime, fmt_time, now_ist  # noqa: E402
 from monitor import catalogue  # noqa: E402
 from monitor import dispatch as dispatcher  # noqa: E402
@@ -62,8 +63,9 @@ from monitor.state import (  # noqa: E402
     MonitorState,
     Scope,
     delete_monitor,
+    EXTENSION_DAYS,
     expire_due_monitors,
-    extend_monitor,
+    extend_monitor_by,
     load_monitors,
     load_settings,
     record_history,
@@ -896,15 +898,84 @@ def do_delete_monitor(monitor_id: str) -> None:
     flash("success", "Monitor deleted.")
 
 
-def do_extend_monitor(monitor_id: str) -> None:
+#: Which monitor card has its extension panel open (one at a time).
+EXTEND_KEY = "m_extend_open"
+
+
+def _days(n: int) -> str:
+    return f"{n} day" + ("" if n == 1 else "s")
+
+
+def open_extend(monitor_id: str) -> None:
+    """An ``on_click``: show the extension choices. Nothing is changed here."""
+    st.session_state[EXTEND_KEY] = monitor_id
+
+
+def cancel_extend() -> None:
+    st.session_state[EXTEND_KEY] = None
+
+
+def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | None = None) -> None:
+    """The confirmed extension. A running monitor gets a later end time and
+    nothing else — it is not restarted and no worker is started. A finished
+    one is made active again and a check is started, as before.
+
+    ``seen_until`` is the end time the confirmation showed: if the store's
+    is different by now (a double click, another tab), nothing is changed."""
+    st.session_state[EXTEND_KEY] = None
     try:
-        extend_monitor(monitor_id, 24, mirror=mirrored())
+        result = extend_monitor_by(monitor_id, days, seen_until=seen_until, mirror=mirrored())
     except (MonitorLimitError, policy.MonitorNotAllowed) as exc:
         flash("error", str(exc))
         return
+    if result.outcome == "missing":
+        flash("error", "That monitor no longer exists, so it was not extended.")
+        return
+    if result.outcome == "changed":
+        flash("warning", "Not extended: this monitor's end time had already changed (to "
+              f"{fmt_datetime(result.until)} IST) — probably another click or tab. Nothing was changed; "
+              "open Extend again if you want more time.")
+        return
+    until = fmt_datetime(result.until)
+    if result.outcome == "extended":
+        flash("success", f"Extended by {_days(days)} — now monitoring until {until} IST. "
+              "It kept running: no restart, nothing else changed.")
+        return
     ok, _ = request_check(monitor_id)
-    flash("success", "Extended by 24 hours — monitoring is active again"
+    flash("success", f"Extended by {_days(days)} — monitoring is active again until {until} IST"
           + (" and a check is running now." if ok else "."))
+
+
+def extend_panel(monitor: Monitor) -> None:
+    """Choose 1–5 days, see the exact new end time, then confirm."""
+    if st.session_state.get(EXTEND_KEY) != monitor.id:
+        return
+    at = now_ist()
+    running = monitor.is_running(at)
+    options = list(EXTENSION_DAYS)
+    with st.container(border=True, key=f"trcard_ext_{monitor.id}"):
+        st.markdown(
+            f"**Status:** {'Active — checking now' if running else 'Finished (' + monitor.status.value.lower() + ')'}  \n"
+            f"**Current end time:** {fmt_datetime(monitor.monitor_until)} IST")
+        days = st.radio("Extend by", options, index=0, horizontal=True, format_func=_days,
+                        key=f"m_extdays_{monitor.id}")
+        new_until = max(monitor.monitor_until, at) + timedelta(days=days)
+        allowed = policy.until_allowed(new_until, at)
+        st.markdown(f"**New end time:** {fmt_datetime(new_until)} IST"
+                    + ("" if running else " (counted from the moment you confirm)"))
+        if running:
+            st.caption("This monitor keeps running exactly as it is — no restart, no extra check, "
+                       "same movie, theatre, date and email. Only the end time moves.")
+        else:
+            st.caption("This monitor starts again and a check runs right away.")
+        if not allowed:
+            st.warning(f"A monitor can run for at most {policy.MAX_MONITOR_DAYS} days from now — "
+                       "choose fewer days.")
+        a, b, _ = st.columns([1.4, 1, 1.6], gap="small")
+        a.button(f"Confirm: extend by {_days(days)}", key=f"m_extok_{monitor.id}", type="primary",
+                 use_container_width=True, disabled=not allowed, on_click=do_extend_monitor,
+                 args=(monitor.id, days, monitor.monitor_until))
+        b.button("Cancel", key=f"m_extno_{monitor.id}", use_container_width=True, on_click=cancel_extend)
 
 
 def monitor_actions(monitor: Monitor, state: MonitorState) -> None:
@@ -914,21 +985,25 @@ def monitor_actions(monitor: Monitor, state: MonitorState) -> None:
     with st.container(key=f"tractions_{monitor.id}"):
         if monitor.is_running():
             problem_panel(monitor, state)
-            a, b, _ = st.columns([1, 1, 2.2], gap="small")
+            a, c, b, _ = st.columns([1, 1, 1, 1.2], gap="small")
             a.button("Stop", key=f"m_stop_{monitor.id}", use_container_width=True, icon=":material/stop:",
                      on_click=do_stop_monitor, args=(monitor.id,),
                      help="Stop checking this monitor. It stays listed under Finished and can be extended later.")
+            c.button("Extend", key=f"m_ext_{monitor.id}", use_container_width=True,
+                     icon=":material/more_time:", on_click=open_extend, args=(monitor.id,),
+                     help="Add 1–5 days to the end time. The monitor keeps running; nothing is restarted.")
             b.button("Delete", key=f"m_del_{monitor.id}", use_container_width=True, icon=":material/delete:",
                      on_click=do_delete_monitor, args=(monitor.id,),
                      help="Remove this monitor for good. Its history entries are kept.")
         else:
             a, b, _ = st.columns([1.3, 1, 1.9], gap="small")
-            a.button("Extend by 24 hours", key=f"m_ext_{monitor.id}", use_container_width=True,
-                     icon=":material/more_time:", on_click=do_extend_monitor, args=(monitor.id,),
-                     help="Start this monitor again for another 24 hours from now.")
+            a.button("Extend", key=f"m_ext_{monitor.id}", use_container_width=True,
+                     icon=":material/more_time:", on_click=open_extend, args=(monitor.id,),
+                     help="Start this monitor again for 1–5 more days.")
             b.button("Delete", key=f"m_del_{monitor.id}", use_container_width=True, icon=":material/delete:",
                      on_click=do_delete_monitor, args=(monitor.id,),
                      help="Remove this monitor for good. Its history entries are kept.")
+        extend_panel(monitor)
 
 
 DELETE_ALL_KEY = "m_delete_all_open"

@@ -237,6 +237,62 @@ def _judge(raw: dict[str, Any], monitor_id: str, check: "VariantCheck | None") -
     return None
 
 
+#: The extensions the app offers, in days.
+EXTENSION_DAYS = (1, 2, 3, 4, 5)
+#: The fields an extension may write. An ACTIVE monitor gets only its end
+#: time; a finished one is also made ACTIVE again (what Monitor.extend does).
+EXTEND_RUNNING_FIELDS = ("monitor_until",)
+EXTEND_RESTART_FIELDS = ("monitor_until", "status", "stopped_at", "stopped_reason")
+
+
+@dataclass(frozen=True)
+class Extension:
+    """What :func:`extend_monitor_by` found and did.
+
+    ``outcome`` is one of:
+
+    * ``"extended"`` — the monitor was running; only ``monitor_until`` was
+      written. Nothing else about it changed and no worker was started.
+    * ``"restarted"`` — it had expired or was stopped; it is ACTIVE again
+      with the new end time, and the caller starts a check.
+    * ``"changed"`` — its end time is no longer the one the person saw
+      (another tab, a double click, another extension): nothing written.
+    * ``"missing"`` — the monitor no longer exists: nothing written.
+
+    ``until`` is the end time the store holds after the call.
+    """
+
+    outcome: str
+    monitor: "Monitor | None" = None
+    was_running: bool = False
+    until: datetime | None = None
+
+
+ExtensionGuard = Callable[["Monitor", bool, datetime], None]
+
+
+def _plan_extension(monitor: Monitor, *, hours: int, seen_until: datetime | None, at: datetime,
+                    guard: ExtensionGuard) -> tuple[dict[str, Any] | None, Extension]:
+    """Decide one extension against the record as the store holds it now:
+    ``(fields to write, result)``; no fields means nothing is written.
+
+    New end = max(stored end, now) + duration, so a later stored end is
+    never shortened, and the stored end must still be the one the person
+    confirmed (``seen_until``), so a repeat of the same confirmation — a
+    double click, two tabs, a retried request — extends once, not twice.
+    """
+    if seen_until is not None and monitor.monitor_until != seen_until:
+        return None, Extension("changed", monitor, monitor.is_running(at), monitor.monitor_until)
+    was_running = monitor.is_running(at)
+    new_until = max(monitor.monitor_until, at) + timedelta(hours=hours)
+    guard(monitor, was_running, new_until)
+    monitor.extend(hours, at)
+    data = monitor.to_dict()
+    keys = EXTEND_RUNNING_FIELDS if was_running else EXTEND_RESTART_FIELDS
+    return ({key: data.get(key) for key in keys},
+            Extension("extended" if was_running else "restarted", monitor, was_running, monitor.monitor_until))
+
+
 @dataclass(frozen=True)
 class VariantUpdate:
     """What :func:`update_monitor_variants` found and did.
@@ -350,6 +406,22 @@ class _JsonStore:
             payload = others + [m.to_dict() for m in monitors]
         write_json(MONITORS_FILE, payload, mirror=self._mirror(mirror),
                    message="chore: update monitors")
+
+    def extend_monitor_until(self, monitor_id: str, *, hours: int, seen_until: datetime | None,
+                             at: datetime, guard: ExtensionGuard, mirror: bool = True) -> Extension:
+        """Re-read the file and change only the extension's fields of one record."""
+        raw = read_json(MONITORS_FILE)
+        items = raw if isinstance(raw, list) else []
+        item = next((i for i in items if isinstance(i, dict) and i.get("id") == monitor_id
+                     and self._owns(i)), None)
+        if item is None:
+            return Extension("missing")
+        fields, result = _plan_extension(Monitor.from_dict(item), hours=hours, seen_until=seen_until,
+                                         at=at, guard=guard)
+        if fields is not None:
+            item.update(fields)
+            write_json(MONITORS_FILE, items, mirror=self._mirror(mirror), message="chore: extend monitor")
+        return result
 
     def update_monitor_variants(self, monitor_id: str, merge: VariantMerge, *,
                                 mirror: bool = True, check: VariantCheck | None = None) -> VariantUpdate:
@@ -675,6 +747,41 @@ class _FirestoreStore:
     #: Conflicting writers re-read and retry this many times before the
     #: update is reported as failed (and retried on a later tick).
     VARIANT_UPDATE_ATTEMPTS = 3
+
+    #: Conflicting writers re-read and decide again this many times.
+    EXTEND_ATTEMPTS = 3
+
+    def extend_monitor_until(self, monitor_id: str, *, hours: int, seen_until: datetime | None,
+                             at: datetime, guard: ExtensionGuard, mirror: bool = True) -> Extension:
+        """Extend one monitor without touching anything else about it.
+
+        The document is read now with its version; only the extension's
+        fields are written (an update mask: targets, dates, recipient,
+        discovered events and the rest keep what the store holds, whatever
+        the page's copy says); and the write is conditioned on that version,
+        so a change made meanwhile — the worker storing a sibling event,
+        another tab extending — makes Firestore refuse it, and it is decided
+        again from a fresh read. A repeat of a confirmation already applied
+        then finds a different end time and writes nothing (``"changed"``).
+        """
+        for attempt in range(1, self.EXTEND_ATTEMPTS + 1):
+            doc, version = self.client.get_versioned(MONITORS, monitor_id)
+            if doc is None or not self._owned(doc):
+                return Extension("missing")
+            fields, result = _plan_extension(Monitor.from_dict({**doc, "id": monitor_id}), hours=hours,
+                                             seen_until=seen_until, at=at, guard=guard)
+            if fields is None:
+                return result
+            try:
+                self.client.update_fields(MONITORS, monitor_id, fields, mask=list(fields), update_time=version)
+            except fs.FirestoreError as exc:
+                if not exc.conflict:
+                    raise
+                print(f"[state] a monitor changed while it was being extended ({exc.reason}); "
+                      f"reading it again ({attempt}/{self.EXTEND_ATTEMPTS})", flush=True)
+                continue
+            return result
+        raise fs.FirestoreError("a monitor kept changing while it was being extended", 409, "ABORTED")
 
     def update_monitor_variants(self, monitor_id: str, merge: VariantMerge, *,
                                 mirror: bool = True, check: VariantCheck | None = None) -> VariantUpdate:
@@ -1594,6 +1701,40 @@ def extend_monitor(monitor_id: str, hours: int = 24, *, mirror: bool = True) -> 
     return target
 
 
+def extend_monitor_by(monitor_id: str, days: int, *, seen_until: datetime | None = None,
+                      at: datetime | None = None, mirror: bool = True) -> Extension:
+    """Extend a monitor by ``days`` (one of :data:`EXTENSION_DAYS`), from its
+    current end or from now, whichever is later.
+
+    A running monitor keeps running: only its end time is written — no
+    restart, no new worker, no change to what it watches, its recipient or
+    its check state. A finished one is made ACTIVE again (the caller then
+    starts a check, as the 24-hour extension always did). Decided against
+    the store's current record, never the page's copy; ``seen_until`` is the
+    end time the person confirmed, so a repeated confirmation is a no-op.
+    """
+    if days not in EXTENSION_DAYS:
+        raise ValueError(f"an extension is {', '.join(map(str, EXTENSION_DAYS))} days")
+    at = at or now_ist()
+
+    def guard(monitor: Monitor, was_running: bool, new_until: datetime) -> None:
+        if not was_running:
+            # It holds no slot now and would after: the same test as a new one.
+            limit = active_monitor_limit()
+            if limit is not None and active_monitor_count(load_monitors(), at=at) >= limit:
+                raise MonitorLimitError(limit)
+        if _signed_in_scope() is not None:
+            policy.assert_until_allowed(new_until, at)
+            policy.assert_affordable(monitor)
+
+    invalidate_cache("monitors")
+    try:
+        return _backend().extend_monitor_until(monitor_id, hours=24 * days, seen_until=seen_until,
+                                               at=at, guard=guard, mirror=mirror)
+    finally:
+        invalidate_cache("monitors")
+
+
 def delete_monitor(monitor_id: str, *, mirror: bool = True) -> None:
     # The monitor and its observed state both go.
     invalidate_cache("monitors", "state")
@@ -1966,6 +2107,9 @@ __all__ = [
     "delete_all_monitors",
     "delete_monitor",
     "expire_due_monitors",
+    "EXTENSION_DAYS",
+    "Extension",
+    "extend_monitor_by",
     "extend_monitor",
     "may_create_monitors",
     "get_monitor",
