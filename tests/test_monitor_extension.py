@@ -10,6 +10,7 @@ by a recorder. No network, no dispatch, no email.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -297,3 +298,108 @@ def test_the_30_day_limit_is_shown_and_cannot_be_confirmed(make_monitor, checks)
     app.radio(key=f"m_extdays_{monitor.id}").set_value(5).run()
     assert any("at most 30 days" in w.value for w in app.warning)
     assert app.button(key=f"m_extok_{monitor.id}").disabled
+
+
+# ── Regression: the confirmation path never touches the old 24-hour call ─
+@pytest.fixture
+def spies(monkeypatch, checks):
+    """The old ``extend_monitor`` fails the test if called; the new one is
+    counted; every flash shown is recorded."""
+    from ui import components
+
+    def old(*args, **kwargs):
+        raise AssertionError(f"the old 24-hour extend_monitor was called: {args} {kwargs}")
+
+    calls, flashes = [], []
+    real = state_mod.extend_monitor_by
+
+    def counted(monitor_id, days, **kwargs):
+        calls.append((monitor_id, days))
+        return real(monitor_id, days, **kwargs)
+
+    monkeypatch.setattr(state_mod, "extend_monitor", old)
+    monkeypatch.setattr(state_mod, "extend_monitor_by", counted)
+    real_flash = components.flash
+    monkeypatch.setattr(components, "flash", lambda kind, message: flashes.append((kind, message))
+                        or real_flash(kind, message))
+    return SimpleNamespace(calls=calls, flashes=flashes, checks=checks)
+
+
+@pytest.mark.parametrize("days", [1, 5])
+def test_confirming_an_active_extension_never_calls_the_old_24_hour_extension(make_monitor, spies, days):
+    """The defect a review feared: the old ``extend_monitor(id, 24)`` running
+    before the new one. Confirming calls the new function exactly once, with
+    the chosen duration, starts no check, and says so once."""
+    from config.timezone import fmt_datetime
+
+    until = (now_ist() + timedelta(days=2)).replace(second=0, microsecond=0)
+    monitor = make_monitor(until=until)
+    app = _app_with(monitor)
+    app.button(key=f"m_ext_{monitor.id}").click().run()
+    app.radio(key=f"m_extdays_{monitor.id}").set_value(days).run()
+    preview = f"New end time:** {fmt_datetime(until + timedelta(days=days))} IST"
+    assert preview in _shown(app)
+    app.button(key=f"m_extok_{monitor.id}").click().run()
+    assert not app.exception
+    assert spies.calls == [(monitor.id, days)]                            # once, the chosen days
+    assert spies.checks == []                                             # no check, no worker
+    saved = get_monitor(monitor.id)
+    assert saved.monitor_until == until + timedelta(days=days)            # preview == persisted
+    assert saved.status is MonitorStatus.ACTIVE
+    successes = [m for k, m in spies.flashes if k == "success"]
+    assert len(successes) == 1 and "kept running" in successes[0]
+    assert f"Extended by {days} day" in successes[0]
+
+
+def test_confirming_an_expired_extension_restarts_once_with_the_chosen_duration(make_monitor, spies):
+    monitor = make_monitor(until=now_ist() - timedelta(minutes=5))
+    app = _app_with(monitor)
+    app.button(key=f"m_ext_{monitor.id}").click().run()
+    app.radio(key=f"m_extdays_{monitor.id}").set_value(5).run()
+    app.button(key=f"m_extok_{monitor.id}").click().run()
+    assert not app.exception
+    assert spies.calls == [(monitor.id, 5)]
+    assert spies.checks == [monitor.id]                                   # exactly one check
+    saved = get_monitor(monitor.id)
+    assert saved.status is MonitorStatus.ACTIVE
+    assert timedelta(days=5) - timedelta(minutes=2) < saved.monitor_until - now_ist() <= timedelta(days=5)
+    successes = [m for k, m in spies.flashes if k == "success"]
+    assert len(successes) == 1 and "active again" in successes[0]
+
+
+def test_a_stale_confirmation_writes_nothing_and_starts_nothing(make_monitor, spies):
+    from tests.test_app import run
+
+    until = (now_ist() + timedelta(days=2)).replace(second=0, microsecond=0)
+    monitor = make_monitor(until=until)
+    upsert_monitor(monitor, mirror=False)
+    run()
+    tab_a, tab_b = run("My Monitors"), run("My Monitors")
+    for tab in (tab_a, tab_b):
+        tab.button(key=f"m_ext_{monitor.id}").click().run()
+    tab_a.button(key=f"m_extok_{monitor.id}").click().run()
+    tab_b.button(key=f"m_extok_{monitor.id}").click().run()
+    assert get_monitor(monitor.id).monitor_until == until + timedelta(days=1)
+    assert spies.checks == []
+    assert [k for k, _ in spies.flashes] == ["success"]                   # tab B: a warning, not a 2nd success
+
+
+@pytest.mark.parametrize("days", [1, 5])
+def test_an_active_extension_is_exactly_one_conditional_expiry_update(firestore, days):  # noqa: F811
+    monitor = seeded(firestore)
+    calls_before = len(firestore.calls)
+    extend_monitor_by(monitor.id, days, seen_until=monitor.monitor_until, at=AT)
+    writes = [w for c, b in firestore.calls[calls_before:] if c.startswith("POST") and b and "writes" in b
+              for w in b["writes"]]
+    assert len(writes) == 1
+    assert writes[0]["updateMask"]["fieldPaths"] == ["monitor_until"]
+    assert "updateTime" in writes[0]["currentDocument"]
+
+
+def test_the_old_24_hour_extension_still_serves_its_existing_callers(make_monitor):
+    """Kept unchanged for the store's existing callers (limits, rules, isolation)."""
+    monitor = make_monitor(until=now_ist() - timedelta(minutes=5))
+    upsert_monitor(monitor, mirror=False)
+    extended = state_mod.extend_monitor(monitor.id, 24, mirror=False)
+    assert extended.status is MonitorStatus.ACTIVE
+    assert timedelta(hours=23, minutes=58) < get_monitor(monitor.id).monitor_until - now_ist() <= timedelta(hours=24)
