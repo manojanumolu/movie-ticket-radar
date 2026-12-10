@@ -234,6 +234,32 @@ def test_a_supervised_run_that_never_finishes_is_never_raced():
     assert world.dispatches == [] and outcome.verdict == "outage"
 
 
+@pytest.mark.parametrize("interval", [5, 30])
+def test_a_predecessor_still_in_progress_is_never_taken_for_a_healthy_successor(interval):
+    """Dispatched by the worker's final step, the supervisor still sees that
+    run in_progress after PREDECESSOR_WAIT, and nothing has checked since.
+    The supervised run is not a successor: it must not read as 'healthy'
+    (even while no monitor is due a check), and nothing is dispatched
+    beside it while it holds the queue."""
+    world = World(pred_status="in_progress", monitors=[Monitor(interval=interval)],
+                  last_check=T0 - timedelta(minutes=1))
+    outcome = world.supervise()
+    assert outcome.verdict == "outage"
+    assert not any("healthy" in line for line in world.log)
+    assert world.dispatches == []
+    assert len(world.issues) == 1
+
+
+def test_a_successor_running_beside_a_hung_predecessor_still_counts():
+    """The same hung predecessor, but a real successor is in progress and
+    no monitor is due yet: that successor (not the predecessor) is the
+    evidence, so this is healthy."""
+    world = World(pred_status="in_progress", monitors=[Monitor(interval=30)], last_check=T0 - timedelta(minutes=1))
+    world.successor(start_after=timedelta(seconds=30))
+    assert world.supervise().verdict == "healthy"
+    assert world.dispatches == []
+
+
 # ── Missing, failed and stalled successors ───────────────────────────────
 def test_a_missing_successor_is_dispatched_after_the_grace_period():
     world = World()                                    # the handover dispatch never created a run

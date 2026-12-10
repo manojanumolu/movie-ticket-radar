@@ -423,10 +423,14 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
                     if _dispatch(api, say):
                         deadline = max(deadline, at + RECOVERY_WAIT)
             elif active:
-                if (snapshot is not None and due is not None and due > at + POLL
-                        and any(r.get("status") == "in_progress" for r in active)):
+                # Only a successor is evidence. The supervised run may still
+                # read in_progress (a slow last step, or GitHub's own lag), and
+                # its checks all happened before this supervisor was started.
+                successors = [r for r in active if r.get("status") == "in_progress"
+                              and r.get("id") != after_run_id]
+                if snapshot is not None and due is not None and due > at + POLL and successors:
                     outcome.verdict = "healthy"
-                    say(f"[supervisor] healthy: worker {_describe(active, 1)} is running and no monitor "
+                    say(f"[supervisor] healthy: worker {_describe(successors, 1)} is running and no monitor "
                         f"is due a check before {fmt_datetime(due)} IST")
                     return outcome
                 say(f"[supervisor] waiting: {_describe(active, 2)}")
