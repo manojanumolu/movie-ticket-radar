@@ -137,6 +137,28 @@ def alert_undelivered(monitor, change, reason: str, *, uncertain: bool, api: Api
     return open_issue(title, "\n".join(lines), api=api)
 
 
+def delivery_interrupted(monitor, target, *, api: Api | None = None) -> str:
+    """A worker died while handing a ticket alert to Gmail: it may or may not
+    have arrived, and it is not resent (that could duplicate it). Public, so
+    only what is public anyway: the film, theatre and format — never an
+    address, an ID or a link that identifies who is watching."""
+    try:
+        where = f"{target.venue_name} ({target.fmt})" if target is not None else "a watched theatre"
+        title = f"{TITLE_PREFIX} a ticket alert may not have been delivered — {monitor.movie.title} at {where}"
+        body = "\n".join([
+            f"A TicketRadar worker stopped while it was handing a ticket alert for **{monitor.movie.title}** "
+            f"at {where} to Gmail.",
+            "",
+            "Gmail may or may not have accepted it, so it is **not sent again automatically** (that could "
+            "send it twice). Check your inbox (and spam) for the alert; if it is not there, open BookMyShow "
+            "now — tickets were found available when the alert was prepared.",
+        ])
+    except Exception as exc:  # noqa: BLE001 - never stops a check
+        print(f"::warning::could not prepare the GitHub fallback issue ({type(exc).__name__})", flush=True)
+        return "failed"
+    return open_issue(title, body, api=api)
+
+
 LOGIN_TITLE = f"{TITLE_PREFIX} the monitor cannot log in to Gmail — ticket emails will fail"
 
 
@@ -187,4 +209,5 @@ def check_login_in_background() -> None:
     threading.Thread(target=login_check, name="gmail-login-check", daemon=True).start()
 
 
-__all__ = ["alert_undelivered", "check_login_in_background", "enabled", "login_check", "login_failed", "open_issue"]
+__all__ = ["alert_undelivered", "check_login_in_background", "delivery_interrupted", "enabled", "login_check",
+           "login_failed", "open_issue"]

@@ -670,6 +670,66 @@ def _keep_notification(before: MonitorState, current: MonitorState, target_key: 
     target.notified_availability = delivered.notified_availability
     target.notified_showtime_keys = list(delivered.notified_showtime_keys)
     target.new_showtime_notice_at = delivered.new_showtime_notice_at
+    target.delivery = delivered.delivery
+    target.delivery_at = delivered.delivery_at
+
+
+#: A ``sending``/``submitting`` mark older than this was left by a worker
+#: that died mid-delivery. A live attempt takes well under two minutes (two
+#: 30-second SMTP connections, a 3-second pause and two store writes), and
+#: one worker segment runs at a time, so ten minutes cannot be a live one.
+DELIVERY_STALE = timedelta(minutes=10)
+
+
+def reconcile_deliveries(ms: MonitorState, now: datetime) -> list[tuple[str, str]]:
+    """Settle alert deliveries a dead worker left in flight. Returns
+    ``[(target_key, "rearmed" | "uncertain"), …]``.
+
+    * ``sending`` — the worker died before logging in to Gmail and handing
+      the message over: nothing left it, so the alert is owed again. The
+      next check that sees tickets sends it (the reservation and guarded
+      writes run again, so two workers still cannot both send it).
+    * ``submitting`` — the worker died after logging in, with the message
+      possibly handed over: Gmail may have accepted it. It is *not* resent
+      (that could duplicate it); it becomes ``uncertain`` and the caller
+      raises the GitHub fallback so a person can check.
+    """
+    from monitor.models import Availability
+
+    settled = []
+    for key, ts in ms.targets.items():
+        if ts.delivery not in ("sending", "submitting"):
+            continue
+        if ts.delivery_at is not None and now - ts.delivery_at < DELIVERY_STALE:
+            continue                                   # in flight in a live worker
+        if ts.delivery == "sending":
+            ts.notified_availability = Availability.UNKNOWN if \
+                ts.notified_availability is Availability.AVAILABLE else ts.notified_availability
+            ts.new_showtime_notice_at = None
+            ts.delivery, ts.delivery_at = "", now
+            settled.append((key, "rearmed"))
+        else:
+            ts.delivery, ts.delivery_at = "uncertain", now
+            settled.append((key, "uncertain"))
+    return settled
+
+
+def _notify(notifier, monitor: Monitor, change: Change, before_submit: Callable[[], None]) -> None:
+    """Call the notifier with the pre-submit hook when it takes one. A
+    notifier that cannot report the moment it hands the message over is
+    treated as handing it over at once — the conservative side: a worker
+    dying during it leaves the alert ``uncertain``, never resent twice."""
+    import inspect
+
+    try:
+        params = inspect.signature(notifier).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "before_submit" in params or any(p.kind is p.VAR_KEYWORD for p in params.values()):
+        notifier(monitor, change, before_submit=before_submit)
+    else:
+        before_submit()
+        notifier(monitor, change)
 
 
 def _park(state: dict[str, MonitorState], carry: dict[str, MonitorState] | None,
@@ -1152,9 +1212,25 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
     before.prepared_alert = ""
     ms.prepared_alert = ""
     from notifications import fallback
-    from notifications.email import DeliveryUncertain
+    from notifications.email import DeliveryUncertain, NotificationError
     print(f"[checker] {short_id(monitor.id)} — {monitor.movie.title} "
           f"({len(monitor.targets)} target(s))")
+    if not dry_run:
+        # An alert a dead worker left in flight: owed again, or uncertain.
+        # Settled in both copies so no rollback below can restore the stale mark.
+        now = now_ist()
+        reconcile_deliveries(before, now)
+        for key, how in reconcile_deliveries(ms, now):
+            target = monitor.target(key)
+            where = f"{target.venue_name} · {target.fmt}" if target else "a target"
+            if how == "rearmed":
+                print(f"::warning::monitor {short_id(monitor.id)}: an alert for {where} was interrupted "
+                      "before it reached Gmail; it is owed again and goes out on the next check that "
+                      "sees tickets", flush=True)
+            else:
+                print(f"::error::monitor {short_id(monitor.id)}: an alert for {where} was interrupted while "
+                      "being handed to Gmail; it may or may not have arrived and is not resent", flush=True)
+                fallback.delivery_interrupted(monitor, target)
     outcome = outcome_for(monitor, listing, at=at)
     changes = detect_changes(monitor, outcome, ms)
     apply_outcome(outcome, ms)
@@ -1215,6 +1291,8 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             state[monitor.id] = ms
             previous = copy.deepcopy(ms.targets.get(change.target_key))
             mark_notified(change, ms, at)
+            ms.target(change.target_key).delivery = "sending"
+            ms.target(change.target_key).delivery_at = now_ist()
             armed = _persist_now(state, carry, monitor.id, mirror=mirror, park=False,
                                  gone=report.gone, require=require)
             if armed != "stored":
@@ -1238,10 +1316,21 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             if monitor.id in report.checked:
                 report.checked.remove(monitor.id)
             return False
+        def before_submit(key=change.target_key) -> None:
+            # Logged in to Gmail; nothing handed over yet. Record that it is
+            # about to be, durably and guarded, or do not send at all.
+            ms.target(key).delivery = "submitting"
+            ms.target(key).delivery_at = now_ist()
+            if _persist_now(state, carry, monitor.id, mirror=mirror, park=False,
+                            gone=report.gone, require=require) != "stored":
+                raise NotificationError("the alert's delivery could not be recorded; not sent, will retry")
+
         try:
-            notifier(monitor, change)
+            _notify(notifier, monitor, change, before_submit)
         except DeliveryUncertain as exc:
             ms.last_email_error = str(exc)
+            ms.target(change.target_key).delivery = "uncertain"
+            ms.target(change.target_key).delivery_at = now_ist()
             print(f"::warning::monitor {short_id(monitor.id)}: {exc}; delivery will not be retried", flush=True)
             _keep_notification(before, ms, change.target_key)
             # Not re-sent (it may have arrived), but not left to chance either:
@@ -1261,9 +1350,16 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
                 print("::error::an alert that failed to send could not be re-queued in the store; "
                       "the end-of-run save retries it", flush=True)
             continue
+        ms.target(change.target_key).delivery = "sent"
+        ms.target(change.target_key).delivery_at = now_ist()
         _keep_notification(before, ms, change.target_key)
         report.emails_sent += 1
         ms.last_email_error = ""
+        # Accepted by Gmail: say so in the store now, not at the end of the
+        # tick, so a worker dying from here never leaves it looking unsent.
+        if _persist_now(state, carry, monitor.id, mirror=mirror, gone=report.gone) != "stored":
+            print("::warning::a delivered alert's confirmation could not be saved yet; "
+                  "the end-of-run save retries it (it is not resent either way)", flush=True)
         _record_history_safely(
             monitor,
             change.kind.value,

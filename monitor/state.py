@@ -751,6 +751,42 @@ class _FirestoreStore:
     #: Conflicting writers re-read and decide again this many times.
     EXTEND_ATTEMPTS = 3
 
+    #: The only fields a retry request writes (``record_retry``).
+    RETRY_FIELDS = ("first_check_requested_at", "problem")
+
+    def update_retry_fields(self, monitor_id: str, apply: Callable[[Monitor], None]) -> Monitor | None:
+        """Write only :data:`RETRY_FIELDS`, on the version just read.
+
+        The app's retry used to save the card's copy of the whole monitor: an
+        extension, a stop or a sibling event stored since the page was drawn
+        was undone, and a monitor deleted meanwhile was recreated. Here the
+        document is re-read with its version, ``apply`` changes the retry
+        fields of that fresh record, and only those are written, conditioned
+        on that version (a conflict is read and decided again). A monitor
+        that is gone, or not this account's, is left alone (None).
+        """
+        for attempt in range(1, self.EXTEND_ATTEMPTS + 1):
+            doc, version = self.client.get_versioned(MONITORS, monitor_id)
+            if doc is None or not self._owned(doc):
+                return None
+            try:
+                monitor = Monitor.from_dict({**doc, "id": monitor_id})
+            except (KeyError, TypeError, ValueError):
+                return None
+            apply(monitor)
+            data = monitor.to_dict()
+            fields = {key: data.get(key) for key in self.RETRY_FIELDS}
+            try:
+                self.client.update_fields(MONITORS, monitor_id, fields, mask=list(fields), update_time=version)
+            except fs.FirestoreError as exc:
+                if not exc.conflict:
+                    raise
+                print(f"[state] a monitor changed while its retry was recorded ({exc.reason}); reading it "
+                      f"again ({attempt}/{self.EXTEND_ATTEMPTS})", flush=True)
+                continue
+            return monitor
+        raise fs.FirestoreError("a monitor kept changing while its retry was recorded", 409, "ABORTED")
+
     #: The only fields a stop or an expiry writes (Firestore's rules allow a
     #: stop or expiry to change exactly these: ``isStopOrExpiry``).
     FINISH_FIELDS = ("status", "stopped_at", "stopped_reason")
@@ -1759,6 +1795,48 @@ def stop_monitor(monitor_id: str, *, at: datetime | None = None, mirror: bool = 
     return target
 
 
+def record_retry(monitor_id: str, *, ok: bool, message: str = "", at: datetime | None = None,
+                 mirror: bool = True) -> Monitor | None:
+    """Record the app's "check again": on success the request time is set and
+    the problem cleared; on failure a RETRY_FAILED problem is set. Only those
+    fields are written, on the stored record (never the page's copy), so an
+    extension, stop or sibling event saved meanwhile stands and a deleted
+    monitor is not recreated. Returns the stored monitor, or None when it is
+    gone or not this account's."""
+    at = at or now_ist()
+
+    def apply(monitor: Monitor) -> None:
+        if ok:
+            monitor.first_check_requested_at = at
+            monitor.clear_problem()
+        else:
+            monitor.set_problem("RETRY_FAILED", f"Starting the worker on demand failed — {message}", at)
+
+    # Fresh, never the page's cached list: the ownership check and (for the
+    # JSON store, which rewrites its file) the record changed must be current.
+    invalidate_cache("monitors")
+    monitors = load_monitors()
+    target = next((m for m in monitors if m.id == monitor_id), None)
+    if target is None:
+        return None                                    # not this account's, or gone
+    if _signed_in_scope() is not None and target.is_running():
+        # Firestore's rules judge the whole running monitor on any update: a
+        # monitor saved before today's limits would be refused. Say why here,
+        # as a message, the way saving it whole always did.
+        policy.assert_affordable(target)
+        problem = policy.shape_problem(target)
+        if problem:
+            raise policy.MonitorNotAllowed(f"That monitor can't be saved: {problem}.")
+    store = _backend()
+    if isinstance(store, _FirestoreStore):
+        stored = store.update_retry_fields(monitor_id, apply)
+        invalidate_cache("monitors")
+        return stored
+    apply(target)
+    save_monitors(monitors, mirror=mirror, changed=[target])
+    return target
+
+
 def extend_monitor(monitor_id: str, hours: int = 24, *, mirror: bool = True) -> Monitor | None:
     """Extending a finished monitor makes it ACTIVE again, so it is a slot
     like any other and the same limit applies — checked before the flip."""
@@ -1858,6 +1936,25 @@ def purge_user_data(*, mirror: bool = True) -> dict[str, int]:
 # ──────────────────────────────────────────────────────────────────────────
 # Observed state
 # ──────────────────────────────────────────────────────────────────────────
+#: A target's alert email, durably, across workers:
+#:
+#: * ``""`` — nothing in flight: eligible when a check finds it owed (this is
+#:   also where a *definite* SMTP failure returns, so the next check retries);
+#: * ``"sending"`` — reserved and marked; nothing has been handed to Gmail yet;
+#: * ``"submitting"`` — logged in to Gmail and about to hand the message over:
+#:   from here acceptance may be unknowable;
+#: * ``"sent"`` — Gmail accepted it (250): never sent again;
+#: * ``"uncertain"`` — the connection dropped after the message was handed
+#:   over (or a worker died then): never resent automatically — it may have
+#:   arrived — and surfaced through the GitHub fallback instead.
+#:
+#: A ``sending`` or ``submitting`` mark older than
+#: :data:`monitor.checker.DELIVERY_STALE` was left by a worker that died: the
+#: next check re-arms the first (nothing left the worker) and settles the
+#: second as ``uncertain``.
+DELIVERY_STATES = ("", "sending", "submitting", "sent", "uncertain")
+
+
 @dataclass
 class TargetState:
     """What we last *observed* for one theatre+format target.
@@ -1881,9 +1978,15 @@ class TargetState:
     notified_at: datetime | None = None
     notified_showtime_keys: list[str] = field(default_factory=list)
     new_showtime_notice_at: datetime | None = None
+    #: Where this target's alert email stands (see :data:`DELIVERY_STATES`).
+    delivery: str = ""
+    #: When ``delivery`` last changed — how a later worker tells an attempt
+    #: still in flight from one whose worker died.
+    delivery_at: datetime | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            **({"delivery": self.delivery, "delivery_at": to_iso(self.delivery_at)} if self.delivery else {}),
             "availability": self.availability.value,
             "since": to_iso(self.since),
             "showtime_keys": self.showtime_keys,
@@ -1923,6 +2026,8 @@ class TargetState:
             notified_at=parse_iso(raw.get("notified_at")),
             notified_showtime_keys=list(raw.get("notified_showtime_keys", [])),
             new_showtime_notice_at=parse_iso(raw.get("new_showtime_notice_at")),
+            delivery=str(raw.get("delivery") or "") if raw.get("delivery") in DELIVERY_STATES else "",
+            delivery_at=parse_iso(raw.get("delivery_at")),
         )
 
     def may_announce_new_showtimes(self, at: datetime) -> bool:
@@ -2189,6 +2294,7 @@ __all__ = [
     "delete_all_monitors",
     "delete_monitor",
     "expire_due_monitors",
+    "record_retry",
     "EXTENSION_DAYS",
     "Extension",
     "extend_monitor_by",

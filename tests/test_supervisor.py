@@ -44,7 +44,9 @@ class World:
         self.pred = self.add_run(number=1182, status=pred_status, conclusion="success",
                                  created=T0 - timedelta(minutes=50), updated=T0)
         self.monitors = monitors if monitors is not None else [Monitor()]
-        self.states = {m.id: SimpleNamespace(last_check_at=last_check) for m in self.monitors}
+        # The seeded last check was a successful one.
+        self.states = {m.id: SimpleNamespace(last_check_at=last_check, last_success_at=last_check,
+                                             consecutive_errors=0) for m in self.monitors}
         self.dispatches: list[datetime] = []
         self.on_dispatch = None                          # scenario hook: what a recovery dispatch leads to
         self.issues: list[dict] = []
@@ -68,7 +70,15 @@ class World:
         self.events.append((self.now + delay, action))
 
     def check(self, monitor_id="allu"):
+        """A successful check: both times move (as apply_outcome does)."""
         self.states[monitor_id].last_check_at = self.now
+        self.states[monitor_id].last_success_at = self.now
+        self.states[monitor_id].consecutive_errors = 0
+
+    def failed_check(self, monitor_id="allu"):
+        """A failed check (429, timeout, partial read): only the attempt time moves."""
+        self.states[monitor_id].last_check_at = self.now
+        self.states[monitor_id].consecutive_errors += 1
 
     def sleep(self, seconds):
         self.now += timedelta(seconds=seconds)
@@ -475,3 +485,125 @@ def test_recovery_never_closes_someone_elses_issue():
     world.successor(start_after=timedelta(seconds=30), first_check_after=timedelta(minutes=2))
     assert world.supervise().verdict == "healthy"
     assert world.issues[0]["state"] == "open" and world.comments == [] and world.mail == []
+
+
+# ── HIGH-1: only successful checks are progress, judged per monitor ──────
+def _successor_that(world, *, every=timedelta(minutes=5), first=timedelta(minutes=1), how="check",
+                    monitor_id="allu", count=12):
+    """A successor that starts at once and, from ``first``, checks the monitor
+    every ``every`` — successfully (``how="check"``) or not (``"failed_check"``)."""
+    world.successor(start_after=timedelta(seconds=30))
+    for n in range(count):
+        world.at(first + every * n, lambda: getattr(world, how)(monitor_id))
+
+
+def test_a_newer_check_time_from_a_failed_check_is_not_progress():
+    """The audit's case: last_check_at moves (BookMyShow 429 every time) but
+    nothing succeeds. Before: 'healthy' at the first failed check."""
+    world = World()
+    _successor_that(world, how="failed_check")
+    outcome = world.supervise()
+    assert outcome.verdict == "outage"
+    assert not any("healthy" in line for line in world.log)
+    assert world.dispatches == []                                      # the worker is running: no duplicate
+    assert len(world.issues) == 1
+
+
+def test_a_newer_successful_check_is_progress():
+    world = World()
+    _successor_that(world, how="check")
+    assert world.supervise().verdict == "healthy"
+
+
+def test_transient_429s_then_a_success_inside_the_window_raise_no_alert():
+    world = World()
+    world.successor(start_after=timedelta(seconds=30))
+    world.at(timedelta(minutes=1), world.failed_check)
+    world.at(timedelta(minutes=6), world.failed_check)
+    world.at(timedelta(minutes=11), world.check)
+    assert world.supervise().verdict == "healthy"
+    assert world.issues == [] and world.mail == []
+
+
+def test_one_healthy_monitor_does_not_hide_an_overdue_one():
+    allu, other = Monitor("allu"), Monitor("other")
+    world = World(monitors=[allu, other])
+    _successor_that(world, how="check", monitor_id="allu")
+    _successor_that(world, how="failed_check", monitor_id="other")
+    outcome = world.supervise()
+    assert outcome.verdict == "outage"
+    assert "healthy" not in " ".join(world.log).split("verdict")[0] or not any(
+        line.startswith("[supervisor] healthy") for line in world.log)
+
+
+def test_monitors_with_different_due_times_are_each_respected():
+    """A 5-minute monitor checked successfully after the handover, and a
+    30-minute one checked 3 minutes before it (due in 27): healthy, without
+    waiting for the 30-minute one."""
+    fast, slow = Monitor("allu", interval=5), Monitor("slow", interval=30)
+    world = World(monitors=[fast, slow])
+    world.states["slow"].last_success_at = world.states["slow"].last_check_at = T0 - timedelta(minutes=3)
+    _successor_that(world, how="check", monitor_id="allu")
+    start = world.now
+    assert world.supervise().verdict == "healthy"
+    assert world.now - start < timedelta(minutes=5)
+
+
+def test_a_slow_monitor_falling_due_must_also_succeed():
+    """The 30-minute monitor falls due during supervision and only fails:
+    the 5-minute monitor's successes do not make it healthy."""
+    fast, slow = Monitor("allu", interval=5), Monitor("slow", interval=30)
+    world = World(monitors=[fast, slow])
+    # Due 30 s after the handover — before the 5-minute monitor's first success.
+    world.states["slow"].last_success_at = world.states["slow"].last_check_at = \
+        T0 - timedelta(minutes=29, seconds=30)
+    _successor_that(world, how="check", monitor_id="allu")
+    _successor_that(world, how="failed_check", monitor_id="slow", first=timedelta(seconds=40))
+    assert world.supervise().verdict == "outage"
+
+
+def test_a_worker_that_starts_but_never_succeeds_is_an_outage_not_a_duplicate():
+    world = World()
+    world.successor(start_after=timedelta(seconds=30))               # in progress, never checks
+    outcome = world.supervise()
+    assert outcome.verdict == "outage" and world.dispatches == []
+
+
+def test_an_unreadable_store_is_never_healthy():
+    world = World()
+    world.fail_store = True
+    _successor_that(world, how="check")
+    outcome = world.supervise()
+    assert outcome.verdict == "outage"
+    assert "could not be read" in world.issues[0]["body"]
+
+
+def test_an_expected_idle_period_is_healthy_without_a_check():
+    """Nothing is due (a 30-minute monitor checked 2 minutes ago) and the
+    successor is running: healthy, no false outage."""
+    world = World(monitors=[Monitor(interval=30)], last_check=T0 - timedelta(minutes=2))
+    world.successor(start_after=timedelta(seconds=40))
+    assert world.supervise().verdict == "healthy" and world.issues == []
+
+
+def test_recovery_after_a_real_success_closes_the_outage():
+    world = World()
+    _successor_that(world, how="failed_check", count=3)
+    assert world.supervise().verdict == "outage"
+    world.pred = world.add_run(number=1185, status="completed", conclusion="success",
+                               created=world.now - timedelta(minutes=50), updated=world.now)
+    world.runs = [r for r in world.runs if r["run_number"] != 1183]
+    world.successor(start_after=timedelta(seconds=30), first_check_after=timedelta(minutes=1), number=1186)
+    assert world.supervise().verdict == "healthy"
+    assert world.issues[0]["state"] == "closed"
+    assert [s for _, s in world.mail][-1] == "TicketRadar monitoring is checking again"
+
+
+def test_a_scheduled_run_flags_a_monitor_whose_recent_checks_all_failed():
+    """Scheduled backstop: last_check_at is fresh (failures) but the last
+    success is an hour old — stale by its successes, not its attempts."""
+    world = World(last_check=T0 - timedelta(hours=1))
+    world.states["allu"].last_check_at = T0                           # a failed attempt just now
+    world.successor(start_after=timedelta(seconds=1))                  # a worker is running
+    assert world.supervise(after_run_id=None).verdict == "outage"
+    assert world.dispatches == []

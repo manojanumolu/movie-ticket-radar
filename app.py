@@ -599,20 +599,24 @@ def retry_check(monitor: Monitor) -> None:
         flash("warning", str(exc))
         st.rerun()
     try:
-        if ok:
-            monitor.first_check_requested_at = now_ist()
-            monitor.clear_problem()
-            upsert_monitor(monitor, mirror=mirrored())
+        # Only the retry fields, on the stored record — never this card's
+        # copy, which may be older than an extension or a discovered event.
+        stored = state_store.record_retry(monitor.id, ok=ok, message=msg, mirror=mirrored())
+        if stored is None:
+            flash("warning", "That monitor is no longer here.")
+        elif ok:
             flash("success", "Retry requested — the worker is checking again.")
         else:
-            monitor.set_problem("RETRY_FAILED", f"Starting the worker on demand failed — {msg}")
-            upsert_monitor(monitor, mirror=mirrored())
             flash("error", f"PROBLEM: {msg}")
     except (MonitorLimitError, policy.MonitorNotAllowed) as exc:
         # A monitor saved before today's limits (Phase 5) can no longer be
         # saved as it is: say why, as Create and Extend do, rather than end
         # on Streamlit's error page. Stop and Delete still work on it.
         flash("error", str(exc))
+    except FirestoreError as exc:
+        print(f"[app] retry not recorded: FirestoreError {exc.status}", flush=True)
+        flash("error", ("The check was requested, but" if ok else "The check could not be requested, and")
+              + " saving that on the monitor failed. Refresh My Monitors before trying again.")
     st.rerun()
 
 
@@ -869,7 +873,15 @@ def wizard(monitors, *, settings: dict) -> None:
 # Home. A callback never interrupts anything, so the page the person is on
 # is the page they stay on.
 def do_stop_monitor(monitor_id: str) -> None:
-    if stop_monitor(monitor_id, mirror=mirrored()) is None:
+    try:
+        stopped = stop_monitor(monitor_id, mirror=mirrored())
+    except FirestoreError as exc:
+        # The stop may not have been saved: never claim it was.
+        print(f"[app] stop not confirmed: FirestoreError {exc.status}", flush=True)
+        flash("error", "Couldn't confirm the stop just now — the monitor may still be running. "
+              "Refresh My Monitors and try again.")
+        return
+    if stopped is None:
         flash("warning", "That monitor is no longer here.")
         return
     flash("success", "Monitoring stopped.")
