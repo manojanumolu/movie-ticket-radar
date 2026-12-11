@@ -217,15 +217,44 @@ def test_a_crash_inside_publication_keeps_the_marker_and_a_later_publish_clears_
     assert world.local() == body(EXTENDED)                       # ordinary read-through resumes
 
 
-def test_a_crash_after_the_marker_before_the_data_write_stays_protected(world):
-    world.run("crash-after-marker", {"name": "monitors.json", "payload": STOPPED}, expect=9)
-    assert world.local() == body(OLD)                            # the data write never happened
-    assert world.marker()["pending"] is not None                 # but the marker says a write was owed
-    world.set_remote(EXTENDED)
-    world.run("sync")
-    assert world.local() == body(OLD)                            # conservative: kept
-    assert world.run("publish", "monitors.json").strip() == "published"
-    assert world.remote() == body(OLD) and world.marker()["pending"] is None
+def _publications(world) -> list[str]:
+    log = world.github / "publications.log"
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def test_a_crash_after_the_marker_before_the_data_write_never_publishes_the_old_body(world):
+    """The exact sequence: GitHub holds a newer value; a writer records the
+    hash of a different intended value in the pending marker and dies before
+    replacing the data file; a separate, restarted process runs publication
+    recovery. The old local body must not be published, GitHub must keep its
+    newer value, and the mismatched marker must stay as it was."""
+    import hashlib
+
+    world.set_remote(EXTENDED)                                   # 1. GitHub holds a newer value
+    world.run("crash-after-marker", {"name": "monitors.json", "payload": STOPPED}, expect=9)   # 2-3.
+    assert world.local() == body(OLD)                            # the data file was never replaced
+    marker_before = world.marker()
+    assert marker_before["pending"] == hashlib.sha256(body(STOPPED).encode("utf-8")).hexdigest()
+    published_before = _publications(world)
+
+    assert world.run("publish", "monitors.json") == "inconsistent"   # 4-5. a restarted process recovers
+
+    assert world.remote() == body(EXTENDED)                      # 6. GitHub keeps the newer value
+    assert world.marker() == marker_before                       # 7. the marker is not cleared or rewritten
+    assert _publications(world) == published_before              # 8. nothing was published at all
+    assert world.local() == body(OLD)                            # the evidence is left for recovery
+    world.run("sync")                                            # and the read-through still refuses
+    assert world.local() == body(OLD) and world.marker() == marker_before
+
+
+def test_a_matching_marker_still_publishes_normally_after_a_restart(world):
+    """Control: marker hash and local body agree (mirror skipped, process
+    exits) — a restarted process publishes, verifies and clears."""
+    world.write(STOPPED, mirror=False)
+    published_before = len(_publications(world))
+    assert world.run("publish", "monitors.json") == "published"
+    assert world.remote() == body(STOPPED) and world.marker()["pending"] is None
+    assert len(_publications(world)) == published_before + 1
 
 
 def test_a_failed_publication_leaves_the_marker_until_one_succeeds(world):

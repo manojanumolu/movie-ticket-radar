@@ -217,19 +217,36 @@ def write_json(path: Path, payload: Any, *, mirror: bool = True, message: str = 
 PUBLISH_ROUNDS = 3
 
 
+#: ``publish_status`` answers: "published" (GitHub verifiably holds the
+#: file; pending cleared), "nothing-pending", "failed" (GitHub refused or
+#: could not be read back; still pending, retried later) and "inconsistent"
+#: (the local file is not the body the pending marker recorded — see below).
+PUBLISHED, NOTHING_PENDING, PUBLISH_FAILED, INCONSISTENT = "published", "nothing-pending", "failed", "inconsistent"
+
+
 def publish(path: Path, message: str) -> bool:
-    """Mirror ``path``'s *current* local content to GitHub and clear its
-    pending marker once GitHub verifiably holds exactly that content.
+    """True when nothing is owed to GitHub for ``path`` any more."""
+    return publish_status(path, message) in (PUBLISHED, NOTHING_PENDING)
+
+
+def publish_status(path: Path, message: str) -> str:
+    """Mirror ``path``'s local content to GitHub and clear its pending marker
+    once GitHub verifiably holds exactly that content.
 
     Publications of one file are serialized across processes by a separate
     publish lock (the data lock is never held across the network). Each
-    round snapshots the current file and its generation under the data lock,
-    pushes that exact body, reads it back from GitHub, and only then — under
-    the data lock again, and only if the file is still that body — clears
-    ``pending``. A file that changed meanwhile is published again (the newer
-    version); an older body can never be pushed after a newer one, because
-    every publisher pushes what the file holds when its turn comes. Any
-    failure or doubt leaves ``pending`` set. Returns True when cleared."""
+    round, under the data lock, reads the pending marker and the file and
+    publishes only if the file's hash is the one the marker recorded: a
+    process that died after recording a write but before replacing the file
+    leaves the *old* body under a marker naming the new one, and that old
+    body is never pushed (it could overwrite newer data on GitHub). Such a
+    file is reported "inconsistent" with the marker kept exactly as found,
+    for explicit recovery — nothing guesses which body was meant.
+
+    Otherwise it pushes that exact body, reads it back from GitHub, and only
+    then — under the data lock again, and only if the file is still that
+    body — clears ``pending``. A file changed meanwhile is published again
+    (the newer version). Any failure or doubt leaves ``pending`` set."""
     from config import filelock
 
     with filelock.locked(Path(str(path) + ".publish")):
@@ -238,18 +255,21 @@ def publish(path: Path, message: str) -> bool:
                 marker = _read_marker(path)
                 body = _local_body(path)
                 if marker["pending"] is None:
-                    return True                                   # nothing owed
-                if body is None:
-                    return False
+                    return NOTHING_PENDING
+                if body is None or _sha(body) != marker["pending"]:
+                    print(f"::warning::[store] {path.name}: the local file is not the write its pending marker "
+                          "recorded (a writer stopped midway); not published, marker kept for recovery",
+                          flush=True)
+                    return INCONSISTENT
             if not push_to_github(path, body, message) or _remote_body(path) != body:
-                return False                                      # failed or unverified: still pending
+                return PUBLISH_FAILED                              # failed or unverified: still pending
             with filelock.locked(path):
                 if _local_body(path) == body:
                     marker = _read_marker(path)
                     _write_marker(path, {"generation": marker["generation"], "pending": None})
-                    return True
+                    return PUBLISHED
             # Changed while publishing: the newer version gets its turn now.
-    return False
+    return PUBLISH_FAILED
 
 
 def _remote_body(path: Path) -> str | None:

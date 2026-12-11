@@ -55,6 +55,8 @@ elif op == "crash-after-marker":
 elif op == "sync":
     print("synced" if store.sync_from_github(force=True) else "not-synced")
 elif op == "publish":
-    print("published" if store.publish(store.DATA_DIR / arg, f"chore: update {arg}") else "pending")
+    status = store.publish_status(store.DATA_DIR / arg, f"chore: update {arg}")
+    print({"published": "published", "nothing-pending": "published"}.get(status, status if status == "inconsistent"
+                                                                          else "pending"))
 else:
     raise SystemExit(f"unknown op {op}")
