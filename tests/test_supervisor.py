@@ -96,7 +96,8 @@ class World:
         if path.startswith("/issues?state=open"):
             return [i for i in self.issues if i["state"] == "open"]
         if path == "/issues" and method == "POST":
-            issue = {"number": 100 + len(self.issues), "title": data["title"], "body": data["body"], "state": "open"}
+            issue = {"number": 100 + len(self.issues), "title": data["title"], "body": data["body"], "state": "open",
+                     "user": {"login": "github-actions[bot]", "type": "Bot"}}
             self.issues.append(issue)
             return issue
         if path.endswith("/comments"):
@@ -452,3 +453,25 @@ def test_main_reads_the_run_id_only_when_it_is_a_number(monkeypatch):
         monkeypatch.setenv("AFTER_RUN_ID", raw)
         assert sup.main() == 0
         assert seen["after_run_id"] == expected
+
+
+# ── A public repository: only the bot's own issue counts ─────────────────
+def test_an_issue_anyone_opened_with_the_outage_title_does_not_silence_the_alert():
+    """The repository is public. A look-alike issue must not make the
+    supervisor think the outage was already announced."""
+    world = World()
+    world.issues.append({"number": 7, "title": sup.OUTAGE_TITLE, "body": "fake", "state": "open",
+                         "user": {"login": "someone", "type": "User"}})
+    world.successor(start_after=timedelta(hours=2))
+    assert world.supervise().verdict == "outage"
+    bot = [i for i in world.issues if i.get("user", {}).get("login") == "github-actions[bot]"]
+    assert len(bot) == 1 and [to for to, _ in world.mail] == ["operator@example.com"]
+
+
+def test_recovery_never_closes_someone_elses_issue():
+    world = World()
+    world.issues.append({"number": 7, "title": sup.OUTAGE_TITLE, "body": "fake", "state": "open",
+                         "user": {"login": "someone", "type": "User"}})
+    world.successor(start_after=timedelta(seconds=30), first_check_after=timedelta(minutes=2))
+    assert world.supervise().verdict == "healthy"
+    assert world.issues[0]["state"] == "open" and world.comments == [] and world.mail == []

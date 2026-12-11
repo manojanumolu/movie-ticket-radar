@@ -88,6 +88,10 @@ CRASH_LOOP = 3
 CRASH_LOOP_WINDOW = timedelta(hours=1)
 
 OUTAGE_TITLE = "TicketRadar alert: monitoring has stopped — no BookMyShow checks are running"
+#: Only an issue this workflow's token opened counts. The repository is
+#: public: anyone may open an issue with the same title, and one that counted
+#: would make the supervisor believe an alert was already sent and stay quiet.
+ISSUE_BOT = "github-actions[bot]"
 DISPATCH_INPUTS = {"force": "false", "dry_run": "false", "monitor_id": ""}
 
 Api = Callable[..., Any]
@@ -236,6 +240,7 @@ def _open_issue(api: Api) -> dict | None:
             return None
         for issue in issues:
             if (isinstance(issue, dict) and issue.get("title") == OUTAGE_TITLE
+                    and (issue.get("user") or {}).get("login") == ISSUE_BOT
                     and "pull_request" not in issue):
                 return issue
         if len(issues) < 100:

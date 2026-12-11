@@ -37,15 +37,18 @@ def _public(reason: str) -> str:
     return _ADDRESS.sub("<address>", " ".join(str(reason).split()))[:300]
 
 
-#: Actions sets GITHUB_WORKFLOW_REF to "<owner>/<repo>/<path>@<ref>".
-WORKER_WORKFLOW = "/.github/workflows/bookmyshow-monitor.yml@"
+#: Actions sets GITHUB_WORKFLOW_REF to "<owner>/<repo>/<path>@<ref>": the
+#: production worker is that workflow on main, never a run of another branch.
+WORKER_WORKFLOW = "/.github/workflows/bookmyshow-monitor.yml@refs/heads/main"
+#: Only issues this token opened count (see :func:`open_issue`).
+ISSUE_BOT = "github-actions[bot]"
 
 
 def enabled() -> bool:
     if os.environ.get(ENABLE, "") == "1":
         return True
     return (os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
-            and WORKER_WORKFLOW in os.environ.get("GITHUB_WORKFLOW_REF", ""))
+            and os.environ.get("GITHUB_WORKFLOW_REF", "").endswith(WORKER_WORKFLOW))
 
 
 def _default_api() -> Api | None:
@@ -73,8 +76,10 @@ def open_issue(title: str, body: str, *, api: Api | None = None) -> str:
             issues = api(f"/issues?state=open&per_page=100&page={page}")
             if not isinstance(issues, list):
                 break
+            # Only the bot's own issue: the repository is public, and an issue
+            # anyone opened under the same title must not suppress the alert.
             if any(isinstance(i, dict) and i.get("title") == title and "pull_request" not in i
-                   for i in issues):
+                   and (i.get("user") or {}).get("login") == ISSUE_BOT for i in issues):
                 _announced.add(title)
                 return "exists"
             if len(issues) < 100:

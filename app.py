@@ -45,6 +45,7 @@ from auth import firebase  # noqa: E402
 from auth.firebase import AuthError  # noqa: E402
 from auth import session as auth_session  # noqa: E402
 from auth.gate import app_container, require_user  # noqa: E402
+from config.firestore import FirestoreError  # noqa: E402
 from config.locations import get_location  # noqa: E402
 from config.store import (  # noqa: E402
     github_status,
@@ -928,6 +929,13 @@ def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | Non
     except (MonitorLimitError, policy.MonitorNotAllowed) as exc:
         flash("error", str(exc))
         return
+    except FirestoreError as exc:
+        # The write may or may not have landed (an answer lost on the way):
+        # say so plainly rather than crash the page or claim either outcome.
+        print(f"[app] extension not confirmed: FirestoreError {exc.status}", flush=True)
+        flash("error", "Couldn't confirm the extension just now. Refresh My Monitors to see the saved "
+              "end time before trying again.")
+        return
     if result.outcome == "missing":
         flash("error", "That monitor no longer exists, so it was not extended.")
         return
@@ -942,8 +950,15 @@ def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | Non
               "It kept running: no restart, nothing else changed.")
         return
     ok, _ = request_check(monitor_id)
-    flash("success", f"Extended by {_days(days)} — monitoring is active again until {until} IST"
-          + (" and a check is running now." if ok else "."))
+    if ok:
+        flash("success", f"Extended by {_days(days)} — monitoring is active again until {until} IST "
+              "and a check is running now.")
+    else:
+        # Active again in the store, but no worker was started: say so. The
+        # supervisor's schedule and the watchdog restart a stale monitor, but
+        # GitHub runs those rarely — a check started by hand is faster.
+        flash("warning", f"Extended by {_days(days)} — active again until {until} IST, but a check "
+              "could not be started right away. Use \"Run a ticket check now\" in Settings to start one.")
 
 
 def extend_panel(monitor: Monitor) -> None:

@@ -479,6 +479,15 @@ def test_saving_one_monitor_writes_only_that_monitors_document(firestore_worker,
         return real_commit(self, writes)
 
     monkeypatch.setattr(fs.FirestoreClient, "commit", recording)
+    real_update = fs.FirestoreClient.update_fields
+
+    def recording_update(self, collection, doc, fields, **kwargs):
+        # A stop is a field-masked update of the one document (lifecycle fields only).
+        if collection == "monitors":
+            written.append(f"{collection}/{doc}")
+        return real_update(self, collection, doc, fields, **kwargs)
+
+    monkeypatch.setattr(fs.FirestoreClient, "update_fields", recording_update)
     state_mod.set_scope_provider(lambda: Scope(PROJECT, owner, lambda: f"id.{owner}", email="w@example.com", admin=True))
     try:
         state_mod.stop_monitor(other.id, mirror=False)

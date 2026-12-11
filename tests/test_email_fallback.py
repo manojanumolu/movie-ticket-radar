@@ -15,8 +15,8 @@ from tests.smtp_protocol import install_smtp
 
 
 class FakeGitHub:
-    def __init__(self, open_titles=(), fail=False):
-        self.issues = [{"number": n + 1, "title": t} for n, t in enumerate(open_titles)]
+    def __init__(self, open_titles=(), fail=False, author="github-actions[bot]"):
+        self.issues = [{"number": n + 1, "title": t, "user": {"login": author}} for n, t in enumerate(open_titles)]
         self.posts = []
         self.fail = fail
 
@@ -26,7 +26,8 @@ class FakeGitHub:
         if method == "POST":
             assert path == "/issues"
             self.posts.append(data)
-            self.issues.append({"number": len(self.issues) + 1, "title": data["title"]})
+            self.issues.append({"number": len(self.issues) + 1, "title": data["title"],
+                                "user": {"login": "github-actions[bot]"}})
             return {"number": len(self.issues)}
         assert path.startswith("/issues?state=open")
         return list(self.issues)
@@ -56,6 +57,7 @@ def test_a_github_failure_never_raises():
 
 @pytest.mark.parametrize(("actions", "ref", "on"), [
     ("true", "owner/repo/.github/workflows/bookmyshow-monitor.yml@refs/heads/main", True),
+    ("true", "owner/repo/.github/workflows/bookmyshow-monitor.yml@refs/heads/feature", False),  # not main
     ("true", "owner/repo/.github/workflows/tests.yml@refs/pull/27/merge", False),   # CI's own pytest
     ("", "", False),                                                                # a laptop, Streamlit
 ])
@@ -123,3 +125,11 @@ def test_the_monitor_workflow_may_open_the_fallback_issue():
     step = next(s for s in wf["jobs"]["check"]["steps"] if s.get("id") == "monitor")
     assert "--max-minutes 50 --poll-seconds 30" in step["run"]          # the chain is unchanged
     assert step["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+
+
+def test_a_look_alike_issue_from_anyone_does_not_suppress_the_fallback():
+    """Public repository: an issue someone else opened under the alert's
+    title must not stop the bot's own alert issue."""
+    api = FakeGitHub(open_titles=["T"], author="someone")
+    assert fallback.open_issue("T", "body", api=api) == "opened"
+    assert len(api.posts) == 1
