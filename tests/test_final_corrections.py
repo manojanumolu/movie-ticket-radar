@@ -857,9 +857,16 @@ def read_through(tmp_path, monkeypatch, at):
     monkeypatch.setattr(store, "github_token", lambda: "token")
     monkeypatch.setattr(store, "_mirror_broken", False)
     monkeypatch.setattr(store, "_last_sync_at", 0.0)
-    monkeypatch.setattr(store, "_local_generation", {})
-    monkeypatch.setattr(store, "_unconfirmed", {})
-    monkeypatch.setattr(store, "push_to_github", lambda path, body, message: True)   # mirrored fine
+    repo = _Repo({"state.json": "{}\n", "history.json": "[]\n"})
+
+    def mirrored(path, body, message):                                     # GitHub accepts the write
+        repo.files[path.name] = body
+        return True
+    monkeypatch.setattr(store, "push_to_github", mirrored)
+    github = type(sys)("github")
+    github.Github = lambda token: type("G", (), {"get_repo": lambda self, name: repo})()
+    github.GithubException = Exception
+    monkeypatch.setitem(sys.modules, "github", github)
     monkeypatch.setattr(state_mod, "MONITORS_FILE", data / "monitors.json")
     monkeypatch.setattr(state_mod, "STATE_FILE", data / "state.json")
     monkeypatch.setattr(state_mod, "_backend", lambda: state_mod._JsonStore())
@@ -867,15 +874,11 @@ def read_through(tmp_path, monkeypatch, at):
                         store.write_json(Path(path), payload, mirror=mirror, message=message))
     state_mod.invalidate_cache()
     monitor = watch(at, monitor_id="mon-rt")
-    state_mod._JsonStore().save_monitors([monitor], mirror=True)
-    snapshot = (data / "monitors.json").read_text(encoding="utf-8")         # what GitHub holds
-    repo = _Repo({"monitors.json": snapshot, "state.json": "{}\n", "history.json": "[]\n"})
+    state_mod._JsonStore().save_monitors([monitor], mirror=True)          # published and verified
+    assert repo.files["monitors.json"] == (data / "monitors.json").read_text(encoding="utf-8")
+    assert not store.local_pending(data / "monitors.json")
     (data / "state.json").write_text("{}\n")
     (data / "history.json").write_text("[]\n")
-    github = type(sys)("github")
-    github.Github = lambda token: type("G", (), {"get_repo": lambda self, name: repo})()
-    github.GithubException = Exception
-    monkeypatch.setitem(sys.modules, "github", github)
     return monitor, repo, data
 
 
@@ -936,8 +939,7 @@ def test_a_local_change_not_yet_in_the_repository_is_never_replaced(read_through
     assert _row(data, monitor.id)["status"] == MonitorStatus.STOPPED.value
     repo.files["monitors.json"] = (data / "monitors.json").read_text()  # the repository catches up
     store.sync_from_github(force=True)
-    assert store._unconfirmed == {} or all(
-        not k.endswith("monitors.json") for k in store._unconfirmed)    # pending cleared
+    assert not store.local_pending(data / "monitors.json")              # pending cleared
 
 
 def test_a_genuinely_newer_repository_copy_still_reads_through(read_through, at):
