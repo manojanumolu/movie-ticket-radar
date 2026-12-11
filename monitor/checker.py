@@ -674,8 +674,7 @@ def _keep_notification(before: MonitorState, current: MonitorState, target_key: 
     target.new_showtime_notice_at = delivered.new_showtime_notice_at
     target.delivery = delivered.delivery
     target.delivery_at = delivered.delivery_at
-    target.alert = dict(delivered.alert)
-    target.fallback = delivered.fallback
+    target.observations = copy.deepcopy(delivered.observations)
 
 
 #: A ``sending``/``submitting`` mark older than this was left by a worker
@@ -711,10 +710,11 @@ def reconcile_deliveries(ms: MonitorState, now: datetime) -> list[tuple[str, str
                 ts.notified_availability is Availability.AVAILABLE else ts.notified_availability
             ts.new_showtime_notice_at = None
             ts.delivery, ts.delivery_at = "", now
+            ts.release_carried()                       # owed again, each as it was
             settled.append((key, "rearmed"))
         else:
             ts.delivery, ts.delivery_at = "uncertain", now
-            ts.fallback = "uncertain"             # owed until GitHub has it
+            ts.uncertain_carried()                     # never resent; each owes its fallback
             settled.append((key, "uncertain"))
     return settled
 
@@ -725,34 +725,42 @@ class _LostRace(Exception):
 
 
 def _settle_fallbacks(monitor: Monitor, ms: MonitorState) -> None:
-    """Publish every GitHub fallback this record still owes; an obligation is
-    cleared only once GitHub confirmed the issue (see fallback.publish_alert_status),
-    so a GitHub outage, or a worker dying before the record is saved, leaves
-    it owed to the next check. An uncertain alert's observation is dropped
-    once its fallback is out: it is never resent."""
+    """Publish every GitHub fallback a stored observation still owes. Each is
+    cleared only once GitHub itself confirmed the issue (see
+    fallback.publish_alert_status), so a GitHub outage, a closed issue, or a
+    worker dying before the record is saved leaves it owed to the next
+    check. An uncertain observation is dropped once its fallback is out: it
+    is never resent."""
     from notifications import fallback
 
     for key, ts in ms.targets.items():
-        if not ts.fallback:
-            continue
-        if fallback.publish_alert_status(monitor, key, ts.alert, ts.fallback, ms.last_email_error):
-            if ts.fallback == "uncertain":
-                ts.alert = {}
-            ts.fallback = ""
+        group = ts.fallback_group()
+        if group is not None and fallback.publish_alert_status(monitor, key, group[0], group[1],
+                                                               ms.last_email_error):
+            ts.fallback_published()
+        # An uncertain observation whose fallback is out is never resent.
+        ts.observations = [o for o in ts.observations
+                           if not (o.get("status") == "uncertain" and not o.get("fallback"))]
 
 
 def _owed_observations(ms: MonitorState, changes: list[Change]) -> list[Change]:
-    """Observed ticket alerts that are owed but that this check did not
-    produce again (the tickets were gone, or the check failed): sent as a
-    dated record of what was seen. Never one in flight, sent or uncertain."""
+    """Observed ticket alerts still owed whose target this check did not
+    alert again (the tickets were gone, or the check failed): one dated
+    email per target, the newest observation as the record and every older
+    one named with its time. Never while one is in flight; never an
+    uncertain one."""
     from monitor.changes import ChangeKind
 
     have = {c.target_key for c in changes}
     owed = []
     for key, ts in ms.targets.items():
-        if (ts.alert and ts.delivery == "" and not ts.fallback == "uncertain" and key not in have
-                and ts.alert.get("kind") == ChangeKind.TICKETS_LIVE.value):
-            owed.append(Change.from_dict(ts.alert, historical=True))
+        pending = [o for o in ts.owed_observations()
+                   if o["change"].get("kind") == ChangeKind.TICKETS_LIVE.value]
+        if not pending or key in have or ts.delivery in ("sending", "submitting"):
+            continue
+        record = Change.from_dict(pending[-1]["change"], historical=True)
+        record.earlier = [o["change"].get("detected_at") for o in pending[:-1] if o["change"].get("detected_at")]
+        owed.append(record)
     return owed
 
 
@@ -1337,11 +1345,15 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             mark_notified(change, ms, at)
             armed_ts = ms.target(change.target_key)
             armed_ts.delivery, armed_ts.delivery_at = "sending", now_ist()
+            # Every owed observation of this target rides on this email (a
+            # live one adds itself), durably: if this worker dies, or the send
+            # fails, and the tickets are gone by the next check, each can still
+            # be sent as a dated record of what was seen. Older ones are named
+            # in this email with their times.
+            earlier = armed_ts.carry(None if change.historical else change.to_dict())
             if not change.historical:
-                # The observation itself, durably: if this worker dies, or the
-                # send fails, and the tickets are gone by the next check, it
-                # can still be sent as a dated record of what was seen.
-                armed_ts.alert = change.to_dict()
+                change.earlier = [o.get("detected_at") for o in earlier if o.get("detected_at")]
+            carried = copy.deepcopy(armed_ts.observations)
             armed = _persist_now(state, carry, monitor.id, mirror=mirror, park=False,
                                  gone=report.gone, require=require, expect=True)
             if armed == "changed":
@@ -1393,7 +1405,7 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             ms.target(change.target_key).delivery = "uncertain"
             ms.target(change.target_key).delivery_at = now_ist()
             print(f"::warning::monitor {short_id(monitor.id)}: {exc}; delivery will not be retried", flush=True)
-            ms.target(change.target_key).fallback = "uncertain"
+            ms.target(change.target_key).uncertain_carried()
             _keep_notification(before, ms, change.target_key)
             # Not re-sent (it may have arrived), but not left to chance either:
             # the GitHub fallback is owed — recorded first, then published,
@@ -1411,8 +1423,8 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             # go out if the tickets are gone by then), and the GitHub fallback
             # owed until GitHub has it.
             failed_ts = ms.target(change.target_key)
-            failed_ts.alert = change.to_dict() if not change.historical else (failed_ts.alert or change.to_dict())
-            failed_ts.fallback = "failed"
+            failed_ts.observations = copy.deepcopy(carried)
+            failed_ts.fail_carried()
             if _persist_now(state, carry, monitor.id, mirror=mirror, gone=report.gone) != "stored":
                 print("::error::an alert that failed to send could not be re-queued in the store; "
                       "the end-of-run save retries it", flush=True)
@@ -1420,7 +1432,7 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             continue
         sent_ts = ms.target(change.target_key)
         sent_ts.delivery, sent_ts.delivery_at = "sent", now_ist()
-        sent_ts.alert, sent_ts.fallback = {}, ""
+        sent_ts.settle_carried()                       # exactly the observations it carried
         _keep_notification(before, ms, change.target_key)
         report.emails_sent += 1
         ms.last_email_error = ""

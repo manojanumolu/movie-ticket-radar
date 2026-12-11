@@ -78,6 +78,9 @@ HANDOVER_SUPERVISOR = ["monitor/supervisor.py"]
 #: "tickets WERE available" record, never a claim they are on sale now
 #: (Change.historical; checker and email are already listed above).
 HISTORICAL_ALERTS = ["monitor/changes.py"]
+#: One cross-platform lock for every writer of the local JSON data files
+#: (config.filelock, taken by config.store.write_json and the read-through).
+LOCAL_FILE_LOCKING = ["config/filelock.py", "config/store.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -87,7 +90,8 @@ def test_production_runtime_files_match_the_baseline():
                              + EXPEDITED_DISCOVERY + SESSION_RESTORE_RESILIENCE
                              + CATALOGUE_SCHEDULE + CATALOGUE_NEXT_SYNC_DISPLAY
                              + ALLU_FAILURE_ALERTS + MONITOR_WATCHDOG
-                             + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR + HISTORICAL_ALERTS), changed
+                             + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR + HISTORICAL_ALERTS
+                             + LOCAL_FILE_LOCKING), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():

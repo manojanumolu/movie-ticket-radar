@@ -93,8 +93,8 @@ def open_issue(title: str, body: str, *, api: Api | None = None) -> str:
     return "opened"
 
 
-#: Per process: the body last confirmed on GitHub for each alert issue, so an
-#: unchanged status is not written again on every check.
+#: Per process: a log of the body last confirmed for each alert issue. It is
+#: never evidence that an issue still exists — GitHub is asked every time.
 _published: dict[str, str] = {}
 
 STATUS_TEXT = {
@@ -128,11 +128,17 @@ def _alert_issue(monitor, target_key: str, snapshot: dict, status: str, reason: 
     venue = (change.venue_name if change else "") or (target.venue_name if target else "a watched theatre")
     fmt = (change.fmt if change else "") or (target.fmt if target else "")
     headline = change.headline if change and change.movie_title else f"TICKETS ARE LIVE — {monitor.movie.title}"
-    title = f"{TITLE_PREFIX} {headline} at {venue} ({fmt})"
-    lines = [f"**{headline}**", "", f"- Theatre: {venue}", f"- Format: {fmt}"]
     seen = parse_iso(snapshot.get("detected_at")) if snapshot else None
+    # One issue per observation: the time it was seen keeps two observations
+    # of one target apart, while a status change of the same one updates it.
+    when = f" — seen {fmt_datetime(seen)} IST" if seen else ""
+    title = f"{TITLE_PREFIX} {headline} at {venue} ({fmt}){when}"
+    lines = [f"**{headline}**", "", f"- Theatre: {venue}", f"- Format: {fmt}"]
     if seen:
         lines.append(f"- Tickets seen: {fmt_datetime(seen)} IST")
+    also = [t for t in (parse_iso(x) for x in (snapshot or {}).get("earlier", []) or []) if t]
+    if also:
+        lines.append(f"- Also seen: {', '.join(f'{fmt_datetime(t)} IST' for t in also)}")
     dates = list(change.date_codes) or ([change.date_code] if change and change.date_code else []) if change else []
     if dates:
         lines.append(f"- Date: {', '.join(fmt_date_code(d) for d in dates)}")
@@ -147,45 +153,67 @@ def _alert_issue(monitor, target_key: str, snapshot: dict, status: str, reason: 
     return title, "\n".join(lines)
 
 
+def _confirmed(issue, body: str) -> bool:
+    """GitHub's own answer shows an open issue by the bot holding ``body``."""
+    return (isinstance(issue, dict) and isinstance(issue.get("number"), int)
+            and issue.get("state", "open") == "open"
+            and (issue.get("user") or {}).get("login", ISSUE_BOT) == ISSUE_BOT
+            and (issue.get("body") is None or issue.get("body") == body))
+
+
 def publish_alert_status(monitor, target_key: str, snapshot: dict, status: str, reason: str = "", *,
                          api: Api | None = None) -> bool:
     """Create — or update with the latest status — the one GitHub issue for
-    this alert. True only when GitHub confirmed the issue holds this status:
-    the caller keeps its fallback obligation until then. An open issue from
-    another author with the same title is ignored (public repository), and
-    a bot issue showing an older status (an earlier failure) is updated, not
-    left to stand for the new one. Never raises."""
+    this alert observation. True only when GitHub itself, in this call,
+    showed an OPEN bot-authored issue holding this status: the caller keeps
+    its durable fallback obligation until then.
+
+    Nothing remembered in this process counts as proof — an issue published
+    earlier may have been closed since, so GitHub is asked every time. A
+    closed issue, or an open one by another author with the same title
+    (public repository), never stands for this warning: a new bot issue is
+    opened. A bot issue showing an older status (an earlier failure) is
+    updated. An unreadable or ambiguous listing, a timeout or any error
+    answers False — never a blind second issue, never a cleared obligation.
+    Never raises."""
     try:
         title, body = _alert_issue(monitor, target_key, snapshot, status, reason)
     except Exception as exc:  # noqa: BLE001 - never stops a check
         print(f"::warning::could not prepare the GitHub fallback issue ({type(exc).__name__})", flush=True)
         return False
-    if _published.get(title) == body:
-        return True
     api = api or _default_api()
     if api is None:
         return False
     try:
         mine = None
+        complete = False
         for page in range(1, 6):
             issues = api(f"/issues?state=open&per_page=100&page={page}")
             if not isinstance(issues, list):
-                break
+                raise ValueError("GitHub's issue list was not a list")
             mine = next((i for i in issues if isinstance(i, dict) and i.get("title") == title
-                         and "pull_request" not in i and (i.get("user") or {}).get("login") == ISSUE_BOT), None)
+                         and "pull_request" not in i and i.get("state", "open") == "open"
+                         and (i.get("user") or {}).get("login") == ISSUE_BOT), None)
             if mine is not None or len(issues) < 100:
+                complete = True
                 break
+        if not complete:
+            raise ValueError("too many open issues to be sure this one is not among them")
         if mine is None:
-            api("/issues", method="POST", data={"title": title, "body": body})
+            answer = api("/issues", method="POST", data={"title": title, "body": body})
+            if not _confirmed(answer, body):
+                raise ValueError("GitHub did not confirm the new issue")
             print(f"[fallback] opened GitHub issue: {title}", flush=True)
         elif (mine.get("body") or "") != body:
-            api(f"/issues/{mine['number']}", method="PATCH", data={"body": body})
+            answer = api(f"/issues/{mine['number']}", method="PATCH", data={"body": body})
+            if not _confirmed(answer, body):
+                raise ValueError("GitHub did not confirm the issue update")
             print(f"[fallback] updated GitHub issue #{mine['number']}: email status {status}", flush=True)
     except Exception as exc:  # noqa: BLE001 - the obligation stays with the caller
-        print(f"::warning::the GitHub fallback issue could not be written ({type(exc).__name__}); "
+        print(f"::warning::the GitHub fallback issue could not be confirmed ({type(exc).__name__}); "
               "it stays owed and is retried on the next check", flush=True)
         return False
-    _published[title] = body
+    _published[title] = body                               # a log of what was sent, never proof
     return True
 
 

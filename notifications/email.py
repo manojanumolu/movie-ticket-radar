@@ -26,7 +26,7 @@ from email.utils import formataddr
 from html import escape
 from typing import Callable
 
-from config.timezone import fmt_date_code, fmt_datetime, fmt_time, now_ist
+from config.timezone import fmt_date_code, fmt_datetime, fmt_time, now_ist, parse_iso
 from monitor.changes import Change, ChangeKind
 from monitor.models import Monitor, describe_date_codes
 from monitor.policy import InvalidRecipient, normalise_recipient
@@ -513,6 +513,13 @@ def render_change(monitor: Monitor, change: Change) -> tuple[str, str, str]:
         if live
         else "A showtime that wasn't there on the last check has appeared."
     )
+    if change.earlier:
+        # Earlier observations of this target whose own alerts never went out:
+        # each kept and named, with the time it was seen.
+        seen_before = ", ".join(f"{fmt_datetime(t)} IST" for t in (parse_iso(x) for x in change.earlier) if t)
+        if seen_before:
+            lede += (f" Tickets were also seen here earlier, at {seen_before}, but those alerts could not "
+                     "be delivered then.")
     # Every showtime chip links somewhere real: the show-level link when the
     # platform published one, else the date's booking page. Anything that is
     # not a BookMyShow https URL is dropped rather than rendered.

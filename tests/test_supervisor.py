@@ -673,3 +673,33 @@ def test_degraded_is_alerted_once_and_clears_when_everything_reads_again():
     _successor_that(world, how="check")
     assert world.supervise().verdict == "healthy"
     assert world.issues[0]["state"] == "closed"
+
+
+# ── Review: the running-successor shortcut never vouches for unknown records ─
+def test_a_running_successor_does_not_make_an_unreadable_monitor_healthy():
+    """Codex's exact case: one ACTIVE record unreadable, the readable one not
+    due yet, and a successor worker running. Not healthy, no dispatch."""
+    world = World(pred_status="in_progress", monitors=[Monitor(interval=30)], last_check=T0 - timedelta(minutes=1))
+    world.unknown = {"unreadable"}
+    world.successor(start_after=timedelta(seconds=30))
+    outcome = world.supervise()
+    assert outcome.verdict == "degraded" and not outcome.ok
+    assert not any("healthy" in line for line in world.log)
+    assert world.dispatches == []                                   # a successor runs: never a duplicate
+
+
+def test_control_a_running_successor_with_everything_readable_and_not_due_is_healthy():
+    world = World(pred_status="in_progress", monitors=[Monitor(interval=30)], last_check=T0 - timedelta(minutes=1))
+    world.successor(start_after=timedelta(seconds=30))
+    assert world.supervise().verdict == "healthy"
+    assert world.dispatches == []
+
+
+def test_scheduled_and_handover_agree_when_a_successor_runs_beside_an_unknown_record():
+    handover = World(pred_status="in_progress", monitors=[Monitor(interval=30)], last_check=T0 - timedelta(minutes=1))
+    handover.unknown = {"x"}
+    handover.successor(start_after=timedelta(seconds=30))
+    scheduled = World(monitors=[Monitor(interval=30)], last_check=T0 - timedelta(minutes=1))
+    scheduled.unknown = {"x"}
+    scheduled.successor(start_after=timedelta(seconds=30))
+    assert handover.supervise().verdict == scheduled.supervise(after_run_id=None).verdict == "degraded"

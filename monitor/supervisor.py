@@ -456,6 +456,7 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
         at = now()
         snapshot = _read(read, say)
         health = None
+        unknown: set[str] = set()
         if snapshot is not None:
             running = _running(snapshot, at)
             unknown = _unreadable(snapshot)
@@ -504,7 +505,11 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
                 # still read in_progress (a slow last step, or GitHub's lag).
                 successors = [r for r in active if r.get("status") == "in_progress"
                               and r.get("id") != after_run_id]
-                if (health is not None and health.settled and not health.proven and health.waiting
+                # Never while any ACTIVE record is unreadable (or the store
+                # could not be read at all): what cannot be read cannot be
+                # vouched for by a successor merely running.
+                if (snapshot is not None and not unknown
+                        and health is not None and health.settled and not health.proven and health.waiting
                         and health.next_due is not None and health.next_due > at + POLL and successors):
                     outcome.verdict = "healthy"
                     say(f"[supervisor] healthy: worker {_describe(successors, 1)} is running and no monitor "

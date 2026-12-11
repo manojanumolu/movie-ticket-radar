@@ -65,6 +65,10 @@ class Change:
     #: were no longer seen: the email says when they *were* seen, never that
     #: they are available now.
     historical: bool = False
+    #: Earlier observations of this same target carried by this email (their
+    #: own alerts were never delivered): ISO detection times, oldest first.
+    #: The email lists them; its confirmed delivery settles them too.
+    earlier: list[str] = field(default_factory=list)
 
     @property
     def headline(self) -> str:
@@ -95,6 +99,7 @@ class Change:
             "categories": list(self.categories),
             "already_open": self.already_open,
             "detected_at": self.detected_at.isoformat() if self.detected_at else None,
+            **({"earlier": list(self.earlier)} if self.earlier else {}),
         }
 
     @classmethod
@@ -124,6 +129,7 @@ class Change:
             categories=[str(x) for x in raw.get("categories", []) or []],
             already_open=bool(raw.get("already_open", False)),
             historical=historical,
+            earlier=[str(x) for x in raw.get("earlier", []) or [] if x],
         )
 
 

@@ -58,6 +58,14 @@ def _change(key, venue, fmt):
                   Availability.SHOW_NOT_AVAILABLE, Availability.AVAILABLE, detected_at=now_ist())
 
 
+def observations(firestore, monitor_id):  # noqa: F811
+    return target(firestore, monitor_id).get("observations", [])
+
+
+def fallbacks(firestore, monitor_id):  # noqa: F811
+    return [o["fallback"] for o in observations(firestore, monitor_id) if o.get("fallback")]
+
+
 def tickets_gone(bms):
     bms.dolby_published = bms.dolby_on_sale = False
 
@@ -417,14 +425,14 @@ def test_a_failed_fallback_stays_owed_and_is_published_later(monkeypatch, firest
     smtp = install_smtp(monkeypatch, ["body_disconnect"])
     github_issues.fail = True
     checker.run_once(at=at, mirror=False)
-    assert target(firestore, tickets.id)["fallback"] == "uncertain"      # durably owed
+    assert fallbacks(firestore, tickets.id) == ["uncertain"]             # durably owed
     assert github_issues.posts == []
     github_issues.fail = False
     later(monkeypatch, 6)
     checker.run_once(at=at + timedelta(minutes=5), mirror=False)
     [issue] = github_issues.posts
     assert "Email status: uncertain" in issue["body"]
-    assert "fallback" not in target(firestore, tickets.id)                 # cleared only now
+    assert fallbacks(firestore, tickets.id) == []                          # cleared only now
     assert smtp.commands.count("BODY") == 1                               # never resent
 
 
@@ -465,21 +473,21 @@ def test_a_state_save_failure_after_publishing_repeats_without_a_duplicate(
     real = checker._settle_fallbacks
 
     def settle_then_store_down(monitor, ms):
-        owed = any(ts.fallback for ts in ms.targets.values())
+        owed = any(o.get("fallback") for ts in ms.targets.values() for o in ts.observations)
         real(monitor, ms)
         if owed:
             firestore.fail_state_writes = True                             # clearing it is not stored
     monkeypatch.setattr(checker, "_settle_fallbacks", settle_then_store_down)
     with contextlib.suppress(FirestoreError):                              # the worker dies here
         checker.run_once(at=at, mirror=False)
-    assert target(firestore, tickets.id)["fallback"] == "uncertain"       # still owed in the store
+    assert fallbacks(firestore, tickets.id) == ["uncertain"]              # still owed in the store
     firestore.fail_state_writes = False
     monkeypatch.setattr(checker, "_settle_fallbacks", real)
     monkeypatch.setattr(fallback, "_published", {})                        # a fresh worker
     later(monkeypatch, 6)
     checker.run_once(at=at + timedelta(minutes=5), mirror=False)
     assert len(github_issues.posts) == 1                                   # found, not reposted
-    assert "fallback" not in target(firestore, tickets.id)
+    assert fallbacks(firestore, tickets.id) == []
 
 
 def test_an_update_failure_keeps_the_obligation(monkeypatch, firestore, at, tickets, github_issues):  # noqa: F811
@@ -493,7 +501,7 @@ def test_an_update_failure_keeps_the_obligation(monkeypatch, firestore, at, tick
         return real(path, method=method, data=data)
     github_issues.__class__ = type("NoPatch", (type(github_issues),), {"__call__": lambda s, p, **k: no_patch(p, **k)})
     checker.run_once(at=at + timedelta(minutes=5), mirror=False)          # now uncertain; update fails
-    assert target(firestore, tickets.id)["fallback"] == "uncertain"
+    assert fallbacks(firestore, tickets.id) == ["uncertain"]
     assert "Email status: failed" in github_issues.issues[0]["body"]
 
 
@@ -529,7 +537,9 @@ def test_the_observation_is_saved_before_smtp(monkeypatch, firestore, at, ticket
     crash_on(monkeypatch, smtp, "CONNECT")
     with pytest.raises(SystemExit):
         checker.run_once(at=at, mirror=False)
-    snap = target(firestore, tickets.id)["alert"]
+    [entry] = observations(firestore, tickets.id)
+    assert entry["status"] == "inflight"                                   # carried by the dead attempt
+    snap = entry["change"]
     assert snap["kind"] == ChangeKind.TICKETS_LIVE.value and snap["venue_name"] == ALLU_DOLBY.venue_name
     assert snap["detected_at"] and "watcher@example.com" not in json.dumps(snap)
 
@@ -548,7 +558,7 @@ def test_tickets_gone_by_the_next_scan_still_sends_a_dated_historical_email(
     message = smtp.message.decode("utf-8", "replace")
     assert "WERE available" in message and "not a claim" in message.replace("=\r\n", "")
     t = target(firestore, tickets.id)
-    assert t["delivery"] == "sent" and "alert" not in t
+    assert t["delivery"] == "sent" and "observations" not in t
     assert t.get("notified_availability") != Availability.AVAILABLE.value  # their return still emails
     later(monkeypatch, 30)
     checker.run_once(at=at + timedelta(minutes=10), mirror=False)
@@ -566,7 +576,8 @@ def test_a_failed_historical_send_keeps_the_fallback(monkeypatch, firestore, at,
     later(monkeypatch, 11)
     checker.run_once(at=at + timedelta(minutes=5), mirror=False)
     t = target(firestore, tickets.id)
-    assert t["fallback"] == "failed" and t["alert"]                       # owed, snapshot kept
+    [entry] = t["observations"]
+    assert entry["fallback"] == "failed" and entry["status"] == "owed" and entry["change"]   # owed, kept
     github_issues.fail = False
     smtp = install_smtp(monkeypatch, "confirmed")
     checker.run_once(at=at + timedelta(minutes=10), mirror=False)
@@ -596,21 +607,21 @@ def test_a_confirmed_delivery_is_never_followed_by_a_historical_one(monkeypatch,
     for minutes in (11, 60):
         later(monkeypatch, minutes)
         checker.run_once(at=at + timedelta(minutes=minutes), mirror=False)
-    assert smtp.accepted == 1 and "alert" not in target(firestore, tickets.id)
+    assert smtp.accepted == 1 and "observations" not in target(firestore, tickets.id)
 
 
 def test_observations_of_two_targets_stay_independent():
     ms = state_mod.MonitorState()
     a = _change("t-a", "Venue A", "Dolby")
     b = _change("t-b", "Venue B", "IMAX")
-    ms.target("t-a").alert = a.to_dict()
-    ms.target("t-b").alert = b.to_dict()
+    ms.target("t-a").observations = [{"change": a.to_dict(), "status": "owed", "fallback": ""}]
+    ms.target("t-b").observations = [{"change": b.to_dict(), "status": "inflight", "fallback": ""}]
     ms.target("t-b").delivery = "submitting"                               # in flight: never re-sent
     owed = checker._owed_observations(ms, [])
     assert [c.venue_name for c in owed] == ["Venue A"] and owed[0].historical
     round_trip = state_mod.MonitorState.from_dict(ms.to_dict())
-    assert round_trip.target("t-a").alert["venue_name"] == "Venue A"
-    assert round_trip.target("t-b").alert["venue_name"] == "Venue B"
+    assert round_trip.target("t-a").observations[0]["change"]["venue_name"] == "Venue A"
+    assert round_trip.target("t-b").observations[0]["change"]["venue_name"] == "Venue B"
     assert checker._owed_observations(ms, [a]) == []                       # this check's own: not doubled
 
 

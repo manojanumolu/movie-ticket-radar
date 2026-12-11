@@ -70,22 +70,40 @@ def read_json(path: Path) -> Any:
         return _default_for(path)
 
 
+def _replace(tmp: str, path: Path) -> None:
+    """``os.replace``, retried briefly: on Windows a reader holding the file
+    open makes the replacement fail with PermissionError for a moment."""
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 19:
+                raise
+            time.sleep(0.05)
+
+
 def write_json(path: Path, payload: Any, *, mirror: bool = True, message: str = "") -> None:
-    """Write atomically, then optionally mirror to GitHub."""
-    from config import readonly
+    """Write atomically, then optionally mirror to GitHub.
+
+    The atomic replacement happens under the file's lock (re-entrant: a
+    caller already holding it for a read-modify-write keeps it), so no
+    writer — this one included — can land in the middle of another's."""
+    from config import filelock, readonly
 
     readonly.refuse(path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     body = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(body)
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    with filelock.locked(path):
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            _replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     if mirror:
         push_to_github(path, body, message or f"chore: update {path.name}")
@@ -223,11 +241,16 @@ def sync_from_github(*, ttl: float = 20.0, force: bool = False) -> bool:
                 print(f"[store] read-through skipped {name}: {exc}")
                 continue
             path.parent.mkdir(parents=True, exist_ok=True)
-            if not path.exists() or path.read_text(encoding="utf-8") != body:
-                fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(body)
-                os.replace(tmp, path)
+            from config import filelock
+
+            # The same lock as every local writer: the read-through never
+            # lands in the middle of a read-modify-write.
+            with filelock.locked(path):
+                if not path.exists() or path.read_text(encoding="utf-8") != body:
+                    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(body)
+                    _replace(tmp, path)
         return True
     except Exception as exc:  # noqa: BLE001 - reading through is never fatal
         print(f"[store] read-through failed: {exc}")
