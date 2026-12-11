@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-11T12:39:46.301535+05:30",
+  "updated_at": "2026-12-11T19:20:05.000816+05:30",
   "movies": {
     "bookmyshow:ET00516269": {
       "region": "hyderabad",
@@ -8786,12 +8786,8 @@
     },
     "bookmyshow:ET00524518": {
       "region": "hyderabad",
-      "read_at": "2026-12-07T18:55:33.218287+05:30",
+      "read_at": "2026-12-11T19:20:00.648709+05:30",
       "venues": {
-        "IGMH": [
-          "INOX",
-          "GSM Mall, Hyderabad"
-        ],
         "IOMH": [
           "INOX",
           "Odeon 4K, LASER, ATMOS, DTS-X: RTC X Roads"
@@ -8800,14 +8796,6 @@
           "Prasads Multiplex",
           "Hyderabad"
         ],
-        "PVTS": [
-          "PVR",
-          "Atrium Gachibowli, Hyderabad"
-        ],
-        "PNNG": [
-          "PVR",
-          "Next Galleria Mall, Panjagutta"
-        ],
         "PVFS": [
           "PVR",
           "Nexus Mall Kukatpally, Hyderabad"
@@ -8815,6 +8803,14 @@
         "PIMH": [
           "PVR",
           "Irrum Manzil, Hyderabad"
+        ],
+        "PVTS": [
+          "PVR",
+          "Atrium Gachibowli, Hyderabad"
+        ],
+        "PNNG": [
+          "PVR",
+          "Next Galleria Mall, Panjagutta"
         ],
         "PVHM": [
           "PVR ICON",
@@ -8829,7 +8825,258 @@
           "LUXE, PXL, 4DX: Cyberabad"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "IOMH",
+          "20261211",
+          "1935",
+          "07:35 PM",
+          "",
+          "",
+          "13036",
+          0
+        ],
+        [
+          "PVFS",
+          "20261211",
+          "2250",
+          "10:50 PM",
+          "4DX",
+          "4DX",
+          "49990",
+          0
+        ],
+        [
+          "PIMH",
+          "20261211",
+          "2005",
+          "08:05 PM",
+          "4DX",
+          "4DX",
+          "37740",
+          0
+        ],
+        [
+          "PRHN",
+          "20261212",
+          "1135",
+          "11:35 AM",
+          "",
+          "",
+          "260253",
+          0
+        ],
+        [
+          "ILKS",
+          "20261212",
+          "1020",
+          "10:20 AM",
+          "",
+          "",
+          "15261",
+          0
+        ],
+        [
+          "PVTS",
+          "20261212",
+          "1100",
+          "11:00 AM",
+          "Atmos",
+          "",
+          "26806",
+          0
+        ],
+        [
+          "PNNG",
+          "20261212",
+          "1705",
+          "05:05 PM",
+          "",
+          "",
+          "44206",
+          0
+        ],
+        [
+          "PIIC",
+          "20261212",
+          "1105",
+          "11:05 AM",
+          "LUXE",
+          "",
+          "36767",
+          0
+        ],
+        [
+          "IOMH",
+          "20261212",
+          "1935",
+          "07:35 PM",
+          "",
+          "",
+          "13111",
+          0
+        ],
+        [
+          "PVHM",
+          "20261212",
+          "1000",
+          "10:00 AM",
+          "",
+          "",
+          "29182",
+          0
+        ],
+        [
+          "PRHN",
+          "20261213",
+          "1135",
+          "11:35 AM",
+          "",
+          "",
+          "260254",
+          0
+        ],
+        [
+          "ILKS",
+          "20261213",
+          "1020",
+          "10:20 AM",
+          "",
+          "",
+          "15266",
+          0
+        ],
+        [
+          "PVTS",
+          "20261213",
+          "1100",
+          "11:00 AM",
+          "Atmos",
+          "",
+          "26811",
+          0
+        ],
+        [
+          "PNNG",
+          "20261213",
+          "1705",
+          "05:05 PM",
+          "",
+          "",
+          "44211",
+          0
+        ],
+        [
+          "PIIC",
+          "20261213",
+          "1105",
+          "11:05 AM",
+          "LUXE",
+          "",
+          "36772",
+          0
+        ],
+        [
+          "IOMH",
+          "20261213",
+          "1935",
+          "07:35 PM",
+          "",
+          "",
+          "13116",
+          0
+        ],
+        [
+          "PVHM",
+          "20261213",
+          "1000",
+          "10:00 AM",
+          "",
+          "",
+          "29187",
+          0
+        ],
+        [
+          "PVFS",
+          "20261212",
+          "2250",
+          "10:50 PM",
+          "4DX",
+          "4DX",
+          "50047",
+          0
+        ],
+        [
+          "PIIC",
+          "20261212",
+          "1620",
+          "04:20 PM",
+          "4DX",
+          "4DX",
+          "36752",
+          0
+        ],
+        [
+          "PIMH",
+          "20261212",
+          "1005",
+          "10:05 AM",
+          "4DX",
+          "4DX",
+          "37799",
+          0
+        ],
+        [
+          "PIMH",
+          "20261212",
+          "2005",
+          "08:05 PM",
+          "4DX",
+          "4DX",
+          "37802",
+          0
+        ],
+        [
+          "PVFS",
+          "20261213",
+          "2250",
+          "10:50 PM",
+          "4DX",
+          "4DX",
+          "50051",
+          0
+        ],
+        [
+          "PIIC",
+          "20261213",
+          "1620",
+          "04:20 PM",
+          "4DX",
+          "4DX",
+          "36756",
+          0
+        ],
+        [
+          "PIMH",
+          "20261213",
+          "1005",
+          "10:05 AM",
+          "4DX",
+          "4DX",
+          "37804",
+          0
+        ],
+        [
+          "PIMH",
+          "20261213",
+          "2005",
+          "08:05 PM",
+          "4DX",
+          "4DX",
+          "37807",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00496180": {
       "region": "hyderabad",
@@ -10034,82 +10281,69 @@
     },
     "bookmyshow:ET00452908": {
       "region": "hyderabad",
-      "read_at": "2026-12-07T18:55:26.119365+05:30",
+      "read_at": "2026-12-11T19:19:53.414237+05:30",
       "venues": {
-        "AMBH": [
-          "AMB Cinemas",
-          "Gachibowli"
-        ],
-        "APNS": [
-          "Aparna Cinemas",
-          "Shamshabad"
-        ],
-        "CMMA": [
-          "Cinepolis",
-          "Mantra Mall, Attapur"
-        ],
         "STHD": [
           "Cinepolis",
           "Sudha Cinemas, Hyderabad"
         ],
-        "CTNR": [
-          "Cinepolis",
-          "TNR North City, Suchitra, Hyderabad"
-        ],
         "ISTN": [
           "INOX",
           "Sattva Necklace Mall, Kavadiguda"
-        ],
-        "IOMH": [
-          "INOX",
-          "Odeon 4K, LASER, ATMOS, DTS-X: RTC X Roads"
-        ],
-        "INMH": [
-          "INOX",
-          "Maheshwari Parmeshwari Mall, Kachiguda"
-        ],
-        "MMAH": [
-          "MovieMax",
-          "AMR, ECIL Secunderabad"
-        ],
-        "MTHY": [
-          "Platinum Movietime Cinema",
-          "Gachibowli SLN Terminus"
-        ],
-        "PRHN": [
-          "Prasads Multiplex",
-          "Hyderabad"
-        ],
-        "PVUM": [
-          "PVR",
-          "Musarambagh, Hyderabad"
-        ],
-        "PVYH": [
-          "PVR",
-          "Central Mall, Panjagutta"
-        ],
-        "PVFS": [
-          "PVR",
-          "Nexus Mall Kukatpally, Hyderabad"
-        ],
-        "PNNG": [
-          "PVR",
-          "Next Galleria Mall, Panjagutta"
-        ],
-        "PIMH": [
-          "PVR",
-          "Irrum Manzil, Hyderabad"
-        ],
-        "PIIC": [
-          "PVR Superplex Inorbit",
-          "LUXE, PXL, 4DX: Cyberabad"
-        ],
-        "TVHY": [
-          "Tivoli Cinemas",
-          "Secunderabad"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "ISTN",
+          "20261211",
+          "2300",
+          "11:00 PM",
+          "",
+          "",
+          "60258",
+          0
+        ],
+        [
+          "ISTN",
+          "20261212",
+          "2300",
+          "11:00 PM",
+          "",
+          "",
+          "60302",
+          0
+        ],
+        [
+          "STHD",
+          "20261212",
+          "1330",
+          "01:30 PM",
+          "",
+          "",
+          "7309",
+          0
+        ],
+        [
+          "ISTN",
+          "20261213",
+          "2235",
+          "10:35 PM",
+          "",
+          "",
+          "60321",
+          0
+        ],
+        [
+          "STHD",
+          "20261213",
+          "1315",
+          "01:15 PM",
+          "",
+          "",
+          "7327",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00496261": {
       "region": "hyderabad",
@@ -10179,20 +10413,8 @@
     },
     "bookmyshow:ET00526232": {
       "region": "hyderabad",
-      "read_at": "2026-12-07T13:05:10.668870+05:30",
+      "read_at": "2026-12-11T19:19:47.187100+05:30",
       "venues": {
-        "AACN": [
-          "Aparna Cinemas",
-          "Nallagandla"
-        ],
-        "CTNR": [
-          "Cinepolis",
-          "TNR North City, Suchitra, Hyderabad"
-        ],
-        "IGMH": [
-          "INOX",
-          "GSM Mall, Hyderabad"
-        ],
         "ISTN": [
           "INOX",
           "Sattva Necklace Mall, Kavadiguda"
@@ -10205,32 +10427,223 @@
           "INOX",
           "Prism Mall, Hyderabad"
         ],
-        "PVFS": [
-          "PVR",
-          "Nexus Mall Kukatpally, Hyderabad"
-        ],
         "PVTS": [
           "PVR",
           "Atrium Gachibowli, Hyderabad"
+        ],
+        "PVFS": [
+          "PVR",
+          "Nexus Mall Kukatpally, Hyderabad"
         ],
         "PNNG": [
           "PVR",
           "Next Galleria Mall, Panjagutta"
         ],
-        "PIMH": [
-          "PVR",
-          "Irrum Manzil, Hyderabad"
-        ],
         "PVHM": [
           "PVR ICON",
           "Hitech, Madhapur, Hyderabad"
+        ],
+        "ILKS": [
+          "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
+          ""
         ],
         "PIIC": [
           "PVR Superplex Inorbit",
           "LUXE, PXL, 4DX: Cyberabad"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "PVTS",
+          "20261211",
+          "2250",
+          "10:50 PM",
+          "Atmos",
+          "",
+          "26758",
+          0
+        ],
+        [
+          "PVFS",
+          "20261212",
+          "1245",
+          "12:45 PM",
+          "",
+          "",
+          "50063",
+          0
+        ],
+        [
+          "ILKS",
+          "20261212",
+          "1345",
+          "01:45 PM",
+          "",
+          "",
+          "15292",
+          0
+        ],
+        [
+          "PVTS",
+          "20261212",
+          "2250",
+          "10:50 PM",
+          "Atmos",
+          "",
+          "26810",
+          0
+        ],
+        [
+          "PNNG",
+          "20261212",
+          "1330",
+          "01:30 PM",
+          "",
+          "",
+          "44205",
+          0
+        ],
+        [
+          "ISTN",
+          "20261212",
+          "1305",
+          "01:05 PM",
+          "",
+          "",
+          "60281",
+          0
+        ],
+        [
+          "PIIC",
+          "20261212",
+          "1345",
+          "01:45 PM",
+          "LUXE",
+          "",
+          "36768",
+          0
+        ],
+        [
+          "IOMH",
+          "20261212",
+          "1230",
+          "12:30 PM",
+          "",
+          "",
+          "13082",
+          0
+        ],
+        [
+          "IPRS",
+          "20261212",
+          "1530",
+          "03:30 PM",
+          "",
+          "",
+          "18997",
+          0
+        ],
+        [
+          "PVHM",
+          "20261212",
+          "1600",
+          "04:00 PM",
+          "",
+          "",
+          "29184",
+          0
+        ],
+        [
+          "PVFS",
+          "20261213",
+          "1245",
+          "12:45 PM",
+          "",
+          "",
+          "50068",
+          0
+        ],
+        [
+          "ILKS",
+          "20261213",
+          "1345",
+          "01:45 PM",
+          "",
+          "",
+          "15330",
+          0
+        ],
+        [
+          "PVTS",
+          "20261213",
+          "2250",
+          "10:50 PM",
+          "Atmos",
+          "",
+          "26815",
+          0
+        ],
+        [
+          "PNNG",
+          "20261213",
+          "1330",
+          "01:30 PM",
+          "",
+          "",
+          "44210",
+          0
+        ],
+        [
+          "ISTN",
+          "20261213",
+          "1305",
+          "01:05 PM",
+          "",
+          "",
+          "60322",
+          0
+        ],
+        [
+          "PIIC",
+          "20261213",
+          "1345",
+          "01:45 PM",
+          "LUXE",
+          "",
+          "36773",
+          0
+        ],
+        [
+          "IOMH",
+          "20261213",
+          "1230",
+          "12:30 PM",
+          "",
+          "",
+          "13086",
+          0
+        ],
+        [
+          "IPRS",
+          "20261213",
+          "1530",
+          "03:30 PM",
+          "",
+          "",
+          "19001",
+          0
+        ],
+        [
+          "PVHM",
+          "20261213",
+          "1600",
+          "04:00 PM",
+          "",
+          "",
+          "29189",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00472260": {
       "region": "hyderabad",
@@ -10607,7 +11020,7 @@
     },
     "bookmyshow:ET00122526": {
       "region": "hyderabad",
-      "read_at": "2026-12-11T12:39:38.676193+05:30",
+      "read_at": "2026-12-11T19:19:40.334064+05:30",
       "venues": {
         "PRHN": [
           "Prasads Multiplex",
@@ -10634,10 +11047,17 @@
           "",
           "260112",
           0
+        ],
+        [
+          "PRHN",
+          "20261213",
+          "1945",
+          "07:45 PM",
+          "PCX Screen",
+          "",
+          "260116",
+          0
         ]
-      ],
-      "missing_dates": [
-        "20261213"
       ]
     },
     "bookmyshow:ET00521603": {
@@ -24675,48 +25095,6 @@
         ]
       ]
     },
-    "bookmyshow:ET00488627": {
-      "region": "hyderabad",
-      "read_at": "2026-12-11T00:58:23.972664+05:30",
-      "venues": {
-        "CTNR": [
-          "Cinepolis",
-          "TNR North City, Suchitra, Hyderabad"
-        ]
-      },
-      "shows": [
-        [
-          "CTNR",
-          "20261211",
-          "2000",
-          "08:00 PM",
-          "2K Laser Dolby 7.1",
-          "",
-          "19465",
-          0
-        ],
-        [
-          "CTNR",
-          "20261212",
-          "2000",
-          "08:00 PM",
-          "2K Laser Dolby 7.1",
-          "",
-          "19466",
-          0
-        ],
-        [
-          "CTNR",
-          "20261213",
-          "2000",
-          "08:00 PM",
-          "2K Laser Dolby 7.1",
-          "",
-          "19467",
-          0
-        ]
-      ]
-    },
     "bookmyshow:ET00514117": {
       "region": "hyderabad",
       "read_at": "2026-12-11T00:58:30.220918+05:30",
@@ -24756,6 +25134,138 @@
           "",
           "60326",
           1
+        ]
+      ]
+    },
+    "bookmyshow:ET00491775": {
+      "region": "hyderabad",
+      "read_at": "2026-12-11T19:19:34.327540+05:30",
+      "venues": {
+        "RKMH": [
+          "Rama Krishna 70mm",
+          "Abids"
+        ]
+      },
+      "shows": [
+        [
+          "RKMH",
+          "20261218",
+          "1130",
+          "11:30 AM",
+          "",
+          "",
+          "5662",
+          0
+        ],
+        [
+          "RKMH",
+          "20261218",
+          "1430",
+          "02:30 PM",
+          "",
+          "",
+          "5663",
+          0
+        ],
+        [
+          "RKMH",
+          "20261218",
+          "1800",
+          "06:00 PM",
+          "",
+          "",
+          "5664",
+          0
+        ],
+        [
+          "RKMH",
+          "20261218",
+          "2115",
+          "09:15 PM",
+          "",
+          "",
+          "5665",
+          0
+        ],
+        [
+          "RKMH",
+          "20261219",
+          "1130",
+          "11:30 AM",
+          "",
+          "",
+          "5666",
+          0
+        ],
+        [
+          "RKMH",
+          "20261219",
+          "1430",
+          "02:30 PM",
+          "",
+          "",
+          "5667",
+          0
+        ],
+        [
+          "RKMH",
+          "20261219",
+          "1800",
+          "06:00 PM",
+          "",
+          "",
+          "5668",
+          0
+        ],
+        [
+          "RKMH",
+          "20261219",
+          "2115",
+          "09:15 PM",
+          "",
+          "",
+          "5669",
+          0
+        ],
+        [
+          "RKMH",
+          "20261220",
+          "1130",
+          "11:30 AM",
+          "",
+          "",
+          "5670",
+          0
+        ],
+        [
+          "RKMH",
+          "20261220",
+          "1430",
+          "02:30 PM",
+          "",
+          "",
+          "5671",
+          0
+        ],
+        [
+          "RKMH",
+          "20261220",
+          "1800",
+          "06:00 PM",
+          "",
+          "",
+          "5672",
+          0
+        ],
+        [
+          "RKMH",
+          "20261220",
+          "2115",
+          "09:15 PM",
+          "",
+          "",
+          "5673",
+          0
         ]
       ]
     }
