@@ -111,7 +111,8 @@ def test_crash_while_handing_over_is_uncertain_never_resent_and_surfaced(
     assert smtp.accepted == 0 and "DATA" not in smtp.commands              # not resent
     assert delivery(firestore, tickets.id) == ("uncertain", "AVAILABLE")
     [issue] = github_issues.posts
-    assert "may not have been delivered" in issue["title"] and ALLU_DOLBY.venue_name in issue["title"]
+    assert "TICKETS ARE LIVE" in issue["title"] and ALLU_DOLBY.venue_name in issue["title"]
+    assert "Email status: uncertain" in issue["body"]
     assert "watcher@example.com" not in issue["title"] + issue["body"] and tickets.id not in issue["body"]
     later(monkeypatch, 30)
     checker.run_once(at=at + timedelta(minutes=10), mirror=False)
@@ -195,6 +196,7 @@ def test_a_failing_fallback_never_marks_an_uncertain_alert_delivered(monkeypatch
     from tests.test_email_fallback import FakeGitHub
 
     monkeypatch.setattr(fallback, "_announced", set())
+    monkeypatch.setattr(fallback, "_published", {})
     monkeypatch.setattr(fallback, "_default_api", lambda: FakeGitHub(fail=True))
     smtp = install_smtp(monkeypatch, "confirmed")
     crash_on(monkeypatch, smtp, "DATA")
@@ -210,9 +212,11 @@ def test_an_existing_fallback_issue_is_not_duplicated(monkeypatch, firestore, at
     from notifications import fallback
 
     monitor = state_mod.get_monitor(tickets.id)
-    target = monitor.target(KEY)
-    assert fallback.delivery_interrupted(monitor, target) == "opened"
-    assert fallback.delivery_interrupted(monitor, target) == "exists"
+    snapshot = {"kind": "TICKETS_LIVE", "movie_title": "Avengers: Doomsday", "venue_name": "ALLU Cinemas",
+                "fmt": "Dolby Cinema"}
+    assert fallback.publish_alert_status(monitor, KEY, snapshot, "uncertain")
+    monkeypatch.setattr(fallback, "_published", {})                       # a fresh worker
+    assert fallback.publish_alert_status(monitor, KEY, snapshot, "uncertain")
     assert len(github_issues.posts) == 1
 
 

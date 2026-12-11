@@ -60,6 +60,11 @@ class Change:
     #: A category watch's first read found the category already bookable:
     #: the email says so rather than calling it a release.
     already_open: bool = False
+    #: Re-sent from the durable record of an earlier observation (its worker
+    #: died before the email went out, or the send failed) after the tickets
+    #: were no longer seen: the email says when they *were* seen, never that
+    #: they are available now.
+    historical: bool = False
 
     @property
     def headline(self) -> str:
@@ -89,7 +94,37 @@ class Change:
             "date_codes": list(self.date_codes),
             "categories": list(self.categories),
             "already_open": self.already_open,
+            "detected_at": self.detected_at.isoformat() if self.detected_at else None,
         }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any], *, historical: bool = False) -> "Change":
+        """A change from :meth:`to_dict` (a stored observation)."""
+        from config.timezone import parse_iso
+
+        def avail(key: str) -> Availability:
+            try:
+                return Availability(raw.get(key, "UNKNOWN"))
+            except ValueError:
+                return Availability.UNKNOWN
+
+        return cls(
+            kind=ChangeKind(raw.get("kind", ChangeKind.TICKETS_LIVE.value)),
+            monitor_id=str(raw.get("monitor_id", "")), target_key=str(raw.get("target_key", "")),
+            venue_name=str(raw.get("venue_name", "")), fmt=str(raw.get("fmt", "")),
+            movie_title=str(raw.get("movie_title", "")),
+            previous=avail("previous"), current=avail("current"),
+            date_code=str(raw.get("date_code", "") or ""), booking_url=str(raw.get("booking_url", "") or ""),
+            time_labels=[str(x) for x in raw.get("time_labels", []) or []],
+            new_time_labels=[str(x) for x in raw.get("new_time_labels", []) or []],
+            time_links=[[str(p[0]), str(p[1])] for p in raw.get("time_links", []) or []
+                        if isinstance(p, (list, tuple)) and len(p) == 2],
+            date_codes=[str(x) for x in raw.get("date_codes", []) or [] if x],
+            detected_at=parse_iso(raw.get("detected_at")),
+            categories=[str(x) for x in raw.get("categories", []) or []],
+            already_open=bool(raw.get("already_open", False)),
+            historical=historical,
+        )
 
 
 def detect_changes(monitor: Monitor, outcome: CheckOutcome, state: MonitorState) -> list[Change]:
@@ -262,6 +297,11 @@ def mark_notified(change: Change, state: MonitorState, at: datetime) -> None:
     """
     ts = state.target(change.target_key)
     ts.notified_at = at
+    if change.historical:
+        # A dated report of an earlier observation: it never claims the
+        # tickets are available now, so it must not stand for having
+        # announced them — their genuine return still emails.
+        return
     if change.kind is ChangeKind.TICKETS_LIVE:
         ts.notified_availability = Availability.AVAILABLE
         ts.notified_showtime_keys = sorted(set(ts.notified_showtime_keys) | set(ts.showtime_keys))

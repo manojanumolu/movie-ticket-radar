@@ -480,7 +480,10 @@ def render_change(monitor: Monitor, change: Change) -> tuple[str, str, str]:
 
     categories = ", ".join(change.categories)
     already = live and categories and change.already_open
-    subject = (
+    if change.historical:
+        seen = fmt_datetime(detected)
+        subject = f"Tickets WERE available ({seen} IST) — {title} at {change.venue_name}"
+    subject = subject if change.historical else (
         f"ALREADY AVAILABLE — {categories} — {title} at {change.venue_name}"
         if already
         else f"{categories} AVAILABLE — {title} at {change.venue_name}"
@@ -490,13 +493,18 @@ def render_change(monitor: Monitor, change: Change) -> tuple[str, str, str]:
         else f"New showtime — {title} at {change.venue_name}"
     )
 
-    eyebrow = (
+    eyebrow = "TICKETS WERE AVAILABLE — DELAYED ALERT" if change.historical else (
         "ALREADY AVAILABLE WHEN THIS WATCH STARTED" if already
         else f"{categories} AVAILABLE" if categories
         else "TICKETS ARE LIVE"
     ) if live else "NEW SHOWTIME"
     lede = (
-        f"Seats in {categories} were already available when this watch started — this is where things "
+        f"This alert is late. TicketRadar saw tickets available at {fmt_datetime(detected)} IST, but "
+        "its email could not go out then, and they were not seen on the latest check — they may have "
+        "sold out. This is a record of what was seen, not a claim that tickets are available now. "
+        "Check BookMyShow now."
+        if change.historical
+        else f"Seats in {categories} were already available when this watch started — this is where things "
         "stand now, not a new release. You'll be emailed again only if they sell out and come back."
         if already
         else f"Seats in {categories} just became bookable at the theatre, format and show you're watching."

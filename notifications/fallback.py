@@ -93,70 +93,100 @@ def open_issue(title: str, body: str, *, api: Api | None = None) -> str:
     return "opened"
 
 
-def _public_links(monitor, change) -> list[str]:
+#: Per process: the body last confirmed on GitHub for each alert issue, so an
+#: unchanged status is not written again on every check.
+_published: dict[str, str] = {}
+
+STATUS_TEXT = {
+    "failed": ("The alert email could not be sent. The worker retries it at every check while "
+               "the seats stay available, and sends a dated record of what was seen if they go."),
+    "uncertain": ("The alert email may or may not have reached you: the connection to Gmail dropped "
+                  "after the message was handed over (or the worker stopped then), so it is not sent "
+                  "again — that could duplicate it. Check your inbox (and spam)."),
+}
+
+
+def _public_links(snapshot: dict, platform: str) -> list[str]:
     from notifications.email import _safe_url
 
-    platform = monitor.movie.platform or "bookmyshow"
-    links = [url for _, url in change.time_links if _safe_url(url, platform)]
-    if _safe_url(change.booking_url, platform):
-        links.insert(0, change.booking_url)
+    links = [url for _, url in snapshot.get("time_links", []) or [] if _safe_url(url, platform)]
+    booking = snapshot.get("booking_url", "")
+    if _safe_url(booking, platform):
+        links.insert(0, booking)
     return list(dict.fromkeys(links))[:8]
 
 
-def alert_undelivered(monitor, change, reason: str, *, uncertain: bool, api: Api | None = None) -> str:
-    """The ticket alert itself, on GitHub, when its email is not confirmed."""
-    from config.timezone import fmt_date_code
+def _alert_issue(monitor, target_key: str, snapshot: dict, status: str, reason: str) -> tuple[str, str]:
+    """(title, body) of the one issue for this alert. Public: the film,
+    theatre, format, show dates, times and BookMyShow links only — never a
+    recipient, a monitor ID or anything from the credential."""
+    from config.timezone import fmt_date_code, fmt_datetime, parse_iso
+    from monitor.changes import Change
 
-    title = f"{TITLE_PREFIX} {change.headline} at {change.venue_name} ({change.fmt})"
-    dates = list(change.date_codes) or ([change.date_code] if change.date_code else [])
-    times = change.time_labels or change.new_time_labels
-    lines = [
-        f"**{change.headline}**",
-        "",
-        f"- Theatre: {change.venue_name}",
-        f"- Format: {change.fmt}",
-    ]
+    change = Change.from_dict(snapshot) if snapshot else None
+    target = monitor.target(target_key)
+    venue = (change.venue_name if change else "") or (target.venue_name if target else "a watched theatre")
+    fmt = (change.fmt if change else "") or (target.fmt if target else "")
+    headline = change.headline if change and change.movie_title else f"TICKETS ARE LIVE — {monitor.movie.title}"
+    title = f"{TITLE_PREFIX} {headline} at {venue} ({fmt})"
+    lines = [f"**{headline}**", "", f"- Theatre: {venue}", f"- Format: {fmt}"]
+    seen = parse_iso(snapshot.get("detected_at")) if snapshot else None
+    if seen:
+        lines.append(f"- Tickets seen: {fmt_datetime(seen)} IST")
+    dates = list(change.date_codes) or ([change.date_code] if change and change.date_code else []) if change else []
     if dates:
         lines.append(f"- Date: {', '.join(fmt_date_code(d) for d in dates)}")
-    if times:
-        lines.append(f"- Showtimes: {', '.join(times[:12])}")
-    links = _public_links(monitor, change)
+    if change and change.time_labels:
+        lines.append(f"- Showtimes: {', '.join(change.time_labels[:12])}")
+    links = _public_links(snapshot or {}, monitor.movie.platform or "bookmyshow")
     if links:
         lines += ["", "Book:"] + [f"- {url}" for url in links]
-    lines += [
-        "",
-        "---",
-        ("The alert email may or may not have reached you: the connection to Gmail dropped after "
-         "the message was sent, so it is not sent again (that could duplicate it)."
-         if uncertain else
-         "The alert email could not be sent. The worker retries it at every check while "
-         "the seats stay available."),
-        "",
-        f"Email error: `{_public(reason)}`",
-    ]
-    return open_issue(title, "\n".join(lines), api=api)
+    lines += ["", "---", f"**Email status: {status}.** {STATUS_TEXT.get(status, '')}"]
+    if reason:
+        lines += ["", f"Email error: `{_public(reason)}`"]
+    return title, "\n".join(lines)
 
 
-def delivery_interrupted(monitor, target, *, api: Api | None = None) -> str:
-    """A worker died while handing a ticket alert to Gmail: it may or may not
-    have arrived, and it is not resent (that could duplicate it). Public, so
-    only what is public anyway: the film, theatre and format — never an
-    address, an ID or a link that identifies who is watching."""
+def publish_alert_status(monitor, target_key: str, snapshot: dict, status: str, reason: str = "", *,
+                         api: Api | None = None) -> bool:
+    """Create — or update with the latest status — the one GitHub issue for
+    this alert. True only when GitHub confirmed the issue holds this status:
+    the caller keeps its fallback obligation until then. An open issue from
+    another author with the same title is ignored (public repository), and
+    a bot issue showing an older status (an earlier failure) is updated, not
+    left to stand for the new one. Never raises."""
     try:
-        where = f"{target.venue_name} ({target.fmt})" if target is not None else "a watched theatre"
-        title = f"{TITLE_PREFIX} a ticket alert may not have been delivered — {monitor.movie.title} at {where}"
-        body = "\n".join([
-            f"A TicketRadar worker stopped while it was handing a ticket alert for **{monitor.movie.title}** "
-            f"at {where} to Gmail.",
-            "",
-            "Gmail may or may not have accepted it, so it is **not sent again automatically** (that could "
-            "send it twice). Check your inbox (and spam) for the alert; if it is not there, open BookMyShow "
-            "now — tickets were found available when the alert was prepared.",
-        ])
+        title, body = _alert_issue(monitor, target_key, snapshot, status, reason)
     except Exception as exc:  # noqa: BLE001 - never stops a check
         print(f"::warning::could not prepare the GitHub fallback issue ({type(exc).__name__})", flush=True)
-        return "failed"
-    return open_issue(title, body, api=api)
+        return False
+    if _published.get(title) == body:
+        return True
+    api = api or _default_api()
+    if api is None:
+        return False
+    try:
+        mine = None
+        for page in range(1, 6):
+            issues = api(f"/issues?state=open&per_page=100&page={page}")
+            if not isinstance(issues, list):
+                break
+            mine = next((i for i in issues if isinstance(i, dict) and i.get("title") == title
+                         and "pull_request" not in i and (i.get("user") or {}).get("login") == ISSUE_BOT), None)
+            if mine is not None or len(issues) < 100:
+                break
+        if mine is None:
+            api("/issues", method="POST", data={"title": title, "body": body})
+            print(f"[fallback] opened GitHub issue: {title}", flush=True)
+        elif (mine.get("body") or "") != body:
+            api(f"/issues/{mine['number']}", method="PATCH", data={"body": body})
+            print(f"[fallback] updated GitHub issue #{mine['number']}: email status {status}", flush=True)
+    except Exception as exc:  # noqa: BLE001 - the obligation stays with the caller
+        print(f"::warning::the GitHub fallback issue could not be written ({type(exc).__name__}); "
+              "it stays owed and is retried on the next check", flush=True)
+        return False
+    _published[title] = body
+    return True
 
 
 LOGIN_TITLE = f"{TITLE_PREFIX} the monitor cannot log in to Gmail — ticket emails will fail"
@@ -209,5 +239,5 @@ def check_login_in_background() -> None:
     threading.Thread(target=login_check, name="gmail-login-check", daemon=True).start()
 
 
-__all__ = ["alert_undelivered", "check_login_in_background", "delivery_interrupted", "enabled", "login_check",
-           "login_failed", "open_issue"]
+__all__ = ["check_login_in_background", "enabled", "login_check", "login_failed", "open_issue",
+           "publish_alert_status"]

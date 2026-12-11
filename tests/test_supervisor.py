@@ -55,6 +55,8 @@ class World:
         self.log: list[str] = []
         self.fail_runs_api = False
         self.fail_store = False
+        #: ACTIVE monitor records the store cannot interpret (the reader's "unknown").
+        self.unknown: set[str] = set()
         self.fail_issues = False
 
     # runs and events
@@ -122,7 +124,7 @@ class World:
     def read(self):
         if self.fail_store:
             raise OSError("fixture Firestore down")
-        return self.monitors, dict(self.states), set()
+        return self.monitors, dict(self.states), set(self.unknown)
 
     def notify(self, to, subject, text):
         self.mail.append((to, subject))
@@ -607,3 +609,67 @@ def test_a_scheduled_run_flags_a_monitor_whose_recent_checks_all_failed():
     world.successor(start_after=timedelta(seconds=1))                  # a worker is running
     assert world.supervise(after_run_id=None).verdict == "outage"
     assert world.dispatches == []
+
+
+# ── Review: unreadable ACTIVE monitors are never healthy, idle or absent ─
+def test_one_readable_success_does_not_vouch_for_an_unreadable_monitor():
+    world = World()
+    world.unknown = {"broken"}
+    _successor_that(world, how="check")
+    outcome = world.supervise()
+    assert outcome.verdict == "degraded" and not outcome.ok
+    assert world.dispatches == []
+    [issue] = world.issues
+    assert "could not be read" in issue["body"] and "broken" not in issue["body"]
+
+
+def test_all_active_monitors_unreadable_is_degraded_not_idle_and_dispatches_nothing():
+    world = World(monitors=[])
+    world.unknown = {"a", "b"}
+    outcome = world.supervise()
+    assert outcome.verdict == "degraded" and world.dispatches == []
+    assert "2 running monitor record(s) could not be read" in world.issues[0]["body"]
+
+
+def test_a_monitor_becoming_unreadable_during_assessment_blocks_healthy():
+    world = World()
+    world.successor(start_after=timedelta(seconds=30))
+    world.at(timedelta(seconds=40), lambda: world.unknown.add("went-bad"))
+    world.at(timedelta(minutes=1, seconds=30), world.check)
+    assert world.supervise().verdict == "degraded"
+
+
+def test_an_unreadable_store_is_not_degraded_but_unknown_progress():
+    world = World()
+    world.fail_store = True
+    world.successor(start_after=timedelta(hours=2))
+    assert world.supervise().verdict == "outage"                       # never healthy, never idle
+
+
+def test_scheduled_and_handover_paths_agree_on_unreadable_records():
+    fresh = World(last_check=T0)
+    fresh.unknown = {"broken"}
+    assert fresh.supervise(after_run_id=None).verdict == "degraded"
+    healthy = World(last_check=T0)
+    assert healthy.supervise(after_run_id=None).verdict == "healthy"
+    handover = World()
+    _successor_that(handover, how="check")
+    assert handover.supervise().verdict == "healthy"                   # fully readable: still healthy
+
+
+def test_degraded_is_alerted_once_and_clears_when_everything_reads_again():
+    world = World()
+    world.unknown = {"broken"}
+    _successor_that(world, how="check")
+    world.supervise()
+    world.pred = world.add_run(number=1185, status="completed", conclusion="success",
+                               created=world.now - timedelta(minutes=50), updated=world.now)
+    world.unknown = {"broken"}
+    world.supervise()
+    assert len([i for i in world.issues]) == 1                          # no second issue
+    world.unknown = set()
+    world.pred = world.add_run(number=1186, status="completed", conclusion="success",
+                               created=world.now - timedelta(minutes=50), updated=world.now)
+    _successor_that(world, how="check")
+    assert world.supervise().verdict == "healthy"
+    assert world.issues[0]["state"] == "closed"

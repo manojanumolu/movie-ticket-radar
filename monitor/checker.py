@@ -623,7 +623,8 @@ def _record_history_safely(monitor: Monitor, kind: str, message: str, **kwargs) 
 def _persist_now(state: dict[str, MonitorState], carry: dict[str, MonitorState] | None,
                  monitor_id: str, *, mirror: bool, park: bool = True,
                  gone: set[str] | None = None,
-                 require: Callable[[Monitor | None], str] | None = None) -> str:
+                 require: Callable[[Monitor | None], str] | None = None,
+                 expect: bool = False) -> str:
     """Write one monitor's state record now. Never raises. Returns
     "stored", "failed" (the store could not be written) or why the record
     was refused ("missing", or ``require``'s reason).
@@ -637,7 +638,8 @@ def _persist_now(state: dict[str, MonitorState], carry: dict[str, MonitorState] 
     """
     try:
         refused = save_state(state, mirror=mirror, only=[monitor_id], missing=gone,
-                             require={monitor_id: require} if require is not None else None)
+                             require={monitor_id: require} if require is not None else None,
+                             expect=[monitor_id] if expect else None)
     except Exception as exc:  # noqa: BLE001 - reported; the caller decides
         print(f"::warning::monitoring state could not be saved ({type(exc).__name__})", flush=True)
         if park and carry is not None and monitor_id not in (gone or ()) and monitor_id in state:
@@ -672,6 +674,8 @@ def _keep_notification(before: MonitorState, current: MonitorState, target_key: 
     target.new_showtime_notice_at = delivered.new_showtime_notice_at
     target.delivery = delivered.delivery
     target.delivery_at = delivered.delivery_at
+    target.alert = dict(delivered.alert)
+    target.fallback = delivered.fallback
 
 
 #: A ``sending``/``submitting`` mark older than this was left by a worker
@@ -710,8 +714,46 @@ def reconcile_deliveries(ms: MonitorState, now: datetime) -> list[tuple[str, str
             settled.append((key, "rearmed"))
         else:
             ts.delivery, ts.delivery_at = "uncertain", now
+            ts.fallback = "uncertain"             # owed until GitHub has it
             settled.append((key, "uncertain"))
     return settled
+
+
+class _LostRace(Exception):
+    """Another worker changed this alert's record first: this one must not
+    send, and must not write over what the other one recorded."""
+
+
+def _settle_fallbacks(monitor: Monitor, ms: MonitorState) -> None:
+    """Publish every GitHub fallback this record still owes; an obligation is
+    cleared only once GitHub confirmed the issue (see fallback.publish_alert_status),
+    so a GitHub outage, or a worker dying before the record is saved, leaves
+    it owed to the next check. An uncertain alert's observation is dropped
+    once its fallback is out: it is never resent."""
+    from notifications import fallback
+
+    for key, ts in ms.targets.items():
+        if not ts.fallback:
+            continue
+        if fallback.publish_alert_status(monitor, key, ts.alert, ts.fallback, ms.last_email_error):
+            if ts.fallback == "uncertain":
+                ts.alert = {}
+            ts.fallback = ""
+
+
+def _owed_observations(ms: MonitorState, changes: list[Change]) -> list[Change]:
+    """Observed ticket alerts that are owed but that this check did not
+    produce again (the tickets were gone, or the check failed): sent as a
+    dated record of what was seen. Never one in flight, sent or uncertain."""
+    from monitor.changes import ChangeKind
+
+    have = {c.target_key for c in changes}
+    owed = []
+    for key, ts in ms.targets.items():
+        if (ts.alert and ts.delivery == "" and not ts.fallback == "uncertain" and key not in have
+                and ts.alert.get("kind") == ChangeKind.TICKETS_LIVE.value):
+            owed.append(Change.from_dict(ts.alert, historical=True))
+    return owed
 
 
 def _notify(notifier, monitor: Monitor, change: Change, before_submit: Callable[[], None]) -> None:
@@ -1230,9 +1272,11 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             else:
                 print(f"::error::monitor {short_id(monitor.id)}: an alert for {where} was interrupted while "
                       "being handed to Gmail; it may or may not have arrived and is not resent", flush=True)
-                fallback.delivery_interrupted(monitor, target)
+        _settle_fallbacks(monitor, ms)
     outcome = outcome_for(monitor, listing, at=at)
     changes = detect_changes(monitor, outcome, ms)
+    if not dry_run:
+        changes += _owed_observations(ms, changes)
     apply_outcome(outcome, ms)
     alerting_failures = not dry_run and failure_alerts.watched(monitor)
     if alerting_failures:
@@ -1272,7 +1316,7 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
         state[monitor.id] = prepared
         require = lambda fresh: _ineligible(fresh, monitor, _decision_time(at), read)
         reserved = _persist_now(state, carry, monitor.id, mirror=mirror, park=False,
-                                gone=report.gone, require=require)
+                                gone=report.gone, require=require, expect=True)
         if reserved != "stored":
             if reserved == "failed":
                 state[monitor.id] = ms
@@ -1291,10 +1335,20 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             state[monitor.id] = ms
             previous = copy.deepcopy(ms.targets.get(change.target_key))
             mark_notified(change, ms, at)
-            ms.target(change.target_key).delivery = "sending"
-            ms.target(change.target_key).delivery_at = now_ist()
+            armed_ts = ms.target(change.target_key)
+            armed_ts.delivery, armed_ts.delivery_at = "sending", now_ist()
+            if not change.historical:
+                # The observation itself, durably: if this worker dies, or the
+                # send fails, and the tickets are gone by the next check, it
+                # can still be sent as a dated record of what was seen.
+                armed_ts.alert = change.to_dict()
             armed = _persist_now(state, carry, monitor.id, mirror=mirror, park=False,
-                                 gone=report.gone, require=require)
+                                 gone=report.gone, require=require, expect=True)
+            if armed == "changed":
+                # Another worker armed it first: it sends, this one does not.
+                report.withheld_alerts.append(f"{short_id(monitor.id)}: changed")
+                _discard_observation(monitor.id, state, carry, report, "changed")
+                return False
             if armed != "stored":
                 _unmark(ms, change.target_key, previous)
                 last_look = armed
@@ -1321,21 +1375,31 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             # about to be, durably and guarded, or do not send at all.
             ms.target(key).delivery = "submitting"
             ms.target(key).delivery_at = now_ist()
-            if _persist_now(state, carry, monitor.id, mirror=mirror, park=False,
-                            gone=report.gone, require=require) != "stored":
+            recorded = _persist_now(state, carry, monitor.id, mirror=mirror, park=False,
+                                    gone=report.gone, require=require, expect=True)
+            if recorded == "changed":
+                raise _LostRace()
+            if recorded != "stored":
                 raise NotificationError("the alert's delivery could not be recorded; not sent, will retry")
 
         try:
             _notify(notifier, monitor, change, before_submit)
+        except _LostRace:
+            report.withheld_alerts.append(f"{short_id(monitor.id)}: changed")
+            _discard_observation(monitor.id, state, carry, report, "changed")
+            return False
         except DeliveryUncertain as exc:
             ms.last_email_error = str(exc)
             ms.target(change.target_key).delivery = "uncertain"
             ms.target(change.target_key).delivery_at = now_ist()
             print(f"::warning::monitor {short_id(monitor.id)}: {exc}; delivery will not be retried", flush=True)
+            ms.target(change.target_key).fallback = "uncertain"
             _keep_notification(before, ms, change.target_key)
             # Not re-sent (it may have arrived), but not left to chance either:
-            # the alert also goes to GitHub, which notifies the owner.
-            fallback.alert_undelivered(monitor, change, str(exc), uncertain=True)
+            # the GitHub fallback is owed — recorded first, then published,
+            # and cleared only once GitHub has it.
+            _persist_now(state, carry, monitor.id, mirror=mirror, gone=report.gone)
+            _settle_fallbacks(monitor, ms)
             continue
         except Exception as exc:  # noqa: BLE001 - retried on the next tick
             # Rearm for the next eligible check. A lost SMTP reply can leave acceptance ambiguous.
@@ -1343,15 +1407,20 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
             report.email_errors.append(f"{short_id(monitor.id)}: {exc}")
             ms.last_email_error = f"{type(exc).__name__}: {exc}"[:300]
             print(f"    email failed ({exc}) — will retry next check")
-            # While Gmail is failing, the alert still reaches the owner via GitHub
-            # (one issue per alert; the email keeps being retried).
-            fallback.alert_undelivered(monitor, change, str(exc), uncertain=False)
+            # Owed again, with its observation kept (a dated record can still
+            # go out if the tickets are gone by then), and the GitHub fallback
+            # owed until GitHub has it.
+            failed_ts = ms.target(change.target_key)
+            failed_ts.alert = change.to_dict() if not change.historical else (failed_ts.alert or change.to_dict())
+            failed_ts.fallback = "failed"
             if _persist_now(state, carry, monitor.id, mirror=mirror, gone=report.gone) != "stored":
                 print("::error::an alert that failed to send could not be re-queued in the store; "
                       "the end-of-run save retries it", flush=True)
+            _settle_fallbacks(monitor, ms)
             continue
-        ms.target(change.target_key).delivery = "sent"
-        ms.target(change.target_key).delivery_at = now_ist()
+        sent_ts = ms.target(change.target_key)
+        sent_ts.delivery, sent_ts.delivery_at = "sent", now_ist()
+        sent_ts.alert, sent_ts.fallback = {}, ""
         _keep_notification(before, ms, change.target_key)
         report.emails_sent += 1
         ms.last_email_error = ""

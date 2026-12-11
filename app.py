@@ -613,8 +613,8 @@ def retry_check(monitor: Monitor) -> None:
         # saved as it is: say why, as Create and Extend do, rather than end
         # on Streamlit's error page. Stop and Delete still work on it.
         flash("error", str(exc))
-    except FirestoreError as exc:
-        print(f"[app] retry not recorded: FirestoreError {exc.status}", flush=True)
+    except (FirestoreError, state_store.StoreWriteError) as exc:
+        print(f"[app] retry not recorded: {type(exc).__name__} {getattr(exc, 'status', '')}", flush=True)
         flash("error", ("The check was requested, but" if ok else "The check could not be requested, and")
               + " saving that on the monitor failed. Refresh My Monitors before trying again.")
     st.rerun()
@@ -875,9 +875,9 @@ def wizard(monitors, *, settings: dict) -> None:
 def do_stop_monitor(monitor_id: str) -> None:
     try:
         stopped = stop_monitor(monitor_id, mirror=mirrored())
-    except FirestoreError as exc:
+    except (FirestoreError, state_store.StoreWriteError) as exc:
         # The stop may not have been saved: never claim it was.
-        print(f"[app] stop not confirmed: FirestoreError {exc.status}", flush=True)
+        print(f"[app] stop not confirmed: {type(exc).__name__} {getattr(exc, 'status', '')}", flush=True)
         flash("error", "Couldn't confirm the stop just now — the monitor may still be running. "
               "Refresh My Monitors and try again.")
         return
@@ -941,10 +941,10 @@ def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | Non
     except (MonitorLimitError, policy.MonitorNotAllowed) as exc:
         flash("error", str(exc))
         return
-    except FirestoreError as exc:
+    except (FirestoreError, state_store.StoreWriteError) as exc:
         # The write may or may not have landed (an answer lost on the way):
         # say so plainly rather than crash the page or claim either outcome.
-        print(f"[app] extension not confirmed: FirestoreError {exc.status}", flush=True)
+        print(f"[app] extension not confirmed: {type(exc).__name__} {getattr(exc, 'status', '')}", flush=True)
         flash("error", "Couldn't confirm the extension just now. Refresh My Monitors to see the saved "
               "end time before trying again.")
         return

@@ -100,13 +100,19 @@ Snapshot = tuple[list, dict, set]
 
 @dataclass
 class Outcome:
-    verdict: str                     # idle | healthy | recovered | outage | unknown
+    verdict: str                     # idle | healthy | recovered | outage | degraded | unknown
     recoveries: int = 0
     notes: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
         return self.verdict in {"idle", "healthy", "recovered"}
+
+
+def _unreadable(snapshot: Snapshot) -> set[str]:
+    """ACTIVE monitor records that could not be read. Their checks cannot be
+    verified, so they never count as healthy, idle or absent."""
+    return set(snapshot[2]) if snapshot is not None else set()
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -385,6 +391,24 @@ def _wait_for(api: Api, run_id: int, now, sleep, say) -> dict | None:
         sleep(POLL.total_seconds())
 
 
+def _degraded(api: Api, notify, recipients: list[str], unknown: set[str], say) -> Outcome:
+    """Unreadable ACTIVE records: monitoring them cannot be verified. Alerted
+    through the same one outage issue (bot-owned, deduplicated); counted,
+    never named — the issue is public."""
+    body = "\n".join([
+        f"{len(unknown)} running monitor record(s) could not be read from Firestore, so whether they are "
+        "being checked cannot be verified (the worker cannot check a record it cannot read either).",
+        "",
+        "Ticket availability for them is UNKNOWN: this is not a 'no tickets' result.",
+        "",
+        "Open My Monitors to see which monitor is affected; stopping and re-creating it fixes a malformed "
+        "record. This issue closes itself when every running monitor is checked successfully again.",
+    ])
+    say(f"::warning::[supervisor] {len(unknown)} ACTIVE monitor record(s) unreadable: degraded")
+    _alert(api, notify, recipients, body, say)
+    return Outcome("degraded")
+
+
 def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot],
               notify: Callable[[str, str, str], None], operator: Callable[[], str],
               now: Callable[[], datetime] = now_ist, sleep: Callable[[float], None] = time.sleep,
@@ -405,11 +429,14 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
             return Outcome("unknown")
         running = _running(snapshot, started)
         recipients = _recipients(snapshot, started, operator)
-        if not running:
+        unknown = _unreadable(snapshot)
+        if not running and not unknown:
             say("[supervisor] no running monitor: nothing to supervise")
             _resolve(api, notify, recipients, None, say)
             return Outcome("idle")
         stale = _stale(snapshot, running, started)
+        if unknown and not stale:
+            return _degraded(api, notify, recipients, unknown, say)
         if not stale:
             say(f"[supervisor] {len(running)} running monitor(s), all checked successfully recently")
             _resolve(api, notify, recipients, _newest_success(snapshot, running), say)
@@ -431,14 +458,18 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
         health = None
         if snapshot is not None:
             running = _running(snapshot, at)
-            if snapshot[2]:
-                say(f"::warning::[supervisor] {len(snapshot[2])} ACTIVE monitor record(s) could not be read; "
-                    "the worker skips them too — see the watchdog")
-            if not running:
+            unknown = _unreadable(snapshot)
+            if not running and not unknown:
                 say("[supervisor] no running monitor (stopped or expired): nothing to supervise")
                 outcome.verdict = "idle"
                 return outcome
             health = _assess(snapshot, running, baseline, at)
+            if unknown and health.settled:
+                # Everything readable is fine; what cannot be read cannot be
+                # vouched for. Not healthy, not idle: degraded, alerted once.
+                degraded = _degraded(api, notify, _recipients(snapshot, at, operator), unknown, say)
+                degraded.recoveries = outcome.recoveries
+                return degraded
             if health.settled and health.proven:
                 outcome.verdict = "recovered" if outcome.recoveries else "healthy"
                 say(f"[supervisor] {outcome.verdict}: {len(health.proven)} monitor(s) checked successfully "
@@ -452,7 +483,8 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
             # workflow's queue, so dispatching beside it would only wait.
             active = [r for r in runs if r.get("status") in ACTIVE]
             looping = _crash_loop(runs, at)
-            if not active and at - last_kick >= GRACE:
+            only_unknown = snapshot is not None and not _running(snapshot, at) and _unreadable(snapshot)
+            if not active and at - last_kick >= GRACE and not only_unknown:
                 if looping:
                     if not any("crash loop" in n for n in outcome.notes):
                         outcome.notes.append("crash loop")
