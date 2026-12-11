@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-11T06:49:23.068299+05:30",
+  "updated_at": "2026-12-11T12:39:46.301535+05:30",
   "movies": {
     "bookmyshow:ET00516269": {
       "region": "hyderabad",
@@ -392,26 +392,83 @@
     },
     "bookmyshow:ET00447840": {
       "region": "hyderabad",
-      "read_at": "2026-12-07T07:14:57.107818+05:30",
+      "read_at": "2026-12-11T12:39:10.464736+05:30",
       "venues": {
         "PNNG": [
           "PVR",
           "Next Galleria Mall, Panjagutta"
-        ],
-        "PIMH": [
-          "PVR",
-          "Irrum Manzil, Hyderabad"
         ],
         "ILKS": [
           "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
           ""
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "PNNG",
+          "20261211",
+          "1915",
+          "07:15 PM",
+          "Playhouse",
+          "",
+          "44156",
+          0
+        ],
+        [
+          "ILKS",
+          "20261211",
+          "1700",
+          "05:00 PM",
+          "Playhouse",
+          "3D",
+          "15194",
+          0
+        ],
+        [
+          "PNNG",
+          "20261212",
+          "1215",
+          "12:15 PM",
+          "Playhouse",
+          "",
+          "44282",
+          1
+        ],
+        [
+          "PNNG",
+          "20261213",
+          "1915",
+          "07:15 PM",
+          "Playhouse",
+          "",
+          "44222",
+          0
+        ],
+        [
+          "ILKS",
+          "20261212",
+          "1700",
+          "05:00 PM",
+          "Playhouse",
+          "3D",
+          "15273",
+          0
+        ],
+        [
+          "ILKS",
+          "20261213",
+          "1700",
+          "05:00 PM",
+          "Playhouse",
+          "3D",
+          "15278",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00507337": {
       "region": "hyderabad",
-      "read_at": "2026-12-07T07:15:06.373608+05:30",
+      "read_at": "2026-12-11T12:39:18.851952+05:30",
       "venues": {
         "PNNG": [
           "PVR",
@@ -422,7 +479,58 @@
           ""
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "ILKS",
+          "20261211",
+          "2000",
+          "08:00 PM",
+          "Playhouse",
+          "",
+          "15193",
+          0
+        ],
+        [
+          "ILKS",
+          "20261212",
+          "2000",
+          "08:00 PM",
+          "Playhouse",
+          "",
+          "15274",
+          0
+        ],
+        [
+          "PNNG",
+          "20261212",
+          "1000",
+          "10:00 AM",
+          "Playhouse",
+          "",
+          "44281",
+          0
+        ],
+        [
+          "ILKS",
+          "20261213",
+          "2000",
+          "08:00 PM",
+          "Playhouse",
+          "",
+          "15279",
+          0
+        ],
+        [
+          "PNNG",
+          "20261213",
+          "1045",
+          "10:45 AM",
+          "Playhouse",
+          "",
+          "44219",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00497246": {
       "region": "hyderabad",
@@ -468,67 +576,19 @@
     },
     "bookmyshow:ET00506990": {
       "region": "hyderabad",
-      "read_at": "2026-12-07T07:15:13.046245+05:30",
+      "read_at": "2026-12-11T12:39:26.484817+05:30",
       "venues": {
-        "ACAS": [
-          "AAA Cinemas",
-          "Ameerpet"
-        ],
-        "ALUC": [
-          "ALLU Cinemas",
-          "Kokapet"
-        ],
         "AMBH": [
           "AMB Cinemas",
           "Gachibowli"
-        ],
-        "AACN": [
-          "Aparna Cinemas",
-          "Nallagandla"
-        ],
-        "APNS": [
-          "Aparna Cinemas",
-          "Shamshabad"
         ],
         "ACEV": [
           "ART CINEMAS",
           "Vanasthalipuram"
         ],
-        "ASHN": [
-          "Asian Cinemart",
-          "RC Puram"
-        ],
-        "CPHY": [
-          "Asian Cineplanet Multiplex",
-          "Kompally"
-        ],
-        "ACPM": [
-          "Asian Lakshmikala Cinepride",
-          "Moosapet"
-        ],
-        "AMCA": [
-          "Asian M Cube Mall",
-          "Attapur"
-        ],
-        "INKM": [
-          "Cine Town Indra Nagendra",
-          "Karmanghat"
-        ],
         "CTNR": [
           "Cinepolis",
           "TNR North City, Suchitra, Hyderabad"
-        ],
-        "CPMH": [
-          "Cinepolis",
-          "Lulu Mall, Hyderabad"
-        ],
-        "ABCS": [
-          "Cinepolis",
-          "DSL Virtue Mall Uppal, Hyderabad"
-        ],
-        "CMMA": [
-          "Cinepolis",
-          "Mantra Mall, Attapur"
         ],
         "DVRR": [
           "Devi 70MM 4K Laser & Dolby Atmos",
@@ -550,45 +610,9 @@
           "INOX",
           "Odeon 4K, LASER, ATMOS, DTS-X: RTC X Roads"
         ],
-        "IPRS": [
-          "INOX",
-          "Prism Mall, Hyderabad"
-        ],
-        "JJPP": [
-          "JP Cinemas",
-          "Chandanagar"
-        ],
-        "MCSS": [
-          "Miraj Cinemas",
-          "Shalini Shivani, Kothapet"
-        ],
-        "MRAA": [
-          "Miraj Cinemas",
-          "A2A Central Mall, Balanagar"
-        ],
-        "MRGT": [
-          "Miraj Cinemas",
-          "Geeta, Chandanagar"
-        ],
-        "MRAD": [
-          "Miraj Cinemas",
-          "Anand Mall and Movies, Narsingi"
-        ],
-        "MRRG": [
-          "Miraj Cinemas",
-          "Raghavendra, Malkajgiri"
-        ],
         "MMAH": [
           "MovieMax",
           "AMR, ECIL Secunderabad"
-        ],
-        "MTHY": [
-          "Platinum Movietime Cinema",
-          "Gachibowli SLN Terminus"
-        ],
-        "PRHN": [
-          "Prasads Multiplex",
-          "Hyderabad"
         ],
         "PVFS": [
           "PVR",
@@ -597,10 +621,6 @@
         "PNNG": [
           "PVR",
           "Next Galleria Mall, Panjagutta"
-        ],
-        "PVTP": [
-          "PVR",
-          "Preston, Gachibowli Hyderabad"
         ],
         "PIMH": [
           "PVR",
@@ -625,13 +645,560 @@
         "PIIC": [
           "PVR Superplex Inorbit",
           "LUXE, PXL, 4DX: Cyberabad"
-        ],
-        "UKCC": [
-          "UK Cineplex",
-          "Nacharam, Hyderabad"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "AMBH",
+          "20261211",
+          "2245",
+          "10:45 PM",
+          "M B LUXE",
+          "",
+          "123851",
+          0
+        ],
+        [
+          "PVFS",
+          "20261211",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "49986",
+          0
+        ],
+        [
+          "MMAH",
+          "20261211",
+          "2245",
+          "10:45 PM",
+          "Dolby 7.1",
+          "",
+          "64959",
+          0
+        ],
+        [
+          "CTNR",
+          "20261211",
+          "1650",
+          "04:50 PM",
+          "2K Laser Dolby 7.1",
+          "",
+          "19302",
+          0
+        ],
+        [
+          "ILKS",
+          "20261211",
+          "1615",
+          "04:15 PM",
+          "",
+          "",
+          "15214",
+          0
+        ],
+        [
+          "DVRR",
+          "20261211",
+          "1430",
+          "02:30 PM",
+          "4K Dolby Atmos",
+          "",
+          "4205",
+          0
+        ],
+        [
+          "DVRR",
+          "20261211",
+          "1800",
+          "06:00 PM",
+          "4K Dolby Atmos",
+          "",
+          "4208",
+          0
+        ],
+        [
+          "DVRR",
+          "20261211",
+          "2115",
+          "09:15 PM",
+          "4K Dolby Atmos",
+          "",
+          "4206",
+          0
+        ],
+        [
+          "IGMH",
+          "20261211",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "90378",
+          0
+        ],
+        [
+          "PNNG",
+          "20261211",
+          "1945",
+          "07:45 PM",
+          "",
+          "",
+          "44273",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261211",
+          "1910",
+          "07:10 PM",
+          "",
+          "",
+          "36036",
+          0
+        ],
+        [
+          "ISTN",
+          "20261211",
+          "1940",
+          "07:40 PM",
+          "",
+          "",
+          "60256",
+          0
+        ],
+        [
+          "PIIC",
+          "20261211",
+          "1545",
+          "03:45 PM",
+          "LUXE",
+          "",
+          "36686",
+          0
+        ],
+        [
+          "IOMH",
+          "20261211",
+          "1625",
+          "04:25 PM",
+          "Atmos",
+          "",
+          "13038",
+          0
+        ],
+        [
+          "PIMH",
+          "20261211",
+          "1650",
+          "04:50 PM",
+          "",
+          "",
+          "37735",
+          0
+        ],
+        [
+          "PVHM",
+          "20261211",
+          "1240",
+          "12:40 PM",
+          "",
+          "",
+          "29153",
+          0
+        ],
+        [
+          "PVUM",
+          "20261211",
+          "1640",
+          "04:40 PM",
+          "",
+          "",
+          "31797",
+          0
+        ],
+        [
+          "PVYH",
+          "20261211",
+          "1335",
+          "01:35 PM",
+          "",
+          "",
+          "26825",
+          0
+        ],
+        [
+          "AMBH",
+          "20261212",
+          "2245",
+          "10:45 PM",
+          "M B LUXE",
+          "",
+          "123965",
+          0
+        ],
+        [
+          "ACEV",
+          "20261212",
+          "1550",
+          "03:50 PM",
+          "4K",
+          "",
+          "27537",
+          0
+        ],
+        [
+          "MMAH",
+          "20261212",
+          "2245",
+          "10:45 PM",
+          "Dolby 7.1",
+          "",
+          "65031",
+          0
+        ],
+        [
+          "PVFS",
+          "20261212",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "50066",
+          0
+        ],
+        [
+          "CTNR",
+          "20261212",
+          "1650",
+          "04:50 PM",
+          "2K Laser Dolby 7.1",
+          "",
+          "19391",
+          0
+        ],
+        [
+          "DVRR",
+          "20261212",
+          "1430",
+          "02:30 PM",
+          "4K Dolby Atmos",
+          "",
+          "4210",
+          0
+        ],
+        [
+          "DVRR",
+          "20261212",
+          "2115",
+          "09:15 PM",
+          "4K Dolby Atmos",
+          "",
+          "4209",
+          0
+        ],
+        [
+          "ILKS",
+          "20261212",
+          "1615",
+          "04:15 PM",
+          "",
+          "",
+          "15263",
+          0
+        ],
+        [
+          "IGMH",
+          "20261212",
+          "1100",
+          "11:00 AM",
+          "",
+          "",
+          "90474",
+          0
+        ],
+        [
+          "IGMH",
+          "20261212",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "90430",
+          0
+        ],
+        [
+          "PNNG",
+          "20261212",
+          "1940",
+          "07:40 PM",
+          "",
+          "",
+          "44235",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261212",
+          "1910",
+          "07:10 PM",
+          "",
+          "",
+          "36067",
+          0
+        ],
+        [
+          "ISTN",
+          "20261212",
+          "1940",
+          "07:40 PM",
+          "",
+          "",
+          "60301",
+          0
+        ],
+        [
+          "PIIC",
+          "20261212",
+          "1545",
+          "03:45 PM",
+          "LUXE",
+          "",
+          "36760",
+          0
+        ],
+        [
+          "IOMH",
+          "20261212",
+          "1625",
+          "04:25 PM",
+          "Atmos",
+          "",
+          "13074",
+          0
+        ],
+        [
+          "PIMH",
+          "20261212",
+          "1650",
+          "04:50 PM",
+          "",
+          "",
+          "37791",
+          0
+        ],
+        [
+          "PVHM",
+          "20261212",
+          "1240",
+          "12:40 PM",
+          "",
+          "",
+          "29183",
+          0
+        ],
+        [
+          "PVUM",
+          "20261212",
+          "1640",
+          "04:40 PM",
+          "",
+          "",
+          "31813",
+          0
+        ],
+        [
+          "PVYH",
+          "20261212",
+          "1335",
+          "01:35 PM",
+          "",
+          "",
+          "26865",
+          0
+        ],
+        [
+          "ACEV",
+          "20261213",
+          "1550",
+          "03:50 PM",
+          "4K",
+          "",
+          "27564",
+          0
+        ],
+        [
+          "PVFS",
+          "20261213",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "50071",
+          0
+        ],
+        [
+          "MMAH",
+          "20261213",
+          "2245",
+          "10:45 PM",
+          "Dolby 7.1",
+          "",
+          "65066",
+          0
+        ],
+        [
+          "CTNR",
+          "20261213",
+          "1650",
+          "04:50 PM",
+          "2K Laser Dolby 7.1",
+          "",
+          "19433",
+          0
+        ],
+        [
+          "ILKS",
+          "20261213",
+          "1615",
+          "04:15 PM",
+          "",
+          "",
+          "15268",
+          0
+        ],
+        [
+          "DVRR",
+          "20261213",
+          "1430",
+          "02:30 PM",
+          "4K Dolby Atmos",
+          "",
+          "4211",
+          0
+        ],
+        [
+          "DVRR",
+          "20261213",
+          "1800",
+          "06:00 PM",
+          "4K Dolby Atmos",
+          "",
+          "4212",
+          0
+        ],
+        [
+          "DVRR",
+          "20261213",
+          "2115",
+          "09:15 PM",
+          "4K Dolby Atmos",
+          "",
+          "4213",
+          0
+        ],
+        [
+          "IGMH",
+          "20261213",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "90435",
+          0
+        ],
+        [
+          "PNNG",
+          "20261213",
+          "1940",
+          "07:40 PM",
+          "",
+          "",
+          "44240",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261213",
+          "1910",
+          "07:10 PM",
+          "",
+          "",
+          "36071",
+          0
+        ],
+        [
+          "ISTN",
+          "20261213",
+          "1310",
+          "01:10 PM",
+          "",
+          "",
+          "60320",
+          0
+        ],
+        [
+          "PIIC",
+          "20261213",
+          "1545",
+          "03:45 PM",
+          "LUXE",
+          "",
+          "36764",
+          0
+        ],
+        [
+          "IOMH",
+          "20261213",
+          "1625",
+          "04:25 PM",
+          "Atmos",
+          "",
+          "13079",
+          0
+        ],
+        [
+          "PIMH",
+          "20261213",
+          "1650",
+          "04:50 PM",
+          "",
+          "",
+          "37796",
+          0
+        ],
+        [
+          "PVHM",
+          "20261213",
+          "1240",
+          "12:40 PM",
+          "",
+          "",
+          "29188",
+          0
+        ],
+        [
+          "PVUM",
+          "20261213",
+          "1640",
+          "04:40 PM",
+          "",
+          "",
+          "31818",
+          0
+        ],
+        [
+          "PVYH",
+          "20261213",
+          "1335",
+          "01:35 PM",
+          "",
+          "",
+          "26870",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00439706": {
       "region": "hyderabad",
@@ -9998,97 +10565,80 @@
     },
     "bookmyshow:ET00331567": {
       "region": "hyderabad",
-      "read_at": "2026-12-07T07:15:19.026204+05:30",
+      "read_at": "2026-12-11T12:39:32.310000+05:30",
       "venues": {
-        "ACAS": [
-          "AAA Cinemas",
-          "Ameerpet"
-        ],
-        "AACN": [
-          "Aparna Cinemas",
-          "Nallagandla"
-        ],
-        "ACEV": [
-          "ART CINEMAS",
-          "Vanasthalipuram"
-        ],
-        "CTNR": [
-          "Cinepolis",
-          "TNR North City, Suchitra, Hyderabad"
-        ],
         "PRHN": [
           "Prasads Multiplex",
           "Hyderabad"
-        ],
-        "PVFS": [
-          "PVR",
-          "Nexus Mall Kukatpally, Hyderabad"
-        ],
-        "PNNG": [
-          "PVR",
-          "Next Galleria Mall, Panjagutta"
-        ],
-        "PIMH": [
-          "PVR",
-          "Irrum Manzil, Hyderabad"
-        ],
-        "ILKS": [
-          "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
-          ""
-        ],
-        "PIIC": [
-          "PVR Superplex Inorbit",
-          "LUXE, PXL, 4DX: Cyberabad"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "PRHN",
+          "20261211",
+          "2300",
+          "11:00 PM",
+          "PCX Screen",
+          "",
+          "260046",
+          0
+        ],
+        [
+          "PRHN",
+          "20261212",
+          "2300",
+          "11:00 PM",
+          "PCX Screen",
+          "",
+          "260113",
+          0
+        ],
+        [
+          "PRHN",
+          "20261213",
+          "2300",
+          "11:00 PM",
+          "PCX Screen",
+          "",
+          "260117",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00122526": {
       "region": "hyderabad",
-      "read_at": "2026-12-07T13:04:58.202756+05:30",
+      "read_at": "2026-12-11T12:39:38.676193+05:30",
       "venues": {
-        "ACAS": [
-          "AAA Cinemas",
-          "Ameerpet"
-        ],
-        "AACN": [
-          "Aparna Cinemas",
-          "Nallagandla"
-        ],
-        "ACEV": [
-          "ART CINEMAS",
-          "Vanasthalipuram"
-        ],
-        "CTNR": [
-          "Cinepolis",
-          "TNR North City, Suchitra, Hyderabad"
-        ],
         "PRHN": [
           "Prasads Multiplex",
           "Hyderabad"
-        ],
-        "PVFS": [
-          "PVR",
-          "Nexus Mall Kukatpally, Hyderabad"
-        ],
-        "PNNG": [
-          "PVR",
-          "Next Galleria Mall, Panjagutta"
-        ],
-        "PIMH": [
-          "PVR",
-          "Irrum Manzil, Hyderabad"
-        ],
-        "ILKS": [
-          "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
-          ""
-        ],
-        "PIIC": [
-          "PVR Superplex Inorbit",
-          "LUXE, PXL, 4DX: Cyberabad"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "PRHN",
+          "20261211",
+          "1945",
+          "07:45 PM",
+          "PCX Screen",
+          "",
+          "260045",
+          0
+        ],
+        [
+          "PRHN",
+          "20261212",
+          "1945",
+          "07:45 PM",
+          "PCX Screen",
+          "",
+          "260112",
+          0
+        ]
+      ],
+      "missing_dates": [
+        "20261213"
+      ]
     },
     "bookmyshow:ET00521603": {
       "region": "hyderabad",
