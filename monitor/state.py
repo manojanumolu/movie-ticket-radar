@@ -751,6 +751,54 @@ class _FirestoreStore:
     #: Conflicting writers re-read and decide again this many times.
     EXTEND_ATTEMPTS = 3
 
+    #: The only fields a stop or an expiry writes (Firestore's rules allow a
+    #: stop or expiry to change exactly these: ``isStopOrExpiry``).
+    FINISH_FIELDS = ("status", "stopped_at", "stopped_reason")
+
+    def finish_monitor(self, monitor_id: str, *, at: datetime, expired: bool) -> tuple[Monitor | None, bool]:
+        """Stop or expire one monitor, judged on the record as stored *now*.
+
+        The old way wrote the whole document from the caller's copy — for the
+        worker, the copy it read at the start of its tick. An extension made
+        in the app in between (now possible before expiry) was then undone:
+        the stale copy put back the old end time with status EXPIRED. And a
+        sibling event the worker stored in between was lost the same way.
+
+        Here the document is re-read with its version; an expiry is written
+        only if the stored record is still running and past its end; and only
+        :data:`FINISH_FIELDS` are written, conditioned on that version. A
+        conflicting write meanwhile is re-read and decided again.
+        Returns ``(record as stored, whether this call changed it)``.
+        """
+        for attempt in range(1, self.EXTEND_ATTEMPTS + 1):
+            doc, version = self.client.get_versioned(MONITORS, monitor_id)
+            if doc is None or not self._owned(doc):
+                return None, False
+            try:
+                monitor = Monitor.from_dict({**doc, "id": monitor_id})
+            except (KeyError, TypeError, ValueError):
+                return None, False
+            if not monitor.status.is_running or (expired and not monitor.is_expired(at)):
+                # Already finished, or extended since the caller's read.
+                return monitor, False
+            if expired:
+                monitor.expire(at)
+            else:
+                monitor.stop(at)
+            data = monitor.to_dict()
+            fields = {key: data.get(key) for key in self.FINISH_FIELDS}
+            try:
+                self.client.update_fields(MONITORS, monitor_id, fields, mask=list(fields), update_time=version)
+            except fs.FirestoreError as exc:
+                if not exc.conflict:
+                    raise
+                print(f"[state] a monitor changed while it was being "
+                      f"{'expired' if expired else 'stopped'} ({exc.reason}); reading it again "
+                      f"({attempt}/{self.EXTEND_ATTEMPTS})", flush=True)
+                continue
+            return monitor, True
+        raise fs.FirestoreError("a monitor kept changing while it was being finished", 409, "ABORTED")
+
     def extend_monitor_until(self, monitor_id: str, *, hours: int, seen_until: datetime | None,
                              at: datetime, guard: ExtensionGuard, mirror: bool = True) -> Extension:
         """Extend one monitor without touching anything else about it.
@@ -1636,12 +1684,35 @@ def expire_due_monitors(monitors: list[Monitor] | None = None, *, at: datetime |
     """
     at = at or now_ist()
     monitors = load_monitors() if monitors is None else monitors
-    newly_expired = [m for m in monitors if m.status.is_running and m.is_expired(at)]
-    for m in newly_expired:
-        m.expire(at)
-        record_history(m, "EXPIRED", "Monitoring expired — reached the end time you set.")
-    if newly_expired:
-        save_monitors(monitors, mirror=mirror, changed=newly_expired)
+    candidates = [m for m in monitors if m.status.is_running and m.is_expired(at)]
+    if not candidates:
+        return monitors, []
+    store = _backend()
+    if not isinstance(store, _FirestoreStore):
+        for m in candidates:
+            m.expire(at)
+            record_history(m, "EXPIRED", "Monitoring expired — reached the end time you set.")
+        save_monitors(monitors, mirror=mirror, changed=candidates)
+        return monitors, candidates
+    # Firestore: each expiry is decided on the stored record and writes only
+    # the lifecycle fields (see _FirestoreStore.finish_monitor), so a monitor
+    # extended since this list was read stays running with its new end time.
+    current: dict[str, Monitor | None] = {}
+    newly_expired: list[Monitor] = []
+    for candidate in candidates:
+        try:
+            stored, changed = store.finish_monitor(candidate.id, at=at, expired=True)
+        except fs.FirestoreError as exc:
+            # Not written; the record past its end is not checked anyway, and
+            # the next tick or page view tries again.
+            print(f"::warning::a monitor's expiry could not be saved ({exc.status} {exc.reason})", flush=True)
+            continue
+        current[candidate.id] = stored
+        if changed and stored is not None:
+            newly_expired.append(stored)
+            record_history(stored, "EXPIRED", "Monitoring expired — reached the end time you set.")
+    invalidate_cache("monitors")
+    monitors = [stored for m in monitors if (stored := current.get(m.id, m)) is not None]
     return monitors, newly_expired
 
 
@@ -1670,9 +1741,20 @@ def stop_monitor(monitor_id: str, *, at: datetime | None = None, mirror: bool = 
     monitors = load_monitors()
     target = next((m for m in monitors if m.id == monitor_id), None)
     if target is None:
+        # Not this account's (or gone): a harmless no-op, as always.
         return None
-    target.stop(at)
-    save_monitors(monitors, mirror=mirror, changed=[target])
+    store = _backend()
+    if isinstance(store, _FirestoreStore):
+        # Only the lifecycle fields, on the stored version: a sibling event the
+        # worker stored meanwhile is kept, a deletion is not undone.
+        stored, changed = store.finish_monitor(monitor_id, at=at or now_ist(), expired=False)
+        invalidate_cache("monitors")
+        if stored is None or not changed:
+            return stored
+        target = stored
+    else:
+        target.stop(at)
+        save_monitors(monitors, mirror=mirror, changed=[target])
     record_history(target, "STOPPED", "Monitoring stopped — you stopped this alert.")
     return target
 

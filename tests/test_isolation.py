@@ -91,6 +91,9 @@ class MemoryFirestore:
     def __init__(self):
         self.docs: dict[str, dict[str, dict]] = {}   # collection -> id -> fields
         self.calls: list[tuple[str, str, str]] = []  # (method, path, who)
+        #: (collection, id) -> the document's version, as Firestore's updateTime
+        self.versions: dict[tuple[str, str], str] = {}
+        self._clock = 0
 
     # -- rules ------------------------------------------------------------
     @staticmethod
@@ -169,7 +172,10 @@ class MemoryFirestore:
         if not self._may_read(who, collection, fields):
             raise Denied("not the owner")
         return 200, {"name": f"{ROOT}/{collection}/{doc}",
-                     "fields": {k: fs.encode(v, field=k) for k, v in fields.items()}}
+                     "fields": {k: fs.encode(v, field=k) for k, v in fields.items()},
+                     # Every stored document has a version; one placed straight
+                     # into ``docs`` by a test gets its first one on first read.
+                     "updateTime": self.versions.setdefault((collection, doc), "2026-12-01T00:00:000000Z")}
 
     def _query(self, who, body):
         q = body["structuredQuery"]
@@ -213,6 +219,21 @@ class MemoryFirestore:
                 reject_nested_arrays(write["update"]["fields"])
                 fields = {k: fs.decode(v, field=k) for k, v in write["update"]["fields"].items()}
                 existing = self.docs.get(collection, {}).get(doc)
+                pre = write.get("currentDocument") or {}
+                if "updateTime" in pre and self.versions.get((collection, doc)) != pre["updateTime"]:
+                    return 400, {"error": {"code": 400, "status": "FAILED_PRECONDITION",
+                                           "message": "the stored version does not match"}}
+                mask = (write.get("updateMask") or {}).get("fieldPaths")
+                if mask is not None:
+                    # Firestore applies the mask to the stored document, and the
+                    # rules judge the merged result (request.resource.data).
+                    merged = dict(existing or {})
+                    for path in mask:
+                        if fields.get(path) is None:
+                            merged.pop(path, None)
+                        else:
+                            merged[path] = fields[path]
+                    fields = merged
                 if who is not None:
                     if collection == "users":
                         if doc != who:
@@ -228,8 +249,11 @@ class MemoryFirestore:
         for collection, doc, fields in staged:            # atomic: nothing applied on a denial
             if fields is None:
                 self.docs.get(collection, {}).pop(doc, None)
+                self.versions.pop((collection, doc), None)
             else:
                 self.docs.setdefault(collection, {})[doc] = fields
+                self._clock += 1
+                self.versions[(collection, doc)] = f"2026-12-01T00:00:{self._clock:06d}Z"
         return 200, {"writeResults": [{} for _ in staged]}
 
 

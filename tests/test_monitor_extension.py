@@ -403,3 +403,35 @@ def test_the_old_24_hour_extension_still_serves_its_existing_callers(make_monito
     extended = state_mod.extend_monitor(monitor.id, 24, mirror=False)
     assert extended.status is MonitorStatus.ACTIVE
     assert timedelta(hours=23, minutes=58) < get_monitor(monitor.id).monitor_until - now_ist() <= timedelta(hours=24)
+
+
+# ── Error paths: say what happened, never crash, never claim a check ─────
+def test_a_restart_whose_check_cannot_be_started_says_so(make_monitor, monkeypatch):
+    from monitor import dispatch
+
+    monkeypatch.setattr(dispatch, "check_now", lambda monitor_id="", **k: (False, "no token"))
+    monitor = make_monitor(until=now_ist() - timedelta(minutes=5))
+    app = _app_with(monitor)
+    app.button(key=f"m_ext_{monitor.id}").click().run()
+    app.button(key=f"m_extok_{monitor.id}").click().run()
+    assert not app.exception
+    assert get_monitor(monitor.id).status is MonitorStatus.ACTIVE
+    warning = " ".join(w.value for w in app.warning)
+    assert "could not be started" in warning and "Run a ticket check now" in warning
+
+
+def test_a_store_error_during_an_extension_is_shown_not_raised(make_monitor, monkeypatch, checks):
+    from config.firestore import FirestoreError
+
+    def unavailable(*args, **kwargs):
+        raise FirestoreError("unavailable", 503, "UNAVAILABLE")
+
+    until = (now_ist() + timedelta(days=2)).replace(second=0, microsecond=0)
+    monitor = make_monitor(until=until)
+    app = _app_with(monitor)
+    monkeypatch.setattr(state_mod, "extend_monitor_by", unavailable)
+    app.button(key=f"m_ext_{monitor.id}").click().run()
+    app.button(key=f"m_extok_{monitor.id}").click().run()
+    assert not app.exception
+    assert any("Couldn't confirm the extension" in e.value for e in app.error)
+    assert checks == []
