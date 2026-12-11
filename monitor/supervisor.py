@@ -109,6 +109,17 @@ class Outcome:
         return self.verdict in {"idle", "healthy", "recovered"}
 
 
+def _successor_vouches(snapshot, unknown: set[str], health, successors: list, at: datetime) -> bool:
+    """The running-successor shortcut: a successor in progress counts as
+    healthy only while nothing is due yet — and never while any ACTIVE record
+    is unreadable or the store could not be read at all: what cannot be read
+    cannot be vouched for by a worker merely running."""
+    if snapshot is None or unknown:
+        return False
+    return bool(health is not None and health.settled and not health.proven and health.waiting
+                and health.next_due is not None and health.next_due > at + POLL and successors)
+
+
 def _unreadable(snapshot: Snapshot) -> set[str]:
     """ACTIVE monitor records that could not be read. Their checks cannot be
     verified, so they never count as healthy, idle or absent."""
@@ -505,12 +516,7 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
                 # still read in_progress (a slow last step, or GitHub's lag).
                 successors = [r for r in active if r.get("status") == "in_progress"
                               and r.get("id") != after_run_id]
-                # Never while any ACTIVE record is unreadable (or the store
-                # could not be read at all): what cannot be read cannot be
-                # vouched for by a successor merely running.
-                if (snapshot is not None and not unknown
-                        and health is not None and health.settled and not health.proven and health.waiting
-                        and health.next_due is not None and health.next_due > at + POLL and successors):
+                if _successor_vouches(snapshot, unknown, health, successors, at):
                     outcome.verdict = "healthy"
                     say(f"[supervisor] healthy: worker {_describe(successors, 1)} is running and no monitor "
                         f"is due a check before {fmt_datetime(health.next_due)} IST")

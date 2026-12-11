@@ -30,7 +30,7 @@ class FakeGitHub:
             self.posts.append(data)
             self.issues.append({"number": len(self.issues) + 1, "title": data["title"], "body": data["body"],
                                 "user": {"login": "github-actions[bot]"}, "state": "open"})
-            return {"number": len(self.issues)}
+            return dict(self.issues[-1])                                 # GitHub answers with the issue
         if method == "PATCH":
             number = int(path.rsplit("/", 1)[1])
             issue = next(i for i in self.issues if i["number"] == number)
@@ -38,6 +38,9 @@ class FakeGitHub:
             self.patches.append((number, data))
             issue.update(data)
             return dict(issue)
+        if path.startswith("/issues/"):                                  # one issue, read fresh
+            number = int(path.rsplit("/", 1)[1])
+            return dict(next(i for i in self.issues if i["number"] == number))
         assert path.startswith("/issues?state=open")
         return [dict(i) for i in self.issues if i.get("state", "open") == "open"]
 

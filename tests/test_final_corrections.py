@@ -45,6 +45,9 @@ from tests.test_high_reliability import crash_on, later
 KEY = ALLU_DOLBY.key
 REPO = Path(__file__).resolve().parents[1]
 
+#: A thread that fails (an exception in a helper thread) fails its test.
+pytestmark = pytest.mark.filterwarnings("error::pytest.PytestUnhandledThreadExceptionWarning")
+
 
 # ══════════════════════════════════════════════════════════════════════════
 # HIGH-2 (a): the lock itself
@@ -207,16 +210,31 @@ def test_windows_contention_between_two_handles_waits_then_succeeds(windows_lock
     path = tmp_path / "monitors.json"
     first = filelock._FileLock(filelock.lock_path_for(path))
     second = filelock._FileLock(filelock.lock_path_for(path))
-    first.acquire(5)
-    released = threading.Timer(0.3, first.release)
-    released.start()
+    held, errors = threading.Event(), []
+
+    def holder():
+        # Acquired and released on this one thread — its owner.
+        try:
+            first.acquire(5)
+            held.set()
+            time.sleep(0.3)
+            first.release()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+            held.set()
+
+    t = threading.Thread(target=holder)
+    t.start()
+    assert held.wait(5)
     started = time.monotonic()
-    second.acquire(5)
-    assert time.monotonic() - started >= 0.2
+    second.acquire(5)                                        # retries LK_NBLCK until the holder lets go
+    waited = time.monotonic() - started
+    second.release()
+    t.join(5)
+    assert not errors and not t.is_alive()
+    assert waited >= 0.2
     nblocks = [c for c in windows_lock.calls if c[0] == "nblock"]
     assert len(nblocks) >= 3                                 # retried while held
-    second.release()
-    released.join()
     assert windows_lock.owner == {}
 
 
@@ -802,3 +820,208 @@ def test_a_normal_live_alert_is_unchanged(monkeypatch, firestore, at, tickets): 
     assert "also seen here earlier" not in body and "WERE available" not in body
     assert target(firestore, tickets.id)["delivery"] == "sent"
     assert "observations" not in target(firestore, tickets.id)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Final round · the GitHub read-through never overwrites a newer local write
+# ══════════════════════════════════════════════════════════════════════════
+class _Repo:
+    """GitHub's contents API for ``data/*.json``: the copy it holds, and a
+    hook run *during* the fetch — after the read-through has started, before
+    it takes the local lock (the window in which a local write lands)."""
+
+    def __init__(self, files):
+        self.files = files
+        self.during_fetch = {}
+
+    def get_contents(self, rel):
+        name = rel.rsplit("/", 1)[-1]
+        hook = self.during_fetch.pop(name, None)
+        body = self.files[name]
+        if hook is not None:
+            hook()
+        return type("C", (), {"decoded_content": body.encode("utf-8"), "sha": "x"})()
+
+
+@pytest.fixture
+def read_through(tmp_path, monkeypatch, at):
+    """A local data directory with one monitor, the repository holding the
+    same files, and the real read-through and JSON store pointed at them."""
+    from config import store
+
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    monkeypatch.setattr(store, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(store, "DATA_DIR", data)
+    monkeypatch.setattr(store, "running_in_actions", lambda: False)
+    monkeypatch.setattr(store, "github_token", lambda: "token")
+    monkeypatch.setattr(store, "_mirror_broken", False)
+    monkeypatch.setattr(store, "_last_sync_at", 0.0)
+    monkeypatch.setattr(store, "_local_generation", {})
+    monkeypatch.setattr(store, "_unconfirmed", {})
+    monkeypatch.setattr(store, "push_to_github", lambda path, body, message: True)   # mirrored fine
+    monkeypatch.setattr(state_mod, "MONITORS_FILE", data / "monitors.json")
+    monkeypatch.setattr(state_mod, "STATE_FILE", data / "state.json")
+    monkeypatch.setattr(state_mod, "_backend", lambda: state_mod._JsonStore())
+    monkeypatch.setattr(state_mod, "write_json", lambda path, payload, *, mirror=True, message="":
+                        store.write_json(Path(path), payload, mirror=mirror, message=message))
+    state_mod.invalidate_cache()
+    monitor = watch(at, monitor_id="mon-rt")
+    state_mod._JsonStore().save_monitors([monitor], mirror=True)
+    snapshot = (data / "monitors.json").read_text(encoding="utf-8")         # what GitHub holds
+    repo = _Repo({"monitors.json": snapshot, "state.json": "{}\n", "history.json": "[]\n"})
+    (data / "state.json").write_text("{}\n")
+    (data / "history.json").write_text("[]\n")
+    github = type(sys)("github")
+    github.Github = lambda token: type("G", (), {"get_repo": lambda self, name: repo})()
+    github.GithubException = Exception
+    monkeypatch.setitem(sys.modules, "github", github)
+    return monitor, repo, data
+
+
+def _row(data, monitor_id):
+    return {m["id"]: m for m in json.loads((data / "monitors.json").read_text())}[monitor_id]
+
+
+def test_a_stop_landing_during_the_fetch_survives_the_read_through(read_through, at):
+    from config import store
+
+    monitor, repo, data = read_through
+    repo.during_fetch["monitors.json"] = lambda: state_mod.stop_monitor(monitor.id, at=at, mirror=True)
+    store.sync_from_github(force=True)
+    assert _row(data, monitor.id)["status"] == MonitorStatus.STOPPED.value      # not the stale ACTIVE copy
+
+
+def test_an_extension_landing_during_the_fetch_survives_the_read_through(read_through, at):
+    from config import store
+
+    monitor, repo, data = read_through
+    seen = monitor.monitor_until
+    repo.during_fetch["monitors.json"] = lambda: state_mod.extend_monitor_by(
+        monitor.id, 3, seen_until=seen, at=at, mirror=True)
+    store.sync_from_github(force=True)
+    assert _row(data, monitor.id)["monitor_until"] == (seen + timedelta(days=3)).isoformat()
+
+
+def test_a_stop_racing_the_read_through_in_another_thread_survives(read_through, at):
+    """Genuine threads: the read-through is held mid-fetch while the app's
+    stop runs in another thread and completes; then the fetch finishes."""
+    from config import store
+
+    monitor, repo, data = read_through
+    fetching, stopped = threading.Event(), threading.Event()
+
+    def hold():
+        fetching.set()
+        assert stopped.wait(10)
+    repo.during_fetch["monitors.json"] = hold
+    sync = threading.Thread(target=lambda: store.sync_from_github(force=True))
+    sync.start()
+    assert fetching.wait(10)
+    state_mod.stop_monitor(monitor.id, at=at, mirror=True)            # lands while the copy is in flight
+    stopped.set()
+    sync.join(10)
+    assert not sync.is_alive()
+    assert _row(data, monitor.id)["status"] == MonitorStatus.STOPPED.value
+
+
+def test_a_local_change_not_yet_in_the_repository_is_never_replaced(read_through, at, monkeypatch):
+    from config import store
+
+    monitor, repo, data = read_through
+    monkeypatch.setattr(store, "push_to_github", lambda path, body, message: False)   # mirror failed
+    monkeypatch.setattr(store, "_mirror_broken", False)
+    state_mod.stop_monitor(monitor.id, at=at, mirror=True)
+    store.sync_from_github(force=True)                                  # the repository is still ACTIVE
+    assert _row(data, monitor.id)["status"] == MonitorStatus.STOPPED.value
+    repo.files["monitors.json"] = (data / "monitors.json").read_text()  # the repository catches up
+    store.sync_from_github(force=True)
+    assert store._unconfirmed == {} or all(
+        not k.endswith("monitors.json") for k in store._unconfirmed)    # pending cleared
+
+
+def test_a_genuinely_newer_repository_copy_still_reads_through(read_through, at):
+    """The ordinary case is unchanged: the worker committed newer data and
+    nothing local is pending — the local file takes the repository copy."""
+    from config import store
+
+    monitor, repo, data = read_through
+    newer = json.loads(repo.files["monitors.json"])
+    newer[0]["status"] = MonitorStatus.EXPIRED.value                    # the worker expired it
+    repo.files["monitors.json"] = json.dumps(newer, indent=2) + "\n"
+    repo.files["state.json"] = json.dumps({monitor.id: {"targets": {}}}) + "\n"
+    assert store.sync_from_github(force=True) is True
+    assert _row(data, monitor.id)["status"] == MonitorStatus.EXPIRED.value
+    assert monitor.id in json.loads((data / "state.json").read_text())
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Final round · a fallback issue write needs explicit proof
+# ══════════════════════════════════════════════════════════════════════════
+@pytest.mark.parametrize("drop", ["state", "user", "body", "title"])
+@pytest.mark.parametrize("step", ["POST", "PATCH"])
+def test_a_partial_write_answer_with_only_an_issue_number_is_not_proof(gh, at, step, drop):
+    from notifications import fallback
+
+    monitor = _monitor(at)
+    if step == "PATCH":
+        assert fallback.publish_alert_status(monitor, KEY, SNAP, "failed", api=gh)
+
+    def partial(path, *, method="GET", data=None):
+        answer = gh(path, method=method, data=data)
+        if method == step:
+            answer = {k: v for k, v in answer.items() if k != drop}       # number kept, one field missing
+        return answer
+    assert not fallback.publish_alert_status(monitor, KEY, SNAP, "uncertain", api=partial)
+
+
+@pytest.mark.parametrize("wrong", [("state", "closed"), ("user", {"login": "someone"}), ("body", "other")])
+def test_a_write_answer_showing_the_wrong_value_is_not_proof(gh, at, wrong):
+    from notifications import fallback
+
+    def lying(path, *, method="GET", data=None):
+        answer = gh(path, method=method, data=data)
+        if method == "POST":
+            answer = {**answer, wrong[0]: wrong[1]}
+        return answer
+    assert not fallback.publish_alert_status(_monitor(at), KEY, SNAP, "uncertain", api=lying)
+
+
+@pytest.mark.parametrize("fresh", ["closed", "error", "other-body"])
+def test_the_fresh_read_after_the_write_must_confirm_it(gh, at, fresh):
+    from notifications import fallback
+
+    def reread(path, *, method="GET", data=None):
+        answer = gh(path, method=method, data=data)
+        if method == "GET" and path.startswith("/issues/"):
+            if fresh == "error":
+                raise TimeoutError("GitHub timed out")
+            answer = {**answer, **({"state": "closed"} if fresh == "closed" else {"body": "edited"})}
+        return answer
+    assert not fallback.publish_alert_status(_monitor(at), KEY, SNAP, "uncertain", api=reread)
+
+
+def test_a_confirmed_write_is_verified_by_a_fresh_read(gh, at):
+    from notifications import fallback
+
+    reads = []
+
+    def watching(path, *, method="GET", data=None):
+        if method == "GET" and path.startswith("/issues/"):
+            reads.append(path)
+        return gh(path, method=method, data=data)
+    assert fallback.publish_alert_status(_monitor(at), KEY, SNAP, "uncertain", api=watching)
+    assert reads == ["/issues/1"]                                       # proof read back from GitHub
+
+
+def test_a_partial_answer_keeps_the_stored_obligation(monkeypatch, firestore, at, tickets, github_issues):  # noqa: F811
+    real = github_issues.__class__.__call__
+
+    class Partial(github_issues.__class__):
+        def __call__(self, path, *, method="GET", data=None):
+            answer = real(self, path, method=method, data=data)
+            return {"number": answer["number"]} if method == "POST" else answer
+    github_issues.__class__ = Partial
+    install_smtp(monkeypatch, ["auth_reject_close"])
+    checker.run_once(at=at, mirror=False)
+    assert [o["fallback"] for o in observations(firestore, tickets.id)] == ["failed"]   # still owed

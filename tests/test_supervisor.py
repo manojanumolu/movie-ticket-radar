@@ -703,3 +703,61 @@ def test_scheduled_and_handover_agree_when_a_successor_runs_beside_an_unknown_re
     scheduled.unknown = {"x"}
     scheduled.successor(start_after=timedelta(seconds=30))
     assert handover.supervise().verdict == scheduled.supervise(after_run_id=None).verdict == "degraded"
+
+
+# ── Review: the shortcut's OWN guard (not the earlier degraded branch) ────
+def _readable_waiting_health():
+    return sup.Health(waiting=["m"], next_due=T0 + timedelta(hours=1))
+
+
+def test_the_successor_shortcut_predicate_refuses_while_any_record_is_unknown():
+    """Every other input says healthy; only the unknown record differs."""
+    health, successors = _readable_waiting_health(), [{"id": 1, "status": "in_progress"}]
+    snapshot = ([], {}, set())
+    assert sup._successor_vouches(snapshot, set(), health, successors, T0) is True        # control
+    assert sup._successor_vouches(snapshot, {"unreadable"}, health, successors, T0) is False
+    assert sup._successor_vouches(None, set(), health, successors, T0) is False            # store unread
+
+
+def test_the_supervise_loop_reaches_the_shortcut_with_an_unknown_record_and_it_refuses(monkeypatch):
+    """Drives supervise() past the degraded branch into the shortcut itself:
+    ``settled`` reads False when the degraded branch asks (first read of each
+    assessment) and True afterwards, so the shortcut is evaluated with an
+    unreadable ACTIVE record and an otherwise-healthy successor."""
+    reads: dict[int, int] = {}
+
+    def settled(self):
+        reads[id(self)] = reads.get(id(self), 0) + 1
+        return reads[id(self)] > 1
+    monkeypatch.setattr(sup.Health, "settled", property(settled))
+    calls = []
+    real = sup._successor_vouches
+
+    def spy(snapshot, unknown, health, successors, at):
+        verdict = real(snapshot, unknown, health, successors, at)
+        calls.append((set(unknown), bool(successors), health.settled, verdict))
+        return verdict
+    monkeypatch.setattr(sup, "_successor_vouches", spy)
+    world = World(pred_status="in_progress", monitors=[Monitor(interval=30)], last_check=T0 - timedelta(minutes=1))
+    world.unknown = {"unreadable"}
+    world.successor(start_after=timedelta(seconds=30))
+    outcome = world.supervise()
+    reached = [c for c in calls if c[1] and c[2]]
+    assert reached, "the shortcut was never evaluated with a running successor"
+    assert all(u == {"unreadable"} and verdict is False for u, _, _, verdict in reached)
+    assert outcome.verdict != "healthy" and not any("healthy:" in line for line in world.log)
+    assert world.dispatches == []                                   # a successor runs: no duplicate
+
+
+def test_the_supervise_loop_takes_the_shortcut_when_everything_is_readable(monkeypatch):
+    calls = []
+    real = sup._successor_vouches
+
+    def spy(*a):
+        calls.append(real(*a))
+        return calls[-1]
+    monkeypatch.setattr(sup, "_successor_vouches", spy)
+    world = World(pred_status="in_progress", monitors=[Monitor(interval=30)], last_check=T0 - timedelta(minutes=1))
+    world.successor(start_after=timedelta(seconds=30))
+    assert world.supervise().verdict == "healthy" and True in calls  # decided by the shortcut
+    assert world.dispatches == []

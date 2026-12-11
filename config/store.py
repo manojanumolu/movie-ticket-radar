@@ -70,6 +70,25 @@ def read_json(path: Path) -> Any:
         return _default_for(path)
 
 
+#: Per data file (by absolute path): how many local writes it has had in
+#: this process. Bumped under the file's lock by every writer, so the
+#: read-through can tell a write that landed while it was fetching.
+_local_generation: dict[str, int] = {}
+#: Per data file: the body of the latest local write the repository is not
+#: known to hold (not mirrored, or the mirror failed). The read-through never
+#: replaces it with a repository copy that differs from it.
+_unconfirmed: dict[str, str] = {}
+
+
+def _file_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _bump(path: Path) -> None:
+    key = _file_key(path)
+    _local_generation[key] = _local_generation.get(key, 0) + 1
+
+
 def _replace(tmp: str, path: Path) -> None:
     """``os.replace``, retried briefly: on Windows a reader holding the file
     open makes the replacement fail with PermissionError for a moment."""
@@ -95,6 +114,7 @@ def write_json(path: Path, payload: Any, *, mirror: bool = True, message: str = 
     path.parent.mkdir(parents=True, exist_ok=True)
     body = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
+    key = _file_key(path)
     with filelock.locked(path):
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
         try:
@@ -104,9 +124,14 @@ def write_json(path: Path, payload: Any, *, mirror: bool = True, message: str = 
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
+        _bump(path)
+        # Not known to be in the repository until a mirror confirms it.
+        _unconfirmed[key] = body
 
-    if mirror:
-        push_to_github(path, body, message or f"chore: update {path.name}")
+    if mirror and push_to_github(path, body, message or f"chore: update {path.name}"):
+        with filelock.locked(path):
+            if _unconfirmed.get(key) == body:
+                _unconfirmed.pop(key, None)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -234,6 +259,10 @@ def sync_from_github(*, ttl: float = 20.0, force: bool = False) -> bool:
         for name in SYNCED_FILES:
             path = DATA_DIR / name
             rel = path.relative_to(REPO_ROOT).as_posix()
+            key = _file_key(path)
+            # Noted before the fetch: a local write landing while the
+            # repository copy is in flight makes that copy stale.
+            seen_generation = _local_generation.get(key, 0)
             try:
                 body = repo.get_contents(rel).decoded_content.decode("utf-8")
                 json.loads(body)  # never replace a good file with a broken one
@@ -246,11 +275,24 @@ def sync_from_github(*, ttl: float = 20.0, force: bool = False) -> bool:
             # The same lock as every local writer: the read-through never
             # lands in the middle of a read-modify-write.
             with filelock.locked(path):
+                if _local_generation.get(key, 0) != seen_generation:
+                    # Written locally while this copy was being fetched: the
+                    # copy is older than the file. Never written over it.
+                    print(f"[store] read-through skipped {name}: changed locally during the fetch")
+                    continue
+                pending = _unconfirmed.get(key)
+                if pending is not None:
+                    if body != pending:
+                        # A local change the repository does not hold yet.
+                        print(f"[store] read-through skipped {name}: a local change is not in the repository yet")
+                        continue
+                    _unconfirmed.pop(key, None)            # the repository caught up
                 if not path.exists() or path.read_text(encoding="utf-8") != body:
                     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
                     with os.fdopen(fd, "w", encoding="utf-8") as fh:
                         fh.write(body)
                     _replace(tmp, path)
+                    _bump(path)
         return True
     except Exception as exc:  # noqa: BLE001 - reading through is never fatal
         print(f"[store] read-through failed: {exc}")

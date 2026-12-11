@@ -153,12 +153,23 @@ def _alert_issue(monitor, target_key: str, snapshot: dict, status: str, reason: 
     return title, "\n".join(lines)
 
 
-def _confirmed(issue, body: str) -> bool:
-    """GitHub's own answer shows an open issue by the bot holding ``body``."""
+def _confirmed(issue, body: str, title: str) -> bool:
+    """GitHub's own answer *explicitly* shows an open issue, by the bot, with
+    this title and exactly this body. A missing field is not proof."""
     return (isinstance(issue, dict) and isinstance(issue.get("number"), int)
-            and issue.get("state", "open") == "open"
-            and (issue.get("user") or {}).get("login", ISSUE_BOT) == ISSUE_BOT
-            and (issue.get("body") is None or issue.get("body") == body))
+            and "pull_request" not in issue
+            and issue.get("state") == "open"
+            and isinstance(issue.get("user"), dict) and issue["user"].get("login") == ISSUE_BOT
+            and issue.get("title") == title
+            and issue.get("body") == body)
+
+
+def _verified(api: Api, answer, body: str, title: str) -> bool:
+    """The write's own answer proves it, and a fresh read of that issue
+    from GitHub proves it again (an answer can be partial or stale)."""
+    if not _confirmed(answer, body, title):
+        return False
+    return _confirmed(api(f"/issues/{answer['number']}"), body, title)
 
 
 def publish_alert_status(monitor, target_key: str, snapshot: dict, status: str, reason: str = "", *,
@@ -201,12 +212,12 @@ def publish_alert_status(monitor, target_key: str, snapshot: dict, status: str, 
             raise ValueError("too many open issues to be sure this one is not among them")
         if mine is None:
             answer = api("/issues", method="POST", data={"title": title, "body": body})
-            if not _confirmed(answer, body):
+            if not _verified(api, answer, body, title):
                 raise ValueError("GitHub did not confirm the new issue")
             print(f"[fallback] opened GitHub issue: {title}", flush=True)
         elif (mine.get("body") or "") != body:
             answer = api(f"/issues/{mine['number']}", method="PATCH", data={"body": body})
-            if not _confirmed(answer, body):
+            if not _verified(api, answer, body, title):
                 raise ValueError("GitHub did not confirm the issue update")
             print(f"[fallback] updated GitHub issue #{mine['number']}: email status {status}", flush=True)
     except Exception as exc:  # noqa: BLE001 - the obligation stays with the caller
