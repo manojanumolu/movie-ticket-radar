@@ -73,8 +73,9 @@ def read_json(path: Path) -> Any:
 # ──────────────────────────────────────────────────────────────────────────
 # Local-write freshness, on disk (survives a restart; shared by processes)
 # ──────────────────────────────────────────────────────────────────────────
-# Beside each data file, ``.<name>.mirror.local.json`` (git-ignored by
-# ``data/*.local.json``; never committed) records, for that file:
+# For each data file, a small marker in this user's state folder — outside
+# any repository, so nothing new ever appears for git to commit, and kept
+# across restarts and reboots (``_marker_dir``) — records, for that file:
 #
 # * ``generation`` — bumped by every local write and every read-through
 #   replacement, so a read-through can tell a write that landed while it was
@@ -87,8 +88,33 @@ def read_json(path: Path) -> Any:
 # write records itself as pending *before* replacing the data file, so a
 # process stopping at any point leaves the file protected; ``pending`` is
 # cleared only once GitHub was read back holding exactly the current file.
+def _marker_dir() -> Path:
+    """Where markers live: ``TICKETRADAR_STATE_DIR`` if set; else this
+    user's persistent state folder (Windows ``%LOCALAPPDATA%``, otherwise
+    ``$XDG_STATE_HOME`` or ``~/.local/state``); else the temp folder."""
+    override = os.environ.get("TICKETRADAR_STATE_DIR")
+    if override:
+        candidates = [Path(override)]
+    elif os.name == "nt":
+        candidates = [Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "ticketradar"]
+    else:
+        candidates = [Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "ticketradar"]
+    candidates.append(Path(tempfile.gettempdir()) / "ticketradar-state")
+    for base in candidates:
+        folder = base / "markers"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            return folder
+        except OSError:
+            continue
+    raise OSError("no writable folder for the local-write markers")
+
+
 def _marker_path(path: Path) -> Path:
-    return path.parent / f".{path.name}.mirror.local.json"
+    import hashlib
+
+    key = os.path.normcase(os.path.abspath(str(path)))
+    return _marker_dir() / f"{Path(key).name}.{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}.json"
 
 
 def _sha(body: str) -> str:
@@ -115,7 +141,7 @@ def _read_marker(path: Path) -> dict[str, Any]:
 def _write_marker(path: Path, marker: dict[str, Any]) -> None:
     """Durably (fsync, then atomic replace); caller holds the lock."""
     target = _marker_path(path)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    fd, tmp = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(marker, fh)

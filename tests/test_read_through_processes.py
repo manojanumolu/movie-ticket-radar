@@ -44,8 +44,9 @@ class World:
         (self.github / "data").mkdir(parents=True)
         self.control = tmp_path / "control"
         self.control.mkdir()
+        self.state = tmp_path / "state"                        # the markers: outside the data directory
         self.env = {**os.environ, "FAKE_GITHUB_ROOT": str(self.github), "FAKE_GITHUB_CONTROL": str(self.control),
-                    "GITHUB_ACTIONS": "", "PYTHONDONTWRITEBYTECODE": "1"}
+                    "GITHUB_ACTIONS": "", "PYTHONDONTWRITEBYTECODE": "1", "TICKETRADAR_STATE_DIR": str(self.state)}
 
     # ── processes ─────────────────────────────────────────────────────
     def start(self, op: str, arg=None) -> subprocess.Popen:
@@ -74,8 +75,12 @@ class World:
     def local(self) -> str:
         return (self.data / "monitors.json").read_text(encoding="utf-8")
 
+    def marker_path(self) -> Path:
+        [path] = (self.state / "markers").glob("monitors.json.*.json")
+        return path
+
     def marker(self) -> dict:
-        return json.loads((self.data / ".monitors.json.mirror.local.json").read_text(encoding="utf-8"))
+        return json.loads(self.marker_path().read_text(encoding="utf-8"))
 
     def switch(self, name: str, on: bool = True) -> None:
         path = self.control / name
@@ -91,6 +96,11 @@ class World:
                 raise AssertionError(f"child exited before {name}: {child.communicate()}")
             assert time.monotonic() < deadline, f"timed out waiting for {name}"
             time.sleep(0.02)
+
+
+def test_markers_live_outside_the_data_directory_and_any_repository(world):
+    assert not any(p.name.endswith(".local.json") or "mirror" in p.name for p in world.data.iterdir())
+    assert world.state in world.marker_path().parents
 
 
 @pytest.fixture
@@ -230,7 +240,7 @@ def test_a_failed_publication_leaves_the_marker_until_one_succeeds(world):
 
 def test_an_unreadable_marker_is_treated_as_pending(world):
     world.write(STOPPED, mirror=False)
-    (world.data / ".monitors.json.mirror.local.json").write_text("{not json")
+    world.marker_path().write_text("{not json")
     world.run("sync")
     assert world.local() == body(STOPPED)
 
