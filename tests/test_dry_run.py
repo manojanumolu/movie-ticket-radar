@@ -363,6 +363,8 @@ def test_a_real_segment_is_unchanged(cloud, dispatched):
 
 def test_the_command_line_dry_run_takes_the_dry_run_path(monkeypatch, capsys):
     seen = {}
+    preflights = []
+    monkeypatch.setattr("notifications.fallback.check_login_in_background", lambda: preflights.append("login"))
 
     def fake_loop(**kw):
         seen.update(kw)
@@ -371,11 +373,13 @@ def test_the_command_line_dry_run_takes_the_dry_run_path(monkeypatch, capsys):
     monkeypatch.setattr(run_monitor, "run_loop", fake_loop)
     assert run_monitor.main(["--loop", "--dry-run", "--no-git", "--no-chain"]) == 0
     assert seen["dry_run"] is True and "notifier" not in seen
+    assert not preflights
     assert "nothing is emailed and nothing is written" in capsys.readouterr().out
 
     seen.clear()
     run_monitor.main(["--loop", "--no-git", "--no-chain"])
     assert seen["dry_run"] is False
+    assert preflights == ["login"]
 
 
 def test_the_single_pass_command_line_dry_run_writes_nothing(cloud, capsys):

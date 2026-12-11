@@ -83,6 +83,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable
 
+from config.log_privacy import monitor_ref
 from config.store import load_discovery, save_discovery
 import os
 from config.timezone import now_ist, parse_iso, to_iso
@@ -692,7 +693,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             pending.pop(monitor_id)
             pending_dirty = True
             report.discarded[monitor_id] = why
-            print(f"[discover] pending sibling event(s) for {monitor_id[:8]} dropped: {why}")
+            print(f"[discover] pending sibling event(s) for {monitor_ref(monitor_id)} dropped: {why}")
             continue
         codes = _decode_codes(record.get("codes"))
         outcome = _store_siblings(monitor, codes, codes, report, persist=persist, at=at, retry=True,
@@ -1011,7 +1012,7 @@ def _store_siblings(monitor: Monitor, family: list[tuple[str, str]], new: list[t
         result = persist(monitor, merge, still_the_watch(watch_identity(monitor), at, decide))
     except Exception as exc:  # noqa: BLE001 - a failed save is retried, never a stopped tick
         report.save_failed[monitor.id] = f"{type(exc).__name__}{f' HTTP {exc.status}' if getattr(exc, 'status', 0) else ''}"
-        print(f"::warning::monitor {monitor.id[:8]}: {len(new)} new sibling event(s) could not be "
+        print(f"::warning::monitor {monitor_ref(monitor.id)}: {len(new)} new sibling event(s) could not be "
               f"stored ({report.save_failed[monitor.id]}) — not swept this tick; kept as pending "
               "work and retried on the next tick", flush=True)
         return "failed"
@@ -1021,7 +1022,7 @@ def _store_siblings(monitor: Monitor, family: list[tuple[str, str]], new: list[t
         # Nothing was written (a deleted monitor is never recreated) and it is
         # not checked this tick.
         report.withdrawn[monitor.id] = result.outcome
-        print(f"[discover]   monitor {monitor.id[:8]} is {result.outcome.replace('_', ' ')} in the "
+        print(f"[discover]   monitor {monitor_ref(monitor.id)} is {result.outcome.replace('_', ' ')} in the "
               f"store now{f' ({result.reason})' if result.reason else ''} — nothing written, "
               "not checked this tick")
         return "withdrawn"

@@ -151,6 +151,13 @@ class MemoryFirestore:
                         if fields is not None else {"missing": name})
         return 200, rows
 
+    @staticmethod
+    def _version(fields):
+        import hashlib
+        import json
+
+        return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
     def _get(self, who, path):
         collection, doc = path.strip("/").split("/")
         fields = self.docs.get(collection, {}).get(doc)
@@ -168,7 +175,7 @@ class MemoryFirestore:
             raise Denied("not your user document")
         if not self._may_read(who, collection, fields):
             raise Denied("not the owner")
-        return 200, {"name": f"{ROOT}/{collection}/{doc}",
+        return 200, {"name": f"{ROOT}/{collection}/{doc}", "updateTime": self._version(fields),
                      "fields": {k: fs.encode(v, field=k) for k, v in fields.items()}}
 
     def _query(self, who, body):
@@ -213,6 +220,13 @@ class MemoryFirestore:
                 reject_nested_arrays(write["update"]["fields"])
                 fields = {k: fs.decode(v, field=k) for k, v in write["update"]["fields"].items()}
                 existing = self.docs.get(collection, {}).get(doc)
+                precondition = write.get("currentDocument", {})
+                if "updateTime" in precondition and (
+                        existing is None or self._version(existing) != precondition["updateTime"]):
+                    return 409, {"error": {"status": "FAILED_PRECONDITION"}}
+                if "updateMask" in write:
+                    assert set(fields) == set(write["updateMask"]["fieldPaths"])
+                    fields = {**(existing or {}), **fields}
                 if who is not None:
                     if collection == "users":
                         if doc != who:

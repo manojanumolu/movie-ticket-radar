@@ -541,7 +541,7 @@ index 3faa619..9965a5d 100644
 +    msg = _message(address, to, subject, html, text)
  
      _over_either_port(msg, address, password)
-     print(f"[email] sent '{subject}' to {_mask(to)}")
+     print("[email] message accepted by SMTP")
 @@ -365,6 +360,64 @@ def verify_login() -> str:
      return _over_either_port(None, address, password)
  

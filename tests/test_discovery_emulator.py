@@ -24,6 +24,7 @@ from typing import Callable
 import pytest
 import requests
 
+from config.log_privacy import monitor_ref
 from config import firestore as fs
 from config import store
 from config.timezone import to_iso
@@ -586,7 +587,7 @@ def test_q1_a_deletion_or_stop_after_the_reservation_stops_the_email(emulator, m
     sent: list = []
     report = tick(at, sent)
     assert sent == [] and report.withheld_alerts == [
-        f"{allu.id[:8]}: {'missing' if edit == 'delete' else 'not_running'}"]
+        f"{monitor_ref(allu.id)}: {'missing' if edit == 'delete' else 'not_running'}"]
 
 
 def test_q2_the_app_s_delete_racing_the_first_state_record_leaves_no_orphan(emulator, at):
@@ -829,7 +830,7 @@ def test_fresh_worker_retries_alert_after_failed_last_look_and_rollback(
 
     emulator.after_state_commit = fail_after_preparation
     report = tick(at, sent, carry={})
-    assert report.withheld_alerts == [f"{allu.id[:8]}: unverified"] and not sent
+    assert report.withheld_alerts == [f"{monitor_ref(allu.id)}: unverified"] and not sent
     assert emulator.fail_get and emulator.fail_state_writes
     result = _new_worker(at + timedelta(minutes=5), isolated_data)
     assert result["sent"] == ["TICKETS_LIVE"]

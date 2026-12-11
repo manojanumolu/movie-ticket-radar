@@ -19,6 +19,7 @@ anywhere else, for a manual check). Nothing here ever raises.
 
 from __future__ import annotations
 
+import hmac
 import os
 import re
 from typing import Any, Callable
@@ -45,7 +46,7 @@ def enabled() -> bool:
     if os.environ.get(ENABLE, "") == "1":
         return True
     return (os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
-            and WORKER_WORKFLOW in os.environ.get("GITHUB_WORKFLOW_REF", ""))
+            and os.environ.get("GITHUB_WORKFLOW_REF", "").endswith(WORKER_WORKFLOW + "refs/heads/main"))
 
 
 def _default_api() -> Api | None:
@@ -88,48 +89,23 @@ def open_issue(title: str, body: str, *, api: Api | None = None) -> str:
     return "opened"
 
 
-def _public_links(monitor, change) -> list[str]:
-    from notifications.email import _safe_url
-
-    platform = monitor.movie.platform or "bookmyshow"
-    links = [url for _, url in change.time_links if _safe_url(url, platform)]
-    if _safe_url(change.booking_url, platform):
-        links.insert(0, change.booking_url)
-    return list(dict.fromkeys(links))[:8]
-
-
 def alert_undelivered(monitor, change, reason: str, *, uncertain: bool, api: Api | None = None) -> str:
-    """The ticket alert itself, on GitHub, when its email is not confirmed."""
-    from config.timezone import fmt_date_code
-
-    title = f"{TITLE_PREFIX} {change.headline} at {change.venue_name} ({change.fmt})"
-    dates = list(change.date_codes) or ([change.date_code] if change.date_code else [])
-    times = change.time_labels or change.new_time_labels
-    lines = [
-        f"**{change.headline}**",
-        "",
-        f"- Theatre: {change.venue_name}",
-        f"- Format: {change.fmt}",
-    ]
-    if dates:
-        lines.append(f"- Date: {', '.join(fmt_date_code(d) for d in dates)}")
-    if times:
-        lines.append(f"- Showtimes: {', '.join(times[:12])}")
-    links = _public_links(monitor, change)
-    if links:
-        lines += ["", "Book:"] + [f"- {url}" for url in links]
-    lines += [
-        "",
-        "---",
-        ("The alert email may or may not have reached you: the connection to Gmail dropped after "
-         "the message was sent, so it is not sent again (that could duplicate it)."
-         if uncertain else
-         "The alert email could not be sent. The worker retries it at every check while "
-         "the seats stay available."),
-        "",
-        f"Email error: `{_public(reason)}`",
-    ]
-    return open_issue(title, "\n".join(lines), api=api)
+    """Notify the repository operator without publishing private watch details."""
+    key = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
+    title = f"{TITLE_PREFIX} ticket notification needs attention"
+    if key:
+        identity = f"{monitor.id}|{change.kind.value}|{change.target_key}|{change.date_code}"
+        digest = hmac.digest(key.encode(), identity.encode(), "sha256").hex()[:16]
+        title += f" ({digest})"
+    body = (
+        "A TicketRadar worker detected a matching ticket change. Check My Monitors "
+        "in the signed-in app for the watch and listing. "
+        + ("The notification may or may not have reached you. SMTP acceptance is uncertain; "
+           "it will not be resent automatically."
+           if uncertain else
+           "The notification failed. The worker retries it at every check while the seats stay available.")
+    )
+    return open_issue(title, body, api=api)
 
 
 LOGIN_TITLE = f"{TITLE_PREFIX} the monitor cannot log in to Gmail — ticket emails will fail"

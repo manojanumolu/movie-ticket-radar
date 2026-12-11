@@ -171,7 +171,7 @@ def preflight(*, in_actions: bool, monitor_id: str = "",
     running = [m for m in monitors if m.is_running(at)]
     print(f"[worker] monitor_count={len(monitors)}")
     print(f"[worker] running_monitor_count={len(running)}")
-    print(f"[worker] requested_monitor_id={monitor_id[:8] if monitor_id else ''}")
+    print(f"[worker] targeted_request={_yn(bool(monitor_id))}")
 
     requested = next((m for m in monitors if m.id == monitor_id), None) if monitor_id else None
     print(f"[worker] requested_monitor_found={_yn(requested is not None)}")
@@ -215,6 +215,12 @@ class LoopReport:
     @property
     def checks(self) -> int:
         return sum(len(r.checked) + len(r.failed) for r in self.reports)
+
+    @property
+    def no_progress_fault(self) -> bool:
+        return self.checks == 0 and (self.failed_ticks >= MAX_PERMANENT_FAILURES
+                                     or self.stopped_reason == "segment error"
+                                     or any(report.rejected for report in self.reports))
 
     def summary(self) -> str:
         return (
@@ -1161,6 +1167,8 @@ def run_loop(
         # Never a successor from a dry run: the successor would be a real
         # segment, on whatever ref this dry run was dispatched on.
         print("[worker] dry run: no next segment is dispatched", flush=True)
+    elif loop.no_progress_fault:
+        print("::error::worker segment made no progress; leaving recovery to supervision")
     elif chain and loop.stopped_reason not in ("nothing running", "store refused the worker"):
         loop.handed_over = hand_over()
         # After the handover, whatever its result: the catalogue's own slot.

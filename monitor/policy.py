@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable
 
+from config.log_privacy import monitor_ref
 from config.timezone import now_ist
 from monitor.models import Monitor
 
@@ -427,7 +428,7 @@ class Screened:
 
 
 def _log(monitor: Monitor, message: str) -> None:
-    print(f"[policy] {monitor.id[:8]} {message}", flush=True)
+    print(f"[policy] {monitor_ref(monitor.id)} {message}", flush=True)
 
 
 def screen(monitors: Iterable[Monitor], *, at: datetime,
@@ -484,7 +485,7 @@ def screen(monitors: Iterable[Monitor], *, at: datetime,
             if not same_address(monitor.notify_email, bound):
                 # Alerts go to the account's own verified address, whatever
                 # the document says. Never to a third party.
-                _log(monitor, f"recipient bound to the owner's verified address {mask_email(bound)}")
+                _log(monitor, "recipient bound to the owner's verified address")
             monitor.notify_email = bound
             if not identity.admin:
                 if monitor.interval_minutes not in MEMBER_INTERVALS:

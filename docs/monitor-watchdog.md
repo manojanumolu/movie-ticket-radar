@@ -145,3 +145,41 @@ would need a write credential the watchdog deliberately does not have.
 
 Disable the workflow (Actions → Monitor watchdog → ⋯ → Disable workflow) or
 revert the merge. The state issue can be left in place or retitled.
+
+
+## Handover verification and platform limits
+
+The 50-minute worker chain and the five-minute expedited ALLU discovery
+keep their existing timing. A completed handover now requires a newer
+successful scan in Firestore. The worker records the Actions run ID with
+the success so a predecessor's scan cannot count as its successor's.
+Historical states with no run ID are readable and can still supply
+timestamp evidence after a predecessor has finished. An in-progress job
+with no scan is incomplete evidence. An already-stale or unreadable watch
+keeps the supervisor from clearing the outage based on another watch's scan.
+
+The supervisor checks the worker queue before recovery and caps dispatch
+attempts. A segment that ends with no checks after repeated tick faults
+leaves recovery to the supervisor. The watchdog independently looks for
+overdue attempts and for persistent failed attempts with an overdue
+successful scan. It also reports the supervisor's latest run status when
+there is an active watch. For normal operation, keep the immediate
+handover verification and both staggered schedules.
+
+A runner loss or a zero-job startup failure can prevent every step in
+that workflow from executing. If GitHub also fails to start the supervisor
+and the scheduled backstops, this repository has no process left to detect
+or announce the outage. No additional service is provisioned by this
+change. Achieving a bound independent of GitHub requires an externally
+observed successful-scan heartbeat with an independent alert channel.
+
+SMTP acceptance can be uncertain after a dropped connection or a process
+loss. Do not assume that delivery happened or resend automatically from
+the availability page. The operator fallback issue points to the signed-in
+app and omits watch and recipient details. Inspect the recipient mailbox
+before hand-sending any ambiguous alert. The worker-candidate outbox is
+still staged separately.
+
+The optional maintenance workflow now requires a privately configured
+`MAINTENANCE_MONITOR_ID`. It refuses requests until that secret is available.
+Routine monitoring and extension do not use the maintenance workflow.

@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable
 
+from config.log_privacy import monitor_ref
 from config import firestore as fs
 from config.store import (
     DEFAULTS,
@@ -722,13 +723,13 @@ class _FirestoreStore:
                 if extra:
                     # Counted, not named: the names are the writer's text and
                     # this log is public.
-                    print(f"[state] skipping monitor {doc_id[:8]}: {len(extra)} field(s) "
+                    print(f"[state] skipping monitor {monitor_ref(doc_id)}: {len(extra)} field(s) "
                           "the application never writes", flush=True)
                     continue
             try:
                 monitor = Monitor.from_dict({**doc, "id": doc_id})
             except (KeyError, TypeError, ValueError) as exc:
-                print(f"[state] skipping unreadable monitor {doc_id}: {exc}")
+                print(f"[state] skipping unreadable monitor ({type(exc).__name__})")
                 continue
             _owner_of[monitor.id] = monitor.owner_uid
             monitors.append(monitor)
@@ -750,6 +751,32 @@ class _FirestoreStore:
 
     #: Conflicting writers re-read and decide again this many times.
     EXTEND_ATTEMPTS = 3
+
+    def finish_monitor(self, monitor_id: str, *, at: datetime,
+                       expired: bool) -> tuple[Monitor | None, bool]:
+        """Decide the transition against the latest revision and update lifecycle fields only."""
+        for _ in range(self.EXTEND_ATTEMPTS):
+            doc, version = self.client.get_versioned(MONITORS, monitor_id)
+            if doc is None or not self._owned(doc):
+                return None, False
+            monitor = _stored_monitor(monitor_id, doc)
+            if monitor is None or (expired and (not monitor.status.is_running or not monitor.is_expired(at))):
+                return monitor, False
+            if expired:
+                monitor.expire(at)
+            else:
+                monitor.stop(at)
+            keys = ("status", "stopped_at", "stopped_reason")
+            data = monitor.to_dict()
+            try:
+                self.client.update_fields(MONITORS, monitor_id, {key: data[key] for key in keys},
+                                          mask=list(keys), update_time=version)
+            except fs.FirestoreError as exc:
+                if not exc.conflict:
+                    raise
+                continue
+            return monitor, True
+        raise fs.FirestoreError("monitor lifecycle write conflicted repeatedly", 409, "ABORTED")
 
     def extend_monitor_until(self, monitor_id: str, *, hours: int, seen_until: datetime | None,
                              at: datetime, guard: ExtensionGuard, mirror: bool = True) -> Extension:
@@ -1160,7 +1187,7 @@ class _FirestoreStore:
     def append_history(self, monitor: Monitor, item: dict[str, Any], *, mirror: bool = True) -> None:
         owner = self.uid or monitor.owner_uid
         if not owner:
-            print(f"[state] history for {monitor.id[:8]} has no owner; not written", flush=True)
+            print(f"[state] history for {monitor_ref(monitor.id)} has no owner; not written", flush=True)
             return
         stamp = str(item.get("at", "")).replace(":", "").replace("-", "")[:15] or "0"
         self.client.set(HISTORY, f"{stamp}-{monitor.id[:8]}-{secrets.token_hex(3)}",
@@ -1636,12 +1663,35 @@ def expire_due_monitors(monitors: list[Monitor] | None = None, *, at: datetime |
     """
     at = at or now_ist()
     monitors = load_monitors() if monitors is None else monitors
-    newly_expired = [m for m in monitors if m.status.is_running and m.is_expired(at)]
-    for m in newly_expired:
-        m.expire(at)
-        record_history(m, "EXPIRED", "Monitoring expired — reached the end time you set.")
-    if newly_expired:
+    candidates = [m for m in monitors if m.status.is_running and m.is_expired(at)]
+    if not candidates:
+        return monitors, []
+    store = _backend()
+    if isinstance(store, _FirestoreStore):
+        refreshed = {}
+        newly_expired = []
+        for candidate in candidates:
+            try:
+                current, changed = store.finish_monitor(candidate.id, at=at, expired=True)
+            except fs.FirestoreError as exc:
+                print(f"::warning::monitor expiry could not be saved (HTTP {exc.status})")
+                continue  # The past-due snapshot is already ineligible for checking.
+            refreshed[candidate.id] = current
+            if changed and current is not None:
+                newly_expired.append(current)
+        monitors = [current for m in monitors if (current := refreshed.get(m.id, m)) is not None]
+        invalidate_cache("monitors")
+    else:
+        newly_expired = candidates
+        for m in newly_expired:
+            m.expire(at)
         save_monitors(monitors, mirror=mirror, changed=newly_expired)
+
+    for m in newly_expired:
+        try:
+            record_history(m, "EXPIRED", "Monitoring expired — reached the end time you set.")
+        except fs.FirestoreError as exc:
+            print(f"::warning::monitor expiry history could not be saved (HTTP {exc.status})")
     return monitors, newly_expired
 
 
@@ -1667,12 +1717,19 @@ def stop_monitor(monitor_id: str, *, at: datetime | None = None, mirror: bool = 
     Hiding it in the UI would not be enough — the worker reads the store, so
     stopping has to change what the worker sees.
     """
-    monitors = load_monitors()
-    target = next((m for m in monitors if m.id == monitor_id), None)
-    if target is None:
-        return None
-    target.stop(at)
-    save_monitors(monitors, mirror=mirror, changed=[target])
+    store = _backend()
+    if isinstance(store, _FirestoreStore):
+        target, changed = store.finish_monitor(monitor_id, at=at or now_ist(), expired=False)
+        invalidate_cache("monitors")
+        if target is None or not changed:
+            return target
+    else:
+        monitors = load_monitors()
+        target = next((m for m in monitors if m.id == monitor_id), None)
+        if target is None:
+            return None
+        target.stop(at)
+        save_monitors(monitors, mirror=mirror, changed=[target])
     record_history(target, "STOPPED", "Monitoring stopped — you stopped this alert.")
     return target
 
@@ -1702,7 +1759,8 @@ def extend_monitor(monitor_id: str, hours: int = 24, *, mirror: bool = True) -> 
 
 
 def extend_monitor_by(monitor_id: str, days: int, *, seen_until: datetime | None = None,
-                      at: datetime | None = None, mirror: bool = True) -> Extension:
+                      seen_running: bool | None = None, at: datetime | None = None,
+                      mirror: bool = True) -> Extension:
     """Extend a monitor by ``days`` (one of :data:`EXTENSION_DAYS`), from its
     current end or from now, whichever is later.
 
@@ -1718,6 +1776,8 @@ def extend_monitor_by(monitor_id: str, days: int, *, seen_until: datetime | None
     at = at or now_ist()
 
     def guard(monitor: Monitor, was_running: bool, new_until: datetime) -> None:
+        if seen_running is not None and seen_running != was_running:
+            raise policy.MonitorNotAllowed("The monitor's status changed. Open Extend again to review the new preview.")
         if not was_running:
             # It holds no slot now and would after: the same test as a new one.
             limit = active_monitor_limit()
@@ -1855,6 +1915,7 @@ class MonitorState:
 
     last_check_at: datetime | None = None
     last_success_at: datetime | None = None
+    last_success_run_id: str = ""
     check_count: int = 0
     success_count: int = 0
     consecutive_errors: int = 0
@@ -1926,6 +1987,7 @@ class MonitorState:
         return {
             "last_check_at": to_iso(self.last_check_at),
             "last_success_at": to_iso(self.last_success_at),
+            **({"last_success_run_id": self.last_success_run_id} if self.last_success_run_id else {}),
             "check_count": self.check_count,
             "success_count": self.success_count,
             "consecutive_errors": self.consecutive_errors,
@@ -1948,6 +2010,7 @@ class MonitorState:
         state = cls(
             last_check_at=parse_iso(raw.get("last_check_at")),
             last_success_at=parse_iso(raw.get("last_success_at")),
+            last_success_run_id=str(raw.get("last_success_run_id") or ""),
             check_count=int(raw.get("check_count", 0) or 0),
             success_count=int(raw.get("success_count", 0) or 0),
             consecutive_errors=int(raw.get("consecutive_errors", 0) or 0),

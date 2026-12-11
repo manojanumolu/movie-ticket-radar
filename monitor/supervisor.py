@@ -16,7 +16,7 @@ the run's ID. The supervisor runs in its own job and concurrency group, so it
 outlives the run it supervises, and:
 
 1. waits for that run to finish (its "Commit state" step);
-2. watches Firestore until a running monitor records a check *after* that
+2. watches Firestore until a running monitor records a successful check *after* that
    moment — evidence that a successor actually started and scanned, not just
    that GitHub accepted a request;
 3. while no worker run is queued or running and none has checked, dispatches
@@ -58,6 +58,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any, Callable
 
 from config.timezone import fmt_datetime, now_ist
@@ -87,7 +88,8 @@ MAX_SUPERVISE = timedelta(minutes=45)
 CRASH_LOOP = 3
 CRASH_LOOP_WINDOW = timedelta(hours=1)
 
-OUTAGE_TITLE = "TicketRadar alert: monitoring has stopped — no BookMyShow checks are running"
+OUTAGE_TITLE = "TicketRadar alert: BookMyShow monitoring progress is overdue"
+_LEGACY_OUTAGE_TITLE = "TicketRadar alert: monitoring has stopped — no BookMyShow checks are running"
 DISPATCH_INPUTS = {"force": "false", "dry_run": "false", "monitor_id": ""}
 
 Api = Callable[..., Any]
@@ -191,10 +193,19 @@ def _running(snapshot: Snapshot, at: datetime) -> list:
     return [m for m in monitors if m.id not in unknown and m.is_running(at)]
 
 
-def _checked_after(snapshot: Snapshot, running: list, moment: datetime) -> datetime | None:
-    """The newest check of a running monitor recorded after ``moment``."""
+def _checked_after(snapshot: Snapshot, running: list, moment: datetime,
+                   predecessor: int | None = None, *, predecessor_ended: bool = True) -> datetime | None:
+    """The newest successful check of a running monitor recorded after ``moment``."""
     _, states, _ = snapshot
-    seen = [s.last_check_at for m in running if (s := states.get(m.id)) is not None and s.last_check_at]
+    seen = []
+    for monitor in running:
+        state = states.get(monitor.id)
+        if state is None or state.last_success_at is None:
+            continue
+        run_id = getattr(state, "last_success_run_id", "")
+        if predecessor is not None and (run_id == str(predecessor) or (not run_id and not predecessor_ended)):
+            continue
+        seen.append(state.last_success_at)
     newest = max(seen, default=None)
     return newest if newest is not None and newest > moment else None
 
@@ -206,7 +217,7 @@ def _next_due(snapshot: Snapshot, running: list) -> datetime | None:
     dues = []
     for monitor in running:
         state = states.get(monitor.id)
-        since = (state.last_check_at if state else None) or monitor.created_at
+        since = (state.last_success_at if state else None) or monitor.created_at
         if since is None:
             return None                     # never checked: due now
         dues.append(since + timedelta(minutes=max(1, int(monitor.interval_minutes or 0))))
@@ -220,7 +231,7 @@ def _stale(snapshot: Snapshot, running: list, at: datetime) -> list:
     out = []
     for monitor in running:
         state = states.get(monitor.id)
-        since = (state.last_check_at if state else None) or monitor.created_at
+        since = (state.last_success_at if state else None) or monitor.created_at
         if since is None or at - since > stale_after(monitor.interval_minutes):
             out.append(monitor)
     return out
@@ -235,7 +246,8 @@ def _open_issue(api: Api) -> dict | None:
         if not isinstance(issues, list):
             return None
         for issue in issues:
-            if (isinstance(issue, dict) and issue.get("title") == OUTAGE_TITLE
+            if (isinstance(issue, dict) and issue.get("title") in (OUTAGE_TITLE, _LEGACY_OUTAGE_TITLE)
+                    and (issue.get("user") or {}).get("login") == "github-actions[bot]"
                     and "pull_request" not in issue):
                 return issue
         if len(issues) < 100:
@@ -243,7 +255,8 @@ def _open_issue(api: Api) -> dict | None:
     return None
 
 
-def _recipients(snapshot: Snapshot | None, at: datetime, operator: Callable[[], str]) -> list[str]:
+def _recipients(snapshot: Snapshot | None, at: datetime, operator: Callable[[], str],
+                verified_recipient: Callable[[Any], str]) -> list[str]:
     """The operator, and the expedited ALLU watch's own alert address."""
     from monitor.failure_alerts import watched
 
@@ -254,8 +267,11 @@ def _recipients(snapshot: Snapshot | None, at: datetime, operator: Callable[[], 
         pass
     if snapshot is not None:
         for monitor in _running(snapshot, at):
-            if watched(monitor) and monitor.notify_email:
-                found.append(monitor.notify_email)
+            if watched(monitor):
+                try:
+                    found.append(verified_recipient(monitor))
+                except Exception:  # noqa: BLE001 - keep the operator and issue available
+                    pass
     return list(dict.fromkeys(a.strip().lower() for a in found if a and a.strip()))
 
 
@@ -280,32 +296,41 @@ def _alert(api: Api, notify, recipients: list[str], body: str, say) -> None:
         say(f"[supervisor] opened outage issue #{(created or {}).get('number')}")
     except Exception as exc:  # noqa: BLE001 - email below is then the only channel
         say(f"::error::[supervisor] could not open the outage issue ({_detail(exc)})")
-    _email(notify, recipients, "TicketRadar monitoring has STOPPED — ticket alerts are not being checked", body, say)
+    _email(notify, recipients, "TicketRadar monitoring is interrupted — ticket availability is unknown", body, say)
 
 
-def _resolve(api: Api, notify, recipients: list[str], checked: datetime | None, say) -> None:
+def _resolve(api: Api, notify, recipients: list[str], checked: datetime | None, say,
+             *, ended: bool = True) -> None:
     try:
         existing = _open_issue(api)
     except Exception as exc:  # noqa: BLE001
         say(f"::warning::[supervisor] could not look for an open outage issue ({_detail(exc)})")
         return
-    if existing is None:
+    if existing is None or (checked is None and not ended):
         return
-    when = f"{fmt_datetime(checked)} IST" if checked else "now"
-    text = f"Monitoring is checking BookMyShow again: a check was recorded at {when}."
+    opened = _ts(existing.get("created_at"))
+    if checked is not None and opened is not None and checked <= opened:
+        return
+    text = ("The affected monitoring ended without verified recovery." if checked is None else
+            f"Monitoring is checking BookMyShow again: a successful check was recorded at "
+            f"{fmt_datetime(checked)} IST.")
     try:
-        api(f"/issues/{existing['number']}/comments", method="POST", data={"body": text})
-        api(f"/issues/{existing['number']}", method="PATCH", data={"state": "closed"})
+        api(f"/issues/{existing['number']}", method="PATCH", data={
+            "state": "closed",
+            "body": (existing.get("body") or "") + "\n\n" + text,
+        })
         say(f"[supervisor] closed outage issue #{existing['number']}")
     except Exception as exc:  # noqa: BLE001
         say(f"::warning::[supervisor] could not close outage issue ({_detail(exc)})")
-    _email(notify, recipients, "TicketRadar monitoring is checking again", text, say)
+        return
+    if checked is not None:
+        _email(notify, recipients, "TicketRadar monitoring is checking again", text, say)
 
 
 def _outage_body(*, baseline: datetime, after_run: dict | None, runs: list[dict] | None,
                  recoveries: int, crash_loop: bool, store_known: bool) -> str:
     lines = [
-        f"No running monitor has recorded a BookMyShow check since {fmt_datetime(baseline)} IST.",
+        f"One or more monitors lack verified BookMyShow progress since {fmt_datetime(baseline)} IST.",
         "",
         "Ticket availability is UNKNOWN until checks resume: this is not a 'no tickets' result.",
         "",
@@ -345,10 +370,13 @@ def _wait_for(api: Api, run_id: int, now, sleep, say) -> dict | None:
 
 def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot],
               notify: Callable[[str, str, str], None], operator: Callable[[], str],
+              verified_recipient: Callable[[Any], str] = lambda _monitor: "",
               now: Callable[[], datetime] = now_ist, sleep: Callable[[float], None] = time.sleep,
               say: Callable[[str], None] = print) -> Outcome:
     started = now()
+    recipients_of = partial(_recipients, operator=operator, verified_recipient=verified_recipient)
     after_run: dict | None = None
+    ended: datetime | None = None
     if after_run_id:
         after_run = _wait_for(api, after_run_id, now, sleep, say)
         ended = _ts((after_run or {}).get("updated_at")) if (after_run or {}).get("status") == "completed" else None
@@ -359,18 +387,19 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
     else:
         snapshot = _read(read, say)
         if snapshot is None:
-            say("::warning::[supervisor] scheduled check: progress unreadable; nothing decided")
+            say("::warning::[supervisor] scheduled check: progress unreadable; watchdog handles store outages")
             return Outcome("unknown")
         running = _running(snapshot, started)
-        recipients = _recipients(snapshot, started, operator)
-        if not running:
+        recipients = recipients_of(snapshot, started)
+        if not running and not snapshot[2]:
             say("[supervisor] no running monitor: nothing to supervise")
             _resolve(api, notify, recipients, None, say)
             return Outcome("idle")
         stale = _stale(snapshot, running, started)
-        if not stale:
+        if not stale and not snapshot[2]:
             say(f"[supervisor] {len(running)} running monitor(s), all checked recently")
-            _resolve(api, notify, recipients, _checked_after(snapshot, running, started - WINDOW), say)
+            _resolve(api, notify, recipients, _checked_after(snapshot, running, started - WINDOW), say,
+                     ended=False)
             return Outcome("healthy")
         baseline = started - WINDOW            # already overdue: recover now, alert on the first miss
         say(f"[supervisor] {len(stale)} running monitor(s) without a check for longer than their limit")
@@ -382,20 +411,23 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
     looping = False
     snapshot = None
     due: datetime | None = None
+    predecessor_ended = not after_run_id or ended is not None
     while True:
         at = now()
         snapshot = _read(read, say)
         if snapshot is not None:
             running = _running(snapshot, at)
-            if not running:
+            if not running and not snapshot[2]:
                 say("[supervisor] no running monitor (stopped or expired): nothing to supervise")
+                _resolve(api, notify, recipients_of(snapshot, at), None, say)
                 outcome.verdict = "idle"
                 return outcome
-            checked = _checked_after(snapshot, running, baseline)
-            if checked is not None:
+            checked = _checked_after(snapshot, running, baseline, after_run_id,
+                                     predecessor_ended=predecessor_ended)
+            if checked is not None and not _stale(snapshot, running, at) and not snapshot[2]:
                 outcome.verdict = "recovered" if outcome.recoveries else "healthy"
                 say(f"[supervisor] {outcome.verdict}: a monitor was checked at {fmt_datetime(checked)} IST")
-                _resolve(api, notify, _recipients(snapshot, at, operator), checked, say)
+                _resolve(api, notify, recipients_of(snapshot, at), checked, say)
                 return outcome
             due = _next_due(snapshot, running)
             if due is not None and due > baseline:
@@ -408,7 +440,7 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
             # workflow's queue, so dispatching beside it would only wait.
             active = [r for r in runs if r.get("status") in ACTIVE]
             looping = _crash_loop(runs, at)
-            if not active and at - last_kick >= GRACE:
+            if not active and at - last_kick >= GRACE and (snapshot is None or running):
                 if looping:
                     if not any("crash loop" in n for n in outcome.notes):
                         outcome.notes.append("crash loop")
@@ -423,16 +455,6 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
                     if _dispatch(api, say):
                         deadline = max(deadline, at + RECOVERY_WAIT)
             elif active:
-                # Only a successor is evidence. The supervised run may still
-                # read in_progress (a slow last step, or GitHub's own lag), and
-                # its checks all happened before this supervisor was started.
-                successors = [r for r in active if r.get("status") == "in_progress"
-                              and r.get("id") != after_run_id]
-                if snapshot is not None and due is not None and due > at + POLL and successors:
-                    outcome.verdict = "healthy"
-                    say(f"[supervisor] healthy: worker {_describe(successors, 1)} is running and no monitor "
-                        f"is due a check before {fmt_datetime(due)} IST")
-                    return outcome
                 say(f"[supervisor] waiting: {_describe(active, 2)}")
         if at >= min(deadline, started + MAX_SUPERVISE):
             break
@@ -441,7 +463,7 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
     outcome.verdict = "outage"
     body = _outage_body(baseline=baseline, after_run=after_run, runs=runs, recoveries=outcome.recoveries,
                         crash_loop=looping, store_known=snapshot is not None)
-    _alert(api, notify, _recipients(snapshot, now(), operator), body, say)
+    _alert(api, notify, recipients_of(snapshot, now()), body, say)
     return outcome
 
 
@@ -463,6 +485,18 @@ def _operator() -> str:
     return credentials()[0]
 
 
+def _verified_recipient(monitor) -> str:
+    from monitor import policy
+
+    resolve = policy.worker_resolver("firestore")
+    if not callable(resolve) or not monitor.owner_uid:
+        return ""
+    identity = resolve([monitor.owner_uid]).get(monitor.owner_uid)
+    if identity is not None and identity.usable:
+        return policy.normalise_recipient(identity.email)
+    return ""
+
+
 def main() -> int:
     from monitor.watchdog import _read_store
 
@@ -473,7 +507,7 @@ def main() -> int:
     raw = (os.environ.get("AFTER_RUN_ID") or "").strip()
     after = int(raw) if raw.isdigit() else None
     outcome = supervise(after_run_id=after, api=github(token, repo), read=lambda: _read_store(now_ist()),
-                        notify=_notify, operator=_operator)
+                        notify=_notify, operator=_operator, verified_recipient=_verified_recipient)
     print(f"[supervisor] verdict={outcome.verdict} recoveries={outcome.recoveries}")
     return 0 if outcome.ok else 1
 

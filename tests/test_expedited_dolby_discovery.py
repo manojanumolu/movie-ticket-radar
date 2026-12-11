@@ -32,6 +32,7 @@ from typing import Any, Callable
 
 import pytest
 
+from config.log_privacy import monitor_ref
 from config import firestore as fs
 from config import store
 from monitor import checker, discovery, sharing
@@ -1685,7 +1686,7 @@ def test_q1_a_stop_or_edit_after_the_re_read_is_caught_by_the_reservation(firest
     sent: list = []
     report = tick(at, sent)
     assert sent == [] and report.emails_sent == 0
-    assert report.withheld_alerts == [f"{allu.id[:8]}: {'changed' if edit == 'other-venue' else 'not_running'}"]
+    assert report.withheld_alerts == [f"{monitor_ref(allu.id)}: {'changed' if edit == 'other-venue' else 'not_running'}"]
     assert not any(marked)                                               # the reservation itself was refused:
     stored = firestore.docs.get(("monitor_state", allu.id)) or {}       # no alert mark ever committed
     target = (stored.get("targets") or {}).get(ALLU_DOLBY.key) or {}
@@ -1709,7 +1710,7 @@ def test_q1_a_deletion_or_stop_after_the_reservation_stops_the_email(firestore, 
     sent: list = []
     report = tick(at, sent)
     assert sent == [] and report.emails_sent == 0
-    assert report.withheld_alerts == [f"{allu.id[:8]}: {'missing' if edit == 'delete' else 'not_running'}"]
+    assert report.withheld_alerts == [f"{monitor_ref(allu.id)}: {'missing' if edit == 'delete' else 'not_running'}"]
     if edit == "delete":
         assert allu.id in report.gone
     else:
@@ -1967,7 +1968,7 @@ def test_t1_an_event_removed_after_the_read_used_it_never_alerts(firestore, monk
     if when == "during-the-fetch":
         assert report.withheld == {allu.id: "event_removed"}
     else:
-        assert report.withheld_alerts == [f"{allu.id[:8]}: event_removed"]
+        assert report.withheld_alerts == [f"{monitor_ref(allu.id)}: event_removed"]
         assert report.discarded == {allu.id: "event_removed"}
     target = _stored_target(firestore, allu)
     assert not target.get("notified_at")                                 # no alert reserved …
@@ -2253,6 +2254,7 @@ class _LoopResult:
     would_send: list = []
     reports: list = []
     push_failures = 0
+    no_progress_fault = False
     stopped_reason = ""
 
 
@@ -2500,8 +2502,10 @@ def test_a_tickets_live_alert_gmail_refuses_reaches_github_once_and_email_later(
     checker.run_once(at=at, mirror=False)
     checker.run_once(at=at + timedelta(minutes=5), mirror=False)
     [issue] = github_issues.posts                                        # one issue, not one per check
-    assert "TICKETS ARE LIVE" in issue["title"] and ALLU_DOLBY.venue_name in issue["title"]
-    assert "https://in.bookmyshow.com/" in issue["body"]
+    assert "ticket notification needs attention" in issue["title"]
+    public = issue["title"] + issue["body"]
+    assert ALLU_DOLBY.venue_name not in public and allu.movie.title not in public
+    assert "https://in.bookmyshow.com/" not in public
     assert "retries it at every check" in issue["body"]
     assert allu.id not in issue["title"] + issue["body"]                 # the repository is public:
     assert "watcher@example.com" not in issue["title"] + issue["body"]   # no monitor ID, no recipient

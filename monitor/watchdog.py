@@ -290,6 +290,20 @@ def _worker_status(api: Api) -> str:
         return f"unknown ({type(exc).__name__})"
 
 
+
+def _supervisor_status(api: Api, at: datetime) -> str:
+    """Check the other detector when there is something to protect."""
+    try:
+        runs = api("/actions/workflows/monitor-supervisor.yml/runs?per_page=1")["workflow_runs"]
+        if not runs:
+            return "no_runs"
+        run = runs[0]
+        if at - _timestamp(run["created_at"]) > timedelta(minutes=75):
+            return "overdue"
+        return _worker_status_of({"workflow_runs": runs})
+    except Exception:  # noqa: BLE001 - diagnostics must not prevent outage notification
+        return "unknown"
+
 def _worker_status_of(data: Any) -> str:
     if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
         return "unknown"
@@ -304,7 +318,7 @@ def _worker_status_of(data: Any) -> str:
     if not runs:
         return "no_runs"
     conclusion = runs[0].get("conclusion")
-    return conclusion if conclusion in {"success", "failure", "cancelled", "timed_out"} else "no_active_run"
+    return conclusion if conclusion in {"success", "failure", "startup_failure", "cancelled", "timed_out"} else "no_active_run"
 
 
 def _send(subject: str, text: str) -> None:
@@ -383,9 +397,11 @@ def _evaluate(monitor, state, at: datetime) -> tuple[bool, bool, bool]:
     if monitor.created_at is not None:
         at - monitor.created_at                     # comparable with an aware time
     stale = since is None or at - since > limit
-    if state is not None and state.last_success_at is not None:
-        at - state.last_success_at
-    return True, stale, bool(not stale and state and state.consecutive_errors)
+    last_success = (state.last_success_at if state else None) or monitor.created_at
+    failed = bool(state and state.consecutive_errors)
+    sustained = bool(state and state.consecutive_errors >= 2 and
+                     (last_success is None or at - last_success > limit))
+    return True, stale or sustained, failed
 
 
 def _observe(monitors: list, states: dict, unknown: set[str], at: datetime) -> tuple[dict, set[str], int]:
@@ -450,7 +466,7 @@ def _outage_text(episode: Episode, detail: str = "") -> str:
         return ("The TicketRadar watchdog could not read monitoring data from Firestore"
                 f"{f' ({detail})' if detail else ''}. Monitor progress is unknown: this is not a "
                 "'no tickets' result.")
-    return (f"TicketRadar detected stale checks for {len(episode.affected)} monitor(s) in this episode. "
+    return (f"TicketRadar detected overdue successful checks for {len(episode.affected)} monitor(s) in this episode. "
             "Ticket availability for them is unknown: this is not a 'no tickets' result.")
 
 
@@ -598,6 +614,10 @@ def _check(read: Callable, api: Api, send: Callable, at: datetime, say: Callable
         # Counted, never named: the IDs stay out of this public log.
         say(f"::warning::[watchdog] {len(unknown)} ACTIVE monitor record(s) could not be read; "
             "they are not counted as checked, stopped or recovered")
+    if running or unknown:
+        supervisor = _supervisor_status(api, at)
+        if supervisor not in {"success", "in_progress", "queued", "waiting", "pending", "requested"}:
+            say(f"::warning::[watchdog] handover supervisor status={supervisor}")
     if episode is not None and episode.phase == "active":
         explained = _account_for_missing(episode, monitors, unknown, census, say)
         updated, progress = _observe_episode(episode, running, unknown, states, stale, at)
@@ -715,7 +735,11 @@ def _read_store(at: datetime | None = None) -> tuple[list, dict, set[str]]:
             continue
         monitors.append(monitor)
         if running:
-            raw = store.client.get(state.STATES, monitor.id)
+            try:
+                raw = store.client.get(state.STATES, monitor.id)
+            except state.fs.FirestoreError:
+                unknown.add(monitor.id)
+                continue
             if raw is not None:
                 try:
                     if not isinstance(raw, dict) or not _times_readable(raw, STATE_TIMES):

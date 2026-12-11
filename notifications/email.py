@@ -326,7 +326,7 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
     msg.add_alternative(html, subtype="html")
 
     _over_either_port(msg, address, password)
-    print(f"[email] sent '{subject}' to {_mask(to)}")
+    print("[email] message accepted by SMTP")
 
 
 def _usable_credentials() -> tuple[str, str]:

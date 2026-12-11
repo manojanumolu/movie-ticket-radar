@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Callable
 
+from config.log_privacy import monitor_ref
 from config import readonly
 from config.timezone import now_ist
 from monitor.changes import Change, apply_outcome, detect_changes, mark_notified
@@ -165,10 +166,8 @@ class RunReport:
 
 
 def short_id(monitor_id: str) -> str:
-    """A monitor id as it appears in a log line. The repository — and so
-    every Actions log — is public; eight characters still tell two monitors
-    apart when reading a run, without publishing the whole identifier."""
-    return monitor_id[:8]
+    """A process-scoped reference for public logs."""
+    return monitor_ref(monitor_id)
 
 
 # ──────────────────────────────────────────────────────────────────────────

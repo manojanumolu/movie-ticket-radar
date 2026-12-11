@@ -45,6 +45,7 @@ from auth import firebase  # noqa: E402
 from auth.firebase import AuthError  # noqa: E402
 from auth import session as auth_session  # noqa: E402
 from auth.gate import app_container, require_user  # noqa: E402
+from config.firestore import FirestoreError  # noqa: E402
 from config.locations import get_location  # noqa: E402
 from config.store import (  # noqa: E402
     github_status,
@@ -915,7 +916,8 @@ def cancel_extend() -> None:
     st.session_state[EXTEND_KEY] = None
 
 
-def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | None = None) -> None:
+def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | None = None,
+                      seen_running: bool | None = None) -> None:
     """The confirmed extension. A running monitor gets a later end time and
     nothing else — it is not restarted and no worker is started. A finished
     one is made active again and a check is started, as before.
@@ -924,9 +926,13 @@ def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | Non
     is different by now (a double click, another tab), nothing is changed."""
     st.session_state[EXTEND_KEY] = None
     try:
-        result = extend_monitor_by(monitor_id, days, seen_until=seen_until, mirror=mirrored())
+        result = extend_monitor_by(monitor_id, days, seen_until=seen_until, seen_running=seen_running,
+                                   mirror=mirrored())
     except (MonitorLimitError, policy.MonitorNotAllowed) as exc:
         flash("error", str(exc))
+        return
+    except FirestoreError:
+        flash("error", "Could not confirm the extension. Refresh My Monitors to check the saved end time.")
         return
     if result.outcome == "missing":
         flash("error", "That monitor no longer exists, so it was not extended.")
@@ -941,9 +947,11 @@ def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | Non
         flash("success", f"Extended by {_days(days)} — now monitoring until {until} IST. "
               "It kept running: no restart, nothing else changed.")
         return
-    ok, _ = request_check(monitor_id)
-    flash("success", f"Extended by {_days(days)} — monitoring is active again until {until} IST"
-          + (" and a check is running now." if ok else "."))
+    ok, message = request_check(monitor_id)
+    if ok:
+        flash("success", f"Extended until {until} IST. A worker check was requested.")
+    else:
+        flash("warning", f"Extended until {until} IST, but the immediate check could not be requested. {message}")
 
 
 def extend_panel(monitor: Monitor) -> None:
@@ -974,7 +982,7 @@ def extend_panel(monitor: Monitor) -> None:
         a, b, _ = st.columns([1.4, 1, 1.6], gap="small")
         a.button(f"Confirm: extend by {_days(days)}", key=f"m_extok_{monitor.id}", type="primary",
                  use_container_width=True, disabled=not allowed, on_click=do_extend_monitor,
-                 args=(monitor.id, days, monitor.monitor_until))
+                 args=(monitor.id, days, monitor.monitor_until, running))
         b.button("Cancel", key=f"m_extno_{monitor.id}", use_container_width=True, on_click=cancel_extend)
 
 

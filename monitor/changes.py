@@ -13,6 +13,7 @@ Everything else — including every failed check — is recorded and stays quiet
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -224,6 +225,8 @@ def apply_outcome(outcome: CheckOutcome, state: MonitorState) -> MonitorState:
 
     state.success_count += 1
     state.last_success_at = outcome.checked_at
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    state.last_success_run_id = run_id if run_id.isascii() and run_id.isdigit() else ""
     state.consecutive_errors = 0
     state.last_error = ""
     state.last_error_kind = ""

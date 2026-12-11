@@ -133,7 +133,8 @@ def main(argv: list[str] | None = None) -> int:
             # check path. A failure opens a GitHub issue, which notifies the owner.
             from notifications import fallback
 
-            fallback.check_login_in_background()
+            if not args.dry_run:
+                fallback.check_login_in_background()
             loop = run_loop(
                 max_minutes=max(1, args.max_minutes),
                 poll_seconds=max(5, args.poll_seconds),
@@ -161,9 +162,7 @@ def main(argv: list[str] | None = None) -> int:
             if loop.failed_ticks:
                 print(f"::warning::{loop.failed_ticks} tick(s) failed during the segment; "
                       "it carried on and the checks were retried")
-            # The run breaking is the one thing exit 1 is for: a store that
-            # refuses the worker outright is that, and must show as a red run.
-            return 1 if loop.stopped_reason == "store refused the worker" else 0
+            return int(loop.stopped_reason == "store refused the worker" or loop.no_progress_fault)
 
         # The single pass gets the loop's mandatory guard: inside Actions a
         # missing or unusable credential is a failed run, never a silent

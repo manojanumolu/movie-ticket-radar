@@ -3,9 +3,7 @@ name: Monitor maintenance
 # Manual only. Narrows ONE existing monitor to a subset of its own targets, or
 # resumes it WITHOUT changing its end time (tools/narrow_monitor_targets.py).
 # Dry run unless "confirm" is exactly APPLY. Never recreates a document, never
-# touches monitor_state or history, never extends. The log prints an ID
-# prefix, status, timestamps, interval and target labels — never an address
-# or a UID.
+# touches monitor_state or history, never extends.
 
 on:
   workflow_dispatch:
@@ -13,7 +11,7 @@ on:
       monitor:
         description: "Monitor ID or its first 8+ characters"
         type: string
-        default: "af1711d4"
+        required: true
       action:
         description: "narrow: keep only the listed targets · resume: ACTIVE, same end time"
         type: choice
@@ -22,7 +20,7 @@ on:
       keep:
         description: "narrow: targets to keep, separated by ;"
         type: string
-        default: "ALLU Cinemas · Dolby Cinema;Prasads Multiplex · PCX"
+        default: ""
       confirm:
         description: "Type APPLY to write. Anything else is a dry run."
         type: string
@@ -52,16 +50,17 @@ jobs:
         env:
           FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          INPUT_MONITOR: ${{ inputs.monitor }}
+          MAINTENANCE_MONITOR_ID: ${{ secrets.MAINTENANCE_MONITOR_ID }}
           INPUT_ACTION: ${{ inputs.action }}
-          INPUT_KEEP: ${{ inputs.keep }}
           INPUT_CONFIRM: ${{ inputs.confirm }}
         run: |
-          args=(--monitor "$INPUT_MONITOR")
+          monitor=$(jq -r '.inputs.monitor // ""' "$GITHUB_EVENT_PATH")
+          keep_text=$(jq -r '.inputs.keep // ""' "$GITHUB_EVENT_PATH")
+          args=(--monitor "$monitor")
           if [ "$INPUT_ACTION" = "resume" ]; then
             args+=(--resume)
           else
-            IFS=';' read -ra keep <<< "$INPUT_KEEP"
+            IFS=';' read -ra keep <<< "$keep_text"
             for k in "${keep[@]}"; do args+=(--keep "$k"); done
           fi
           [ "$INPUT_CONFIRM" = "APPLY" ] && args+=(--apply)

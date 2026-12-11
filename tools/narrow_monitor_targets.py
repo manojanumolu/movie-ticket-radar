@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Narrow one existing monitor to a set of its own targets, or resume it, in place.
 
-    python tools/narrow_monitor_targets.py --monitor af1711d4 \
+    python tools/narrow_monitor_targets.py --monitor <monitor-id> \
         --keep "ALLU Cinemas · Dolby Cinema" --keep "Prasads Multiplex · PCX"          # dry run
     ... --apply                                                                           # write targets
-    python tools/narrow_monitor_targets.py --monitor af1711d4 --resume --apply            # ACTIVE, same end time
+    python tools/narrow_monitor_targets.py --monitor <monitor-id> --resume --apply            # ACTIVE, same end time
 
 Runs with the worker's Firestore credential (FIREBASE_PROJECT_ID +
 FIREBASE_SERVICE_ACCOUNT), from the manual "Monitor maintenance" workflow.
@@ -24,18 +24,15 @@ Resume (``--resume``):
     so the monitor still stops automatically at its existing end time;
   * refuses if that end time has already passed.
 
-The log prints the ID prefix, status, timestamps, interval and target labels.
-Never an address or a UID.
+The production workflow requires a privately configured monitor ID.
 """
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from datetime import datetime
 from typing import Any
-
-#: The only monitor this tool may touch. Anything else is refused outright.
-ALLOWED_PREFIXES = ("af1711d4",)
 
 IDENTITY_UNCHANGED = ("id", "movie", "date_codes", "categories", "show_time", "created_at",
                       "monitor_until", "owner_uid", "notify_email", "interval_minutes", "status",
@@ -60,18 +57,19 @@ def _client():
     return client
 
 
-def find(client, prefix: str) -> tuple[str, dict[str, Any]]:
+def find(client, prefix: str) -> tuple[str, dict[str, Any], str]:
+    allowed = os.environ.get("MAINTENANCE_MONITOR_ID", "").strip()
     if len(prefix) < 8:
         raise Refused("give at least the 8-character ID prefix")
-    if not prefix.startswith(ALLOWED_PREFIXES):
-        raise Refused(f"this tool only maintains {', '.join(ALLOWED_PREFIXES)}")
-    ids = [d for d in client.query("monitors") if d.startswith(prefix)]
-    if len(ids) != 1:
-        raise Refused(f"expected exactly one monitor starting {prefix}, found {len(ids)}")
-    doc = client.get("monitors", ids[0])
-    if not doc:
+    if not allowed or not allowed.startswith(prefix):
+        raise Refused("this tool only maintains the privately configured monitor")
+    ids = [doc_id for doc_id in client.query("monitors") if doc_id.startswith(prefix)]
+    if ids != [allowed]:
+        raise Refused("expected exactly one matching monitor")
+    doc, version = client.get_versioned("monitors", allowed)
+    if not doc or not version:
         raise Refused("the monitor disappeared while reading it")
-    return ids[0], doc
+    return allowed, doc, version
 
 
 def narrowed(doc: dict[str, Any], keep: list[str]) -> dict[str, Any]:
@@ -79,7 +77,7 @@ def narrowed(doc: dict[str, Any], keep: list[str]) -> dict[str, Any]:
     labels = [label(t) for t in targets]
     missing = [k for k in keep if k not in labels]
     if missing:
-        raise Refused(f"not a current target of this monitor: {missing}")
+        raise Refused("a requested target is not a current target of this monitor")
     if len(set(keep)) != len(keep):
         raise Refused("a target is named twice")
     if doc.get("status") == "ACTIVE":
@@ -98,18 +96,17 @@ def resumed(doc: dict[str, Any], now: datetime) -> dict[str, Any]:
     return {**doc, "status": "ACTIVE", "stopped_at": None, "stopped_reason": ""}
 
 
-def summary(doc_id: str, doc: dict[str, Any]) -> list[str]:
-    return [f"monitor   {doc_id[:8]}…",
-            f"status    {doc.get('status')}",
+def summary(doc: dict[str, Any]) -> list[str]:
+    return [f"status    {doc.get('status')}",
             f"created   {doc.get('created_at')}",
             f"until     {doc.get('monitor_until')}",
             f"interval  {doc.get('interval_minutes')} min",
-            *[f"target    {label(t)}" for t in doc.get("targets") or []]]
+            f"targets   {len(doc.get('targets') or [])}"]
 
 
 def run(client, prefix: str, keep: list[str], *, resume: bool, apply: bool, now: datetime) -> list[str]:
-    doc_id, before = find(client, prefix)
-    lines = ["BEFORE", *summary(doc_id, before)]
+    doc_id, before, version = find(client, prefix)
+    lines = ["BEFORE", *summary(before)]
     if resume:
         after = resumed(before, now)
         allowed = {"status", "stopped_at", "stopped_reason"}
@@ -121,11 +118,23 @@ def run(client, prefix: str, keep: list[str], *, resume: bool, apply: bool, now:
     changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
     if not changed <= allowed:
         raise Refused(f"would change more than allowed: {sorted(changed)}")
-    lines += ["AFTER" + ("" if apply else " (dry run — nothing written)"), *summary(doc_id, after)]
+    lines += ["AFTER" + ("" if apply else " (dry run — nothing written)"), *summary(after)]
     if not apply:
         lines.append("DRY_RUN_OK")
         return lines
-    client.set("monitors", doc_id, after)
+    if not changed:
+        lines.append("APPLIED_AND_VERIFIED")
+        return lines
+
+    from config.firestore import FirestoreError
+
+    try:
+        client.update_fields("monitors", doc_id, {k: after[k] for k in changed},
+                             mask=sorted(changed), update_time=version)
+    except FirestoreError as exc:
+        if not exc.conflict:
+            raise
+        raise Refused("monitor changed during maintenance; review it and try again") from exc
     stored = client.get("monitors", doc_id)
     if stored != after:
         raise Refused("read-back does not match what was written — investigate before anything else")

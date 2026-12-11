@@ -23,6 +23,7 @@ class GitHub:
     def __init__(self):
         self.issue = None
         self.worker_runs = []
+        self.supervisor_runs = []
         self.fail_read = None
         self.fail_write = None
         self.writes = []
@@ -34,6 +35,8 @@ class GitHub:
             self.reads.append(path)
             if self.fail_read and self.fail_read in path:
                 raise urllib.error.HTTPError("https://api.github.com", 429, "rate limited", {}, None)
+            if "monitor-supervisor.yml" in path:
+                return {"workflow_runs": self.supervisor_runs}
             if path.startswith("/actions/"):
                 assert watchdog.WORKER_WORKFLOW in path
                 return {"workflow_runs": self.worker_runs}
@@ -156,13 +159,14 @@ def test_never_started_worker_is_detected_after_monitor_grace(fleet):
     assert "worker=no_runs" in fleet.log[0]
 
 
-def test_429_updates_attempts_without_outage_or_private_output(fleet):
+def test_repeated_429_alerts_without_exposing_private_provider_output(fleet):
     fleet.state.last_success_at = fleet.at - timedelta(hours=2)
     fleet.state.consecutive_errors = 5
     fleet.state.last_error = "HTTP 429 confidential provider error"
-    assert fleet.run() and not fleet.outbox
+    assert fleet.run() and len(fleet.outbox) == 1
     log = "\n".join(fleet.log)
     assert "failed_checks=1" in log and "confidential" not in log
+    assert "confidential" not in str(fleet.outbox)
 
 
 def test_confirmed_outage_survives_failed_cancelled_and_missing_watchdog_runs(fleet):
@@ -1279,3 +1283,27 @@ def test_old_tokens_replays_other_episodes_attempts_and_authors_never_authorise(
     assert fleet.run() and len(fleet.outbox) == sent + 1
     comment(fleet.github, cmd(second, "outage", "pending"))                  # replay after use
     assert fleet.run(send=lambda *a: pytest.fail("replayed retry")) and len(fleet.outbox) == sent + 1
+
+
+def test_fresh_attempts_with_sustained_failures_alert_once_and_require_success(fleet):
+    fleet.state.last_success_at = fleet.at - timedelta(minutes=25)
+    fleet.state.last_check_at = fleet.at - timedelta(minutes=1)
+    fleet.state.consecutive_errors = 1
+    assert fleet.run() and fleet.outbox == []
+    fleet.state.consecutive_errors = 3
+    assert fleet.run() and len(fleet.outbox) == 1
+    fleet.state.last_check_at = fleet.at + timedelta(minutes=1)
+    assert fleet.run(at=fleet.at + timedelta(minutes=2)) and len(fleet.outbox) == 1
+    fleet.success(fleet.at + timedelta(minutes=3))
+    fleet.state.consecutive_errors = 0
+    assert fleet.run(at=fleet.at + timedelta(minutes=4)) and len(fleet.outbox) == 2
+
+
+def test_watchdog_alerts_when_both_worker_and_supervisor_failed_to_start(fleet):
+    run = {"status": "completed", "conclusion": "startup_failure",
+           "created_at": (fleet.at - timedelta(minutes=40)).isoformat()}
+    fleet.github.worker_runs = [run]
+    fleet.github.supervisor_runs = [run]
+    fleet.stale()
+    assert fleet.run() and len(fleet.outbox) == 1
+    assert any("supervisor status=startup_failure" in line for line in fleet.log)

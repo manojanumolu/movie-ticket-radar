@@ -127,7 +127,7 @@ jobs:
         # publish_final_state): a clock committed meanwhile is merged, never
         # left as a conflict, and an unresolvable conflict is never staged.
         # Runs even if the segment failed, so an observation is never lost.
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.dry_run != true }}
         run: python -c "import sys; from monitor.worker import publish_final_state; sys.exit(0 if publish_final_state() else 1)"
 
       - name: Start the handover supervisor
@@ -137,7 +137,7 @@ jobs:
         # first check and restarts the chain if none comes. It runs on every
         # outcome of this job, failed and cancelled included, and needs only
         # the runner's own gh CLI, so a broken setup above cannot stop it.
-        if: ${{ always() && github.ref == 'refs/heads/main' }}
+        if: ${{ always() && github.ref == 'refs/heads/main' && inputs.dry_run != true }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}

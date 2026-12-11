@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from config.log_privacy import monitor_ref
 from config.timezone import IST
 from monitor import checker, worker
 from monitor.models import Availability, Showtime, TheatreTarget
@@ -251,7 +252,7 @@ def test_the_ten_minute_monitor_is_not_checked_at_minute_five(users, recording):
     after = load_state()[slow.id]
     assert after.check_count == before.check_count == 1
     assert after.last_check_at == before.last_check_at == t(0)
-    assert any(sid.startswith(slow.id[:8]) and "not due" in sid for sid in report.skipped)
+    assert any(sid.startswith(monitor_ref(slow.id)) and "not due" in sid for sid in report.skipped)
 
 
 def test_monitors_due_together_share_one_read(users, recording):

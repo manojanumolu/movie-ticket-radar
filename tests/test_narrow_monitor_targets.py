@@ -24,6 +24,11 @@ def doc(status="STOPPED", until=NOW + timedelta(days=10)):
             "targets": [{"venue_code": f"V{i}", "venue_name": v, "area": "", "fmt": f} for i, (v, f) in enumerate(FIVE)]}
 
 
+@pytest.fixture(autouse=True)
+def allowed_monitor(monkeypatch):
+    monkeypatch.setenv("MAINTENANCE_MONITOR_ID", ID)
+
+
 class Client:
     def __init__(self, *docs):
         self.docs = {d["id"]: deepcopy(d) for d in docs}
@@ -37,17 +42,23 @@ class Client:
     def get(self, collection, doc_id):
         return deepcopy(self.docs.get(doc_id))
 
-    def set(self, collection, doc_id, fields):
+    def get_versioned(self, collection, doc_id):
+        return self.get(collection, doc_id), "fixture-version"
+
+    def update_fields(self, collection, doc_id, fields, *, mask, update_time):
+        assert update_time == "fixture-version"
+        assert set(mask) == set(fields)
         self.writes.append(doc_id)
         self.collections.append(collection)
-        self.docs[doc_id] = deepcopy(fields)
+        self.docs[doc_id].update(deepcopy(fields))
 
 
 def test_dry_run_writes_nothing_and_shows_both_sides():
     client = Client(doc())
     lines = tool.run(client, "af1711d4", KEEP, resume=False, apply=False, now=NOW)
     assert client.writes == [] and lines[-1] == "DRY_RUN_OK"
-    assert sum(1 for l in lines if l.startswith("target")) == 5 + 2
+    assert [line.split()[-1] for line in lines if line.startswith("targets")] == ["5", "2"]
+    assert not any(ID[:8] in line or KEEP[0] in line for line in lines)
     assert not any("owner@example.com" in l or "owner-uid" in l for l in lines)
 
 
@@ -83,7 +94,7 @@ def test_ambiguous_or_missing_ids_are_refused():
     other = {**doc(), "id": "af1711d4ffffffff"}
     with pytest.raises(tool.Refused, match="exactly one"):
         tool.run(Client(doc(), other), "af1711d4", KEEP, resume=False, apply=True, now=NOW)
-    with pytest.raises(tool.Refused, match="only maintains af1711d4"):
+    with pytest.raises(tool.Refused, match="only maintains"):
         tool.run(Client(doc()), "6150dc3b", KEEP, resume=False, apply=True, now=NOW)
     with pytest.raises(tool.Refused, match="8-character"):
         tool.run(Client(doc()), "af17", KEEP, resume=False, apply=True, now=NOW)

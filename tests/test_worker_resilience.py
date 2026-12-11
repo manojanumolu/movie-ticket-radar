@@ -30,6 +30,7 @@ import pytest
 import requests
 
 import run_monitor
+from config.log_privacy import monitor_ref
 from config import firestore as fs
 from monitor import checker, worker
 from monitor import state as state_mod
@@ -264,7 +265,7 @@ def test_one_monitor_failing_does_not_stop_the_others(live, monkeypatch, capsys)
     assert live.inbox == [(b.id, "TICKETS_LIVE")]
     assert _target(live.stored(b)).notified_availability is Availability.AVAILABLE
     out = capsys.readouterr().out
-    assert f"monitor {a.id[:8]} could not be processed this tick (RuntimeError)" in out
+    assert f"monitor {monitor_ref(a.id)} could not be processed this tick (RuntimeError)" in out
     assert "a parser surprise" not in out
 
 
@@ -627,7 +628,8 @@ def test_passing_failures_between_refusals_do_not_add_up_to_a_stop(live, dispatc
 
     monkeypatch.setattr(worker, "run_once", tick)
     loop, _ = _loop(live)
-    assert loop.stopped_reason == "" and loop.handed_over is True
+    assert loop.stopped_reason == "" and loop.no_progress_fault
+    assert not loop.handed_over and not dispatched
 
 
 def test_an_exception_nobody_foresaw_is_survived_and_logged_by_type_only(live, dispatched, monkeypatch,
@@ -638,7 +640,8 @@ def test_an_exception_nobody_foresaw_is_survived_and_logged_by_type_only(live, d
     monkeypatch.setattr(worker, "run_once", tick)
     loop, _ = _loop(live)
     out = capsys.readouterr().out
-    assert loop.failed_ticks == loop.ticks >= 2 and loop.handed_over is True
+    assert loop.failed_ticks == loop.ticks >= 2 and loop.no_progress_fault
+    assert not loop.handed_over and not dispatched
     assert "failed (KeyError)" in out and "example.com" not in out
 
 

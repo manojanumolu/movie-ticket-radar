@@ -364,7 +364,7 @@ def test_confirming_an_expired_extension_restarts_once_with_the_chosen_duration(
     assert saved.status is MonitorStatus.ACTIVE
     assert timedelta(days=5) - timedelta(minutes=2) < saved.monitor_until - now_ist() <= timedelta(days=5)
     successes = [m for k, m in spies.flashes if k == "success"]
-    assert len(successes) == 1 and "active again" in successes[0]
+    assert len(successes) == 1 and "worker check was requested" in successes[0]
 
 
 def test_a_stale_confirmation_writes_nothing_and_starts_nothing(make_monitor, spies):
@@ -403,3 +403,64 @@ def test_the_old_24_hour_extension_still_serves_its_existing_callers(make_monito
     extended = state_mod.extend_monitor(monitor.id, 24, mirror=False)
     assert extended.status is MonitorStatus.ACTIVE
     assert timedelta(hours=23, minutes=58) < get_monitor(monitor.id).monitor_until - now_ist() <= timedelta(hours=24)
+
+
+def test_worker_expiry_cannot_overwrite_an_extension(firestore):
+    monitor = seeded(firestore, until=AT - timedelta(seconds=1))
+    key = ("monitors", monitor.id)
+    until = AT + timedelta(days=3)
+
+    def concurrent_extension():
+        live = stored(firestore, monitor.id)
+        live["monitor_until"] = until.isoformat()
+        firestore.write_raw(*key, live)
+
+    firestore.before_conditional = concurrent_extension
+    current, expired = state_mod.expire_due_monitors([monitor], at=AT)
+    assert expired == [] and current[0].monitor_until == until
+    assert stored(firestore, monitor.id)["status"] == "ACTIVE"
+    assert not any(k[0] == "history" for k in firestore.docs)
+
+
+def test_worker_expiry_cannot_recreate_a_deleted_monitor(firestore):
+    monitor = seeded(firestore, until=AT - timedelta(seconds=1))
+    key = ("monitors", monitor.id)
+    firestore.before_conditional = lambda: firestore.write_raw(*key, None)
+    assert state_mod.expire_due_monitors([monitor], at=AT) == ([], [])
+    assert key not in firestore.docs
+
+
+def test_expiry_records_history_only_after_conditional_update(firestore):
+    monitor = seeded(firestore, until=AT - timedelta(seconds=1))
+    current, expired = state_mod.expire_due_monitors([monitor], at=AT)
+    assert current == expired and expired[0].status is MonitorStatus.EXPIRED
+    transition = [w for call, body in firestore.calls if isinstance(body, dict)
+                  for w in body.get("writes", []) if "updateMask" in w]
+    assert len(transition) == 1
+    assert set(transition[0]["updateMask"]["fieldPaths"]) == {"status", "stopped_at", "stopped_reason"}
+    assert "updateTime" in transition[0]["currentDocument"]
+    assert state_mod.expire_due_monitors([monitor], at=AT)[1] == []
+
+
+def test_active_preview_must_be_reconfirmed_if_the_monitor_expires(firestore):
+    from monitor.policy import MonitorNotAllowed
+
+    monitor = seeded(firestore, until=AT + timedelta(seconds=10))
+    with pytest.raises(MonitorNotAllowed, match="status changed"):
+        extend_monitor_by(monitor.id, 1, seen_until=monitor.monitor_until, seen_running=True,
+                          at=AT + timedelta(seconds=11))
+    assert parse_iso(stored(firestore, monitor.id)["monitor_until"]) == monitor.monitor_until
+
+
+def test_finished_extension_reports_dispatch_failure(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from app import do_extend_monitor
+    import app
+
+    monkeypatch.setattr(app, "extend_monitor_by", lambda *a, **k: SimpleNamespace(outcome="restarted", until=AT))
+    monkeypatch.setattr(app, "request_check", lambda *_: (False, "GitHub refused the request."))
+    monkeypatch.setattr(app, "flash", lambda kind, message: print(kind, message))
+    do_extend_monitor("fixture")
+    text = capsys.readouterr().out
+    assert "warning" in text and "immediate check could not be requested" in text
+    assert "GitHub refused the request" in text
