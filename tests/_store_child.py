@@ -52,6 +52,47 @@ elif op == "crash-after-marker":
         return real(tmp, path)
     store._replace = replace
     store.write_json(target, arg["payload"], mirror=False)
+elif op == "locked-write":
+    # As the JSON store does: write while holding the data lock (re-entrant),
+    # publication deferred until the lock is released.
+    from config import filelock
+
+    target = store.DATA_DIR / arg["name"]
+    with filelock.locked(target):
+        store.write_json(target, arg["payload"], mirror=True)
+        print("wrote-under-lock", flush=True)
+    store.flush_deferred_publications()
+elif op == "fail-data-write":
+    real = store._replace
+    target = store.DATA_DIR / arg["name"]
+
+    def replace(tmp, path):
+        if Path(path) == target:
+            raise OSError(28, "No space left on device")
+        return real(tmp, path)
+    store._replace = replace
+    try:
+        store.write_json(target, arg["payload"], mirror=False)
+    except OSError:
+        print("write-failed")
+elif op == "fail-marker-write":
+    def broken(path, marker):
+        raise OSError(28, "No space left on device")
+    store._write_marker = broken
+    try:
+        store.write_json(store.DATA_DIR / arg["name"], arg["payload"], mirror=False)
+    except OSError:
+        print("write-failed")
+elif op == "publish-short-timeout":
+    import functools
+
+    from config import filelock
+
+    filelock.locked = functools.partial(filelock.locked, timeout=0.5)
+    try:
+        print(store.publish_status(store.DATA_DIR / arg, f"chore: update {arg}"))
+    except filelock.LockTimeout:
+        print("lock-timeout")
 elif op == "sync":
     print("synced" if store.sync_from_github(force=True) else "not-synced")
 elif op == "publish":

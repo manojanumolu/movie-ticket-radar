@@ -10,7 +10,9 @@ steer a running child through files):
   ``hold.<name>`` pauses the first update of ``<name>`` to reach it (after
   writing ``waiting.<name>``) until the switch is removed; ``hold-read.<name>``
   pauses a read of it the same way (after writing ``reading.<name>``); ``fail`` makes every
-  update raise; ``crash`` ends the process inside an update.
+  update raise; ``apply-then-fail`` applies an update, then raises (an
+  ambiguous outcome); ``crash`` ends the process inside an update;
+  ``readback-mismatch.<name>`` makes reads of ``<name>`` answer differently.
 """
 
 from __future__ import annotations
@@ -30,6 +32,19 @@ def _root() -> Path:
 
 def _control() -> Path:
     return Path(os.environ.get("FAKE_GITHUB_CONTROL", "/nonexistent"))
+
+
+def _nth_read(name: str, hold: Path) -> bool:
+    """Whether this read of ``name`` is the one the switch names: an empty
+    switch pauses every read; one holding N pauses only the Nth read since
+    the switch was set (counted across processes)."""
+    wanted = hold.read_text(encoding="utf-8").strip() if hold.exists() else ""
+    if not wanted.isdigit():
+        return True
+    counter = _control() / f"reads.{name}"
+    count = int(counter.read_text()) + 1 if counter.exists() else 1
+    counter.write_text(str(count))
+    return count == int(wanted)
 
 
 def _claim(path: Path) -> bool:
@@ -53,10 +68,13 @@ class _Repo:
         path = _root() / rel
         if not path.exists():
             raise GithubException("404 Not Found")
-        content = _Content(path.read_text(encoding="utf-8"))   # the copy, as GitHub served it
+        text = path.read_text(encoding="utf-8")
         name = Path(rel).name
+        if (_control() / f"readback-mismatch.{name}").exists():
+            text += " "                                   # GitHub answers with something else
+        content = _Content(text)                          # the copy, as GitHub served it
         hold = _control() / f"hold-read.{name}"
-        if hold.exists():
+        if hold.exists() and _nth_read(name, hold):
             # Paused after the copy was taken, before it is handed back: the
             # read-through is mid-fetch holding what is about to be stale.
             (_control() / f"reading.{name}").write_text("1")
@@ -91,6 +109,8 @@ class _Repo:
         log = _root() / "publications.log"
         with open(log, "a", encoding="utf-8") as fh:
             fh.write(f"{name} {os.getpid()} {body.strip()[:200]!r}\n")
+        if (control / "apply-then-fail").exists():
+            raise GithubException("504 the update landed but the answer was lost")
 
     def update_file(self, rel, message, body, sha):
         self._store(rel, body)

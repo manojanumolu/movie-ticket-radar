@@ -367,8 +367,14 @@ def _file_lock(path):
         stack.enter_context(filelock.locked(path))
     except OSError as exc:
         raise StoreWriteError(f"could not lock {Path(path).name} ({type(exc).__name__})") from None
-    with stack:
-        yield
+    try:
+        with stack:
+            yield
+    finally:
+        # Publications deferred while the lock was held run now, outside it.
+        from config import store as config_store
+
+        config_store.flush_deferred_publications()
 
 
 #: Where a JSON-loaded Monitor keeps its record as stored (see _JsonStore).

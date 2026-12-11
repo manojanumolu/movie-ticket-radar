@@ -117,9 +117,9 @@ def test_a_restarted_process_keeps_an_unmirrored_local_write(world, how):
     if how == "mirror-failed":
         world.switch("fail")
         world.write(STOPPED)                   # process A: local write, GitHub refuses; A exits
-        world.switch("fail", on=False)
     else:
         world.write(STOPPED, mirror=False)     # process A: local write, mirror skipped; A exits
+        world.switch("fail")                   # GitHub keeps refusing: its copy stays stale
     assert world.remote() == body(OLD)                                    # GitHub still has the old copy
     assert world.marker()["pending"] is not None                          # durable, on disk
     assert world.run("sync").strip() == "synced"                          # process B: a new process
@@ -135,6 +135,7 @@ def test_a_write_in_another_process_during_a_fetch_is_never_overwritten(world, c
     released. A's write stands, and a later read-through in a third process
     refuses the stale copy too."""
     payload = STOPPED if change == "stop" else EXTENDED
+    world.switch("fail")                                        # GitHub's copy stays the stale one
     world.switch("hold-read.monitors.json")
     b = world.start("sync")
     world.wait_for("reading.monitors.json", b)                  # B holds the stale copy
