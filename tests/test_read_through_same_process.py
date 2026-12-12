@@ -161,3 +161,116 @@ def test_an_inconsistent_marker_is_kept_while_the_other_files_refresh(setup):
     assert store._marker_path(monitors).read_bytes() == marker_before
     assert gh.updates == updates_before                         # nothing published
     assert json.loads((data / "state.json").read_text()) == {"m": {"last_check_at": "later"}}
+
+
+# ── A failed attempt recorded late never overrides a newer success ───────
+def test_a_late_failure_record_cannot_mark_a_successfully_published_file_failing(setup, monkeypatch):
+    """Thread A's publication fails and A pauses exactly before recording
+    that result; thread B publishes the same pending body successfully and
+    records success; A resumes. The file must not end up marked failing,
+    and a later read-through must refresh it from GitHub."""
+    import threading
+
+    from config import filelock
+
+    gh, data = setup
+    monitors = data / "monitors.json"
+    stopped = [{"id": "m", "status": "STOPPED"}]
+    store.write_json(monitors, stopped, mirror=False)            # pending, consistent
+    key = store._file_key(monitors)
+
+    real_push = store.push_to_github
+
+    def push(path, body, message):                               # A's attempt fails, B's succeeds
+        if threading.current_thread().name == "A":
+            return False
+        return real_push(path, body, message)
+    monkeypatch.setattr(store, "push_to_github", push)
+
+    a_paused, a_release = threading.Event(), threading.Event()
+
+    class Tracking(set):
+        """The failure record. Thread A pauses at the precise point: its
+        failure is known and about to be recorded, not yet recorded."""
+
+        def add(self, item):
+            if threading.current_thread().name == "A":
+                a_paused.set()
+                assert a_release.wait(30)
+            super().add(item)
+    monkeypatch.setattr(store, "_publish_failing", Tracking())
+
+    b_waiting, b_done = threading.Event(), threading.Event()
+    real_locked = filelock.locked
+    publish_lock = Path(str(monitors) + ".publish")
+
+    def locked(path, **kw):
+        if threading.current_thread().name == "B" and Path(path) == publish_lock:
+            b_waiting.set()                                      # B is asking for the publish lock
+        return real_locked(path, **kw)
+    monkeypatch.setattr(filelock, "locked", locked)
+
+    results, errors = {}, []
+
+    def run(name):
+        try:
+            results[name] = store.publish_status(monitors, "chore: update monitors.json")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        if name == "B":
+            b_done.set()
+
+    a = threading.Thread(target=run, args=("A",), name="A")
+    a.start()
+    assert a_paused.wait(30)                                     # A failed; its record not yet written
+    b = threading.Thread(target=run, args=("B",), name="B")
+    b.start()
+    assert b_waiting.wait(30)
+    # Release A once B has either finished (A no longer holds the publish
+    # lock) or is waiting on the publish lock A still holds.
+    lock = filelock._lock_for(publish_lock)
+    while not b_done.is_set() and lock.depth == 0:
+        b_done.wait(0.01)
+    a_release.set()
+    a.join(30)
+    b.join(30)
+    assert not errors and not a.is_alive() and not b.is_alive()
+    assert results == {"A": store.PUBLISH_FAILED, "B": store.PUBLISHED} or results["B"] == store.NOTHING_PENDING
+
+    assert not store.local_pending(monitors)
+    assert key not in store._publish_failing                     # the late failure did not win
+    assert gh.files["monitors.json"] == text(stopped)
+    # The worker commits newer data: the read-through refreshes the file.
+    newer = [{"id": "m", "status": "EXPIRED"}]
+    gh.files["monitors.json"] = text(newer)
+    monkeypatch.setattr(filelock, "locked", real_locked)
+    store.sync_from_github(force=True)
+    assert monitors.read_text() == text(newer)
+
+
+def test_a_stale_failing_entry_is_dropped_once_nothing_is_pending(setup):
+    """Another process published the file (its marker cleared) after this
+    process recorded a failure: the entry no longer protects anything and
+    must not keep the file from reading through."""
+    gh, data = setup
+    monitors = data / "monitors.json"
+    store._publish_failing.add(store._file_key(monitors))          # a failure recorded earlier
+    assert not store.local_pending(monitors)                     # but nothing is pending now
+    newer = [{"id": "m", "status": "EXPIRED"}]
+    gh.files["monitors.json"] = text(newer)
+    store.sync_from_github(force=True)
+    assert monitors.read_text() == text(newer)
+    assert store._file_key(monitors) not in store._publish_failing
+
+
+def test_a_genuine_failure_is_still_tracked_and_protected(setup):
+    gh, data = setup
+    monitors = data / "monitors.json"
+    gh.refuse.add("monitors.json")
+    store.write_json(monitors, [{"id": "m", "status": "STOPPED"}], mirror=True)
+    assert store._file_key(monitors) in store._publish_failing
+    gh.files["state.json"] = text({"m": {"last_check_at": "later"}})
+    store.sync_from_github(force=True)                           # retry fails again
+    assert store._file_key(monitors) in store._publish_failing
+    assert json.loads(monitors.read_text())[0]["status"] == "STOPPED" and store.local_pending(monitors)
+    assert json.loads((data / "state.json").read_text()) == {"m": {"last_check_at": "later"}}

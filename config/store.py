@@ -329,11 +329,18 @@ def publish(path: Path, message: str) -> bool:
 
 
 def publish_status(path: Path, message: str) -> str:
-    status = _publish_status(path, message)
-    if status in (PUBLISHED, NOTHING_PENDING):
-        _publish_failing.discard(_file_key(path))
-    else:
-        _publish_failing.add(_file_key(path))
+    """``_publish_status``, with its result recorded in ``_publish_failing``
+    while this file's publish lock is still held (re-entrant): records land
+    in the order the publications ran, so a failed attempt can never record
+    itself after a newer successful one. Only this file is serialized."""
+    from config import filelock
+
+    with filelock.locked(Path(str(path) + ".publish")):
+        status = _publish_status(path, message)
+        if status in (PUBLISHED, NOTHING_PENDING):
+            _publish_failing.discard(_file_key(path))
+        else:
+            _publish_failing.add(_file_key(path))
     return status
 
 
@@ -532,6 +539,10 @@ def sync_from_github(*, ttl: float = 20.0, force: bool = False) -> bool:
         try:
             if path.exists() and local_pending(path):
                 publish_status(path, f"chore: update {name}")
+            else:
+                # Nothing owed (another process may have published it): a
+                # failure recorded here earlier no longer protects anything.
+                _publish_failing.discard(_file_key(path))
         except Exception as exc:  # noqa: BLE001 - retried on the next read-through
             print(f"[store] retrying the publication of {name} failed ({type(exc).__name__})")
     try:
@@ -541,7 +552,7 @@ def sync_from_github(*, ttl: float = 20.0, force: bool = False) -> bool:
         for name in SYNCED_FILES:
             path = DATA_DIR / name
             rel = path.relative_to(REPO_ROOT).as_posix()
-            if _file_key(path) in _publish_failing:
+            if _file_key(path) in _publish_failing and local_pending(path):
                 # Its local write is not on GitHub and publishing it is failing:
                 # never replaced (the marker would refuse it as well).
                 print(f"[store] read-through skipped {name}: its publication is failing; kept local")
