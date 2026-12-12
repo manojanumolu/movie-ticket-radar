@@ -108,21 +108,28 @@ def test_a_marker_changed_during_read_through_is_left_alone(world, change):
 
 
 def test_a_publication_clearing_the_marker_during_a_read_through_never_lets_the_stale_copy_in(world):
-    """R's retry fails, so R snapshots a pending marker and fetches GitHub's
-    stale copy; while R is mid-fetch, A publishes and clears the marker
-    (same generation). R must not then take the cleared marker as licence
-    to replace the newer local file with its stale copy."""
-    world.switch("fail")
-    world.write(STOPPED)                                        # owed: GitHub still has OLD
-    (world.control / "hold-read.monitors.json").write_text("2") # R: read 1 = its failed retry, read 2 = the fetch
+    """R's read-through takes its snapshot of history.json while a pending
+    marker is there (written by W after R's retry phase, so R never tried to
+    publish it), then fetches GitHub's stale copy; while R is mid-fetch, A
+    publishes and clears the marker (same generation). R must not take the
+    cleared marker as licence to replace the newer local file."""
+    h0, h1 = [{"kind": "CHECK", "at": "10:00"}], [{"kind": "CHECK", "at": "10:05"}]
+    world.run("write", {"name": "history.json", "payload": h0, "mirror": True})
+    world.run("write", {"name": "state.json", "payload": {}, "mirror": True})
+    history_local = world.data / "history.json"
+    history_remote = world.github / "data" / "history.json"
+    world.switch("hold-read.state.json")                        # R pauses fetching state.json
     sync = world.start("sync")
-    world.wait_for("reading.monitors.json", sync)               # R holds the stale OLD copy
-    world.switch("fail", on=False)
-    assert world.run("publish", "monitors.json") == "published" # A: STOPPED published, marker cleared
-    world.switch("hold-read.monitors.json", on=False)
+    world.wait_for("reading.state.json", sync)                  # R: retry phase done, history not reached
+    world.run("write", {"name": "history.json", "payload": h1, "mirror": False})   # W: pending, unpublished
+    (world.control / "hold-read.history.json").write_text("1")  # R's fetch of history: the next read
+    world.switch("hold-read.state.json", on=False)
+    world.wait_for("reading.history.json", sync)                # R snapshotted the pending marker, holds stale h0
+    assert world.run("publish", "history.json") == "published"  # A: h1 published, marker cleared
+    world.switch("hold-read.history.json", on=False)
     finish(sync)
-    assert world.local() == body(STOPPED)                       # the stale copy was refused
-    assert world.remote() == body(STOPPED) and world.marker()["pending"] is None
+    assert history_local.read_text(encoding="utf-8") == body(h1)     # the stale copy was refused
+    assert history_remote.read_text(encoding="utf-8") == body(h1)
 
 
 # ── E. A fresh process recognises and keeps another's inconsistent marker ─

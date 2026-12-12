@@ -312,12 +312,32 @@ PUBLISH_ROUNDS = 3
 PUBLISHED, NOTHING_PENDING, PUBLISH_FAILED, INCONSISTENT = "published", "nothing-pending", "failed", "inconsistent"
 
 
+#: Data files (by absolute path) whose latest publication attempt in this
+#: process failed — the per-file form of ``_mirror_broken``: the read-through
+#: skips exactly these (their durable markers refuse them too) and still
+#: refreshes every other file.
+_publish_failing: set[str] = set()
+
+
+def _file_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
 def publish(path: Path, message: str) -> bool:
     """True when nothing is owed to GitHub for ``path`` any more."""
     return publish_status(path, message) in (PUBLISHED, NOTHING_PENDING)
 
 
 def publish_status(path: Path, message: str) -> str:
+    status = _publish_status(path, message)
+    if status in (PUBLISHED, NOTHING_PENDING):
+        _publish_failing.discard(_file_key(path))
+    else:
+        _publish_failing.add(_file_key(path))
+    return status
+
+
+def _publish_status(path: Path, message: str) -> str:
     """Mirror ``path``'s local content to GitHub and clear its pending marker
     once GitHub verifiably holds exactly that content.
 
@@ -504,9 +524,9 @@ def sync_from_github(*, ttl: float = 20.0, force: bool = False) -> bool:
     # Owed publications first (a failed mirror is retried here, not only on
     # the next write of that file). publish_status keeps every guard: an
     # inconsistent file is never pushed, and nothing clears without read-back.
-    # A retry failing now does not switch this read-through off: each pending
-    # file is refused on its own below (its marker), the others still refresh.
-    broken_before = _mirror_broken
+    # A failing publication protects its own file, not every file: a file
+    # whose publication is failing (or whose marker is pending) is skipped
+    # below, and the others — the worker's state and history — still refresh.
     for name in SYNCED_FILES:
         path = DATA_DIR / name
         try:
@@ -514,8 +534,6 @@ def sync_from_github(*, ttl: float = 20.0, force: bool = False) -> bool:
                 publish_status(path, f"chore: update {name}")
         except Exception as exc:  # noqa: BLE001 - retried on the next read-through
             print(f"[store] retrying the publication of {name} failed ({type(exc).__name__})")
-    if broken_before and _mirror_broken:
-        return False                                   # still broken from before: as it always was
     try:
         from github import Github
 
@@ -523,6 +541,11 @@ def sync_from_github(*, ttl: float = 20.0, force: bool = False) -> bool:
         for name in SYNCED_FILES:
             path = DATA_DIR / name
             rel = path.relative_to(REPO_ROOT).as_posix()
+            if _file_key(path) in _publish_failing:
+                # Its local write is not on GitHub and publishing it is failing:
+                # never replaced (the marker would refuse it as well).
+                print(f"[store] read-through skipped {name}: its publication is failing; kept local")
+                continue
             path.parent.mkdir(parents=True, exist_ok=True)
             from config import filelock
 

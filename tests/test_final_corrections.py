@@ -938,7 +938,8 @@ def test_a_local_change_not_yet_in_the_repository_is_never_replaced(read_through
     store.sync_from_github(force=True)                                  # the repository is still ACTIVE
     assert _row(data, monitor.id)["status"] == MonitorStatus.STOPPED.value
     repo.files["monitors.json"] = (data / "monitors.json").read_text()  # the repository catches up
-    store.sync_from_github(force=True)
+    monkeypatch.setattr(store, "push_to_github", lambda path, body, message: True)    # GitHub works again
+    store.sync_from_github(force=True)                                  # the retry verifies and clears
     assert not store.local_pending(data / "monitors.json")              # pending cleared
 
 
