@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-12T07:00:40.018648+05:30",
+  "updated_at": "2026-12-12T12:50:46.062073+05:30",
   "movies": {
     "bookmyshow:ET00516269": {
       "region": "hyderabad",
@@ -39001,6 +39001,50 @@
           "",
           "",
           "5673",
+          0
+        ]
+      ]
+    },
+    "bookmyshow:ET00516497": {
+      "region": "hyderabad",
+      "read_at": "2026-12-12T12:50:41.707255+05:30",
+      "venues": {
+        "SNDY": [
+          "Sandhya 35mm 4k Laser & Dolby Atmos",
+          "RTC X Roads"
+        ]
+      },
+      "shows": [
+        [
+          "SNDY",
+          "20261219",
+          "0730",
+          "07:30 AM",
+          "Dolby Atmos",
+          "",
+          "6269",
+          0
+        ]
+      ]
+    },
+    "bookmyshow:ET00516584": {
+      "region": "hyderabad",
+      "read_at": "2026-12-12T12:50:46.007401+05:30",
+      "venues": {
+        "ILKS": [
+          "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
+          ""
+        ]
+      },
+      "shows": [
+        [
+          "ILKS",
+          "20261212",
+          "1718",
+          "05:18 PM",
+          "",
+          "",
+          "15352",
           0
         ]
       ]
