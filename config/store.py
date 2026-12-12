@@ -16,6 +16,7 @@ import contextvars
 import json
 import os
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -70,25 +71,343 @@ def read_json(path: Path) -> Any:
         return _default_for(path)
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# Local-write freshness, on disk (survives a restart; shared by processes)
+# ──────────────────────────────────────────────────────────────────────────
+# For each data file, a small marker in this user's state folder — outside
+# any repository, so nothing new ever appears for git to commit, and kept
+# across restarts and reboots (``_marker_dir``) — records, for that file:
+#
+# * ``generation`` — bumped by every local write and every read-through
+#   replacement, so a read-through can tell a write that landed while it was
+#   fetching, in this process or another;
+# * ``pending`` — the SHA-256 of a local write GitHub is not verified to
+#   hold, or null. The read-through never replaces a file while it is set,
+#   unless GitHub's copy is exactly the local file (then it clears).
+#
+# It is read and written only under the data file's own OS lock. A local
+# write records itself as pending *before* replacing the data file, so a
+# process stopping at any point leaves the file protected; ``pending`` is
+# cleared only once GitHub was read back holding exactly the current file.
+def _marker_dir() -> Path:
+    """Where markers live: ``TICKETRADAR_STATE_DIR`` if set; else this
+    user's persistent state folder (Windows ``%LOCALAPPDATA%``, otherwise
+    ``$XDG_STATE_HOME`` or ``~/.local/state``); else the temp folder."""
+    override = os.environ.get("TICKETRADAR_STATE_DIR")
+    if override:
+        candidates = [Path(override)]
+    elif os.name == "nt":
+        candidates = [Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "ticketradar"]
+    else:
+        candidates = [Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "ticketradar"]
+    candidates.append(Path(tempfile.gettempdir()) / "ticketradar-state")
+    for base in candidates:
+        folder = base / "markers"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            return folder
+        except OSError:
+            continue
+    raise OSError("no writable folder for the local-write markers")
+
+
+def _marker_path(path: Path) -> Path:
+    import hashlib
+
+    key = os.path.normcase(os.path.abspath(str(path)))
+    return _marker_dir() / f"{Path(key).name}.{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}.json"
+
+
+def _sha(body: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _read_marker(path: Path) -> dict[str, Any]:
+    """The marker (caller holds the lock). An unreadable marker is treated as
+    pending — the conservative side: the local file is kept."""
+    marker = _marker_path(path)
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("generation"), int):
+            return {"generation": data["generation"], "pending": data.get("pending")}
+    except FileNotFoundError:
+        return {"generation": 0, "pending": None}
+    except (OSError, ValueError):
+        pass
+    return {"generation": 0, "pending": "unknown"}
+
+
+def _write_marker(path: Path, marker: dict[str, Any]) -> None:
+    """Durably (fsync, then atomic replace); caller holds the lock."""
+    target = _marker_path(path)
+    fd, tmp = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(marker, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _marker_raw(path: Path) -> str | None:
+    """The marker file's exact text (caller holds the lock); None if absent."""
+    try:
+        return _marker_path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def _restore_marker(path: Path, raw: str | None) -> None:
+    """Put the marker back exactly as ``raw`` (caller holds the lock)."""
+    target = _marker_path(path)
+    if raw is None:
+        target.unlink(missing_ok=True)
+        return
+    fd, tmp = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _consistent(marker: dict[str, Any], body: str | None) -> bool:
+    """Invariant: a pending marker describes a local body only when its
+    recorded hash is exactly that body's hash."""
+    return body is not None and isinstance(marker.get("pending"), str) and marker["pending"] == _sha(body)
+
+
+def _local_body(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def local_pending(path: Path) -> bool:
+    """Whether ``path`` holds a local write GitHub is not verified to hold."""
+    from config import filelock
+
+    with filelock.locked(path):
+        return _read_marker(path)["pending"] is not None
+
+
+def _replace(tmp: str, path: Path) -> None:
+    """``os.replace``, retried briefly: on Windows a reader holding the file
+    open makes the replacement fail with PermissionError for a moment."""
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 19:
+                raise
+            time.sleep(0.05)
+
+
 def write_json(path: Path, payload: Any, *, mirror: bool = True, message: str = "") -> None:
-    """Write atomically, then optionally mirror to GitHub."""
-    from config import readonly
+    """Write atomically, then optionally mirror to GitHub.
+
+    Under the file's lock (re-entrant: a caller already holding it for a
+    read-modify-write keeps it): the on-disk marker first records this body
+    as a pending local write and moves the generation on, then the data file
+    is replaced — so no writer lands in another's middle, and the
+    read-through (any process, before or after a restart) never replaces
+    this write with an older repository copy. The mirror runs after the lock
+    is released and clears ``pending`` only when GitHub verifiably holds it."""
+    from config import filelock, readonly
 
     readonly.refuse(path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     body = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(body)
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    with filelock.locked(path):
+        previous = _marker_raw(path)
+        marker = _read_marker(path)
+        _write_marker(path, {"generation": marker["generation"] + 1, "pending": _sha(body)})
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            _replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            # This process knows the data file was not replaced: the marker
+            # goes back exactly as it was (a crash, unlike this, leaves the
+            # recorded write in place — the conservative side). If even that
+            # fails, the recorded write stays and the file reads inconsistent.
+            try:
+                _restore_marker(path, previous)
+            except OSError:
+                pass
+            raise
 
     if mirror:
-        push_to_github(path, body, message or f"chore: update {path.name}")
+        if filelock.held(path):
+            # The caller holds the data lock for its read-modify-write. The
+            # publish lock is never taken while holding the data lock (a
+            # publisher holds the publish lock and needs the data lock: the
+            # opposite order would deadlock), so this publication runs when
+            # the caller lets go (flush_deferred_publications).
+            _deferred().append((path, message or f"chore: update {path.name}"))
+        else:
+            _publish_quietly(path, message or f"chore: update {path.name}")
+
+
+def _publish_quietly(path: Path, message: str) -> None:
+    # The local write has landed; publishing is best effort and owed until it
+    # succeeds (the marker stays pending, retried later). A GitHub or lock
+    # problem here must not report the write as failed.
+    try:
+        publish(path, message)
+    except Exception as exc:  # noqa: BLE001
+        print(f"::warning::[store] {path.name} saved locally; publishing it failed "
+              f"({type(exc).__name__}) and is retried later", flush=True)
+
+
+_deferred_local = threading.local()
+
+
+def _deferred() -> list[tuple[Path, str]]:
+    if not hasattr(_deferred_local, "items"):
+        _deferred_local.items = []
+    return _deferred_local.items
+
+
+def flush_deferred_publications() -> None:
+    """Publish what ``write_json`` deferred while this thread held a data
+    lock. Called once the caller's outermost lock is released; anything
+    still locked by this thread waits for its own release."""
+    from config import filelock
+
+    items, keep = list(_deferred()), []
+    _deferred().clear()
+    done: set[str] = set()
+    for path, message in items:
+        if filelock.held(path):
+            keep.append((path, message))
+        elif str(path) not in done:
+            done.add(str(path))
+            _publish_quietly(path, message)
+    _deferred().extend(keep)
+
+
+#: How many times one publication follows a file that keeps changing.
+PUBLISH_ROUNDS = 3
+
+
+#: ``publish_status`` answers: "published" (GitHub verifiably holds the
+#: file; pending cleared), "nothing-pending", "failed" (GitHub refused or
+#: could not be read back; still pending, retried later) and "inconsistent"
+#: (the local file is not the body the pending marker recorded — see below).
+PUBLISHED, NOTHING_PENDING, PUBLISH_FAILED, INCONSISTENT = "published", "nothing-pending", "failed", "inconsistent"
+
+
+#: Data files (by absolute path) whose latest publication attempt in this
+#: process failed — the per-file form of ``_mirror_broken``: the read-through
+#: skips exactly these (their durable markers refuse them too) and still
+#: refreshes every other file.
+_publish_failing: set[str] = set()
+
+
+def _file_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def publish(path: Path, message: str) -> bool:
+    """True when nothing is owed to GitHub for ``path`` any more."""
+    return publish_status(path, message) in (PUBLISHED, NOTHING_PENDING)
+
+
+def publish_status(path: Path, message: str) -> str:
+    """``_publish_status``, with its result recorded in ``_publish_failing``
+    while this file's publish lock is still held (re-entrant): records land
+    in the order the publications ran, so a failed attempt can never record
+    itself after a newer successful one. Only this file is serialized."""
+    from config import filelock
+
+    with filelock.locked(Path(str(path) + ".publish")):
+        status = _publish_status(path, message)
+        if status in (PUBLISHED, NOTHING_PENDING):
+            _publish_failing.discard(_file_key(path))
+        else:
+            _publish_failing.add(_file_key(path))
+    return status
+
+
+def _publish_status(path: Path, message: str) -> str:
+    """Mirror ``path``'s local content to GitHub and clear its pending marker
+    once GitHub verifiably holds exactly that content.
+
+    Publications of one file are serialized across processes by a separate
+    publish lock (the data lock is never held across the network). Each
+    round, under the data lock, reads the pending marker and the file and
+    publishes only if the file's hash is the one the marker recorded: a
+    process that died after recording a write but before replacing the file
+    leaves the *old* body under a marker naming the new one, and that old
+    body is never pushed (it could overwrite newer data on GitHub). Such a
+    file is reported "inconsistent" with the marker kept exactly as found,
+    for explicit recovery — nothing guesses which body was meant.
+
+    Otherwise it pushes that exact body, reads it back from GitHub, and only
+    then — under the data lock again, and only if the file is still that
+    body — clears ``pending``. A file changed meanwhile is published again
+    (the newer version). Any failure or doubt leaves ``pending`` set."""
+    from config import filelock
+
+    with filelock.locked(Path(str(path) + ".publish")):
+        for _ in range(PUBLISH_ROUNDS):
+            with filelock.locked(path):
+                validated = _marker_raw(path)                      # exactly what was validated
+                marker = _read_marker(path)
+                body = _local_body(path)
+                if marker["pending"] is None:
+                    return NOTHING_PENDING
+                if not _consistent(marker, body):
+                    print(f"::warning::[store] {path.name}: the local file is not the write its pending marker "
+                          "recorded (a writer stopped midway); not published, marker kept for recovery",
+                          flush=True)
+                    return INCONSISTENT
+            if not push_to_github(path, body, message) or _remote_body(path) != body:
+                return PUBLISH_FAILED                              # failed or unverified: still pending
+            with filelock.locked(path):
+                # Revalidated after the network: cleared only if the marker is
+                # byte-for-byte the one validated above (no write, crashed or
+                # not, by any process since) and the file is still that body.
+                if _marker_raw(path) == validated and _local_body(path) == body:
+                    marker = _read_marker(path)
+                    _write_marker(path, {"generation": marker["generation"], "pending": None})
+                    return PUBLISHED
+            # The marker or file changed while publishing: the next round
+            # judges it afresh (a newer write is published; a write that
+            # stopped midway is reported inconsistent, its marker untouched).
+    return PUBLISH_FAILED
+
+
+def _remote_body(path: Path) -> str | None:
+    """GitHub's copy of ``path``, read back now; None when it cannot be read."""
+    if running_in_actions():
+        return None
+    token = github_token()
+    if not token:
+        return None
+    try:
+        from github import Github
+
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        return Github(token).get_repo(GITHUB_REPO).get_contents(rel).decoded_content.decode("utf-8")
+    except Exception as exc:  # noqa: BLE001 - unverified: the marker stays pending
+        print(f"[store] could not read {path.name} back from GitHub: {type(exc).__name__}")
+        return None
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -200,7 +519,7 @@ def sync_from_github(*, ttl: float = 20.0, force: bool = False) -> bool:
     on any host. Returns True when a fetch actually happened.
     """
     global _last_sync_at
-    if running_in_actions() or _mirror_broken:
+    if running_in_actions():
         return False
     token = github_token()
     if not token:
@@ -209,6 +528,23 @@ def sync_from_github(*, ttl: float = 20.0, force: bool = False) -> bool:
     if not force and now - _last_sync_at < ttl:
         return False
     _last_sync_at = now
+    # Owed publications first (a failed mirror is retried here, not only on
+    # the next write of that file). publish_status keeps every guard: an
+    # inconsistent file is never pushed, and nothing clears without read-back.
+    # A failing publication protects its own file, not every file: a file
+    # whose publication is failing (or whose marker is pending) is skipped
+    # below, and the others — the worker's state and history — still refresh.
+    for name in SYNCED_FILES:
+        path = DATA_DIR / name
+        try:
+            if path.exists() and local_pending(path):
+                publish_status(path, f"chore: update {name}")
+            else:
+                # Nothing owed (another process may have published it): a
+                # failure recorded here earlier no longer protects anything.
+                _publish_failing.discard(_file_key(path))
+        except Exception as exc:  # noqa: BLE001 - retried on the next read-through
+            print(f"[store] retrying the publication of {name} failed ({type(exc).__name__})")
     try:
         from github import Github
 
@@ -216,18 +552,57 @@ def sync_from_github(*, ttl: float = 20.0, force: bool = False) -> bool:
         for name in SYNCED_FILES:
             path = DATA_DIR / name
             rel = path.relative_to(REPO_ROOT).as_posix()
+            if _file_key(path) in _publish_failing and local_pending(path):
+                # Its local write is not on GitHub and publishing it is failing:
+                # never replaced (the marker would refuse it as well).
+                print(f"[store] read-through skipped {name}: its publication is failing; kept local")
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            from config import filelock
+
+            # Noted before the fetch, from the on-disk marker: a local write
+            # (by any process) landing while the copy is in flight makes it stale.
+            with filelock.locked(path):
+                seen_marker = _marker_raw(path)                   # byte for byte
+                seen_generation = _read_marker(path)["generation"]
             try:
                 body = repo.get_contents(rel).decoded_content.decode("utf-8")
                 json.loads(body)  # never replace a good file with a broken one
             except Exception as exc:  # noqa: BLE001
                 print(f"[store] read-through skipped {name}: {exc}")
                 continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if not path.exists() or path.read_text(encoding="utf-8") != body:
-                fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(body)
-                os.replace(tmp, path)
+            # The same lock as every local writer: the read-through never
+            # lands in the middle of a read-modify-write.
+            with filelock.locked(path):
+                marker = _read_marker(path)
+                if _marker_raw(path) != seen_marker or marker["generation"] != seen_generation:
+                    # Written, published or cleared by anyone while this copy
+                    # was being fetched: the copy may be older than the file.
+                    # Never written over it (the next read-through judges afresh).
+                    print(f"[store] read-through skipped {name}: changed locally during the fetch")
+                    continue
+                local = _local_body(path)
+                if marker["pending"] is not None:
+                    if not _consistent(marker, local):
+                        # The marker names a write that is not the local file
+                        # (a writer stopped midway, or the marker is unreadable):
+                        # kept exactly as found, for explicit recovery.
+                        print(f"[store] read-through skipped {name}: its pending marker does not match the "
+                              "local file; kept for recovery")
+                        continue
+                    if body != local:
+                        # A local change GitHub does not hold (yet): kept.
+                        print(f"[store] read-through skipped {name}: a local change is not in the repository yet")
+                        continue
+                    # GitHub holds exactly the local file the marker names.
+                    _write_marker(path, {"generation": marker["generation"], "pending": None})
+                    continue
+                if local != body:
+                    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(body)
+                    _replace(tmp, path)
+                    _write_marker(path, {"generation": marker["generation"] + 1, "pending": None})
         return True
     except Exception as exc:  # noqa: BLE001 - reading through is never fatal
         print(f"[store] read-through failed: {exc}")

@@ -357,12 +357,21 @@ def test_each_alert_is_recorded_in_the_store_before_it_is_sent(live):
         if len(live.inbox) == 2:
             live.outage.down = any_write
 
-    run_once(at=live.now, force=True, notifier=notify)
+    # The second alert's "sent" confirmation cannot be saved (the store went
+    # down right after it): the single pass says so, as for any unsaved state.
+    try:
+        run_once(at=live.now, force=True, notifier=notify)
+    except fs.FirestoreError:
+        pass
     for monitor in (a, b):
-        assert _target(live.stored(monitor)).notified_availability is Availability.AVAILABLE
+        stored = _target(live.stored(monitor))
+        assert stored.notified_availability is Availability.AVAILABLE
+        # Recorded as handed over (or confirmed) before the outage: never owed again.
+        assert stored.delivery in ("submitting", "sent")
 
     live.outage.down = None
     run_once(at=live.now + timedelta(minutes=10), force=True, notifier=notify)
+    run_once(at=live.now + timedelta(minutes=30), force=True, notifier=notify)
     assert len(live.inbox) == 2
 
 

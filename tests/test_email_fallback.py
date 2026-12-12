@@ -16,8 +16,10 @@ from tests.smtp_protocol import install_smtp
 
 class FakeGitHub:
     def __init__(self, open_titles=(), fail=False, author="github-actions[bot]"):
-        self.issues = [{"number": n + 1, "title": t, "user": {"login": author}} for n, t in enumerate(open_titles)]
+        self.issues = [{"number": n + 1, "title": t, "body": "", "user": {"login": author}, "state": "open"}
+                       for n, t in enumerate(open_titles)]
         self.posts = []
+        self.patches = []
         self.fail = fail
 
     def __call__(self, path, *, method="GET", data=None):
@@ -26,16 +28,27 @@ class FakeGitHub:
         if method == "POST":
             assert path == "/issues"
             self.posts.append(data)
-            self.issues.append({"number": len(self.issues) + 1, "title": data["title"],
-                                "user": {"login": "github-actions[bot]"}})
-            return {"number": len(self.issues)}
+            self.issues.append({"number": len(self.issues) + 1, "title": data["title"], "body": data["body"],
+                                "user": {"login": "github-actions[bot]"}, "state": "open"})
+            return dict(self.issues[-1])                                 # GitHub answers with the issue
+        if method == "PATCH":
+            number = int(path.rsplit("/", 1)[1])
+            issue = next(i for i in self.issues if i["number"] == number)
+            assert issue["user"]["login"] == "github-actions[bot]"       # never someone else's issue
+            self.patches.append((number, data))
+            issue.update(data)
+            return dict(issue)
+        if path.startswith("/issues/"):                                  # one issue, read fresh
+            number = int(path.rsplit("/", 1)[1])
+            return dict(next(i for i in self.issues if i["number"] == number))
         assert path.startswith("/issues?state=open")
-        return list(self.issues)
+        return [dict(i) for i in self.issues if i.get("state", "open") == "open"]
 
 
 @pytest.fixture(autouse=True)
 def fresh(monkeypatch):
     monkeypatch.setattr(fallback, "_announced", set())
+    monkeypatch.setattr(fallback, "_published", {})
 
 
 def test_an_issue_is_opened_once_per_title(monkeypatch):

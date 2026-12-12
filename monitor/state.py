@@ -31,10 +31,13 @@ with neither, they hit the JSON files.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from config import firestore as fs
@@ -43,6 +46,7 @@ from config.store import (
     MONITORS_FILE,
     SETTINGS_FILE,
     STATE_FILE,
+    HISTORY_FILE as _HISTORY_FILE,
     load_history as _json_load_history,
     load_settings as _json_load_settings,
     read_json,
@@ -345,6 +349,74 @@ def _stored_monitor(monitor_id: str, raw: dict[str, Any]) -> Monitor | None:
         return None
 
 
+class StoreWriteError(RuntimeError):
+    """A local (JSON) store write that did not happen: a malformed file, a
+    lock that could not be taken, or a failed write. Never a silent success."""
+
+
+@contextlib.contextmanager
+def _file_lock(path):
+    """The one lock every writer of a local data file takes (see
+    :mod:`config.filelock`: cross-platform, re-entrant, bounded). Held across
+    a whole fresh read-modify-write; ``write_json`` takes the same lock, so a
+    writer that does not read first still waits its turn."""
+    from config import filelock
+
+    stack = contextlib.ExitStack()
+    try:
+        stack.enter_context(filelock.locked(path))
+    except OSError as exc:
+        raise StoreWriteError(f"could not lock {Path(path).name} ({type(exc).__name__})") from None
+    try:
+        with stack:
+            yield
+    finally:
+        # Publications deferred while the lock was held run now, outside it.
+        from config import store as config_store
+
+        config_store.flush_deferred_publications()
+
+
+#: Where a JSON-loaded Monitor keeps its record as stored (see _JsonStore).
+_JSON_BASELINE = "_json_baseline"
+
+
+def _remember_stored(monitor: Monitor, stored: dict[str, Any]) -> Monitor:
+    monitor.__dict__[_JSON_BASELINE] = json.loads(json.dumps(stored))
+    return monitor
+
+
+def _read_strict(path, kind: type):
+    """The file as it is now, or StoreWriteError — never the silent default
+    ``read_json`` falls back to, which a read-modify-write would then write
+    back over every record."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return kind()
+    except (OSError, ValueError) as exc:
+        raise StoreWriteError(f"{Path(path).name} is unreadable ({type(exc).__name__}); not changed") from None
+    if not isinstance(data, kind):
+        raise StoreWriteError(f"{Path(path).name} is malformed; not changed")
+    return data
+
+
+def _write_checked(path, payload, *, mirror: bool, message: str) -> None:
+    try:
+        write_json(path, payload, mirror=mirror, message=message)
+    except OSError as exc:
+        raise StoreWriteError(f"{Path(path).name} could not be written ({type(exc).__name__})") from None
+
+
+def _comparable_state(raw: Any) -> dict[str, Any] | None:
+    """A stored state record as :meth:`MonitorState.to_dict` renders it (the
+    form ``loaded_as`` holds), without the owner stamp; None when absent."""
+    if not isinstance(raw, dict):
+        return None
+    return MonitorState.from_dict({k: v for k, v in raw.items() if k != fs.OWNER}).to_dict()
+
+
 class _JsonStore:
     name = "json"
 
@@ -375,7 +447,7 @@ class _JsonStore:
         for item in raw:
             try:
                 if self._owns(item):
-                    monitors.append(Monitor.from_dict(item))
+                    monitors.append(_remember_stored(Monitor.from_dict(item), item))
             except (KeyError, TypeError, ValueError) as exc:
                 print(f"[state] skipping unreadable monitor: {exc}")
         return monitors
@@ -393,35 +465,100 @@ class _JsonStore:
 
     def save_monitors(self, monitors: list[Monitor], *, mirror: bool = True,
                       changed: list[Monitor] | None = None) -> None:
-        # One file: every save is the whole list, whatever ``changed`` says.
-        if self.uid is None:
-            payload = [m.to_dict() for m in monitors]
-        else:
-            raw = read_json(MONITORS_FILE)
-            others = [item for item in raw if isinstance(item, dict) and not self._owns(item)] if isinstance(raw, list) else []
-            for monitor in monitors:
+        """Under the file lock, on the file as it is now (read strictly).
+
+        ``changed`` (every production caller): only those records are
+        written, and of each only the fields the caller changed since it was
+        loaded (its stored baseline) — so an extension, retry, stop or
+        sibling event saved meanwhile by anyone else stands. A record that
+        was loaded but is gone now was deleted meanwhile and is never
+        recreated; a monitor never loaded (a new one) is added.
+
+        ``changed=None`` replaces this view's records wholesale (fixtures and
+        the explicit delete-all paths), still under the same lock."""
+        if self.uid is not None:
+            for monitor in (monitors if changed is None else changed):
                 if monitor.owner_uid and monitor.owner_uid != self.uid:
                     raise PermissionError("a monitor cannot be written under another account")
                 monitor.owner_uid = self.uid
-            payload = others + [m.to_dict() for m in monitors]
-        write_json(MONITORS_FILE, payload, mirror=self._mirror(mirror),
-                   message="chore: update monitors")
+        with _file_lock(MONITORS_FILE):
+            items = _read_strict(MONITORS_FILE, list)
+            if changed is None:
+                others = [] if self.uid is None else [i for i in items if isinstance(i, dict) and not self._owns(i)]
+                payload = others + [m.to_dict() for m in monitors]
+                written = monitors
+            else:
+                payload, written = items, []
+                for monitor in changed:
+                    if self._merge_into(payload, monitor):
+                        written.append(monitor)
+            _write_checked(MONITORS_FILE, payload, mirror=self._mirror(mirror), message="chore: update monitors")
+        for monitor in written:
+            _remember_stored(monitor, monitor.to_dict())
+
+    def _merge_into(self, items: list, monitor: Monitor) -> bool:
+        """Write ``monitor``'s own changes into the fresh ``items``. False:
+        nothing written (deleted meanwhile, or not this account's)."""
+        new = monitor.to_dict()
+        index = next((n for n, i in enumerate(items) if isinstance(i, dict) and i.get("id") == monitor.id), None)
+        baseline = monitor.__dict__.get(_JSON_BASELINE)
+        if index is None:
+            if baseline is not None:
+                return False                               # deleted meanwhile: never recreated
+            items.insert(0, new)                           # a new monitor
+            return True
+        if not self._owns(items[index]):
+            raise PermissionError("a monitor cannot be written under another account")
+        if baseline is None:
+            items[index] = new                             # no baseline: the caller's whole record
+            return True
+        current = items[index]
+        for key in set(new) | set(baseline):
+            if new.get(key) != baseline.get(key):          # this caller changed it
+                if key in new:
+                    current[key] = new[key]
+                else:
+                    current.pop(key, None)
+        return True
+
+    def update_monitor_fields(self, monitor_id: str, decide: Callable[[Monitor], dict[str, Any] | None], *,
+                              mirror: bool = True, message: str = "chore: update monitor") -> tuple[Monitor | None, bool]:
+        """The JSON store's conditional field update: under one file lock for
+        the whole read-modify-write, read the file *now* (strictly — a
+        malformed file raises rather than being written over), let ``decide``
+        judge this account's record and return the fields to change (None:
+        nothing), and write back only those fields of that one record; every
+        other record and field stays as the file holds it. A record that is
+        gone is never recreated: ``(None, False)``."""
+        with _file_lock(MONITORS_FILE):
+            items = _read_strict(MONITORS_FILE, list)
+            item = next((i for i in items if isinstance(i, dict) and i.get("id") == monitor_id
+                         and self._owns(i)), None)
+            if item is None:
+                return None, False
+            try:
+                monitor = Monitor.from_dict(item)
+            except (KeyError, TypeError, ValueError):
+                raise StoreWriteError("that monitor's record is malformed; not changed") from None
+            fields = decide(monitor)
+            if fields is None:
+                return monitor, False
+            item.update(fields)
+            _write_checked(MONITORS_FILE, items, mirror=self._mirror(mirror), message=message)
+            return _remember_stored(monitor, item), True
 
     def extend_monitor_until(self, monitor_id: str, *, hours: int, seen_until: datetime | None,
                              at: datetime, guard: ExtensionGuard, mirror: bool = True) -> Extension:
-        """Re-read the file and change only the extension's fields of one record."""
-        raw = read_json(MONITORS_FILE)
-        items = raw if isinstance(raw, list) else []
-        item = next((i for i in items if isinstance(i, dict) and i.get("id") == monitor_id
-                     and self._owns(i)), None)
-        if item is None:
-            return Extension("missing")
-        fields, result = _plan_extension(Monitor.from_dict(item), hours=hours, seen_until=seen_until,
-                                         at=at, guard=guard)
-        if fields is not None:
-            item.update(fields)
-            write_json(MONITORS_FILE, items, mirror=self._mirror(mirror), message="chore: extend monitor")
-        return result
+        """Change only the extension's fields of one record (locked, fresh)."""
+        outcome: list[Extension] = []
+
+        def decide(monitor: Monitor) -> dict[str, Any] | None:
+            fields, result = _plan_extension(monitor, hours=hours, seen_until=seen_until, at=at, guard=guard)
+            outcome.append(result)
+            return fields
+
+        stored, _ = self.update_monitor_fields(monitor_id, decide, mirror=mirror, message="chore: extend monitor")
+        return outcome[0] if outcome else Extension("missing")
 
     def update_monitor_variants(self, monitor_id: str, merge: VariantMerge, *,
                                 mirror: bool = True, check: VariantCheck | None = None) -> VariantUpdate:
@@ -432,23 +569,22 @@ class _JsonStore:
         the file holds it at this moment — and ``check`` judges that record,
         not the tick's copy.
         """
-        raw = read_json(MONITORS_FILE)
-        items = raw if isinstance(raw, list) else []
-        item = next((i for i in items if isinstance(i, dict) and i.get("id") == monitor_id
-                     and self._owns(i)), None)
-        if item is None:
-            return VariantUpdate("missing")
-        early = _judge(item, monitor_id, check)
-        if early is not None:
-            return early
-        movie = item["movie"]
-        current = _as_variants(movie.get("variants"))
-        merged = tuple(merge(current))
-        if merged == current:
-            return VariantUpdate("unchanged", current)
-        movie["variants"] = [list(pair) for pair in merged]
-        write_json(MONITORS_FILE, items, mirror=self._mirror(mirror),
-                   message="chore: update monitors")
+        with _file_lock(MONITORS_FILE):
+            items = _read_strict(MONITORS_FILE, list)
+            item = next((i for i in items if isinstance(i, dict) and i.get("id") == monitor_id
+                         and self._owns(i)), None)
+            if item is None:
+                return VariantUpdate("missing")
+            early = _judge(item, monitor_id, check)
+            if early is not None:
+                return early
+            movie = item["movie"]
+            current = _as_variants(movie.get("variants"))
+            merged = tuple(merge(current))
+            if merged == current:
+                return VariantUpdate("unchanged", current)
+            movie["variants"] = [list(pair) for pair in merged]
+            _write_checked(MONITORS_FILE, items, mirror=self._mirror(mirror), message="chore: update monitors")
         return VariantUpdate("updated", merged)
 
     def delete_monitor(self, monitor_id: str, *, mirror: bool = True) -> None:
@@ -456,7 +592,11 @@ class _JsonStore:
         # monitor is removed, ``load_state`` quite properly cannot establish
         # that the now-orphaned state document belonged to this browser.
         self.clear_monitor_state(monitor_id, mirror=mirror)
-        self.save_monitors([m for m in self.load_monitors() if m.id != monitor_id], mirror=mirror)
+        with _file_lock(MONITORS_FILE):
+            items = _read_strict(MONITORS_FILE, list)
+            keep = [i for i in items if not (isinstance(i, dict) and i.get("id") == monitor_id and self._owns(i))]
+            if len(keep) != len(items):
+                _write_checked(MONITORS_FILE, keep, mirror=self._mirror(mirror), message="chore: update monitors")
 
     def delete_all_monitors(self, *, mirror: bool = True) -> int:
         """Every monitor this UID owns, and their state. Refused for the
@@ -468,7 +608,10 @@ class _JsonStore:
         if not mine:
             return 0
         self.save_state({}, mirror=mirror)          # drops only this UID's entries
-        self.save_monitors([], mirror=mirror)       # keeps every other account's
+        with _file_lock(MONITORS_FILE):             # keeps every other account's, as the file holds them now
+            items = _read_strict(MONITORS_FILE, list)
+            keep = [i for i in items if isinstance(i, dict) and not self._owns(i)]
+            _write_checked(MONITORS_FILE, keep, mirror=self._mirror(mirror), message="chore: update monitors")
         return len(mine)
 
     def load_state(self) -> dict[str, MonitorState]:
@@ -482,12 +625,32 @@ class _JsonStore:
     def save_state(self, state: dict[str, MonitorState], *, mirror: bool = True,
                    only: Iterable[str] | None = None, missing: set[str] | None = None,
                    require: dict[str, Callable[[Monitor | None], str]] | None = None,
-                   rejected: dict[str, str] | None = None) -> dict[str, str]:
+                   rejected: dict[str, str] | None = None,
+                   expect: set[str] | None = None) -> dict[str, str]:
+        """Under one file lock for the whole read-modify-write, so two writers
+        take turns. ``expect``: those records are written only if the file
+        still holds what each record's ``loaded_as`` says ("changed" if not)."""
+        with _file_lock(STATE_FILE):
+            refused = self._save_state_locked(state, mirror=mirror, only=only, missing=missing,
+                                              require=require, rejected=rejected, expect=expect)
+        for monitor_id, ms in state.items():
+            if monitor_id not in refused:
+                ms.mark_clean()
+        return refused
+
+    def _save_state_locked(self, state, *, mirror, only, missing, require, rejected, expect) -> dict[str, str]:
         # ``only`` narrows a Firestore write to named records; this store's
         # file is written whole from ``state`` whatever it names. ``require``
         # (an alert's reservation) is checked against the file as it is now;
         # a refused check writes nothing.
         refused: dict[str, str] = {}
+        if expect:
+            held_now = _read_strict(STATE_FILE, dict)
+            for monitor_id in expect:
+                if monitor_id in state and _comparable_state(held_now.get(monitor_id)) != state[monitor_id].loaded_as:
+                    refused[monitor_id] = "changed"
+            if rejected is not None:
+                rejected.update(refused)
         if require:
             for monitor_id, check in require.items():
                 reason = check(self.fetch_monitor(monitor_id))
@@ -497,8 +660,8 @@ class _JsonStore:
                 missing.update(mid for mid, why in refused.items() if why == "missing")
             if rejected is not None:
                 rejected.update(refused)
-            if refused and only is not None:
-                return refused
+        if refused and only is not None:
+            return refused
         if self.uid is None:
             payload = {k: v.to_dict() for k, v in state.items()}
             if refused:
@@ -533,12 +696,12 @@ class _JsonStore:
         if self.uid is not None:
             raise PermissionError("the orphan sweep is the worker's")
         existing = {m.id for m in self.load_monitors()}
-        raw = read_json(STATE_FILE)
-        held = raw if isinstance(raw, dict) else {}
-        doomed = [mid for mid in candidates if mid not in existing and mid in held]
-        if doomed:
-            write_json(STATE_FILE, {k: v for k, v in held.items() if k not in doomed},
-                       mirror=False, message="chore: update monitoring state")
+        with _file_lock(STATE_FILE):
+            held = _read_strict(STATE_FILE, dict)
+            doomed = [mid for mid in candidates if mid not in existing and mid in held]
+            if doomed:
+                _write_checked(STATE_FILE, {k: v for k, v in held.items() if k not in doomed},
+                               mirror=False, message="chore: update monitoring state")
         return doomed
 
     @staticmethod
@@ -565,9 +728,13 @@ class _JsonStore:
         path.write_text(json.dumps(fields, indent=2, sort_keys=True), encoding="utf-8")
 
     def clear_monitor_state(self, monitor_id: str, *, mirror: bool = True) -> None:
-        state = self.load_state()
-        if state.pop(monitor_id, None) is not None:
-            self.save_state(state, mirror=mirror)
+        if self.uid is not None and monitor_id not in {m.id for m in self.load_monitors()}:
+            return                                  # not this account's
+        with _file_lock(STATE_FILE):
+            held = _read_strict(STATE_FILE, dict)
+            if monitor_id in held:
+                _write_checked(STATE_FILE, {k: v for k, v in held.items() if k != monitor_id},
+                               mirror=self._mirror(mirror), message="chore: update monitoring state")
 
     def states_for(self, monitor_ids: list[str]) -> dict[str, MonitorState]:
         wanted = set(monitor_ids)
@@ -578,6 +745,10 @@ class _JsonStore:
         return [item for item in history if isinstance(item, dict) and self._owns(item)]
 
     def append_history(self, monitor: Monitor, item: dict[str, Any], *, mirror: bool = True) -> None:
+        with _file_lock(_HISTORY_FILE):
+            self._append_history_locked(monitor, item, mirror=mirror)
+
+    def _append_history_locked(self, monitor: Monitor, item: dict[str, Any], *, mirror: bool) -> None:
         history = _json_load_history()
         # Stamp the owner so the record is visible to exactly that account.
         # The worker (``self.uid is None``) processes every owner's monitors,
@@ -602,11 +773,12 @@ class _JsonStore:
         if self.uid is None:
             _json_save_settings(settings, mirror=self._mirror(mirror))
             return
-        raw = read_json(SETTINGS_FILE)
-        payload = raw if isinstance(raw, dict) else {}
-        users = payload.get("users") if isinstance(payload.get("users"), dict) else {}
-        payload = {"users": {**users, self.uid: dict(settings)}}
-        write_json(SETTINGS_FILE, payload, mirror=self._mirror(mirror), message="chore: update settings")
+        with _file_lock(SETTINGS_FILE):
+            raw = read_json(SETTINGS_FILE)
+            payload = raw if isinstance(raw, dict) else {}
+            users = payload.get("users") if isinstance(payload.get("users"), dict) else {}
+            payload = {"users": {**users, self.uid: dict(settings)}}
+            _write_checked(SETTINGS_FILE, payload, mirror=self._mirror(mirror), message="chore: update settings")
 
     def purge_user_data(self, *, mirror: bool = True) -> dict[str, int]:
         """Remove everything this UID owns: monitors, their observed state,
@@ -616,26 +788,29 @@ class _JsonStore:
             return {"monitors": 0, "history": 0, "settings": 0}
         mine = {m.id for m in self.load_monitors()}
 
-        raw = read_json(MONITORS_FILE)
-        keep = [i for i in raw if isinstance(i, dict) and not self._owns(i)] if isinstance(raw, list) else []
-        write_json(MONITORS_FILE, keep, mirror=self._mirror(mirror), message="chore: update monitors")
+        with _file_lock(MONITORS_FILE):
+            raw = _read_strict(MONITORS_FILE, list)
+            keep = [i for i in raw if isinstance(i, dict) and not self._owns(i)]
+            _write_checked(MONITORS_FILE, keep, mirror=self._mirror(mirror), message="chore: update monitors")
 
-        raw_state = read_json(STATE_FILE)
-        if isinstance(raw_state, dict):
-            write_json(STATE_FILE, {k: v for k, v in raw_state.items() if k not in mine},
-                       mirror=self._mirror(mirror), message="chore: update monitoring state")
+        with _file_lock(STATE_FILE):
+            raw_state = _read_strict(STATE_FILE, dict)
+            _write_checked(STATE_FILE, {k: v for k, v in raw_state.items() if k not in mine},
+                           mirror=self._mirror(mirror), message="chore: update monitoring state")
 
-        history = _json_load_history()
-        kept_history = [i for i in history if isinstance(i, dict) and not self._owns(i)]
-        removed_history = len(history) - len(kept_history)
-        _json_save_history(kept_history, mirror=self._mirror(mirror))
+        with _file_lock(_HISTORY_FILE):
+            history = _json_load_history()
+            kept_history = [i for i in history if isinstance(i, dict) and not self._owns(i)]
+            removed_history = len(history) - len(kept_history)
+            _json_save_history(kept_history, mirror=self._mirror(mirror))
 
-        raw_settings = read_json(SETTINGS_FILE)
-        users = raw_settings.get("users") if isinstance(raw_settings, dict) else None
-        had_settings = isinstance(users, dict) and self.uid in users
-        if had_settings:
-            write_json(SETTINGS_FILE, {"users": {k: v for k, v in users.items() if k != self.uid}},
-                       mirror=self._mirror(mirror), message="chore: update settings")
+        with _file_lock(SETTINGS_FILE):
+            raw_settings = read_json(SETTINGS_FILE)
+            users = raw_settings.get("users") if isinstance(raw_settings, dict) else None
+            had_settings = isinstance(users, dict) and self.uid in users
+            if had_settings:
+                _write_checked(SETTINGS_FILE, {"users": {k: v for k, v in users.items() if k != self.uid}},
+                               mirror=self._mirror(mirror), message="chore: update settings")
         return {"monitors": len(mine), "history": removed_history, "settings": int(had_settings)}
 
 
@@ -750,6 +925,42 @@ class _FirestoreStore:
 
     #: Conflicting writers re-read and decide again this many times.
     EXTEND_ATTEMPTS = 3
+
+    #: The only fields a retry request writes (``record_retry``).
+    RETRY_FIELDS = ("first_check_requested_at", "problem")
+
+    def update_retry_fields(self, monitor_id: str, apply: Callable[[Monitor], None]) -> Monitor | None:
+        """Write only :data:`RETRY_FIELDS`, on the version just read.
+
+        The app's retry used to save the card's copy of the whole monitor: an
+        extension, a stop or a sibling event stored since the page was drawn
+        was undone, and a monitor deleted meanwhile was recreated. Here the
+        document is re-read with its version, ``apply`` changes the retry
+        fields of that fresh record, and only those are written, conditioned
+        on that version (a conflict is read and decided again). A monitor
+        that is gone, or not this account's, is left alone (None).
+        """
+        for attempt in range(1, self.EXTEND_ATTEMPTS + 1):
+            doc, version = self.client.get_versioned(MONITORS, monitor_id)
+            if doc is None or not self._owned(doc):
+                return None
+            try:
+                monitor = Monitor.from_dict({**doc, "id": monitor_id})
+            except (KeyError, TypeError, ValueError):
+                return None
+            apply(monitor)
+            data = monitor.to_dict()
+            fields = {key: data.get(key) for key in self.RETRY_FIELDS}
+            try:
+                self.client.update_fields(MONITORS, monitor_id, fields, mask=list(fields), update_time=version)
+            except fs.FirestoreError as exc:
+                if not exc.conflict:
+                    raise
+                print(f"[state] a monitor changed while its retry was recorded ({exc.reason}); reading it "
+                      f"again ({attempt}/{self.EXTEND_ATTEMPTS})", flush=True)
+                continue
+            return monitor
+        raise fs.FirestoreError("a monitor kept changing while its retry was recorded", 409, "ABORTED")
 
     #: The only fields a stop or an expiry writes (Firestore's rules allow a
     #: stop or expiry to change exactly these: ``isStopOrExpiry``).
@@ -989,7 +1200,8 @@ class _FirestoreStore:
     def save_state(self, state: dict[str, MonitorState], *, mirror: bool = True,
                    only: Iterable[str] | None = None, missing: set[str] | None = None,
                    require: dict[str, "Callable[[Monitor | None], str]"] | None = None,
-                   rejected: dict[str, str] | None = None) -> dict[str, str]:
+                   rejected: dict[str, str] | None = None,
+                   expect: set[str] | None = None) -> dict[str, str]:
         """Write the records that changed since they were read — and only
         those. A tick that checked one monitor used to rewrite every state
         document it had loaded, finished monitors' included: a document
@@ -1006,7 +1218,8 @@ class _FirestoreStore:
         dirty = [(monitor_id, ms) for monitor_id, ms in state.items()
                  if ms.is_dirty() and (wanted is None or monitor_id in wanted)]
         if self.uid is None:
-            return self._save_state_guarded(dirty, missing=missing, require=require, rejected=rejected)
+            return self._save_state_guarded(dirty, missing=missing, require=require, rejected=rejected,
+                                            expect=expect)
         writes = []
         for monitor_id, ms in dirty:
             owner = self.uid or _owner_of.get(monitor_id, "")
@@ -1027,7 +1240,8 @@ class _FirestoreStore:
     def _save_state_guarded(self, dirty: list[tuple[str, MonitorState]], *,
                             missing: set[str] | None = None,
                             require: dict[str, Callable[[Monitor | None], str]] | None = None,
-                            rejected: dict[str, str] | None = None) -> dict[str, str]:
+                            rejected: dict[str, str] | None = None,
+                            expect: set[str] | None = None) -> dict[str, str]:
         """The worker's state save: a record is written only together with
         proof, inside one read-write transaction, that its monitor exists —
         and, for a record in ``require`` (an alert's reservation), that the
@@ -1064,6 +1278,18 @@ class _FirestoreStore:
                         reason = check(_stored_monitor(mid, doc))
                         if reason:
                             refused[mid] = reason
+                # An alert's own writes are a compare-and-set on the state
+                # document: read here, in this transaction, and written only
+                # if it is still what this worker loaded. A concurrent writer
+                # either changed it already ("changed") or makes Firestore
+                # abort this commit, and the retry reads it changed.
+                compare = [mid for mid, _ms in dirty if expect and mid in expect and mid not in refused]
+                if compare:
+                    held = self.client.get_many_in(tx, STATES, compare)
+                    loaded = dict(dirty)
+                    for mid in compare:
+                        if _comparable_state(held.get(mid)) != loaded[mid].loaded_as:
+                            refused[mid] = "changed"
                 if missing is not None:
                     missing.update(mid for mid, why in refused.items() if why == "missing")
                 if rejected is not None:
@@ -1689,11 +1915,27 @@ def expire_due_monitors(monitors: list[Monitor] | None = None, *, at: datetime |
         return monitors, []
     store = _backend()
     if not isinstance(store, _FirestoreStore):
+        # Each expiry is judged on the record as the file holds it now, under
+        # the file lock: a monitor extended (or stopped) since this list was
+        # read is not expired from the stale copy.
+        newly: list[Monitor] = []
+        current: dict[str, Monitor | None] = {}
         for m in candidates:
-            m.expire(at)
-            record_history(m, "EXPIRED", "Monitoring expired — reached the end time you set.")
-        save_monitors(monitors, mirror=mirror, changed=candidates)
-        return monitors, candidates
+            def decide(fresh: Monitor) -> dict[str, Any] | None:
+                if not (fresh.status.is_running and fresh.is_expired(at)):
+                    return None
+                fresh.expire(at)
+                data = fresh.to_dict()
+                return {key: data.get(key) for key in _FirestoreStore.FINISH_FIELDS}
+            stored, changed = store.update_monitor_fields(m.id, decide, mirror=mirror,
+                                                          message="chore: expire monitor")
+            current[m.id] = stored
+            if changed and stored is not None:
+                newly.append(stored)
+                record_history(stored, "EXPIRED", "Monitoring expired — reached the end time you set.")
+        invalidate_cache("monitors")
+        monitors = [stored for m in monitors if (stored := current.get(m.id, m)) is not None]
+        return monitors, newly
     # Firestore: each expiry is decided on the stored record and writes only
     # the lifecycle fields (see _FirestoreStore.finish_monitor), so a monitor
     # extended since this list was read stays running with its new end time.
@@ -1738,13 +1980,12 @@ def stop_monitor(monitor_id: str, *, at: datetime | None = None, mirror: bool = 
     Hiding it in the UI would not be enough — the worker reads the store, so
     stopping has to change what the worker sees.
     """
-    monitors = load_monitors()
-    target = next((m for m in monitors if m.id == monitor_id), None)
-    if target is None:
-        # Not this account's (or gone): a harmless no-op, as always.
-        return None
     store = _backend()
     if isinstance(store, _FirestoreStore):
+        monitors = load_monitors()
+        if not any(m.id == monitor_id for m in monitors):
+            # Not this account's (or gone): a harmless no-op, as always.
+            return None
         # Only the lifecycle fields, on the stored version: a sibling event the
         # worker stored meanwhile is kept, a deletion is not undone.
         stored, changed = store.finish_monitor(monitor_id, at=at or now_ist(), expired=False)
@@ -1753,10 +1994,75 @@ def stop_monitor(monitor_id: str, *, at: datetime | None = None, mirror: bool = 
             return stored
         target = stored
     else:
-        target.stop(at)
-        save_monitors(monitors, mirror=mirror, changed=[target])
+        # The JSON store reads the file itself, under its lock and strictly:
+        # never the cached list, which hides a malformed file as "not here".
+        def decide(monitor: Monitor) -> dict[str, Any] | None:
+            if not monitor.status.is_running:
+                return None                            # already finished
+            monitor.stop(at)
+            data = monitor.to_dict()
+            return {key: data.get(key) for key in _FirestoreStore.FINISH_FIELDS}
+
+        stored, changed = store.update_monitor_fields(monitor_id, decide, mirror=mirror,
+                                                      message="chore: stop monitor")
+        invalidate_cache("monitors")
+        if stored is None or not changed:
+            return stored
+        target = stored
     record_history(target, "STOPPED", "Monitoring stopped — you stopped this alert.")
     return target
+
+
+def record_retry(monitor_id: str, *, ok: bool, message: str = "", at: datetime | None = None,
+                 mirror: bool = True) -> Monitor | None:
+    """Record the app's "check again": on success the request time is set and
+    the problem cleared; on failure a RETRY_FAILED problem is set. Only those
+    fields are written, on the stored record (never the page's copy), so an
+    extension, stop or sibling event saved meanwhile stands and a deleted
+    monitor is not recreated. Returns the stored monitor, or None when it is
+    gone or not this account's."""
+    at = at or now_ist()
+
+    def apply(monitor: Monitor) -> None:
+        if ok:
+            monitor.first_check_requested_at = at
+            monitor.clear_problem()
+        else:
+            monitor.set_problem("RETRY_FAILED", f"Starting the worker on demand failed — {message}", at)
+
+    def allowed(target: Monitor) -> None:
+        if _signed_in_scope() is not None and target.is_running():
+            # Firestore's rules judge the whole running monitor on any update:
+            # a monitor saved before today's limits would be refused. Say why
+            # here, as a message, the way saving it whole always did.
+            policy.assert_affordable(target)
+            problem = policy.shape_problem(target)
+            if problem:
+                raise policy.MonitorNotAllowed(f"That monitor can't be saved: {problem}.")
+
+    store = _backend()
+    if isinstance(store, _FirestoreStore):
+        # Fresh, never the page's cached list: the ownership check must be current.
+        invalidate_cache("monitors")
+        target = next((m for m in load_monitors() if m.id == monitor_id), None)
+        if target is None:
+            return None                                # not this account's, or gone
+        allowed(target)
+        stored = store.update_retry_fields(monitor_id, apply)
+        invalidate_cache("monitors")
+        return stored
+
+    # The JSON store judges the record it reads under its lock (strictly: a
+    # malformed file raises StoreWriteError instead of reading as "gone").
+    def decide(monitor: Monitor) -> dict[str, Any]:
+        allowed(monitor)
+        apply(monitor)
+        data = monitor.to_dict()
+        return {key: data.get(key) for key in _FirestoreStore.RETRY_FIELDS}
+
+    stored, _ = store.update_monitor_fields(monitor_id, decide, mirror=mirror, message="chore: record retry")
+    invalidate_cache("monitors")
+    return stored
 
 
 def extend_monitor(monitor_id: str, hours: int = 24, *, mirror: bool = True) -> Monitor | None:
@@ -1858,6 +2164,31 @@ def purge_user_data(*, mirror: bool = True) -> dict[str, int]:
 # ──────────────────────────────────────────────────────────────────────────
 # Observed state
 # ──────────────────────────────────────────────────────────────────────────
+#: A target's alert email, durably, across workers:
+#:
+#: * ``""`` — nothing in flight: eligible when a check finds it owed (this is
+#:   also where a *definite* SMTP failure returns, so the next check retries);
+#: * ``"sending"`` — reserved and marked; nothing has been handed to Gmail yet;
+#: * ``"submitting"`` — logged in to Gmail and about to hand the message over:
+#:   from here acceptance may be unknowable;
+#: * ``"sent"`` — Gmail accepted it (250): never sent again;
+#: * ``"uncertain"`` — the connection dropped after the message was handed
+#:   over (or a worker died then): never resent automatically — it may have
+#:   arrived — and surfaced through the GitHub fallback instead.
+#:
+#: A ``sending`` or ``submitting`` mark older than
+#: :data:`monitor.checker.DELIVERY_STALE` was left by a worker that died: the
+#: next check re-arms the first (nothing left the worker) and settles the
+#: second as ``uncertain``.
+DELIVERY_STATES = ("", "sending", "submitting", "sent", "uncertain")
+
+
+def _same_listing(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Two observations of one target showing the same thing on sale."""
+    keys = ("kind", "time_labels", "date_codes", "date_code", "categories")
+    return all(a.get(k) == b.get(k) for k in keys)
+
+
 @dataclass
 class TargetState:
     """What we last *observed* for one theatre+format target.
@@ -1881,9 +2212,117 @@ class TargetState:
     notified_at: datetime | None = None
     notified_showtime_keys: list[str] = field(default_factory=list)
     new_showtime_notice_at: datetime | None = None
+    #: Where this target's alert email stands (see :data:`DELIVERY_STATES`).
+    delivery: str = ""
+    #: When ``delivery`` last changed — how a later worker tells an attempt
+    #: still in flight from one whose worker died.
+    delivery_at: datetime | None = None
+    #: Every observed ticket alert of this target not yet settled, oldest
+    #: first — each ``{"change": Change.to_dict(), "status": …, "fallback": …}``:
+    #:
+    #: * ``status`` "owed": its email has not gone out (worker died before
+    #:   handing it over, or the send definitely failed); "inflight": carried
+    #:   by the email being sent now; "uncertain": carried by an email Gmail
+    #:   may have accepted — never resent, kept only until its fallback is out.
+    #: * ``fallback``: a GitHub issue it still owes ("failed"/"uncertain"),
+    #:   cleared only once GitHub confirmed it.
+    #:
+    #: Each email carries every owed observation of its target (the newest
+    #: as the alert, older ones named with their times) and its confirmed
+    #: delivery settles exactly those; one never stands in for another it
+    #: did not carry. Private: it lives only in the state store.
+    observations: list[dict[str, Any]] = field(default_factory=list)
+
+    # ── observation bookkeeping ────────────────────────────────────────
+    def owed_observations(self) -> list[dict[str, Any]]:
+        return [o for o in self.observations if o.get("status") == "owed"]
+
+    def carry(self, change: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """Mark every owed observation as carried by the email about to go
+        out, adding ``change`` (a new live observation) to them. Returns
+        the earlier ones' snapshots (oldest first) for the email to name."""
+        owed = self.owed_observations()
+        earlier = [o["change"] for o in owed]
+        for o in owed:
+            o["status"] = "inflight"
+        if change is not None:
+            snap = {k: v for k, v in change.items() if k != "earlier"}
+            same = owed[-1] if owed and _same_listing(owed[-1]["change"], snap) else None
+            if same is not None:
+                # Coalesced: the same listing seen again (a retry while the
+                # tickets stay up). Its first sighting and details are kept;
+                # only when it was last seen moves.
+                same["change"]["last_seen_at"] = snap.get("detected_at")
+            elif not any(o["change"].get("detected_at") == snap.get("detected_at") for o in self.observations):
+                self.observations.append({"change": snap, "status": "inflight", "fallback": ""})
+        return earlier
+
+    def settle_carried(self) -> None:
+        """Confirmed delivered: drop exactly the observations it carried."""
+        self.observations = [o for o in self.observations if o.get("status") != "inflight"]
+
+    def fail_carried(self) -> None:
+        """Definitely not sent: owed again, with the GitHub fallback owed."""
+        for o in self.observations:
+            if o.get("status") == "inflight":
+                o["status"], o["fallback"] = "owed", "failed"
+
+    def release_carried(self) -> None:
+        """The worker died before handing it over: owed again, as it was."""
+        for o in self.observations:
+            if o.get("status") == "inflight":
+                o["status"] = "owed"
+
+    def uncertain_carried(self) -> None:
+        """Possibly delivered: never resent; each owes its fallback."""
+        for o in self.observations:
+            if o.get("status") == "inflight":
+                o["status"], o["fallback"] = "uncertain", "uncertain"
+
+    def fallback_group(self) -> tuple[dict[str, Any], str] | None:
+        """The one GitHub issue this target owes, or None: named after its
+        oldest observation still owing a fallback, listing when every one was
+        seen, and saying "uncertain" if any of them is."""
+        owing = [o for o in self.observations if o.get("fallback")]
+        if not owing:
+            return None
+        snap = dict(owing[0]["change"])
+        times = []
+        for o in owing:
+            times += [o["change"].get("detected_at"), o["change"].get("last_seen_at")]
+        snap["earlier"] = [t for t in dict.fromkeys(times) if t and t != snap.get("detected_at")]
+        status = "uncertain" if any(o["fallback"] == "uncertain" for o in owing) else "failed"
+        return snap, status
+
+    def fallback_published(self) -> None:
+        for o in self.observations:
+            o["fallback"] = ""
+        self.observations = [o for o in self.observations if o.get("status") != "uncertain"]
+
+    @staticmethod
+    def _read_observations(raw: dict[str, Any]) -> list[dict[str, Any]]:
+        out = []
+        for o in raw.get("observations", []) or []:
+            if isinstance(o, dict) and isinstance(o.get("change"), dict):
+                status = o.get("status") if o.get("status") in ("owed", "inflight", "uncertain") else "owed"
+                fb = o.get("fallback") if o.get("fallback") in ("failed", "uncertain") else ""
+                out.append({"change": dict(o["change"]), "status": status, "fallback": fb})
+        legacy = raw.get("alert")
+        if not out and isinstance(legacy, dict) and legacy:
+            # A single-alert record from an earlier build: one observation.
+            fb = raw.get("fallback") if raw.get("fallback") in ("failed", "uncertain") else ""
+            delivery = raw.get("delivery")
+            status = ("inflight" if delivery in ("sending", "submitting")
+                      else "uncertain" if fb == "uncertain" or delivery == "uncertain" else "owed")
+            out.append({"change": dict(legacy), "status": status, "fallback": fb})
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            **({"delivery": self.delivery, "delivery_at": to_iso(self.delivery_at)} if self.delivery else {}),
+            **({"observations": [{"change": dict(o["change"]), "status": o["status"],
+                                  "fallback": o.get("fallback", "")} for o in self.observations]}
+               if self.observations else {}),
             "availability": self.availability.value,
             "since": to_iso(self.since),
             "showtime_keys": self.showtime_keys,
@@ -1923,6 +2362,9 @@ class TargetState:
             notified_at=parse_iso(raw.get("notified_at")),
             notified_showtime_keys=list(raw.get("notified_showtime_keys", [])),
             new_showtime_notice_at=parse_iso(raw.get("new_showtime_notice_at")),
+            delivery=str(raw.get("delivery") or "") if raw.get("delivery") in DELIVERY_STATES else "",
+            delivery_at=parse_iso(raw.get("delivery_at")),
+            observations=cls._read_observations(raw),
         )
 
     def may_announce_new_showtimes(self, at: datetime) -> bool:
@@ -2058,7 +2500,8 @@ def load_state() -> dict[str, MonitorState]:
 def save_state(state: dict[str, MonitorState], *, mirror: bool = True,
                only: Iterable[str] | None = None, missing: set[str] | None = None,
                require: dict[str, Callable[[Monitor | None], str]] | None = None,
-               rejected: dict[str, str] | None = None) -> dict[str, str]:
+               rejected: dict[str, str] | None = None,
+               expect: Iterable[str] | None = None) -> dict[str, str]:
     """``only`` (Firestore): write just these monitors' records, if changed.
     The JSON store writes its whole file from ``state`` either way.
 
@@ -2067,7 +2510,13 @@ def save_state(state: dict[str, MonitorState], *, mirror: bool = True,
     existence in the same transaction as the write) or a ``require`` check's
     reason (``require[id](monitor as stored now)`` returns '' to allow).
     Refusals are added to ``rejected`` as soon as they are known, even if a
-    later write fails. Missing IDs are also added to ``missing``."""
+    later write fails. Missing IDs are also added to ``missing``.
+
+    ``expect`` (an alert's own writes): those records are written only if the
+    store still holds exactly what each record's ``loaded_as`` says — read
+    and written in one transaction (Firestore) or under one file lock
+    (JSON). Otherwise "changed": another worker got there first, and the
+    caller must not send."""
     invalidate_cache("state")
     wanted = None if only is None else set(only)
     guards = {mid: ms.observation_guard for mid, ms in state.items()
@@ -2075,7 +2524,8 @@ def save_state(state: dict[str, MonitorState], *, mirror: bool = True,
               and (wanted is None or mid in wanted)}
     guards.update(require or {})
     return _backend().save_state(state, mirror=mirror, only=wanted, missing=missing,
-                                 require=guards or None, rejected=rejected) or {}
+                                 require=guards or None, rejected=rejected,
+                                 expect=set(expect) if expect else None) or {}
 
 
 def sweep_orphan_states(candidates: list[str]) -> list[str]:
@@ -2189,6 +2639,8 @@ __all__ = [
     "delete_all_monitors",
     "delete_monitor",
     "expire_due_monitors",
+    "record_retry",
+    "StoreWriteError",
     "EXTENSION_DAYS",
     "Extension",
     "extend_monitor_by",

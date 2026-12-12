@@ -2485,6 +2485,7 @@ def github_issues(monkeypatch):
 
     api = FakeGitHub()
     monkeypatch.setattr(fallback, "_announced", set())
+    monkeypatch.setattr(fallback, "_published", {})
     monkeypatch.setattr(fallback, "_default_api", lambda: api)
     return api
 
@@ -2542,6 +2543,7 @@ def test_a_github_outage_does_not_disturb_the_email_retry(firestore, monkeypatch
     from tests.test_email_fallback import FakeGitHub
 
     monkeypatch.setattr(fallback, "_announced", set())
+    monkeypatch.setattr(fallback, "_published", {})
     monkeypatch.setattr(fallback, "_default_api", lambda: FakeGitHub(fail=True))
     bms = BookMyShow(monkeypatch)
     bms.publish_dolby()

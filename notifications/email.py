@@ -24,8 +24,9 @@ from datetime import datetime
 from email.message import EmailMessage
 from email.utils import formataddr
 from html import escape
+from typing import Callable
 
-from config.timezone import fmt_date_code, fmt_datetime, fmt_time, now_ist
+from config.timezone import fmt_date_code, fmt_datetime, fmt_time, now_ist, parse_iso
 from monitor.changes import Change, ChangeKind
 from monitor.models import Monitor, describe_date_codes
 from monitor.policy import InvalidRecipient, normalise_recipient
@@ -272,7 +273,8 @@ def _port(route: str) -> int:
     return SMTP_PORT if route == "ssl" else SMTP_STARTTLS_PORT
 
 
-def _deliver(msg: EmailMessage | None, address: str, password: str, route: str = "ssl") -> None:
+def _deliver(msg: EmailMessage | None, address: str, password: str, route: str = "ssl",
+             before_submit: Callable[[], None] | None = None) -> None:
     accepted = False
     uncertain = None
     server = None
@@ -286,6 +288,11 @@ def _deliver(msg: EmailMessage | None, address: str, password: str, route: str =
                 # A login check: QUIT on the way out, no message.
                 accepted = True
                 return
+            if before_submit is not None:
+                # Logged in, nothing handed over yet: the caller records that
+                # the message is about to go. If it cannot, it raises and the
+                # message is not sent — a definite failure, safe to retry.
+                before_submit()
             stage = "send"
             try:
                 server.send_message(msg)
@@ -306,7 +313,8 @@ def _deliver(msg: EmailMessage | None, address: str, password: str, route: str =
         raise _failure(exc, stage, server) from None
 
 
-def send_email(to: str, subject: str, html: str, text: str) -> None:
+def send_email(to: str, subject: str, html: str, text: str, *,
+               before_submit: Callable[[], None] | None = None) -> None:
     if not (to or "").strip():
         raise NotificationError("No recipient address configured for this monitor.")
     # Exactly one bare address, checked here — the last step before Gmail —
@@ -325,7 +333,7 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
     msg.set_content(text)
     msg.add_alternative(html, subtype="html")
 
-    _over_either_port(msg, address, password)
+    _over_either_port(msg, address, password, before_submit)
     print(f"[email] sent '{subject}' to {_mask(to)}")
 
 
@@ -340,17 +348,18 @@ def _usable_credentials() -> tuple[str, str]:
     return address, password
 
 
-def _over_either_port(msg: EmailMessage | None, address: str, password: str) -> str:
+def _over_either_port(msg: EmailMessage | None, address: str, password: str,
+                      before_submit: Callable[[], None] | None = None) -> str:
     """465 first; if that fails before any credential was offered, 587 with
     STARTTLS. Nothing after AUTH is retried here — the caller owns that."""
     try:
-        _deliver(msg, address, password, "ssl")
+        _deliver(msg, address, password, "ssl", before_submit)
         return f"{SMTP_HOST}:{SMTP_PORT}"
     except _BeforeLogin as first:
         print(f"[email] {first} Trying port {SMTP_STARTTLS_PORT} (STARTTLS).")
         _sleep(CONNECT_RETRY_PAUSE)
         try:
-            _deliver(msg, address, password, "starttls")
+            _deliver(msg, address, password, "starttls", before_submit)
         except _BeforeLogin as second:
             # Callers see a plain NotificationError, as before.
             raise NotificationError(f"{second} (Port {SMTP_PORT} first: {first})") from None
@@ -449,10 +458,12 @@ def _mask(address: str) -> str:
 # ──────────────────────────────────────────────────────────────────────────
 # Messages
 # ──────────────────────────────────────────────────────────────────────────
-def send_change_email(monitor: Monitor, change: Change) -> None:
-    """The notification the whole app exists to deliver."""
+def send_change_email(monitor: Monitor, change: Change, *,
+                      before_submit: Callable[[], None] | None = None) -> None:
+    """The notification the whole app exists to deliver. ``before_submit``
+    runs once logged in to Gmail, just before the message is handed over."""
     subject, html, text = render_change(monitor, change)
-    send_email(monitor.notify_email, subject, html, text)
+    send_email(monitor.notify_email, subject, html, text, before_submit=before_submit)
 
 
 def render_change(monitor: Monitor, change: Change) -> tuple[str, str, str]:
@@ -469,7 +480,10 @@ def render_change(monitor: Monitor, change: Change) -> tuple[str, str, str]:
 
     categories = ", ".join(change.categories)
     already = live and categories and change.already_open
-    subject = (
+    if change.historical:
+        seen = fmt_datetime(detected)
+        subject = f"Tickets WERE available ({seen} IST) — {title} at {change.venue_name}"
+    subject = subject if change.historical else (
         f"ALREADY AVAILABLE — {categories} — {title} at {change.venue_name}"
         if already
         else f"{categories} AVAILABLE — {title} at {change.venue_name}"
@@ -479,13 +493,18 @@ def render_change(monitor: Monitor, change: Change) -> tuple[str, str, str]:
         else f"New showtime — {title} at {change.venue_name}"
     )
 
-    eyebrow = (
+    eyebrow = "TICKETS WERE AVAILABLE — DELAYED ALERT" if change.historical else (
         "ALREADY AVAILABLE WHEN THIS WATCH STARTED" if already
         else f"{categories} AVAILABLE" if categories
         else "TICKETS ARE LIVE"
     ) if live else "NEW SHOWTIME"
     lede = (
-        f"Seats in {categories} were already available when this watch started — this is where things "
+        f"This alert is late. TicketRadar saw tickets available at {fmt_datetime(detected)} IST, but "
+        "its email could not go out then, and they were not seen on the latest check — they may have "
+        "sold out. This is a record of what was seen, not a claim that tickets are available now. "
+        "Check BookMyShow now."
+        if change.historical
+        else f"Seats in {categories} were already available when this watch started — this is where things "
         "stand now, not a new release. You'll be emailed again only if they sell out and come back."
         if already
         else f"Seats in {categories} just became bookable at the theatre, format and show you're watching."
@@ -494,6 +513,13 @@ def render_change(monitor: Monitor, change: Change) -> tuple[str, str, str]:
         if live
         else "A showtime that wasn't there on the last check has appeared."
     )
+    if change.earlier:
+        # Earlier observations of this target whose own alerts never went out:
+        # each kept and named, with the time it was seen.
+        seen_before = ", ".join(f"{fmt_datetime(t)} IST" for t in (parse_iso(x) for x in change.earlier) if t)
+        if seen_before:
+            lede += (f" Tickets were also seen here earlier, at {seen_before}, but those alerts could not "
+                     "be delivered then.")
     # Every showtime chip links somewhere real: the show-level link when the
     # platform published one, else the date's booking page. Anything that is
     # not a BookMyShow https URL is dropped rather than rendered.

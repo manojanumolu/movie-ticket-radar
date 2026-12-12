@@ -525,10 +525,10 @@ index d277f83..43346b8 100644
      """The worker's read: on Firestore, only ACTIVE monitors (see the store);
      on JSON, the file. Never cached — the worker has no session to cache in,
 diff --git a/notifications/email.py b/notifications/email.py
-index 3faa619..9965a5d 100644
+index 7a75400..9ff980a 100644
 --- a/notifications/email.py
 +++ b/notifications/email.py
-@@ -318,12 +318,7 @@ def send_email(to: str, subject: str, html: str, text: str) -> None:
+@@ -326,12 +326,7 @@ def send_email(to: str, subject: str, html: str, text: str, *,
          raise NotificationError(str(exc)) from None
  
      address, password = _usable_credentials()
@@ -540,9 +540,9 @@ index 3faa619..9965a5d 100644
 -    msg.add_alternative(html, subtype="html")
 +    msg = _message(address, to, subject, html, text)
  
-     _over_either_port(msg, address, password)
+     _over_either_port(msg, address, password, before_submit)
      print(f"[email] sent '{subject}' to {_mask(to)}")
-@@ -365,6 +360,64 @@ def verify_login() -> str:
+@@ -374,6 +369,64 @@ def verify_login() -> str:
      return _over_either_port(None, address, password)
  
  

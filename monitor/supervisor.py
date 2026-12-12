@@ -100,13 +100,30 @@ Snapshot = tuple[list, dict, set]
 
 @dataclass
 class Outcome:
-    verdict: str                     # idle | healthy | recovered | outage | unknown
+    verdict: str                     # idle | healthy | recovered | outage | degraded | unknown
     recoveries: int = 0
     notes: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
         return self.verdict in {"idle", "healthy", "recovered"}
+
+
+def _successor_vouches(snapshot, unknown: set[str], health, successors: list, at: datetime) -> bool:
+    """The running-successor shortcut: a successor in progress counts as
+    healthy only while nothing is due yet — and never while any ACTIVE record
+    is unreadable or the store could not be read at all: what cannot be read
+    cannot be vouched for by a worker merely running."""
+    if snapshot is None or unknown:
+        return False
+    return bool(health is not None and health.settled and not health.proven and health.waiting
+                and health.next_due is not None and health.next_due > at + POLL and successors)
+
+
+def _unreadable(snapshot: Snapshot) -> set[str]:
+    """ACTIVE monitor records that could not be read. Their checks cannot be
+    verified, so they never count as healthy, idle or absent."""
+    return set(snapshot[2]) if snapshot is not None else set()
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -195,39 +212,76 @@ def _running(snapshot: Snapshot, at: datetime) -> list:
     return [m for m in monitors if m.id not in unknown and m.is_running(at)]
 
 
-def _checked_after(snapshot: Snapshot, running: list, moment: datetime) -> datetime | None:
-    """The newest check of a running monitor recorded after ``moment``."""
-    _, states, _ = snapshot
-    seen = [s.last_check_at for m in running if (s := states.get(m.id)) is not None and s.last_check_at]
-    newest = max(seen, default=None)
-    return newest if newest is not None and newest > moment else None
+@dataclass
+class Health:
+    """Each running monitor judged on its own *successful* checks.
+
+    A check that failed (BookMyShow refused, timed out or answered in part)
+    still moves ``last_check_at`` but never ``last_success_at`` — so a worker
+    that keeps trying and failing is not progress, and one healthy monitor
+    cannot hide another that has not been checked successfully.
+    """
+
+    proven: list = field(default_factory=list)      # checked successfully after the baseline
+    waiting: list = field(default_factory=list)     # not due a check yet
+    pending: list = field(default_factory=list)     # due, still within WINDOW of becoming due
+    overdue: list = field(default_factory=list)     # due for longer than WINDOW, no success
+    newest_success: datetime | None = None          # the latest proven success
+    next_overdue: datetime | None = None            # when the first pending one turns overdue
+    next_due: datetime | None = None                # when the first waiting one becomes due
+
+    @property
+    def settled(self) -> bool:
+        """Nothing due is unproven."""
+        return not self.pending and not self.overdue
 
 
-def _next_due(snapshot: Snapshot, running: list) -> datetime | None:
-    """When the soonest running monitor is next due a check. Before that a
-    healthy worker has nothing to record, so a quiet store proves nothing."""
+def _assess(snapshot: Snapshot, running: list, baseline: datetime, at: datetime) -> Health:
     _, states, _ = snapshot
-    dues = []
+    health = Health()
     for monitor in running:
         state = states.get(monitor.id)
-        since = (state.last_check_at if state else None) or monitor.created_at
-        if since is None:
-            return None                     # never checked: due now
-        dues.append(since + timedelta(minutes=max(1, int(monitor.interval_minutes or 0))))
-    return min(dues, default=None)
+        success = state.last_success_at if state else None
+        if success is not None and success > baseline:
+            health.proven.append(monitor)
+            health.newest_success = max(filter(None, (health.newest_success, success)))
+            continue
+        interval = timedelta(minutes=max(1, int(monitor.interval_minutes or 0)))
+        due = (success or monitor.created_at or baseline) + interval
+        if due > at:
+            health.waiting.append(monitor)
+            health.next_due = min(filter(None, (health.next_due, due)))
+            continue
+        # Due. The handover's own delay is not the monitor's fault: lateness
+        # counts from the later of when it fell due and the handover.
+        late_from = max(due, baseline)
+        if at - late_from >= WINDOW:
+            health.overdue.append(monitor)
+        else:
+            health.pending.append(monitor)
+            health.next_overdue = min(filter(None, (health.next_overdue, late_from + WINDOW)))
+    return health
 
 
 def _stale(snapshot: Snapshot, running: list, at: datetime) -> list:
+    """Running monitors with no *successful* check for longer than the
+    watchdog's limit (max(20 min, 3 × interval))."""
     from monitor.watchdog import stale_after
 
     _, states, _ = snapshot
     out = []
     for monitor in running:
         state = states.get(monitor.id)
-        since = (state.last_check_at if state else None) or monitor.created_at
+        since = (state.last_success_at if state else None) or monitor.created_at
         if since is None or at - since > stale_after(monitor.interval_minutes):
             out.append(monitor)
     return out
+
+
+def _newest_success(snapshot: Snapshot, running: list) -> datetime | None:
+    _, states, _ = snapshot
+    seen = [s.last_success_at for m in running if (s := states.get(m.id)) is not None and s.last_success_at]
+    return max(seen, default=None)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -348,6 +402,24 @@ def _wait_for(api: Api, run_id: int, now, sleep, say) -> dict | None:
         sleep(POLL.total_seconds())
 
 
+def _degraded(api: Api, notify, recipients: list[str], unknown: set[str], say) -> Outcome:
+    """Unreadable ACTIVE records: monitoring them cannot be verified. Alerted
+    through the same one outage issue (bot-owned, deduplicated); counted,
+    never named — the issue is public."""
+    body = "\n".join([
+        f"{len(unknown)} running monitor record(s) could not be read from Firestore, so whether they are "
+        "being checked cannot be verified (the worker cannot check a record it cannot read either).",
+        "",
+        "Ticket availability for them is UNKNOWN: this is not a 'no tickets' result.",
+        "",
+        "Open My Monitors to see which monitor is affected; stopping and re-creating it fixes a malformed "
+        "record. This issue closes itself when every running monitor is checked successfully again.",
+    ])
+    say(f"::warning::[supervisor] {len(unknown)} ACTIVE monitor record(s) unreadable: degraded")
+    _alert(api, notify, recipients, body, say)
+    return Outcome("degraded")
+
+
 def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot],
               notify: Callable[[str, str, str], None], operator: Callable[[], str],
               now: Callable[[], datetime] = now_ist, sleep: Callable[[float], None] = time.sleep,
@@ -368,52 +440,63 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
             return Outcome("unknown")
         running = _running(snapshot, started)
         recipients = _recipients(snapshot, started, operator)
-        if not running:
+        unknown = _unreadable(snapshot)
+        if not running and not unknown:
             say("[supervisor] no running monitor: nothing to supervise")
             _resolve(api, notify, recipients, None, say)
             return Outcome("idle")
         stale = _stale(snapshot, running, started)
+        if unknown and not stale:
+            return _degraded(api, notify, recipients, unknown, say)
         if not stale:
-            say(f"[supervisor] {len(running)} running monitor(s), all checked recently")
-            _resolve(api, notify, recipients, _checked_after(snapshot, running, started - WINDOW), say)
+            say(f"[supervisor] {len(running)} running monitor(s), all checked successfully recently")
+            _resolve(api, notify, recipients, _newest_success(snapshot, running), say)
             return Outcome("healthy")
         baseline = started - WINDOW            # already overdue: recover now, alert on the first miss
-        say(f"[supervisor] {len(stale)} running monitor(s) without a check for longer than their limit")
+        say(f"[supervisor] {len(stale)} running monitor(s) without a successful check for longer than "
+            "their limit")
 
     outcome = Outcome("unknown")
-    deadline = max(baseline + WINDOW, started + RECOVERY_WAIT)
     last_kick = baseline
+    kicked_until = baseline                    # no outage while a recovery dispatch is given its chance
     runs: list[dict] | None = None
     looping = False
     snapshot = None
-    due: datetime | None = None
+    health: Health | None = None
     while True:
         at = now()
         snapshot = _read(read, say)
+        health = None
+        unknown: set[str] = set()
         if snapshot is not None:
             running = _running(snapshot, at)
-            if not running:
+            unknown = _unreadable(snapshot)
+            if not running and not unknown:
                 say("[supervisor] no running monitor (stopped or expired): nothing to supervise")
                 outcome.verdict = "idle"
                 return outcome
-            checked = _checked_after(snapshot, running, baseline)
-            if checked is not None:
+            health = _assess(snapshot, running, baseline, at)
+            if unknown and health.settled:
+                # Everything readable is fine; what cannot be read cannot be
+                # vouched for. Not healthy, not idle: degraded, alerted once.
+                degraded = _degraded(api, notify, _recipients(snapshot, at, operator), unknown, say)
+                degraded.recoveries = outcome.recoveries
+                return degraded
+            if health.settled and health.proven:
                 outcome.verdict = "recovered" if outcome.recoveries else "healthy"
-                say(f"[supervisor] {outcome.verdict}: a monitor was checked at {fmt_datetime(checked)} IST")
-                _resolve(api, notify, _recipients(snapshot, at, operator), checked, say)
+                say(f"[supervisor] {outcome.verdict}: {len(health.proven)} monitor(s) checked successfully "
+                    f"since the handover (latest {fmt_datetime(health.newest_success)} IST), "
+                    f"{len(health.waiting)} not due yet")
+                _resolve(api, notify, _recipients(snapshot, at, operator), health.newest_success, say)
                 return outcome
-            due = _next_due(snapshot, running)
-            if due is not None and due > baseline:
-                # Nothing is due yet, so no check can be expected before ``due``:
-                # the outage clock starts then, not when the run ended.
-                deadline = max(deadline, due + WINDOW)
         runs = _runs(api, say)
         if runs is not None:
             # The supervised run counts too: one still running holds the
             # workflow's queue, so dispatching beside it would only wait.
             active = [r for r in runs if r.get("status") in ACTIVE]
             looping = _crash_loop(runs, at)
-            if not active and at - last_kick >= GRACE:
+            only_unknown = snapshot is not None and not _running(snapshot, at) and _unreadable(snapshot)
+            if not active and at - last_kick >= GRACE and not only_unknown:
                 if looping:
                     if not any("crash loop" in n for n in outcome.notes):
                         outcome.notes.append("crash loop")
@@ -422,24 +505,27 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
                 elif outcome.recoveries < MAX_RECOVERIES:
                     outcome.recoveries += 1
                     last_kick = at
-                    say(f"::warning::[supervisor] no worker run queued or running and no check since "
-                        f"{fmt_datetime(baseline)} IST (recent: {_describe(runs)}); recovery dispatch "
+                    say(f"::warning::[supervisor] no worker run queued or running and no successful check "
+                        f"since {fmt_datetime(baseline)} IST (recent: {_describe(runs)}); recovery dispatch "
                         f"{outcome.recoveries} of {MAX_RECOVERIES}")
                     if _dispatch(api, say):
-                        deadline = max(deadline, at + RECOVERY_WAIT)
+                        kicked_until = at + RECOVERY_WAIT
             elif active:
-                # Only a successor is evidence. The supervised run may still
-                # read in_progress (a slow last step, or GitHub's own lag), and
-                # its checks all happened before this supervisor was started.
+                # Only a successor is evidence, and only while nothing is due:
+                # then no check can be expected yet. The supervised run may
+                # still read in_progress (a slow last step, or GitHub's lag).
                 successors = [r for r in active if r.get("status") == "in_progress"
                               and r.get("id") != after_run_id]
-                if snapshot is not None and due is not None and due > at + POLL and successors:
+                if _successor_vouches(snapshot, unknown, health, successors, at):
                     outcome.verdict = "healthy"
                     say(f"[supervisor] healthy: worker {_describe(successors, 1)} is running and no monitor "
-                        f"is due a check before {fmt_datetime(due)} IST")
+                        f"is due a check before {fmt_datetime(health.next_due)} IST")
                     return outcome
                 say(f"[supervisor] waiting: {_describe(active, 2)}")
-        if at >= min(deadline, started + MAX_SUPERVISE):
+        if health is not None and health.overdue and at >= kicked_until:
+            say(f"[supervisor] {len(health.overdue)} running monitor(s) overdue a successful check")
+            break
+        if at >= started + MAX_SUPERVISE:
             break
         sleep(POLL.total_seconds())
 

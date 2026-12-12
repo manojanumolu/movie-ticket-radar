@@ -31,6 +31,13 @@ APP_SCRIPT = str(Path(__file__).resolve().parent.parent / "app.py")
 # Isolated data directory
 # ──────────────────────────────────────────────────────────────────────────
 @pytest.fixture(autouse=True)
+def isolated_marker_state(tmp_path, monkeypatch):
+    """config.store's local-write markers live in a per-user state folder;
+    each test gets its own, never the real one (child processes inherit it)."""
+    monkeypatch.setenv("TICKETRADAR_STATE_DIR", str(tmp_path / "marker-state"))
+
+
+@pytest.fixture(autouse=True)
 def fresh_relist_memory():
     """Discovery remembers, per process, cities to re-list (``_RELIST``);
     each test starts as a new worker process would."""

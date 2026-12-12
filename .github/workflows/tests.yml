@@ -38,6 +38,22 @@ jobs:
       - name: Known vulnerabilities in the pinned dependencies
         run: pip-audit --require-hashes -r ci/requirements-worker.lock --progress-spinner off
 
+  # Real Windows validation of the local JSON file lock (config/filelock.py:
+  # msvcrt on Windows). Only that test file; no secrets, read-only token.
+  windows-filelock:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r ci/requirements-dev.lock
+      - name: Real Windows file locking
+        run: python -m pytest -q -rA --noconftest -p no:cacheprovider --timeout=300 -W error::pytest.PytestUnhandledThreadExceptionWarning tests/test_filelock_windows.py
+
   candidate-pytest:
     runs-on: ubuntu-latest
     timeout-minutes: 20
