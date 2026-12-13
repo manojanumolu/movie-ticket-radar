@@ -81,6 +81,10 @@ HISTORICAL_ALERTS = ["monitor/changes.py"]
 #: One cross-platform lock for every writer of the local JSON data files
 #: (config.filelock, taken by config.store.write_json and the read-through).
 LOCAL_FILE_LOCKING = ["config/filelock.py", "config/store.py"]
+#: A running monitor whose checks stopped reporting reads CHECKS DELAYED on
+#: its card, its detail view and the Home radar (ui/components.py is listed
+#: above; display only).
+STALE_CHECK_STATUS = ["ui/detail.py", "ui/home.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -91,7 +95,7 @@ def test_production_runtime_files_match_the_baseline():
                              + CATALOGUE_SCHEDULE + CATALOGUE_NEXT_SYNC_DISPLAY
                              + ALLU_FAILURE_ALERTS + MONITOR_WATCHDOG
                              + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR + HISTORICAL_ALERTS
-                             + LOCAL_FILE_LOCKING), changed
+                             + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
