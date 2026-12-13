@@ -155,12 +155,14 @@ def test_every_phase_the_worker_can_report_reaches_the_browser(live, availabilit
 
 def test_the_panel_re_reads_rather_than_trusting_its_argument():
     """Pins the shape of the fix: the fragment asks the store for the
-    displayed monitor's state, and falls back to the argument only if the
-    read gives nothing."""
+    displayed monitor's state — in the same read as every other monitor that
+    can supply Home's banner or radar (PR #33) — and falls back to the
+    argument only if the read gives nothing."""
     import app
 
     source = inspect.getsource(app.live_monitor_panel)
-    assert "load_states_for([monitor.id])" in source
+    assert "load_states_for(list(dict.fromkeys([monitor.id, *sources])))" in source
+    assert "fresh = fresh_states.get(monitor.id, state)" in source
     assert "C.active_monitor_card(monitor, fresh)" in source
     assert "C.target_rows(monitor, fresh)" in source
     assert app.live_monitor_panel.__wrapped__ is not None      # still a fragment

@@ -241,18 +241,57 @@ def crafts_strip(keys: tuple[str, ...] = STRIP) -> str:
     return f'<div class="tr-home-strip" aria-label="The crafts of filmmaking">{marks}</div>'
 
 
-def radar_state(monitors: list[Monitor], states: dict[str, MonitorState]) -> str:
-    active = [m for m in monitors if m.is_running()]
-    live = any(ts.availability is Availability.AVAILABLE
-               for m in active for ts in states.get(m.id, MonitorState()).targets.values())
-    return "success" if live else ("scanning" if active else "idle")
+def radar_state(monitors: list[Monitor], states: dict[str, MonitorState], *, at=None) -> str:
+    """The hero radar's mood, from the same phases the cards show: it glows
+    only for a current "tickets available", and does not sweep for monitors
+    whose checks have stopped reporting (``phase_for`` → stale)."""
+    phases = [C.phase_for(m, states.get(m.id, MonitorState()), at=at).key
+              for m in monitors if m.is_running(at)]
+    if "available" in phases:
+        return "success"
+    return "scanning" if any(p != "stale" for p in phases) else "idle"
 
 
-def hero_radar_markup(monitors: list[Monitor], states: dict[str, MonitorState]) -> str:
+def live_status(monitors: list[Monitor], states: dict[str, MonitorState], *, at=None) -> tuple:
+    """(radar state, (monitor id, target key) of the live banner or None), from
+    the same freshness-aware phases the cards show: an AVAILABLE whose last
+    successful check is too old is neither a glow nor a banner."""
+    live = None
+    for m in monitors:
+        keys = C.live_target_keys(m, states.get(m.id, MonitorState()), at)
+        if keys:
+            live = (m.id, keys[0])
+            break
+    return radar_state(monitors, states, at=at), live
+
+
+def banner_sources(snapshot) -> list[str]:
+    """Every monitor that can supply Home's radar or live banner: each running
+    monitor in the page's snapshot — not only the rail's first one."""
+    if not isinstance(snapshot, tuple):
+        return []
+    return [m.id for m in snapshot[1][0] if m.is_running()]
+
+
+def status_changed(shown, page, snapshot, fresh_states: dict[str, MonitorState], *, at=None) -> bool:
+    """Would Home's radar or live banner read differently now? Judged at this
+    moment with ``fresh_states`` — the current state of *every* banner
+    source (``banner_sources``) — over the page's own snapshot
+    (``(uid, (monitors, states, history, settings))``). A result that has aged
+    past current, a target that went live, or the banner's own monitor going
+    SOLD OUT on any of them is caught; nothing else causes a redraw. Only
+    Home's own status."""
+    if shown is None or page != "Home" or not isinstance(snapshot, tuple):
+        return False
+    monitors, states = snapshot[1][0], snapshot[1][1]
+    return live_status(monitors, {**states, **fresh_states}, at=at) != shown
+
+
+def hero_radar_markup(monitors: list[Monitor], states: dict[str, MonitorState], *, mood: str | None = None) -> str:
     """The radar over the hero's empty top-right, its sweep across the
     hero, clipped to the hero's own box. Pointer-transparent: the hero
     beneath is untouched."""
-    state = radar_state(monitors, states)
+    state = mood if mood is not None else radar_state(monitors, states)
     return (f'<div class="tr-hero-radar" data-state="{state}" aria-hidden="true">'
             f'<div class="scan"></div>{radar.svg(size=120, state=state, label="", cls="home")}</div>')
 
@@ -356,8 +395,8 @@ def step_icon_css(step: int) -> None:
            f'{{ background-image:{_icon_uri(name)}; }}</style>')
 
 
-def hero_radar(monitors, states) -> None:
-    C.html(hero_radar_markup(monitors, states))
+def hero_radar(monitors, states, *, mood: str | None = None) -> None:
+    C.html(hero_radar_markup(monitors, states, mood=mood))
 
 
 def band() -> None:

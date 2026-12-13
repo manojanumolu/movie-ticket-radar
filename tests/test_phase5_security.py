@@ -267,7 +267,22 @@ def test_a_refresh_google_refuses_ends_the_session(bare, monkeypatch, code):
 
 
 def test_a_network_failure_during_refresh_keeps_the_session(bare, monkeypatch):
-    _signed_in(bare)
+    """The session stays — but an ID token already past its expiry is never
+    handed out (PR #33 review): the request fails as a passing credential
+    failure instead. A token still inside its life is used as before."""
+    _signed_in(bare)                                   # expired a second ago
+
+    def offline(self, token):
+        raise AuthError("offline", "network", 0)
+
+    monkeypatch.setattr(firebase.FirebaseAuth, "refresh", offline)
+    with pytest.raises(session.TokenUnavailable):
+        session.id_token()
+    assert session.current_user() is not None
+
+
+def test_a_network_failure_with_a_still_valid_token_keeps_using_it(bare, monkeypatch):
+    _signed_in(bare, expires_in=60)                    # inside the refresh margin, not expired
 
     def offline(self, token):
         raise AuthError("offline", "network", 0)

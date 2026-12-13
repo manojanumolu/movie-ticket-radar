@@ -57,7 +57,7 @@ from config.timezone import fmt_datetime, fmt_time, now_ist  # noqa: E402
 from monitor import catalogue  # noqa: E402
 from monitor import dispatch as dispatcher  # noqa: E402
 from monitor import policy  # noqa: E402
-from monitor.models import ANY_FORMAT, Availability, Monitor, MonitorStatus, TheatreTarget  # noqa: E402
+from monitor.models import ANY_FORMAT, Monitor, MonitorStatus, TheatreTarget  # noqa: E402
 from monitor import state as state_store  # noqa: E402
 from monitor.state import (  # noqa: E402
     MonitorLimitError,
@@ -201,8 +201,13 @@ def refresh_from_github() -> None:
 #: The last view this session drew, with the UID it was read for.
 VIEW_KEY = "_tr_view_snapshot"
 
+#: The only pages that show history: Home (the rail's "Recent history") and
+#: History. Everywhere else the read is skipped — on Firestore it is a query
+#: over every one of the account's history records, sorted to keep 50.
+HISTORY_PAGES = frozenset({"Home", "History"})
 
-def load_view():
+
+def load_view(page: str = "Home"):
     """Persisted config + state + settings, expiring anything past its end time.
 
     Expiry runs here as well as in the worker, so a monitor can never look
@@ -226,14 +231,22 @@ def load_view():
     card is unaffected either way: it re-reads its own monitor's state on its
     own thirty-second fragment.
     """
-    if flow.take_ui_only():
+    needs_history = page in HISTORY_PAGES
+    if st.session_state.pop(HOME_REFRESH_KEY, False):
+        # The rail fragment saw Home's status change: draw the same fresh state.
+        flow.take_ui_only()
+        state_store.invalidate_cache("state")
+    elif flow.take_ui_only():
         snapshot = st.session_state.get(VIEW_KEY)
-        if isinstance(snapshot, tuple) and snapshot[0] == auth_session.current_uid():
+        if (isinstance(snapshot, tuple) and snapshot[0] == auth_session.current_uid()
+                and (snapshot[1][2] is not None or not needs_history)):
             return snapshot[1]
     refresh_from_github()
-    data = state_store.load_many("monitors", "state", "history", "settings")
+    kinds = ("monitors", "state", "history", "settings") if needs_history else ("monitors", "state", "settings")
+    data = state_store.load_many(*kinds)
     monitors, _ = expire_due_monitors(data["monitors"], mirror=mirrored())
-    view = (monitors, data["state"], data["history"], data["settings"])
+    # ``None``: not read on this page (never an empty history standing in for it).
+    view = (monitors, data["state"], data.get("history"), data["settings"])
     st.session_state[VIEW_KEY] = (auth_session.current_uid(), view)
     return view
 
@@ -640,6 +653,33 @@ def problem_panel(monitor: Monitor, state: MonitorState) -> None:
 # ──────────────────────────────────────────────────────────────────────────
 # Right rail
 # ──────────────────────────────────────────────────────────────────────────
+#: What Home last drew for the hero radar and the live banner (see
+#: ``home_live_status``), so the rail's 30-second fragment can tell when it
+#: has gone out of date.
+HOME_STATUS_KEY = "_tr_home_status"
+#: Set by the rail fragment when it asks for a whole-app run because Home's
+#: status changed: that run's ``load_view`` reads state fresh (once), so it
+#: draws what the fragment saw. The fragment itself never touches the cache.
+HOME_REFRESH_KEY = "_tr_home_refresh"
+
+
+def _renewal_pending(exc: BaseException) -> bool:
+    """The session's ID token has expired and could not be renewed just now
+    (``auth.session.TokenUnavailable``): raised directly where the token is
+    read outside the Firestore client (the parallel page read), or wrapped by
+    the client as exactly this credential failure. Anything else — another
+    credential failure, a real Firestore error — is not this, and surfaces."""
+    if isinstance(exc, auth_session.TokenUnavailable):
+        return True
+    return isinstance(exc, FirestoreError) and "credential unavailable (TokenUnavailable)" in str(exc)
+
+
+def _home_status_changed(fresh_states: dict[str, MonitorState]) -> bool:
+    """See ``home.status_changed``: this session's page, snapshot and drawn status."""
+    return home.status_changed(st.session_state.get(HOME_STATUS_KEY), st.session_state.get("page"),
+                               st.session_state.get(VIEW_KEY), fresh_states)
+
+
 @st.fragment(run_every=30)
 def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
     """The rail's live region, on its own 30s cycle (DESIGN-SPEC §10).
@@ -661,7 +701,26 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
     already uses. Not a page load: no monitors, no history, no settings, no
     catalogue, and nothing here disturbs the read cache those use.
     """
-    fresh = state_store.load_states_for([monitor.id]).get(monitor.id, state)
+    # One read for the rail's monitor and every other monitor that can supply
+    # Home's radar or live banner (any running one, not only this first one).
+    sources = home.banner_sources(st.session_state.get(VIEW_KEY))
+    try:
+        fresh_states = state_store.load_states_for(list(dict.fromkeys([monitor.id, *sources])))
+    except (FirestoreError, auth_session.TokenUnavailable) as exc:
+        if not _renewal_pending(exc):
+            raise
+        # Sign-in renewal pending: keep showing the last state, judge nothing
+        # new, and try again on the next tick. Never a crash, never empty.
+        fresh_states = {}
+        st.caption("Sign-in is being renewed — showing the last update.")
+    fresh = fresh_states.get(monitor.id, state)
+    if fresh_states and _home_status_changed(fresh_states):
+        # The hero radar and the live banner sit outside this fragment (their
+        # layout depends on it); one whole-app run redraws them. That run reads
+        # state fresh (see HOME_REFRESH_KEY), so it draws what this read saw — and,
+        # with this check inline in it, agrees with itself: never a loop.
+        st.session_state[HOME_REFRESH_KEY] = True
+        st.rerun(scope="app")
     C.active_monitor_card(monitor, fresh)
     problem_panel(monitor, fresh)
 
@@ -752,20 +811,19 @@ def page_home(monitors, states, history, settings) -> None:
     detail.dialog(monitors, states)
     city = get_location(st.session_state.get("location") or "hyderabad")
 
-    # A live target is the loudest thing on screen when it happens.
-    live_monitor = next(
-        (m for m in monitors if m.is_running() and any(
-            ts.availability is Availability.AVAILABLE
-            for ts in states.get(m.id, MonitorState()).targets.values())),
-        None,
-    )
+    # A live target is the loudest thing on screen when it happens — a
+    # current one only: an AVAILABLE from a check too old to stand is not.
+    status = home.live_status(monitors, states)
+    st.session_state[HOME_STATUS_KEY] = status
+    live = status[1]
+    live_monitor = next((m for m in monitors if live and m.id == live[0]), None)
 
     with st.container(key="trhome"):
         home.ambience()                       # the room's light and reel, behind everything below
         with st.container(key="trstatus"):
             C.hero("Movie Ticket Monitor", "Know the moment your tickets go live.",
                    "We watch the booking page for you, so you don't have to.", after=home.hero_lines())
-            home.hero_radar(monitors, states)
+            home.hero_radar(monitors, states, mood=status[0])
             home.band()
             drain_flash()
 
@@ -774,11 +832,7 @@ def page_home(monitors, states, history, settings) -> None:
 
         if live_monitor is not None:
             with st.container(key="trlive"):
-                state = states[live_monitor.id]
-                for key, ts in state.targets.items():
-                    if ts.availability is Availability.AVAILABLE:
-                        C.live_card(live_monitor, state, key)
-                        break
+                C.live_card(live_monitor, states[live_monitor.id], live[1])
                 st.caption("One theatre going live doesn't stop the others — the rest keep "
                            f"being checked until {fmt_datetime(live_monitor.monitor_until)}.")
 
@@ -1248,11 +1302,20 @@ def main() -> None:
         # forgot the radio after a run that ended early (the gate's st.stop(),
         # storage unavailable) is told the page again instead of falling back
         # to Home on the next click (ui/widget_state.py).
-        widget_state.hold("page", "Home", valid=lambda p: p in PAGES)
+        current = widget_state.hold("page", "Home", valid=lambda p: p in PAGES)
         st.session_state.setdefault("flash", None)
 
         try:
-            monitors, states, history, settings = load_view()
+            monitors, states, history, settings = load_view(current)
+        except (FirestoreError, auth_session.TokenUnavailable) as exc:
+            if not _renewal_pending(exc):
+                raise
+            # The session's ID token expired and Google could not renew it just
+            # now (auth.session.TokenUnavailable). Not a sign-out, and never an
+            # empty account: say so, write nothing; the next run tries again.
+            print("[app] storage read deferred: sign-in renewal pending", flush=True)
+            st.warning("Your sign-in is being renewed. Please try again in a moment.")
+            st.stop()
         except state_store.StorageUnavailable:
             # Fail closed: a deployment with sign-in but no Firestore has
             # nowhere safe to keep anyone's monitors. Say so, write nothing.
@@ -1271,6 +1334,9 @@ def main() -> None:
             st.session_state["_nav_count"] = st.session_state.get("_nav_count", 0) + 1
         C.scroll_to_top(f"{page}#{st.session_state.get('_nav_count', 0)}")
 
+        if page in HISTORY_PAGES and history is None:
+            # The radio moved within this run (it cannot, today); read it now.
+            history = state_store.load_history()
         if page == "Home":
             page_home(monitors, states, history, settings)
         elif page == "Showtime Explorer":
