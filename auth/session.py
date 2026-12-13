@@ -1053,12 +1053,22 @@ def id_token() -> str:
     if expires and time.time() >= expires:
         sign_out("seven_day_deadline_passed")
         return ""
-    if user.expires_at - time.time() > REFRESH_MARGIN or not user.refresh_token:
-        return user.id_token
+    if user.expires_at - time.time() > REFRESH_MARGIN:
+        return user.id_token                         # well inside its life
+    if not user.refresh_token:
+        # Nothing to renew it with. Still valid: used. Expired: never handed
+        # out — and since it can never be renewed, the session ends the
+        # established way; this request fails as a controlled renewal error
+        # rather than reaching Firestore with no (or an expired) token.
+        if time.time() < user.expires_at:
+            return user.id_token
+        print("[auth] ID token expired with no refresh token; signing out", flush=True)
+        sign_out("refresh_token_missing")
+        raise TokenUnavailable()
     expired = time.time() >= user.expires_at
     failed_at = float(st.session_state.get(REFRESH_FAILED_KEY, 0) or 0)
     if failed_at and _now() - failed_at < REFRESH_RETRY_SECONDS:
-        if not expired:
+        if time.time() < user.expires_at:           # judged at the moment it is returned
             return user.id_token                     # still valid; Google just failed to answer
         # Expired: never sent. Renew now — unless an attempt made after expiry
         # failed moments ago, in which case fail at once (bounded).

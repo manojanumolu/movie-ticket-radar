@@ -663,6 +663,17 @@ HOME_STATUS_KEY = "_tr_home_status"
 HOME_REFRESH_KEY = "_tr_home_refresh"
 
 
+def _renewal_pending(exc: BaseException) -> bool:
+    """The session's ID token has expired and could not be renewed just now
+    (``auth.session.TokenUnavailable``): raised directly where the token is
+    read outside the Firestore client (the parallel page read), or wrapped by
+    the client as exactly this credential failure. Anything else — another
+    credential failure, a real Firestore error — is not this, and surfaces."""
+    if isinstance(exc, auth_session.TokenUnavailable):
+        return True
+    return isinstance(exc, FirestoreError) and "credential unavailable (TokenUnavailable)" in str(exc)
+
+
 def _home_status_changed(fresh_states: dict[str, MonitorState]) -> bool:
     """See ``home.status_changed``: this session's page, snapshot and drawn status."""
     return home.status_changed(st.session_state.get(HOME_STATUS_KEY), st.session_state.get("page"),
@@ -693,9 +704,17 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
     # One read for the rail's monitor and every other monitor that can supply
     # Home's radar or live banner (any running one, not only this first one).
     sources = home.banner_sources(st.session_state.get(VIEW_KEY))
-    fresh_states = state_store.load_states_for(list(dict.fromkeys([monitor.id, *sources])))
+    try:
+        fresh_states = state_store.load_states_for(list(dict.fromkeys([monitor.id, *sources])))
+    except (FirestoreError, auth_session.TokenUnavailable) as exc:
+        if not _renewal_pending(exc):
+            raise
+        # Sign-in renewal pending: keep showing the last state, judge nothing
+        # new, and try again on the next tick. Never a crash, never empty.
+        fresh_states = {}
+        st.caption("Sign-in is being renewed — showing the last update.")
     fresh = fresh_states.get(monitor.id, state)
-    if _home_status_changed(fresh_states):
+    if fresh_states and _home_status_changed(fresh_states):
         # The hero radar and the live banner sit outside this fragment (their
         # layout depends on it); one whole-app run redraws them. That run reads
         # state fresh (see HOME_REFRESH_KEY), so it draws what this read saw — and,
@@ -1288,8 +1307,8 @@ def main() -> None:
 
         try:
             monitors, states, history, settings = load_view(current)
-        except FirestoreError as exc:
-            if "credential unavailable" not in str(exc):
+        except (FirestoreError, auth_session.TokenUnavailable) as exc:
+            if not _renewal_pending(exc):
                 raise
             # The session's ID token expired and Google could not renew it just
             # now (auth.session.TokenUnavailable). Not a sign-out, and never an

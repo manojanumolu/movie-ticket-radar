@@ -95,3 +95,45 @@ def test_two_monitors_the_second_supplies_the_banner_then_sells_out(make_monitor
     body = text(app)
     assert "TICKETS ARE LIVE" not in body and BOOK not in body
     assert 'tr-hero-radar" data-state="success"' not in body
+
+
+def test_one_required_rerun_then_none_on_unchanged_state(make_monitor, at, monkeypatch):
+    """The second monitor supplies the banner and sells out: exactly one
+    "changed" verdict (one whole-app rerun), after which the same state gives
+    only "unchanged" — no further reruns, no cached-state loop."""
+    from monitor import state as state_mod
+    from monitor.state import load_state
+    from ui import home
+
+    banner = _seed(make_monitor, success_at=at - timedelta(minutes=2), attempt_at=at - timedelta(minutes=2),
+                   errors=0)
+    rail = make_monitor()
+    upsert_monitor(rail, mirror=False)
+    states = load_state()
+    states[rail.id] = MonitorState(last_check_at=at - timedelta(minutes=1),
+                                   last_success_at=at - timedelta(minutes=1), check_count=3, success_count=3)
+    save_state(states, mirror=False)
+    verdicts = []
+    real = home.status_changed
+
+    def recording(*a, **k):
+        verdicts.append(real(*a, **k))
+        return verdicts[-1]
+    monkeypatch.setattr(home, "status_changed", recording)
+
+    app = run()
+    assert not app.exception and verdicts and not any(verdicts)            # first paint: nothing to redraw
+    verdicts.clear()
+    sold = MonitorState(last_check_at=at - timedelta(minutes=1), last_success_at=at - timedelta(minutes=1),
+                        check_count=15, success_count=15)
+    sold.target(banner.targets[0].key).availability = Availability.SOLD_OUT
+    states = load_state()
+    states[banner.id] = sold
+    save_state(states, mirror=False)
+    app.run()                                                              # page draws its cached view; the check sees SOLD OUT
+    assert not app.exception
+    assert verdicts.count(True) == 1 and verdicts[-1] is False             # one rerun, then it agrees with itself
+    assert "TICKETS ARE LIVE" not in text(app)
+    verdicts.clear()
+    app.run()                                                              # nothing changed since
+    assert not app.exception and verdicts and not any(verdicts)            # zero unnecessary reruns
