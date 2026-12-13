@@ -111,13 +111,13 @@ def test_an_open_home_page_reruns_when_its_live_status_ages_out(at):
     drew = {m.id: available(at, success_ago=timedelta(minutes=2))}
     shown = home.live_status([m], drew, at=at)
     snapshot = ("uid", ([m], drew, None, {}))
-    still_fresh = available(at, success_ago=timedelta(minutes=2))
-    assert home.status_changed(shown, "Home", snapshot, m, still_fresh, at=at) is False
-    aged = available(at, success_ago=timedelta(hours=1), attempt_ago=timedelta(minutes=1), errors=1)
-    assert home.status_changed(shown, "Home", snapshot, m, aged, at=at) is True
+    still_fresh = {m.id: available(at, success_ago=timedelta(minutes=2))}
+    assert home.status_changed(shown, "Home", snapshot, still_fresh, at=at) is False
+    aged = {m.id: available(at, success_ago=timedelta(hours=1), attempt_ago=timedelta(minutes=1), errors=1)}
+    assert home.status_changed(shown, "Home", snapshot, aged, at=at) is True
     # The same snapshot judged later: the result ages out by the clock alone.
-    assert home.status_changed(shown, "Home", snapshot, m, still_fresh, at=at + timedelta(hours=1)) is True
-    assert home.status_changed(shown, "My Monitors", snapshot, m, aged, at=at) is False
+    assert home.status_changed(shown, "Home", snapshot, still_fresh, at=at + timedelta(hours=1)) is True
+    assert home.status_changed(shown, "My Monitors", snapshot, aged, at=at) is False
 
 
 def test_the_rail_fragment_reruns_the_app_when_home_status_changes():
@@ -127,7 +127,8 @@ def test_the_rail_fragment_reruns_the_app_when_home_status_changes():
 
     src = pathlib.Path(__file__).resolve().parents[1].joinpath("app.py").read_text()
     body = src[src.index("def live_monitor_panel"):src.index("def languages_of")]
-    assert "_home_status_changed(monitor, fresh)" in body and 'st.rerun(scope="app")' in body
+    assert "_home_status_changed(fresh_states)" in body and 'st.rerun(scope="app")' in body
+    assert 'invalidate_cache("state")' in body                    # the rerun draws what this read saw
     assert "@st.fragment(run_every=30)\ndef live_monitor_panel" in src
     del inspect
 
@@ -162,9 +163,11 @@ def test_a_future_attempt_time_is_not_believed(at):
 def test_missing_and_small_skew_timestamps(at):
     m = monitor(at)
     assert C.last_successful_check(MonitorState(), at) is None
-    skew = available(at, success_ago=-timedelta(minutes=2))           # ordinary clock skew
-    assert C.last_successful_check(skew, at) is not None
-    assert C.phase_for(m, skew, at=at).key == "available"
+    ahead = available(at, success_ago=-timedelta(minutes=2))          # even two minutes ahead (PR #33)
+    assert C.last_successful_check(ahead, at) is None
+    assert C.phase_for(m, ahead, at=at).key != "available"
+    past = available(at, success_ago=timedelta(seconds=1))
+    assert C.last_successful_check(past, at) == past.last_success_at
 
 
 def test_the_card_never_shows_a_future_time_as_the_last_successful_check(at, monkeypatch):

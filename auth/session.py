@@ -1075,6 +1075,10 @@ def id_token() -> str:
             sign_out(f"refresh_refused_{exc.code.lower()}")
             return ""
         print(f"[auth] token refresh failed: {exc.code}; retrying in {REFRESH_RETRY_SECONDS:g}s", flush=True)
+        # Judged again *now*: a refresh can start before expiry and fail after
+        # it (one attempt may wait out a 12-second timeout). A token that has
+        # expired by the time it would be returned is never returned.
+        expired = time.time() >= user.expires_at
         st.session_state[REFRESH_FAILED_KEY] = _now()
         st.session_state[REFRESH_FAILED_EXPIRED_KEY] = expired
         if expired:

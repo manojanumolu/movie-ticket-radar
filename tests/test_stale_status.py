@@ -106,8 +106,8 @@ def test_an_old_success_with_a_recent_errorless_check_is_stale():
 def test_a_check_time_in_the_future_is_not_believed():
     state = checked(-timedelta(hours=1))
     assert C.phase_for(monitor(), state, at=AT).key == "stale"
-    slight = checked(-timedelta(minutes=2))                    # ordinary clock skew is tolerated
-    assert C.phase_for(monitor(), slight, at=AT).key == "not_released"
+    slight = checked(-timedelta(minutes=2))                    # a success not yet happened: not believed (PR #33)
+    assert C.phase_for(monitor(), slight, at=AT).key == "stale"
 
 
 # ── Expired and stopped stay distinguishable ─────────────────────────────

@@ -265,16 +265,26 @@ def live_status(monitors: list[Monitor], states: dict[str, MonitorState], *, at=
     return radar_state(monitors, states, at=at), live
 
 
-def status_changed(shown, page, snapshot, monitor: Monitor, fresh: MonitorState, *, at=None) -> bool:
+def banner_sources(snapshot) -> list[str]:
+    """Every monitor that can supply Home's radar or live banner: each running
+    monitor in the page's snapshot — not only the rail's first one."""
+    if not isinstance(snapshot, tuple):
+        return []
+    return [m.id for m in snapshot[1][0] if m.is_running()]
+
+
+def status_changed(shown, page, snapshot, fresh_states: dict[str, MonitorState], *, at=None) -> bool:
     """Would Home's radar or live banner read differently now? Judged at this
-    moment, with the fresh state of the rail's monitor and the page's own
-    snapshot (``(uid, (monitors, states, history, settings))``) for the rest —
-    so a result that has aged past current, or a target that has just gone
-    live, is caught on the rail fragment's next tick. Only Home's own status."""
+    moment with ``fresh_states`` — the current state of *every* banner
+    source (``banner_sources``) — over the page's own snapshot
+    (``(uid, (monitors, states, history, settings))``). A result that has aged
+    past current, a target that went live, or the banner's own monitor going
+    SOLD OUT on any of them is caught; nothing else causes a redraw. Only
+    Home's own status."""
     if shown is None or page != "Home" or not isinstance(snapshot, tuple):
         return False
     monitors, states = snapshot[1][0], snapshot[1][1]
-    return live_status(monitors, {**states, monitor.id: fresh}, at=at) != shown
+    return live_status(monitors, {**states, **fresh_states}, at=at) != shown
 
 
 def hero_radar_markup(monitors: list[Monitor], states: dict[str, MonitorState], *, mood: str | None = None) -> str:

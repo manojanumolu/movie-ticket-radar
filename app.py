@@ -655,10 +655,10 @@ def problem_panel(monitor: Monitor, state: MonitorState) -> None:
 HOME_STATUS_KEY = "_tr_home_status"
 
 
-def _home_status_changed(monitor: Monitor, fresh: MonitorState) -> bool:
+def _home_status_changed(fresh_states: dict[str, MonitorState]) -> bool:
     """See ``home.status_changed``: this session's page, snapshot and drawn status."""
     return home.status_changed(st.session_state.get(HOME_STATUS_KEY), st.session_state.get("page"),
-                               st.session_state.get(VIEW_KEY), monitor, fresh)
+                               st.session_state.get(VIEW_KEY), fresh_states)
 
 
 @st.fragment(run_every=30)
@@ -682,11 +682,17 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
     already uses. Not a page load: no monitors, no history, no settings, no
     catalogue, and nothing here disturbs the read cache those use.
     """
-    fresh = state_store.load_states_for([monitor.id]).get(monitor.id, state)
-    if _home_status_changed(monitor, fresh):
+    # One read for the rail's monitor and every other monitor that can supply
+    # Home's radar or live banner (any running one, not only this first one).
+    sources = home.banner_sources(st.session_state.get(VIEW_KEY))
+    fresh_states = state_store.load_states_for(list(dict.fromkeys([monitor.id, *sources])))
+    fresh = fresh_states.get(monitor.id, state)
+    if _home_status_changed(fresh_states):
         # The hero radar and the live banner sit outside this fragment (their
-        # layout depends on it); one whole-app run redraws them, never a loop:
-        # that run records what it drew.
+        # layout depends on it); one whole-app run redraws them. The cached
+        # state read goes first, so that run draws what this read saw — and,
+        # with this check inline in it, agrees with itself: never a loop.
+        state_store.invalidate_cache("state")
         st.rerun(scope="app")
     C.active_monitor_card(monitor, fresh)
     problem_panel(monitor, fresh)

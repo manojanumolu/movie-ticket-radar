@@ -605,9 +605,9 @@ FUTURE_TOLERANCE = timedelta(minutes=5)
 
 
 def _believable(when: datetime | None, at: datetime) -> datetime | None:
-    """A timestamp, or None when it is missing or in the future (beyond
-    ordinary clock skew): a future time never stands for a check."""
-    if when is None or when - at > FUTURE_TOLERANCE:
+    """A *success* time, or None when it is missing or in the future at all:
+    a success that has not happened yet never stands for a check."""
+    if when is None or when > at:
         return None
     return when
 
@@ -638,7 +638,10 @@ def live_target_keys(monitor: Monitor, state: MonitorState, at: datetime | None 
     on a running monitor whose last successful check is current. An old
     AVAILABLE is never live — no live count, banner or booking button."""
     at = at or now_ist()
-    if not monitor.is_running(at) or not results_fresh(monitor, state, at):
+    # The one decision: the same phase the card shows. Stopped, expired,
+    # stale (any invalid or future time included) and failing monitors are
+    # never "available", so nothing anywhere advertises their tickets.
+    if phase_for(monitor, state, at=at).key != "available":
         return []
     return [key for key, ts in state.targets.items() if ts.availability is Availability.AVAILABLE]
 
@@ -741,11 +744,11 @@ def problems_for(monitor: Monitor, state: MonitorState, *, at: datetime | None =
             out.append((f"{_pname(monitor)} blocked the request",
                         f"{state.last_error or 'Bot check refused the request.'} — "
                         f"{state.consecutive_errors} failed attempt(s); last good check "
-                        f"{fmt_time(state.last_success_at)}. Not a 'no tickets' answer."))
+                        f"{fmt_time(last_successful_check(state, at))}. Not a 'no tickets' answer."))
         else:
             out.append((f"Couldn't reach {_pname(monitor)}",
                         f"{state.last_error or 'Network error.'} — {state.consecutive_errors} failed "
-                        f"attempt(s); last good check {fmt_time(state.last_success_at)}."))
+                        f"attempt(s); last good check {fmt_time(last_successful_check(state, at))}."))
     if state.last_email_error:
         out.append(("Email could not be sent",
                     f"{state.last_email_error} — the alert is retried on every check until it goes out."))
@@ -838,12 +841,12 @@ def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> 
         return ('<div class="tr-note bad"><span style="color:#FF6B85;font-size:14px;">!</span>'
                 f'<div><div class="t">{e(_pname(monitor))} refused the check</div>'
                 f'<div class="s">Bot check, not a "no tickets" answer · last good check '
-                f"{e(fmt_time(state.last_success_at))} · retrying automatically</div></div></div>")
+                f"{e(fmt_time(last_successful_check(state, at)))} · retrying automatically</div></div></div>")
     if phase.key == "error":
         return ('<div class="tr-note bad"><span style="color:#FF6B85;font-size:14px;">!</span>'
                 f'<div><div class="t">Couldn\'t check {e(_pname(monitor))}</div>'
                 f'<div class="s">Connection problem, not a "no tickets" answer · last good check '
-                f"{e(fmt_time(state.last_success_at))}</div></div></div>")
+                f"{e(fmt_time(last_successful_check(state, at)))}</div></div></div>")
     if phase.key == "available":
         return ('<div class="tr-note ok"><span class="tr-dot ok live"></span>'
                 '<div><div class="t">Tickets found</div>'
@@ -917,19 +920,21 @@ def target_row_markup(monitor: Monitor, state: MonitorState, target, finished: s
     stale_live = (not finished and availability is Availability.AVAILABLE
                   and target.key not in live_target_keys(monitor, state))
 
-    if stale_live:
+    if finished:
+        # A stopped or expired monitor is not watching anything — and does not
+        # advertise tickets, whatever its last answer was.
+        word = "Expired" if finished == "expired" else "Stopped"
+        last = label.lower() if ts else "never checked"
+        sub = f"{target.fmt} · last answer {last}" if availability is Availability.AVAILABLE \
+            else f"{target.fmt} · {last}"
+        right = (f'<div class="r warn">◷ {word}</div>' if finished == "expired"
+                 else f'<div class="r">■ {word}</div>')
+        row_cls = ""
+    elif stale_live:
         # Tickets were seen, but not by a check recent enough to stand now.
         last = last_successful_check(state)
         sub = f"{target.fmt} · last seen available {fmt_time(last) if last else '—'} · not current"
         right = '<div class="r warn">◷ Not current</div>'
-        row_cls = ""
-    elif finished and availability is not Availability.AVAILABLE:
-        # A stopped or expired monitor is not "watching" anything.
-        word = "Expired" if finished == "expired" else "Stopped"
-        last = label.lower() if ts else "never checked"
-        sub = f"{target.fmt} · {last}"
-        right = (f'<div class="r warn">◷ {word}</div>' if finished == "expired"
-                 else f'<div class="r">■ {word}</div>')
         row_cls = ""
     elif availability is Availability.AVAILABLE:
         times = ts.time_labels if ts else []
@@ -1230,7 +1235,7 @@ def error_card(state: MonitorState, interval_minutes: int) -> None:
           <div class="p">{e(why)}</div>
           <div class="box">Last successful check<br>
             <span style="color:#fff;font-weight:600;font-size:13px;">
-              {e(fmt_time(state.last_success_at)) if state.last_success_at else 'none yet'}</span><br>
+              {e(fmt_time(last_successful_check(state))) if last_successful_check(state) else 'none yet'}</span><br>
             {attempts} failed attempt{'s' if attempts != 1 else ''} ·
             retrying around {e(fmt_time(next_at)) if next_at else 'the next scheduled run'}</div>
           <div style="font-size:11.5px;color:#8E8E98;margin-top:14px;">

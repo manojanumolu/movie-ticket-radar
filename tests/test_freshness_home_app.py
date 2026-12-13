@@ -49,3 +49,49 @@ def test_a_current_available_is_still_live_on_home(make_monitor, at):
     body = text(app)
     assert "TICKETS ARE LIVE" in body and "BOOK ON BOOKMYSHOW" in body and BOOK in body
     assert 'tr-hero-radar" data-state="success"' in body
+
+
+def test_two_monitors_the_second_supplies_the_banner_then_sells_out(make_monitor, at, monkeypatch):
+    """Two running monitors: the rail shows the first, the *second* supplies
+    the banner. The rail fragment's read must cover the banner's monitor, and
+    its SOLD OUT must take the banner and the radar's glow away."""
+    from monitor import state as state_mod
+
+    banner = _seed(make_monitor, success_at=at - timedelta(minutes=2), attempt_at=at - timedelta(minutes=2),
+                   errors=0)
+    rail = make_monitor()                                    # newer: first in the list, the rail's monitor
+    upsert_monitor(rail, mirror=False)
+    from monitor.state import load_state
+
+    states = load_state()                                    # the JSON store writes its file whole: keep both
+    states[rail.id] = MonitorState(last_check_at=at - timedelta(minutes=1),
+                                   last_success_at=at - timedelta(minutes=1), check_count=3, success_count=3)
+    save_state(states, mirror=False)
+    asked = []
+    real = state_mod.load_states_for
+
+    def recording(ids):
+        asked.append(list(ids))
+        return real(ids)
+    monkeypatch.setattr(state_mod, "load_states_for", recording)
+
+    app = run()
+    assert not app.exception
+    assert state_mod.load_monitors()[0].id == rail.id                   # the rail is the first monitor
+    body = text(app)
+    assert "TICKETS ARE LIVE" in body and BOOK in body                  # supplied by the second one
+    assert 'tr-hero-radar" data-state="success"' in body
+    assert any(rail.id in ids and banner.id in ids for ids in asked)    # the fragment watches both
+
+    sold = MonitorState(last_check_at=at - timedelta(minutes=1), last_success_at=at - timedelta(minutes=1),
+                        check_count=15, success_count=15)
+    sold.target(banner.targets[0].key).availability = Availability.SOLD_OUT
+    states = load_state()
+    states[banner.id] = sold
+    save_state(states, mirror=False)
+    state_mod.invalidate_cache()
+    app.run()
+    assert not app.exception
+    body = text(app)
+    assert "TICKETS ARE LIVE" not in body and BOOK not in body
+    assert 'tr-hero-radar" data-state="success"' not in body
