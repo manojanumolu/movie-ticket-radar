@@ -241,11 +241,15 @@ def crafts_strip(keys: tuple[str, ...] = STRIP) -> str:
     return f'<div class="tr-home-strip" aria-label="The crafts of filmmaking">{marks}</div>'
 
 
-def radar_state(monitors: list[Monitor], states: dict[str, MonitorState]) -> str:
-    active = [m for m in monitors if m.is_running()]
-    live = any(ts.availability is Availability.AVAILABLE
-               for m in active for ts in states.get(m.id, MonitorState()).targets.values())
-    return "success" if live else ("scanning" if active else "idle")
+def radar_state(monitors: list[Monitor], states: dict[str, MonitorState], *, at=None) -> str:
+    """The hero radar's mood, from the same phases the cards show: it glows
+    only for a current "tickets available", and does not sweep for monitors
+    whose checks have stopped reporting (``phase_for`` → stale)."""
+    phases = [C.phase_for(m, states.get(m.id, MonitorState()), at=at).key
+              for m in monitors if m.is_running(at)]
+    if "available" in phases:
+        return "success"
+    return "scanning" if any(p != "stale" for p in phases) else "idle"
 
 
 def hero_radar_markup(monitors: list[Monitor], states: dict[str, MonitorState]) -> str:

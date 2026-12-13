@@ -1017,6 +1017,16 @@ def skip_restore_wait() -> None:
 # ──────────────────────────────────────────────────────────────────────────
 # Tokens for the next step
 # ──────────────────────────────────────────────────────────────────────────
+#: After a refresh Google could not answer, wait this long before asking
+#: again. Every Firestore request asks for a token — each retry attempt
+#: included — and one refresh can wait out a 12-second timeout, so without
+#: this a Google outage in a token's last two minutes stalled every request
+#: of a page on a fresh attempt. The current token is used meanwhile, exactly
+#: as after a failure before; a session-ending answer still signs out at once.
+REFRESH_RETRY_SECONDS = 30.0
+REFRESH_FAILED_KEY = "auth_refresh_failed_at"
+
+
 def id_token() -> str:
     """A live Firebase ID token for the signed-in user ("" when nobody is).
     Refreshed through Google when it is about to expire."""
@@ -1029,6 +1039,9 @@ def id_token() -> str:
         return ""
     if user.expires_at - time.time() > REFRESH_MARGIN or not user.refresh_token:
         return user.id_token
+    failed_at = float(st.session_state.get(REFRESH_FAILED_KEY, 0) or 0)
+    if failed_at and _now() - failed_at < REFRESH_RETRY_SECONDS:
+        return user.id_token                         # Google just failed to answer: not yet again
     try:
         creds = firebase.FirebaseAuth().refresh(user.refresh_token)
     except AuthError as exc:
@@ -1039,8 +1052,10 @@ def id_token() -> str:
             print(f"[auth] token refresh refused ({exc.code}); signing out", flush=True)
             sign_out(f"refresh_refused_{exc.code.lower()}")
             return ""
-        print(f"[auth] token refresh failed: {exc.code}", flush=True)
+        print(f"[auth] token refresh failed: {exc.code}; retrying in {REFRESH_RETRY_SECONDS:g}s", flush=True)
+        st.session_state[REFRESH_FAILED_KEY] = _now()
         return user.id_token
+    st.session_state.pop(REFRESH_FAILED_KEY, None)
     fresh = replace(user, id_token=creds.id_token, refresh_token=creds.refresh_token,
                     expires_at=time.time() + max(60, creds.expires_in))
     # Custom claims ride inside the ID token, so a refresh is when an admin

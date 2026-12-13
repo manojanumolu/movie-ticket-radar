@@ -593,10 +593,49 @@ def catalogue_banner(status, message: str, when: str, count: int) -> None:
 # ──────────────────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class Phase:
-    key: str      # waiting · checking · available · not_released · sold_out · error · blocked · stopped · expired
+    key: str      # waiting · checking · available · not_released · sold_out · error · blocked · stale · stopped · expired
     label: str    # what the pill says
     css: str      # ok · warn · bad · neutral
     live: bool    # pulsing dot / spinner
+
+
+#: A timestamp this far ahead of the clock is not believed (a clock or data
+#: fault): it never stands for a fresh check.
+FUTURE_TOLERANCE = timedelta(minutes=5)
+
+
+def last_successful_check(state: MonitorState) -> datetime | None:
+    """When the worker last checked successfully. Records written before
+    ``last_success_at`` existed only have ``last_check_at``, which was a
+    success exactly when no failure has been counted since."""
+    if state.last_success_at is not None:
+        return state.last_success_at
+    return state.last_check_at if not state.consecutive_errors else None
+
+
+def checks_overdue(monitor: Monitor, state: MonitorState, at: datetime) -> bool:
+    """Has the worker gone quiet on this running monitor?
+
+    True when there has been a check but none — successful or not — within
+    the watchdog's own limit (``monitor.watchdog.stale_after``: the larger of
+    20 minutes and three intervals, the same rule the watchdog and the
+    handover supervisor alert on), or when the last successful check is that
+    old while no failures explain it, or when a timestamp is in the future.
+    A monitor never checked is "waiting", not overdue; failing checks are
+    ERROR / BLOCKED (the worker is still running and saying why)."""
+    from monitor.watchdog import stale_after
+
+    if state.last_check_at is None:
+        return False
+    limit = stale_after(monitor.interval_minutes)
+    if state.last_check_at - at > FUTURE_TOLERANCE:
+        return True                                        # not a real check time
+    if at - state.last_check_at > limit:
+        return True                                        # the worker stopped reporting
+    if state.consecutive_errors:
+        return False                                       # checks run and fail: ERROR says so
+    success = last_successful_check(state)
+    return success is None or at - success > limit
 
 
 def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = None) -> Phase:
@@ -606,6 +645,10 @@ def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = No
         return Phase("stopped", "STOPPED", "neutral", False)
     if monitor.status is MonitorStatus.EXPIRED or monitor.is_expired(at):
         return Phase("expired", "EXPIRED", "warn", False)
+    if checks_overdue(monitor, state, at):
+        # Whatever the last check said — even tickets on sale — is old news
+        # now: it must not read as a live, healthy watch.
+        return Phase("stale", "CHECKS DELAYED", "warn", False)
     availabilities = [ts.availability for ts in state.targets.values()]
     if any(a is Availability.AVAILABLE for a in availabilities):
         return Phase("available", "TICKETS AVAILABLE", "ok", True)
@@ -718,6 +761,8 @@ def next_check_text(monitor: Monitor, state: MonitorState, at: datetime) -> tupl
         if at - requested > FIRST_CHECK_GRACE:
             return "waiting on schedule", "amber"
         return "any moment now", "amber"
+    if checks_overdue(monitor, state, at):
+        return "overdue", "amber"
     remaining = (next_at - at).total_seconds()
     if remaining > 0:
         return fmt_countdown(remaining), "mono"
@@ -753,6 +798,12 @@ def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> 
             sub = f"First check requested at {fmt_time(requested)}."
         return (f'<div class="tr-note warn"><span class="tr-spin amber"></span>'
                 f'<div><div class="t">Waiting for first check…</div><div class="s">{e(sub)}</div></div></div>')
+    if phase.key == "stale":
+        last = last_successful_check(state)
+        return ('<div class="tr-note warn"><span style="color:#FFB020;font-size:14px;">!</span>'
+                '<div><div class="t">Checks are delayed</div>'
+                f'<div class="s">No check has reported in on schedule · last successful check '
+                f"{e(fmt_datetime(last) if last else 'none yet')}</div></div></div>")
     if phase.key == "blocked":
         return ('<div class="tr-note bad"><span style="color:#FF6B85;font-size:14px;">!</span>'
                 f'<div><div class="t">{e(_pname(monitor))} refused the check</div>'
@@ -787,7 +838,8 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
     at = at or now_ist()
     phase = phase_for(monitor, state, at=at)
     next_value, next_class = next_check_text(monitor, state, at)
-    card_class = {"waiting": " waiting", "error": " bad", "blocked": " bad", "problem": " bad"}.get(phase.key, "")
+    card_class = {"waiting": " waiting", "stale": " waiting", "error": " bad", "blocked": " bad",
+                  "problem": " bad"}.get(phase.key, "")
     dates = monitor.date_range_label
     dates_metric = (
         f'<div class="tr-metric wide"><div class="k">Show dates</div><div class="v">{e(dates)}</div></div>'
@@ -810,8 +862,8 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
             </div>
           </div>
           <div class="tr-metrics">
-            <div class="tr-metric"><div class="k">Last checked</div>
-              <div class="v">{e(fmt_time(state.last_check_at))}</div></div>
+            <div class="tr-metric" title="When the worker last checked successfully"><div class="k">Last successful check</div>
+              <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state)))}</div></div>
             <div class="tr-metric"><div class="k">Next check</div>
               <div class="v {next_class}">{e(next_value)}</div></div>
             <div class="tr-metric"><div class="k">Every</div>
@@ -883,7 +935,7 @@ def target_rows(monitor: Monitor, state: MonitorState) -> None:
 PILL_LABEL = {
     "available": "AVAILABLE", "sold_out": "SOLD OUT", "stopped": "STOPPED", "expired": "EXPIRED",
     "problem": "PROBLEM", "blocked": "BLOCKED", "error": "ERROR", "waiting": "WAITING",
-    "not_released": "ACTIVE",
+    "not_released": "ACTIVE", "stale": "DELAYED",
 }
 #: One plain sentence per status, shown on hover of the pill and the Status
 #: cell. Beginner-friendly; nothing about how the check is made.
@@ -897,6 +949,7 @@ PILL_HELP = {
     "error": "The last check failed. We retry automatically.",
     "waiting": "Saved. The first check runs within a minute or two.",
     "not_released": "Being checked on schedule. You are emailed the moment tickets open.",
+    "stale": "No check has reported in on schedule. The last result may be out of date.",
 }
 
 
@@ -966,8 +1019,8 @@ def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None =
             <div class="tr-metric"><div class="k">Show dates</div><div class="v soft">{e(dates)}</div></div>
             <div class="tr-metric" title="The monitor stops itself after this time"><div class="k">Monitoring until</div>
               <div class="v soft">{e(fmt_datetime(monitor.monitor_until))}</div></div>
-            <div class="tr-metric" title="When the background worker last looked"><div class="k">Last checked</div>
-              <div class="v">{e(fmt_time(state.last_check_at))}</div></div>
+            <div class="tr-metric" title="When the background worker last checked successfully"><div class="k">Last successful check</div>
+              <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state)))}</div></div>
             <div class="tr-metric" title="When the next check is due"><div class="k">Next check</div>
               <div class="v {next_class}">{e(next_value)}</div></div>
             <div class="tr-metric" title="Successful checks of all checks so far"><div class="k">Checks run</div><div class="v">{e(checked)}</div></div>

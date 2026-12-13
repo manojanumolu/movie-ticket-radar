@@ -201,8 +201,13 @@ def refresh_from_github() -> None:
 #: The last view this session drew, with the UID it was read for.
 VIEW_KEY = "_tr_view_snapshot"
 
+#: The only pages that show history: Home (the rail's "Recent history") and
+#: History. Everywhere else the read is skipped — on Firestore it is a query
+#: over every one of the account's history records, sorted to keep 50.
+HISTORY_PAGES = frozenset({"Home", "History"})
 
-def load_view():
+
+def load_view(page: str = "Home"):
     """Persisted config + state + settings, expiring anything past its end time.
 
     Expiry runs here as well as in the worker, so a monitor can never look
@@ -226,14 +231,18 @@ def load_view():
     card is unaffected either way: it re-reads its own monitor's state on its
     own thirty-second fragment.
     """
+    needs_history = page in HISTORY_PAGES
     if flow.take_ui_only():
         snapshot = st.session_state.get(VIEW_KEY)
-        if isinstance(snapshot, tuple) and snapshot[0] == auth_session.current_uid():
+        if (isinstance(snapshot, tuple) and snapshot[0] == auth_session.current_uid()
+                and (snapshot[1][2] is not None or not needs_history)):
             return snapshot[1]
     refresh_from_github()
-    data = state_store.load_many("monitors", "state", "history", "settings")
+    kinds = ("monitors", "state", "history", "settings") if needs_history else ("monitors", "state", "settings")
+    data = state_store.load_many(*kinds)
     monitors, _ = expire_due_monitors(data["monitors"], mirror=mirrored())
-    view = (monitors, data["state"], data["history"], data["settings"])
+    # ``None``: not read on this page (never an empty history standing in for it).
+    view = (monitors, data["state"], data.get("history"), data["settings"])
     st.session_state[VIEW_KEY] = (auth_session.current_uid(), view)
     return view
 
@@ -1248,11 +1257,11 @@ def main() -> None:
         # forgot the radio after a run that ended early (the gate's st.stop(),
         # storage unavailable) is told the page again instead of falling back
         # to Home on the next click (ui/widget_state.py).
-        widget_state.hold("page", "Home", valid=lambda p: p in PAGES)
+        current = widget_state.hold("page", "Home", valid=lambda p: p in PAGES)
         st.session_state.setdefault("flash", None)
 
         try:
-            monitors, states, history, settings = load_view()
+            monitors, states, history, settings = load_view(current)
         except state_store.StorageUnavailable:
             # Fail closed: a deployment with sign-in but no Firestore has
             # nowhere safe to keep anyone's monitors. Say so, write nothing.
@@ -1271,6 +1280,9 @@ def main() -> None:
             st.session_state["_nav_count"] = st.session_state.get("_nav_count", 0) + 1
         C.scroll_to_top(f"{page}#{st.session_state.get('_nav_count', 0)}")
 
+        if page in HISTORY_PAGES and history is None:
+            # The radio moved within this run (it cannot, today); read it now.
+            history = state_store.load_history()
         if page == "Home":
             page_home(monitors, states, history, settings)
         elif page == "Showtime Explorer":

@@ -169,7 +169,7 @@ def test_the_dialog_keeps_every_fact_and_gains_its_living_layer(make_monitor, at
     watching = MonitorState(last_check_at=at, last_success_at=at, check_count=14, success_count=13)
     body = detail.markup(monitor, watching, at=at)
     for fact in ("Title", "Language", "Show dates", "Status", "Check interval", "Checks completed",
-                 "Last checked", "Next check", "Monitoring until", "Allu Cinemas", "AMB Cinemas", "Every 15 min", "13 of 14"):
+                 "Last successful check", "Next check", "Monitoring until", "Allu Cinemas", "AMB Cinemas", "Every 15 min", "13 of 14"):
         assert fact in body, fact
     assert 'data-phase="not_released" data-running="1"' in body
     assert '<div class="tr-det-bg" aria-hidden="true"><div class="sweep"></div><div class="line"></div><svg class="tr-reel det"' in body
