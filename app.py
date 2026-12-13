@@ -57,7 +57,7 @@ from config.timezone import fmt_datetime, fmt_time, now_ist  # noqa: E402
 from monitor import catalogue  # noqa: E402
 from monitor import dispatch as dispatcher  # noqa: E402
 from monitor import policy  # noqa: E402
-from monitor.models import ANY_FORMAT, Availability, Monitor, MonitorStatus, TheatreTarget  # noqa: E402
+from monitor.models import ANY_FORMAT, Monitor, MonitorStatus, TheatreTarget  # noqa: E402
 from monitor import state as state_store  # noqa: E402
 from monitor.state import (  # noqa: E402
     MonitorLimitError,
@@ -649,6 +649,18 @@ def problem_panel(monitor: Monitor, state: MonitorState) -> None:
 # ──────────────────────────────────────────────────────────────────────────
 # Right rail
 # ──────────────────────────────────────────────────────────────────────────
+#: What Home last drew for the hero radar and the live banner (see
+#: ``home_live_status``), so the rail's 30-second fragment can tell when it
+#: has gone out of date.
+HOME_STATUS_KEY = "_tr_home_status"
+
+
+def _home_status_changed(monitor: Monitor, fresh: MonitorState) -> bool:
+    """See ``home.status_changed``: this session's page, snapshot and drawn status."""
+    return home.status_changed(st.session_state.get(HOME_STATUS_KEY), st.session_state.get("page"),
+                               st.session_state.get(VIEW_KEY), monitor, fresh)
+
+
 @st.fragment(run_every=30)
 def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
     """The rail's live region, on its own 30s cycle (DESIGN-SPEC §10).
@@ -671,6 +683,11 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
     catalogue, and nothing here disturbs the read cache those use.
     """
     fresh = state_store.load_states_for([monitor.id]).get(monitor.id, state)
+    if _home_status_changed(monitor, fresh):
+        # The hero radar and the live banner sit outside this fragment (their
+        # layout depends on it); one whole-app run redraws them, never a loop:
+        # that run records what it drew.
+        st.rerun(scope="app")
     C.active_monitor_card(monitor, fresh)
     problem_panel(monitor, fresh)
 
@@ -761,20 +778,19 @@ def page_home(monitors, states, history, settings) -> None:
     detail.dialog(monitors, states)
     city = get_location(st.session_state.get("location") or "hyderabad")
 
-    # A live target is the loudest thing on screen when it happens.
-    live_monitor = next(
-        (m for m in monitors if m.is_running() and any(
-            ts.availability is Availability.AVAILABLE
-            for ts in states.get(m.id, MonitorState()).targets.values())),
-        None,
-    )
+    # A live target is the loudest thing on screen when it happens — a
+    # current one only: an AVAILABLE from a check too old to stand is not.
+    status = home.live_status(monitors, states)
+    st.session_state[HOME_STATUS_KEY] = status
+    live = status[1]
+    live_monitor = next((m for m in monitors if live and m.id == live[0]), None)
 
     with st.container(key="trhome"):
         home.ambience()                       # the room's light and reel, behind everything below
         with st.container(key="trstatus"):
             C.hero("Movie Ticket Monitor", "Know the moment your tickets go live.",
                    "We watch the booking page for you, so you don't have to.", after=home.hero_lines())
-            home.hero_radar(monitors, states)
+            home.hero_radar(monitors, states, mood=status[0])
             home.band()
             drain_flash()
 
@@ -783,11 +799,7 @@ def page_home(monitors, states, history, settings) -> None:
 
         if live_monitor is not None:
             with st.container(key="trlive"):
-                state = states[live_monitor.id]
-                for key, ts in state.targets.items():
-                    if ts.availability is Availability.AVAILABLE:
-                        C.live_card(live_monitor, state, key)
-                        break
+                C.live_card(live_monitor, states[live_monitor.id], live[1])
                 st.caption("One theatre going live doesn't stop the others — the rest keep "
                            f"being checked until {fmt_datetime(live_monitor.monitor_until)}.")
 
@@ -1262,6 +1274,15 @@ def main() -> None:
 
         try:
             monitors, states, history, settings = load_view(current)
+        except FirestoreError as exc:
+            if "credential unavailable" not in str(exc):
+                raise
+            # The session's ID token expired and Google could not renew it just
+            # now (auth.session.TokenUnavailable). Not a sign-out, and never an
+            # empty account: say so, write nothing; the next run tries again.
+            print("[app] storage read deferred: sign-in renewal pending", flush=True)
+            st.warning("Your sign-in is being renewed. Please try again in a moment.")
+            st.stop()
         except state_store.StorageUnavailable:
             # Fail closed: a deployment with sign-in but no Firestore has
             # nowhere safe to keep anyone's monitors. Say so, write nothing.

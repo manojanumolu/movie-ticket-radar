@@ -252,11 +252,36 @@ def radar_state(monitors: list[Monitor], states: dict[str, MonitorState], *, at=
     return "scanning" if any(p != "stale" for p in phases) else "idle"
 
 
-def hero_radar_markup(monitors: list[Monitor], states: dict[str, MonitorState]) -> str:
+def live_status(monitors: list[Monitor], states: dict[str, MonitorState], *, at=None) -> tuple:
+    """(radar state, (monitor id, target key) of the live banner or None), from
+    the same freshness-aware phases the cards show: an AVAILABLE whose last
+    successful check is too old is neither a glow nor a banner."""
+    live = None
+    for m in monitors:
+        keys = C.live_target_keys(m, states.get(m.id, MonitorState()), at)
+        if keys:
+            live = (m.id, keys[0])
+            break
+    return radar_state(monitors, states, at=at), live
+
+
+def status_changed(shown, page, snapshot, monitor: Monitor, fresh: MonitorState, *, at=None) -> bool:
+    """Would Home's radar or live banner read differently now? Judged at this
+    moment, with the fresh state of the rail's monitor and the page's own
+    snapshot (``(uid, (monitors, states, history, settings))``) for the rest —
+    so a result that has aged past current, or a target that has just gone
+    live, is caught on the rail fragment's next tick. Only Home's own status."""
+    if shown is None or page != "Home" or not isinstance(snapshot, tuple):
+        return False
+    monitors, states = snapshot[1][0], snapshot[1][1]
+    return live_status(monitors, {**states, monitor.id: fresh}, at=at) != shown
+
+
+def hero_radar_markup(monitors: list[Monitor], states: dict[str, MonitorState], *, mood: str | None = None) -> str:
     """The radar over the hero's empty top-right, its sweep across the
     hero, clipped to the hero's own box. Pointer-transparent: the hero
     beneath is untouched."""
-    state = radar_state(monitors, states)
+    state = mood if mood is not None else radar_state(monitors, states)
     return (f'<div class="tr-hero-radar" data-state="{state}" aria-hidden="true">'
             f'<div class="scan"></div>{radar.svg(size=120, state=state, label="", cls="home")}</div>')
 
@@ -360,8 +385,8 @@ def step_icon_css(step: int) -> None:
            f'{{ background-image:{_icon_uri(name)}; }}</style>')
 
 
-def hero_radar(monitors, states) -> None:
-    C.html(hero_radar_markup(monitors, states))
+def hero_radar(monitors, states, *, mood: str | None = None) -> None:
+    C.html(hero_radar_markup(monitors, states, mood=mood))
 
 
 def band() -> None:

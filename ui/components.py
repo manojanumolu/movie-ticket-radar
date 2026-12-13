@@ -604,13 +604,43 @@ class Phase:
 FUTURE_TOLERANCE = timedelta(minutes=5)
 
 
-def last_successful_check(state: MonitorState) -> datetime | None:
-    """When the worker last checked successfully. Records written before
+def _believable(when: datetime | None, at: datetime) -> datetime | None:
+    """A timestamp, or None when it is missing or in the future (beyond
+    ordinary clock skew): a future time never stands for a check."""
+    if when is None or when - at > FUTURE_TOLERANCE:
+        return None
+    return when
+
+
+def last_successful_check(state: MonitorState, at: datetime | None = None) -> datetime | None:
+    """When the worker last checked successfully — None when unknown, or when
+    the recorded time is in the future. Records written before
     ``last_success_at`` existed only have ``last_check_at``, which was a
     success exactly when no failure has been counted since."""
+    at = at or now_ist()
     if state.last_success_at is not None:
-        return state.last_success_at
-    return state.last_check_at if not state.consecutive_errors else None
+        return _believable(state.last_success_at, at)
+    return _believable(state.last_check_at, at) if not state.consecutive_errors else None
+
+
+def results_fresh(monitor: Monitor, state: MonitorState, at: datetime) -> bool:
+    """Is the last *successful* answer recent enough to show as current?
+    Within the watchdog's own limit (``monitor.watchdog.stale_after``). A
+    recent failed attempt does not refresh an old successful answer."""
+    from monitor.watchdog import stale_after
+
+    success = last_successful_check(state, at)
+    return success is not None and at - success <= stale_after(monitor.interval_minutes)
+
+
+def live_target_keys(monitor: Monitor, state: MonitorState, at: datetime | None = None) -> list[str]:
+    """The targets whose tickets are on sale *now*, as far as is known: AVAILABLE
+    on a running monitor whose last successful check is current. An old
+    AVAILABLE is never live — no live count, banner or booking button."""
+    at = at or now_ist()
+    if not monitor.is_running(at) or not results_fresh(monitor, state, at):
+        return []
+    return [key for key, ts in state.targets.items() if ts.availability is Availability.AVAILABLE]
 
 
 def checks_overdue(monitor: Monitor, state: MonitorState, at: datetime) -> bool:
@@ -619,23 +649,22 @@ def checks_overdue(monitor: Monitor, state: MonitorState, at: datetime) -> bool:
     True when there has been a check but none — successful or not — within
     the watchdog's own limit (``monitor.watchdog.stale_after``: the larger of
     20 minutes and three intervals, the same rule the watchdog and the
-    handover supervisor alert on), or when the last successful check is that
-    old while no failures explain it, or when a timestamp is in the future.
-    A monitor never checked is "waiting", not overdue; failing checks are
-    ERROR / BLOCKED (the worker is still running and saying why)."""
+    handover supervisor alert on); when a check time is in the future; or,
+    with no failures to explain it, when the last successful check is
+    missing, in the future or that old. A monitor never checked is
+    "waiting", not overdue; failing checks are ERROR / BLOCKED (the worker is
+    still running and saying why)."""
     from monitor.watchdog import stale_after
 
     if state.last_check_at is None:
         return False
-    limit = stale_after(monitor.interval_minutes)
     if state.last_check_at - at > FUTURE_TOLERANCE:
         return True                                        # not a real check time
-    if at - state.last_check_at > limit:
+    if at - state.last_check_at > stale_after(monitor.interval_minutes):
         return True                                        # the worker stopped reporting
     if state.consecutive_errors:
         return False                                       # checks run and fail: ERROR says so
-    success = last_successful_check(state)
-    return success is None or at - success > limit
+    return not results_fresh(monitor, state, at)
 
 
 def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = None) -> Phase:
@@ -650,7 +679,8 @@ def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = No
         # now: it must not read as a live, healthy watch.
         return Phase("stale", "CHECKS DELAYED", "warn", False)
     availabilities = [ts.availability for ts in state.targets.values()]
-    if any(a is Availability.AVAILABLE for a in availabilities):
+    fresh = results_fresh(monitor, state, at)
+    if fresh and any(a is Availability.AVAILABLE for a in availabilities):
         return Phase("available", "TICKETS AVAILABLE", "ok", True)
     if state.consecutive_errors:
         if state.is_blocked:
@@ -660,7 +690,7 @@ def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = No
         if monitor.problem:
             return Phase("problem", "PROBLEM OCCURRED", "bad", False)
         return Phase("waiting", "WAITING FOR FIRST CHECK", "warn", True)
-    if availabilities and all(a is Availability.SOLD_OUT for a in availabilities):
+    if fresh and availabilities and all(a is Availability.SOLD_OUT for a in availabilities):
         return Phase("sold_out", "SOLD OUT", "warn", True)
     return Phase("not_released", "MONITORING ACTIVE", "ok", True)
 
@@ -799,7 +829,7 @@ def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> 
         return (f'<div class="tr-note warn"><span class="tr-spin amber"></span>'
                 f'<div><div class="t">Waiting for first check…</div><div class="s">{e(sub)}</div></div></div>')
     if phase.key == "stale":
-        last = last_successful_check(state)
+        last = last_successful_check(state, at)
         return ('<div class="tr-note warn"><span style="color:#FFB020;font-size:14px;">!</span>'
                 '<div><div class="t">Checks are delayed</div>'
                 f'<div class="s">No check has reported in on schedule · last successful check '
@@ -863,7 +893,7 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
           </div>
           <div class="tr-metrics">
             <div class="tr-metric" title="When the worker last checked successfully"><div class="k">Last successful check</div>
-              <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state)))}</div></div>
+              <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state, at)))}</div></div>
             <div class="tr-metric"><div class="k">Next check</div>
               <div class="v {next_class}">{e(next_value)}</div></div>
             <div class="tr-metric"><div class="k">Every</div>
@@ -884,8 +914,16 @@ def target_row_markup(monitor: Monitor, state: MonitorState, target, finished: s
     ts = state.targets.get(target.key)
     availability = ts.availability if ts else Availability.UNKNOWN
     label, cls, glyph = AVAILABILITY_UI.get(availability, ("Watching", "", "◌"))
+    stale_live = (not finished and availability is Availability.AVAILABLE
+                  and target.key not in live_target_keys(monitor, state))
 
-    if finished and availability is not Availability.AVAILABLE:
+    if stale_live:
+        # Tickets were seen, but not by a check recent enough to stand now.
+        last = last_successful_check(state)
+        sub = f"{target.fmt} · last seen available {fmt_time(last) if last else '—'} · not current"
+        right = '<div class="r warn">◷ Not current</div>'
+        row_cls = ""
+    elif finished and availability is not Availability.AVAILABLE:
         # A stopped or expired monitor is not "watching" anything.
         word = "Expired" if finished == "expired" else "Stopped"
         last = label.lower() if ts else "never checked"
@@ -1020,7 +1058,7 @@ def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None =
             <div class="tr-metric" title="The monitor stops itself after this time"><div class="k">Monitoring until</div>
               <div class="v soft">{e(fmt_datetime(monitor.monitor_until))}</div></div>
             <div class="tr-metric" title="When the background worker last checked successfully"><div class="k">Last successful check</div>
-              <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state)))}</div></div>
+              <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state, at)))}</div></div>
             <div class="tr-metric" title="When the next check is due"><div class="k">Next check</div>
               <div class="v {next_class}">{e(next_value)}</div></div>
             <div class="tr-metric" title="Successful checks of all checks so far"><div class="k">Checks run</div><div class="v">{e(checked)}</div></div>

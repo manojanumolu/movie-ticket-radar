@@ -1025,6 +1025,22 @@ def skip_restore_wait() -> None:
 #: as after a failure before; a session-ending answer still signs out at once.
 REFRESH_RETRY_SECONDS = 30.0
 REFRESH_FAILED_KEY = "auth_refresh_failed_at"
+#: Whether that failed attempt was made with the ID token already expired.
+REFRESH_FAILED_EXPIRED_KEY = "auth_refresh_failed_expired"
+#: An expired token is never handed out. Once a renewal attempt *made after
+#: expiry* has failed, the next one waits this long (each can take 12 s);
+#: meanwhile a request fails at once instead of waiting.
+EXPIRED_RETRY_SECONDS = 5.0
+
+
+class TokenUnavailable(AuthError):
+    """The ID token has expired and Google could not renew it just now. Not a
+    sign-out: the session stands, and the next request tries again. The
+    Firestore client reports it as a passing credential failure."""
+
+    def __init__(self) -> None:
+        super().__init__("Your sign-in could not be renewed just now. Please try again in a moment.",
+                         "token_unavailable", 0)
 
 
 def id_token() -> str:
@@ -1039,9 +1055,15 @@ def id_token() -> str:
         return ""
     if user.expires_at - time.time() > REFRESH_MARGIN or not user.refresh_token:
         return user.id_token
+    expired = time.time() >= user.expires_at
     failed_at = float(st.session_state.get(REFRESH_FAILED_KEY, 0) or 0)
     if failed_at and _now() - failed_at < REFRESH_RETRY_SECONDS:
-        return user.id_token                         # Google just failed to answer: not yet again
+        if not expired:
+            return user.id_token                     # still valid; Google just failed to answer
+        # Expired: never sent. Renew now — unless an attempt made after expiry
+        # failed moments ago, in which case fail at once (bounded).
+        if st.session_state.get(REFRESH_FAILED_EXPIRED_KEY) and _now() - failed_at < EXPIRED_RETRY_SECONDS:
+            raise TokenUnavailable()
     try:
         creds = firebase.FirebaseAuth().refresh(user.refresh_token)
     except AuthError as exc:
@@ -1054,8 +1076,12 @@ def id_token() -> str:
             return ""
         print(f"[auth] token refresh failed: {exc.code}; retrying in {REFRESH_RETRY_SECONDS:g}s", flush=True)
         st.session_state[REFRESH_FAILED_KEY] = _now()
+        st.session_state[REFRESH_FAILED_EXPIRED_KEY] = expired
+        if expired:
+            raise TokenUnavailable() from None       # never the expired token
         return user.id_token
     st.session_state.pop(REFRESH_FAILED_KEY, None)
+    st.session_state.pop(REFRESH_FAILED_EXPIRED_KEY, None)
     fresh = replace(user, id_token=creds.id_token, refresh_token=creds.refresh_token,
                     expires_at=time.time() + max(60, creds.expires_in))
     # Custom claims ride inside the ID token, so a refresh is when an admin

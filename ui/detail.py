@@ -80,11 +80,14 @@ def _link_ok(monitor: Monitor, url: str) -> bool:
     return is_platform_url(url, monitor.movie.platform)
 
 
-def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool) -> str:
+def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool, *, live: bool = False) -> str:
+    """``live``: this target's tickets are on sale *now* (``C.live_target_keys``)
+    — never an AVAILABLE from a check too old to stand, which gets no booking
+    link and reads "not current"."""
     ts = state.targets.get(target.key)
     availability = ts.availability if ts else Availability.UNKNOWN
     label, cls, glyph = C.AVAILABILITY_UI.get(availability, ("Watching", "", "◌"))
-    live = availability is Availability.AVAILABLE
+    live = live and availability is Availability.AVAILABLE
     url = ts.booking_url if (ts and live and _link_ok(monitor, ts.booking_url)) else ""
 
     # The state reads as a pill: a dot in the semantic colour, the word in
@@ -92,6 +95,8 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool)
     # a real failure; everything still being watched is neutral.
     if live:
         state_line = f'<span class="tr-det-state ok"><span class="tr-dot ok live"></span>{C.e(label)}</span>'
+    elif availability is Availability.AVAILABLE and not finished:
+        state_line = '<span class="tr-det-state warn"><span class="d"></span>Last seen available · not current</span>'
     elif finished:
         state_line = '<span class="tr-det-state"><span class="d"></span>Not being checked</span>'
     elif availability is Availability.UNKNOWN and state.last_check_at is None:
@@ -181,8 +186,9 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None) -> str:
     else:
         until_label, until_value = "Monitoring until", fmt_datetime(monitor.monitor_until)
 
-    targets = "".join(_target_block(monitor, state, t, not running) for t in monitor.targets)
-    live_count = sum(1 for ts in state.targets.values() if ts.availability is Availability.AVAILABLE)
+    live = C.live_target_keys(monitor, state, at)                 # current only, never an old answer
+    targets = "".join(_target_block(monitor, state, t, not running, live=t.key in live) for t in monitor.targets)
+    live_count = len(live)
     tgt_sub = (f"{live_count} live · {len(monitor.targets)} watched" if live_count
                else f"{len(monitor.targets)} theatre{'s' if len(monitor.targets) != 1 else ''} × format")
 
@@ -227,7 +233,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None) -> str:
             {_fact("Status", phase.label.capitalize(), icon="monitor")}
             {_fact("Check interval", f"Every {monitor.interval_minutes} min", icon="clock")}
             {_fact("Checks completed", checks, icon="check")}
-            {_fact("Last successful check", fmt_time(C.last_successful_check(state)), icon="clock")}
+            {_fact("Last successful check", fmt_time(C.last_successful_check(state, at)), icon="clock")}
             {_fact("Next check", next_value, next_class, icon="radar")}
             {_fact(until_label, until_value, icon="calendar")}
           </div>
