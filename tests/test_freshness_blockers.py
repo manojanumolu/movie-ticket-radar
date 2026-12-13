@@ -128,7 +128,10 @@ def test_the_rail_fragment_reruns_the_app_when_home_status_changes():
     src = pathlib.Path(__file__).resolve().parents[1].joinpath("app.py").read_text()
     body = src[src.index("def live_monitor_panel"):src.index("def languages_of")]
     assert "_home_status_changed(fresh_states)" in body and 'st.rerun(scope="app")' in body
-    assert 'invalidate_cache("state")' in body                    # the rerun draws what this read saw
+    assert "st.session_state[HOME_REFRESH_KEY] = True" in body      # the rerun reads state fresh
+    assert "invalidate_cache" not in body                            # the fragment never touches the cache
+    load_view = src[src.index("def load_view"):src.index("def cached_github_status")]
+    assert "st.session_state.pop(HOME_REFRESH_KEY, False)" in load_view
     assert "@st.fragment(run_every=30)\ndef live_monitor_panel" in src
     del inspect
 

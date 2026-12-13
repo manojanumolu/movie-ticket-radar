@@ -232,7 +232,11 @@ def load_view(page: str = "Home"):
     own thirty-second fragment.
     """
     needs_history = page in HISTORY_PAGES
-    if flow.take_ui_only():
+    if st.session_state.pop(HOME_REFRESH_KEY, False):
+        # The rail fragment saw Home's status change: draw the same fresh state.
+        flow.take_ui_only()
+        state_store.invalidate_cache("state")
+    elif flow.take_ui_only():
         snapshot = st.session_state.get(VIEW_KEY)
         if (isinstance(snapshot, tuple) and snapshot[0] == auth_session.current_uid()
                 and (snapshot[1][2] is not None or not needs_history)):
@@ -653,6 +657,10 @@ def problem_panel(monitor: Monitor, state: MonitorState) -> None:
 #: ``home_live_status``), so the rail's 30-second fragment can tell when it
 #: has gone out of date.
 HOME_STATUS_KEY = "_tr_home_status"
+#: Set by the rail fragment when it asks for a whole-app run because Home's
+#: status changed: that run's ``load_view`` reads state fresh (once), so it
+#: draws what the fragment saw. The fragment itself never touches the cache.
+HOME_REFRESH_KEY = "_tr_home_refresh"
 
 
 def _home_status_changed(fresh_states: dict[str, MonitorState]) -> bool:
@@ -689,10 +697,10 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
     fresh = fresh_states.get(monitor.id, state)
     if _home_status_changed(fresh_states):
         # The hero radar and the live banner sit outside this fragment (their
-        # layout depends on it); one whole-app run redraws them. The cached
-        # state read goes first, so that run draws what this read saw — and,
+        # layout depends on it); one whole-app run redraws them. That run reads
+        # state fresh (see HOME_REFRESH_KEY), so it draws what this read saw — and,
         # with this check inline in it, agrees with itself: never a loop.
-        state_store.invalidate_cache("state")
+        st.session_state[HOME_REFRESH_KEY] = True
         st.rerun(scope="app")
     C.active_monitor_card(monitor, fresh)
     problem_panel(monitor, fresh)
