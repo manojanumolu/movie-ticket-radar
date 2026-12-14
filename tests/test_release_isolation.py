@@ -89,6 +89,11 @@ STALE_CHECK_STATUS = ["ui/detail.py", "ui/home.py"]
 #: modules instead of running the new app.py against the old ones (14 Dec:
 #: "module 'ui.home' has no attribute 'live_status'" until a reboot).
 STALE_MODULE_RELOAD = ["ui/stale_modules.py"]
+#: The administrator's two-minute interval (policy) and one shared pause on
+#: every BookMyShow read after an HTTP 429 (ratelimit). checker, discovery,
+#: state, worker, ui/flow and firestore.rules are already listed above;
+#: platforms/ (the adapter) is unchanged.
+TWO_MINUTE_INTERVAL = ["monitor/policy.py", "monitor/ratelimit.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -99,7 +104,7 @@ def test_production_runtime_files_match_the_baseline():
                              + CATALOGUE_SCHEDULE + CATALOGUE_NEXT_SYNC_DISPLAY
                              + ALLU_FAILURE_ALERTS + MONITOR_WATCHDOG
                              + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR + HISTORICAL_ALERTS
-                             + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD), changed
+                             + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD + TWO_MINUTE_INTERVAL), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
