@@ -106,6 +106,8 @@ RATE_LIMIT_GATE = ["platforms/base.py", "platforms/bookmyshow.py", "platforms/ht
                    # worker job does it through the shared gate.
                    "tools/bms_requests.py", ".github/workflows/bms-diagnose.yml",
                    ".github/workflows/resolve-movie.yml"]
+#: A monitor the store refuses to save is reported as not saved (14 Dec 2026).
+MONITOR_SAVE_ERRORS = ["ui/save_errors.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -117,7 +119,7 @@ def test_production_runtime_files_match_the_baseline():
                              + ALLU_FAILURE_ALERTS + MONITOR_WATCHDOG
                              + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR + HISTORICAL_ALERTS
                              + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD + TWO_MINUTE_INTERVAL
-                             + RATE_LIMIT_GATE), changed
+                             + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():

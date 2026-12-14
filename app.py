@@ -85,6 +85,7 @@ from platforms import PLATFORMS, is_enabled  # noqa: E402
 from platforms.http import HAS_CURL_CFFI  # noqa: E402
 from ui import account  # noqa: E402
 from ui import avatar  # noqa: E402
+from ui import save_errors  # noqa: E402
 from ui import detail  # noqa: E402
 from ui import explorer  # noqa: E402
 from ui import home  # noqa: E402
@@ -551,6 +552,16 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
         # Refused in the store, before anything was written — the button
         # above is only a courtesy; this is the guard.
         flash("error", str(exc))
+        st.rerun()
+    except (FirestoreError, state_store.StoreWriteError) as exc:
+        # The write was refused or never confirmed. The commit is one atomic
+        # write of this monitor alone, so nothing was saved: say so, start
+        # nothing, record no history, and keep the wizard's choices so it can
+        # be corrected and saved again — never Streamlit's error page under a
+        # spinner. Status and canonical reason only: the log is not private.
+        print(f"[app] monitor not saved: {type(exc).__name__} {getattr(exc, 'status', '')} "
+              f"{getattr(exc, 'reason', '')} interval={interval}", flush=True)
+        flash("error", save_errors.save_failure_message(exc, interval))
         st.rerun()
     # A signed-in person's monitor is never committed to the repository (it
     # is public), so no commit starts the worker: the dispatch below does.
