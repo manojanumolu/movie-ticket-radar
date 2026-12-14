@@ -61,6 +61,17 @@ def fresh_orphan_sweep_clock():
 
 
 @pytest.fixture(autouse=True)
+def fresh_bookmyshow_cooldown():
+    """Each test starts as a new worker process would: no HTTP 429 pause in
+    memory (the shared document lives in the test's own data directory)."""
+    from monitor import ratelimit
+
+    ratelimit.reset_memory()
+    yield
+    ratelimit.reset_memory()
+
+
+@pytest.fixture(autouse=True)
 def isolated_data(tmp_path, monkeypatch):
     """Point every persistence path at a throwaway directory."""
     from config import store

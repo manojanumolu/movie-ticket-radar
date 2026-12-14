@@ -135,7 +135,7 @@ service cloud.firestore {
     function runningAllowed(d, keptWatch) {
       return d.status != 'ACTIVE' || (
         d.notify_email.lower() == request.auth.token.email.lower()
-        && (d.interval_minutes in [10, 15, 30] || (isAdmin() && d.interval_minutes == 5))
+        && (d.interval_minutes in [10, 15, 30] || (isAdmin() && d.interval_minutes in [2, 5]))
         && (isAdmin() || keptWatch
             || (hasNoneOrEmptyList(d, 'categories') && hasNoneOrEmptyString(d, 'show_time')))
         && endsWithinLimit(d.monitor_until)

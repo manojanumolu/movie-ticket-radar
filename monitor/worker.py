@@ -234,8 +234,14 @@ def report_did_work(report: RunReport) -> bool:
 def seconds_until_next_due(at: datetime, poll_seconds: int, *,
                            monitors: list[Monitor] | None = None,
                            state: dict[str, MonitorState] | None = None,
-                           alignment_wait: tuple[str, datetime] | None = None) -> float | None:
+                           alignment_wait: tuple[str, datetime] | None = None,
+                           paused_until: datetime | None = None) -> float | None:
     """How long to sleep: until the earliest due monitor, capped at the poll.
+
+    ``paused_until``: BookMyShow is paused after HTTP 429 until then
+    (``monitor.ratelimit``). Monitors due meanwhile cannot be checked, so the
+    worker does not wake early for them: it keeps the ordinary poll and
+    wakes on the pause's end, never in a tight loop.
 
     Returns None when nothing is running — the caller stops. Polling is
     capped so a monitor created in the UI is noticed within ``poll_seconds``
@@ -263,6 +269,8 @@ def seconds_until_next_due(at: datetime, poll_seconds: int, *,
         due_in = 0.0 if nxt is None else (nxt - at).total_seconds()
         soonest = due_in if soonest is None else min(soonest, due_in)
     soonest = soonest if soonest is not None else 0.0
+    if paused_until is not None and paused_until > at:
+        soonest = max(soonest, (paused_until - at).total_seconds())
     if alignment_wait:
         # Re-read active monitors on the normal poll even during a hold.
         # An overdue wake needs no extra sleep.
@@ -1130,7 +1138,8 @@ def run_loop(
 
             wait = seconds_until_next_due(clock(), poll_seconds,
                                           monitors=report.monitors, state=report.state,
-                                          alignment_wait=report.alignment_wait)
+                                          alignment_wait=report.alignment_wait,
+                                          paused_until=report.rate_limited_until)
             if wait is None and report.deferred:
                 # Monitors whose owners could not be looked up this tick are not
                 # refused, only postponed: keep polling at the ordinary pace (never

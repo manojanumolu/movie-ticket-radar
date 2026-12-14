@@ -136,6 +136,11 @@ class ExpeditedWatch:
     #: interval. What :func:`expedited_watches` falls back to when no valid
     #: private configuration names a document (see there).
     by_content: bool = False
+    #: Other intervals the same watch may hold. The admin-only two-minute
+    #: interval is the same release-day watch checked more often: it keeps
+    #: the expedited discovery (still on its own five-minute clock,
+    #: EXPEDITED_TTL) and the failure/recovery emails.
+    also_intervals: tuple[int, ...] = ()
 
     @property
     def configured(self) -> bool:
@@ -150,7 +155,7 @@ class ExpeditedWatch:
                 or movie.platform != self.platform
                 or (movie.region_slug or "").strip().lower() != self.region_slug
                 or (movie.event_code or "").strip().upper() != self.event_code
-                or monitor.interval_minutes != self.interval_minutes):
+                or monitor.interval_minutes not in (self.interval_minutes, *self.also_intervals)):
             return False, []
         targets = [t for t in monitor.targets
                    if (t.venue_code or "").strip().upper() == self.venue_code
@@ -166,7 +171,8 @@ class ExpeditedWatch:
 #: (see :func:`expedited_watches`). Nothing here names a monitor or a person.
 EXPEDITED_WATCH = ExpeditedWatch(monitor_id="", owner_uid="",
                                  platform="bookmyshow", region_slug="hyderabad", event_code="ET00439706",
-                                 venue_code="ALUC", fmt=normalise_format("Dolby Cinema"), interval_minutes=5)
+                                 venue_code="ALUC", fmt=normalise_format("Dolby Cinema"), interval_minutes=5,
+                                 also_intervals=(2,))
 
 #: ``worker_runtime/expedited_discovery``: ``{"monitor_id": "<12 hex>",
 #: "owner_uid": "<Firebase UID>"}`` and nothing else. Denied to every client

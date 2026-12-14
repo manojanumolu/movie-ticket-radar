@@ -47,7 +47,7 @@ from ui import components as C
 
 STEPS = ["Location", "Movie", "Theatres", "Formats", "Monitoring"]
 INTERVALS = [10, 15, 30]
-ADMIN_INTERVALS = [5, 10, 15, 30]
+ADMIN_INTERVALS = [2, 5, 10, 15, 30]
 
 #: How many posters the "Now showing" shelf holds.
 POPULAR_LIMIT = 6
@@ -909,7 +909,7 @@ def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int,
         current = st.session_state.get("interval", 10)
         if current not in intervals:
             current = 10
-        for column, minutes in grid(intervals, 4 if is_admin else 3, "interval"):
+        for column, minutes in grid(intervals, len(intervals), "interval"):
             with column:
                 pick(f"interval_{minutes}", f"Every {minutes} minutes",
                      lambda m=minutes, sel=(minutes == current): C.interval_tile(m, sel),

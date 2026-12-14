@@ -194,7 +194,7 @@ test("an older monitor addressed elsewhere can still be stopped, but not restart
 });
 
 // ── Intervals and admin-only features ───────────────────────────────────
-test("intervals: 10/15/30 for everyone, 5 for the admin claim only, nothing else", async () => {
+test("intervals: 10/15/30 for everyone, 2 and 5 for the admin claim only, nothing else", async () => {
   for (const minutes of [10, 15, 30]) {
     await assertSucceeds(setDoc(doc(db(ALICE, { admin: true }), `monitors/i${minutes}`),
       monitor(ALICE, { id: `i${minutes}`, interval_minutes: minutes })));
@@ -203,9 +203,13 @@ test("intervals: 10/15/30 for everyone, 5 for the admin claim only, nothing else
   await seed("monitors/own", monitor(ALICE, { id: "own" }));
   await assertSucceeds(setDoc(doc(db(ALICE), "monitors/own"), monitor(ALICE, { id: "own", interval_minutes: 30 })));
   await assertFails(setDoc(doc(db(ALICE), "monitors/own"), monitor(ALICE, { id: "own", interval_minutes: 5 })));
+  await assertFails(setDoc(doc(db(ALICE), "monitors/own"), monitor(ALICE, { id: "own", interval_minutes: 2 })));
+  await assertFails(setDoc(doc(db(ALICE), "monitors/n2"), monitor(ALICE, { id: "n2", interval_minutes: 2 })));
   await assertSucceeds(setDoc(doc(db(ALICE, { admin: true }), "monitors/i5"),
     monitor(ALICE, { id: "i5", interval_minutes: 5 })));
-  for (const minutes of [0, 1, 7, 60]) {
+  await assertSucceeds(setDoc(doc(db(ALICE, { admin: true }), "monitors/i2"),
+    monitor(ALICE, { id: "i2", interval_minutes: 2 })));
+  for (const minutes of [0, 1, 3, 4, 7, 60]) {
     await assertFails(setDoc(doc(db(ALICE, { admin: true }), `monitors/x${minutes}`),
       monitor(ALICE, { id: `x${minutes}`, interval_minutes: minutes })));
   }
@@ -233,6 +237,7 @@ test("an owner whose admin claim was revoked can extend and re-check a category 
   await assertFails(setDoc(doc(me, "monitors/cw"), monitor(ALICE, { ...watch, date_codes: ["20261217"] })));
   // Every other running-monitor limit still holds for them.
   await assertFails(setDoc(doc(me, "monitors/cw"), monitor(ALICE, { ...watch, interval_minutes: 5 })));
+  await assertFails(setDoc(doc(me, "monitors/cw"), monitor(ALICE, { ...watch, interval_minutes: 2 })));
   await assertFails(setDoc(doc(me, "monitors/cw"), monitor(ALICE, { ...watch, monitor_until: iso(60 * DAY) })));
   // …and it is still no way to create one.
   await assertFails(setDoc(doc(me, "monitors/cw2"), monitor(ALICE, { ...watch, id: "cw2" })));
@@ -346,6 +351,7 @@ test("an admin claim that is not exactly the boolean true is no admin claim", as
   const forged = env.authenticatedContext(ALICE.uid,
     { email: ALICE.email, email_verified: true, admin: "true" }).firestore();
   await assertFails(setDoc(doc(forged, "monitors/a1"), monitor(ALICE, { id: "a1", interval_minutes: 5 })));
+  await assertFails(setDoc(doc(forged, "monitors/a3"), monitor(ALICE, { id: "a3", interval_minutes: 2 })));
   await assertFails(setDoc(doc(forged, "monitors/a2"), monitor(ALICE, { id: "a2", categories: ["GOLD"] })));
   // …and no claim at all lets anyone read another account's records.
   await seed("monitors/b1", monitor(BOB, { id: "b1" }));

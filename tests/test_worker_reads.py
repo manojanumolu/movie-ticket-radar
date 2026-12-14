@@ -259,8 +259,9 @@ def test_one_tick_reads_each_collection_once(firestore_worker):
     assert w.docs_read("monitors") == 1
     # One document GET: the checked monitor, re-read just before its result
     # is accepted (deleted, stopped or changed meanwhile → not accepted).
-    # Never one per stored or finished monitor.
-    assert w.get_paths() == [f"/monitors/{active.id}"]
+    # Never one per stored or finished monitor. Plus, once per tick that
+    # reads BookMyShow, the shared HTTP 429 pause (monitor.ratelimit).
+    assert w.get_paths() == ["/worker_runtime/bookmyshow_cooldown", f"/monitors/{active.id}"]
 
 
 def test_the_wake_up_decision_uses_the_state_the_tick_just_wrote(firestore_worker):
@@ -303,8 +304,9 @@ def test_monitors_are_read_every_tick_and_state_only_when_something_can_be_due(f
     assert [r.state_read_skipped for r in loop.reports] == [False, True]
     assert [len(r.checked) for r in loop.reports] == [1, 0]
     # One GET across both ticks: the first tick's check, re-read before its
-    # result was accepted. The second checks nothing and reads no document.
-    assert w.gets() == 1 and w.get_paths()[0].startswith("/monitors/")
+    # result was accepted, after that tick's one read of the shared HTTP 429
+    # pause. The second checks nothing and reads no document at all.
+    assert w.gets() == 2 and w.get_paths()[0] == "/worker_runtime/bookmyshow_cooldown" and w.get_paths()[1].startswith("/monitors/")
 
 
 def test_the_state_hint_never_outlives_its_segment(firestore_worker):
@@ -514,10 +516,11 @@ def test_finished_monitors_state_keeps_its_owner_without_a_second_read(firestore
     w.reset()
     checker.run_once(at=w.now, force=True, mirror=False, notifier=lambda m, c: None)
 
-    # The one GET is the checked monitor's re-read before its result is
-    # accepted — never an owner lookup (the guarded save takes the owner
-    # from the monitor document it reads in its own transaction).
-    assert w.get_paths() == [f"/monitors/{active.id}"]
+    # The one monitor GET is the checked monitor's re-read before its result
+    # is accepted — never an owner lookup (the guarded save takes the owner
+    # from the monitor document it reads in its own transaction). The other
+    # is the tick's one read of the shared HTTP 429 pause.
+    assert w.get_paths() == ["/worker_runtime/bookmyshow_cooldown", f"/monitors/{active.id}"]
     assert w.writes() == 1                             # the checked monitor's record, nothing else
     assert {m.id: dict(w.docs["monitor_state"][m.id]) for m in finished} == docs_before
     assert {m.id: w.docs["monitor_state"][m.id][fs.OWNER] for m in finished} == owners_before

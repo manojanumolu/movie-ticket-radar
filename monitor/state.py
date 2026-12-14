@@ -69,6 +69,14 @@ NEW_SHOWTIME_COOLDOWN = timedelta(minutes=45)
 DUE_TOLERANCE_SECONDS = 30
 
 
+def due_tolerance(interval_minutes: int) -> float:
+    """The early-run tolerance for one interval: :data:`DUE_TOLERANCE_SECONDS`
+    (30 s) for every interval of five minutes or more — unchanged — and a
+    tenth of the interval below that, so the two-minute admin interval may
+    run at most 12 s early, never 30 s (a quarter of its interval) early."""
+    return float(min(DUE_TOLERANCE_SECONDS, max(0, int(interval_minutes or 0)) * 6))
+
+
 # ──────────────────────────────────────────────────────────────────────────
 # Which store, for whom
 # ──────────────────────────────────────────────────────────────────────────
@@ -1745,7 +1753,7 @@ def _assert_may_run(monitor: Monitor, monitors: list[Monitor], *, at: datetime |
 
 
 def _assert_interval_allowed(monitor: Monitor) -> None:
-    """Enforce the admin-only five-minute interval at the write boundary.
+    """Enforce the admin-only intervals (two and five minutes) at the write boundary.
 
     The worker may read existing monitors without a user scope, while a
     signed-in UI write has the Firebase claim available through the scope
@@ -1758,8 +1766,8 @@ def _assert_interval_allowed(monitor: Monitor) -> None:
         return
     if monitor.interval_minutes not in policy.ADMIN_INTERVALS:
         raise policy.MonitorNotAllowed("That check interval isn't one TicketRadar offers.")
-    if monitor.interval_minutes == 5 and not scope.admin:
-        raise ValueError("Only the admin account may use a five-minute interval")
+    if monitor.interval_minutes in policy.ADMIN_ONLY_INTERVALS and not scope.admin:
+        raise ValueError(f"Only the admin account may use a {monitor.interval_minutes}-minute interval")
 
 
 def _signed_in_scope() -> "Scope | None":
@@ -2439,7 +2447,7 @@ class MonitorState:
             return True
         at = at or now_ist()
         elapsed = (at - self.last_check_at).total_seconds()
-        return elapsed >= interval_minutes * 60 - DUE_TOLERANCE_SECONDS
+        return elapsed >= interval_minutes * 60 - due_tolerance(interval_minutes)
 
     def next_check_at(self, interval_minutes: int) -> datetime | None:
         if self.last_check_at is None:

@@ -260,10 +260,14 @@ def test_an_smtp_failure_never_stops_monitoring_and_is_retried_a_bounded_number_
     tick(at)
     refuse_everything(bms)
     reports = run(at, 8, start=1)
-    assert all(r.failed == [allu.id] for r in reports)               # every check still ran
+    # Every tick either checked (and failed) or held off inside the shared
+    # HTTP 429 pause (monitor.ratelimit); the monitor never stopped.
+    assert all(r.failed == [allu.id] or (r.rate_limited_until and not r.failed) for r in reports)
+    assert sum(1 for r in reports if r.failed) >= failure_alerts.MAX_TRIES + 1
     assert len(calls) == failure_alerts.MAX_TRIES                    # tried, then given up
     recover(bms)
-    report = tick(at + timedelta(minutes=45))
+    resume = max(r.rate_limited_until for r in reports if r.rate_limited_until)
+    report = tick(resume)                                            # the first tick after the pause
     assert report.checked == [allu.id] and len(calls) == failure_alerts.MAX_TRIES   # nothing to recover from
 
 
@@ -331,9 +335,11 @@ def test_under_the_new_rule_5_dec_would_have_sent_one_failure_and_one_recovery_a
     run(at, 1, start=2)
     assert outbox == []                                              # 1 Dec: no email
     refuse_everything(bms)
-    run(at, 6, start=3)
+    reports = run(at, 6, start=3)
     recover(bms)
-    run(at, 1, start=9)
+    # The next check is the first tick after the shared HTTP 429 pause.
+    resume = max(r.rate_limited_until for r in reports if r.rate_limited_until)
+    tick(max(resume, at + timedelta(minutes=45)))
     assert len(failures(outbox)) == 1 and len(recoveries(outbox)) == 1   # 5 Dec: one of each
 
 
