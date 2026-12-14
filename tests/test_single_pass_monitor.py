@@ -59,6 +59,37 @@ ISSUES_GRANTED = ISSUES_BASELINE + (
     b"  issues: write     # email safeguard: a ticket alert Gmail could not confirm goes to a GitHub issue\n")
 
 
+#: The fourth authorized difference: the runner for BookMyShow work the
+#: credential-free workflows request (tools/bms_requests.py), started before
+#: the segment and finished after it — so that work passes the shared
+#: rate-limit gate this job alone can reach. Pinned byte for byte.
+REQUESTS_START = b"      - name: Start requested BookMyShow work\n"
+REQUESTS_FINISH = b"      - name: Finish requested BookMyShow work\n"
+SEGMENT_STEP = b"      - name: Run monitor segment\n"
+REQUESTS_START_SHA256 = "c08f37712d07f4ff5cb22acc7506d791222d36638fc048f941249775f8e75370"
+REQUESTS_FINISH_SHA256 = "02a34a6028d773d8538f737522ba80e388f5a9bcbefc09a1b6c6b7157ed45e16"
+
+
+def _without_request_runner(current: bytes) -> bytes:
+    import hashlib
+
+    start, segment = current.index(REQUESTS_START), current.index(SEGMENT_STEP)
+    finish, publication = current.index(REQUESTS_FINISH), current.index(b"      - name: Commit state\n")
+    assert start < segment < finish < publication
+    assert hashlib.sha256(current[start:segment]).hexdigest() == REQUESTS_START_SHA256
+    assert hashlib.sha256(current[finish:publication]).hexdigest() == REQUESTS_FINISH_SHA256
+    return current[:start] + current[segment:finish] + current[publication:]
+
+
+def test_the_request_runner_gets_the_gate_credential_and_nothing_else():
+    [job] = load("bookmyshow-monitor.yml")["jobs"].values()
+    [start] = [s for s in job["steps"] if s.get("name") == "Start requested BookMyShow work"]
+    assert set(start["env"]) == {"FIREBASE_PROJECT_ID", "FIREBASE_SERVICE_ACCOUNT", "TZ"}     # no mail, no token
+    assert "tools/bms_requests.py serve" in start["run"] and "${{" not in start["run"]
+    [finish] = [s for s in job["steps"] if s.get("name") == "Finish requested BookMyShow work"]
+    assert "env" not in finish and finish["continue-on-error"] is True
+
+
 def test_the_monitor_workflow_is_the_proven_baseline_segment_loop():
     """Keep the production triggers, setup and segment execution identical."""
     baseline = subprocess.check_output(
@@ -67,7 +98,7 @@ def test_the_monitor_workflow_is_the_proven_baseline_segment_loop():
     # The two authorized differences are event-file monitor ID handling and
     # the final Git publication step. Everything before publication is fixed.
     publication = b"      - name: Commit state\n"
-    current = (WORKFLOWS / "bookmyshow-monitor.yml").read_text(encoding="utf-8").encode()
+    current = _without_request_runner((WORKFLOWS / "bookmyshow-monitor.yml").read_text(encoding="utf-8").encode())
     assert publication in current and publication in baseline
     assert current.split(publication, 1)[0] == baseline.replace(
         MONITOR_ID_IN_ENV_BASELINE, MONITOR_ID_FROM_EVENT).replace(
@@ -208,13 +239,56 @@ def test_a_working_store_still_runs_one_pass(monkeypatch, capsys):
 
 
 # ── the BookMyShow integration is exactly the production baseline ─────────
+#: The rate-limit remediation (14 Dec 2026) is the one authorised change to
+#: the adapter: the request gate and stopping at the first 429.
+RATE_LIMIT_FILES = ["platforms/base.py", "platforms/bookmyshow.py", "platforms/http.py",
+                    "platforms/request_gate.py"]
+#: The only adapter methods it may touch: where a request is sent, and where
+#: a read stops after a 429. Everything that builds a request (URLs,
+#: headers, parameters) or reads an answer (parsing, validation) is pinned.
+RATE_LIMIT_METHODS = {"_raw_get", "_send", "_get", "list_movies", "fetch", "read_day", "_not_requested"}
+
+
 def test_the_bookmyshow_adapter_is_byte_identical_to_the_baseline():
-    """This release must not change how BookMyShow is requested."""
+    """This release must not change how BookMyShow is requested — beyond the
+    authorised rate-limit gate, which changes no request and no parse."""
+    import ast
+
     root = Path(__file__).resolve().parents[1]
-    changed = subprocess.check_output(
-        ["git", "diff", "--name-only", "1f4650104bc153a8bab794ddd82d55da8cb86e70", "HEAD", "--", "platforms/"],
-        cwd=root, encoding="utf-8").split()
-    assert changed == []
+    base = "1f4650104bc153a8bab794ddd82d55da8cb86e70"
+    changed = subprocess.check_output(["git", "diff", "--name-only", base, "HEAD", "--", "platforms/"],
+                                      cwd=root, encoding="utf-8").split()
+    assert sorted(changed) == RATE_LIMIT_FILES or set(changed) <= set(RATE_LIMIT_FILES)
+
+    def functions(source: str) -> dict[str, str]:
+        out = {}
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        out[f"{node.name}.{item.name}"] = ast.dump(item)
+        for node in ast.parse(source).body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                out[node.name] = ast.dump(node)
+        return out
+
+    before = functions(subprocess.check_output(["git", "show", f"{base}:platforms/bookmyshow.py"],
+                                               cwd=root, encoding="utf-8"))
+    after = functions((root / "platforms" / "bookmyshow.py").read_text(encoding="utf-8"))
+    differ = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
+    assert {name.split(".")[-1] for name in differ} <= RATE_LIMIT_METHODS, sorted(differ)
+    for pinned in ("BookMyShowProvider._headers", "BookMyShowProvider._browse_headers",
+                   "BookMyShowProvider._snapshot", "BookMyShowProvider._parse_shows",
+                   "BookMyShowProvider._listing_quickbook", "region_for", "validate_showtimes_payload"):
+        assert pinned in after and before[pinned] == after[pinned], pinned
+
+    # The transport: only its retry loop asks the gate before each retry;
+    # the profiles, sessions and rotation are as they were.
+    before = functions(subprocess.check_output(["git", "show", f"{base}:platforms/http.py"],
+                                               cwd=root, encoding="utf-8"))
+    after = functions((root / "platforms" / "http.py").read_text(encoding="utf-8"))
+    assert {n for n in before.keys() | after.keys() if before.get(n) != after.get(n)} <= {
+        "ImpersonatingSession.get"}
 
 
 # ── targeted "Check now" ──────────────────────────────────────────────────

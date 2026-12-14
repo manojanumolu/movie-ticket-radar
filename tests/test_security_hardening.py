@@ -737,7 +737,8 @@ def test_the_rules_file_states_the_policys_limits():
     fields = re.search(r"function monitorFields\(\) \{\s*return \[(.*?)\];", rules, re.S).group(1)
     assert set(re.findall(r"'([a-z_]+)'", fields)) == policy.ALLOWED_MONITOR_FIELDS
     assert f"d.interval_minutes in {list(policy.MEMBER_INTERVALS)}" in rules
-    assert "isAdmin() && d.interval_minutes == 5" in rules and min(policy.ADMIN_INTERVALS) == 5
+    assert f"isAdmin() && d.interval_minutes in {list(policy.ADMIN_ONLY_INTERVALS)}" in rules
+    assert list(policy.ADMIN_ONLY_INTERVALS) == [2, 5] and min(policy.ADMIN_INTERVALS) == 2
     assert f"d.targets.size() <= {policy.MAX_TARGETS}" in rules
     assert f"d.date_codes.size() <= {policy.MAX_DATE_CODES}" in rules
     assert f"d.categories.size() <= {policy.MAX_CATEGORIES}" in rules

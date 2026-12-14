@@ -297,7 +297,7 @@ def test_admin_monitoring_step_also_offers_five_minutes(seeded, signed_in):
               theatres=["ALLU"], formats={"ALLU": ["Dolby Cinema"]})
     assert not app.exception
     assert {b.key for b in app.button if b.key.startswith("interval_")} == {
-        "interval_5", "interval_10", "interval_15", "interval_30"}
+        "interval_2", "interval_5", "interval_10", "interval_15", "interval_30"}
 
 
 def test_member_monitoring_step_does_not_offer_five_minutes(seeded, signed_in):
@@ -306,6 +306,7 @@ def test_member_monitoring_step_does_not_offer_five_minutes(seeded, signed_in):
               theatres=["ALLU"], formats={"ALLU": ["Dolby Cinema"]})
     assert not app.exception
     assert "interval_5" not in {b.key for b in app.button}
+    assert "interval_2" not in {b.key for b in app.button}      # two minutes is the admin's alone
 
 
 def test_start_monitoring_creates_one_target_per_theatre_format(seeded):

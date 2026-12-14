@@ -194,15 +194,39 @@ def _bookable(movie, date_codes=None):
                                              showtimes=[show]))
 
 
+GATE_DOC = "/worker_runtime/bookmyshow_cooldown"
+
+
+def _gate_only(url, body) -> bool:
+    """A request that concerns only the BookMyShow rate-limit gate's own
+    record (or opens/abandons a transaction, which touches no document)."""
+    if url.endswith((":beginTransaction", ":rollback")):
+        return True
+    if GATE_DOC in url:
+        return True
+    names = [*(body or {}).get("documents", []),
+             *[w.get("delete") or w.get("update", {}).get("name", "") for w in (body or {}).get("writes", [])]]
+    return bool(names) and all(GATE_DOC in n for n in names)
+
+
 class Outage:
     """Wraps the store's transport: while ``down`` is set, every request it
-    matches answers ``status`` — after the real store has *not* been called."""
+    matches answers ``status`` — after the real store has *not* been called.
+
+    The outage is of the monitors' data: the BookMyShow rate-limit gate's
+    own record is spared (``spare_gate``), so these tests keep exercising
+    what a tick does with a listing it read. A store down for the gate too
+    holds the tick before any BookMyShow request — that is tested in
+    ``tests/test_bookmyshow_rate_limit_gate.py`` (5b, 5c)."""
 
     def __init__(self, inner):
         self.inner, self.down, self.status = inner, None, 503
         self.refused = 0
+        self.spare_gate = True
 
     def __call__(self, method, url, token, body):
+        if self.spare_gate and _gate_only(url, body):
+            return self.inner(method, url, token, body)
         if self.down is not None and self.down(method, url, body):
             self.refused += 1
             return self.status, {"error": {"message": "UNAVAILABLE"}}

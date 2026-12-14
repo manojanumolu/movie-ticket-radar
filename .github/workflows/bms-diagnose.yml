@@ -3,6 +3,11 @@ name: BookMyShow diagnose
 # Diagnostics only: reports what BookMyShow answers from a runner and changes
 # nothing. Used to establish, from evidence, which client and endpoint the
 # catalogue sync should use.
+#
+# The diagnostics run in the worker job, through the one shared BookMyShow
+# rate-limit gate (tools/bms_requests.py); this workflow holds no production
+# secret. It records the request on main and starts the worker; the report is
+# in that run's log, under "Finish requested BookMyShow work".
 
 on:
   workflow_dispatch:
@@ -30,23 +35,30 @@ permissions:
 jobs:
   diagnose:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+    permissions:
+      contents: write   # the request file
+      actions: write    # start the worker job
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
-          # Read-only job: the token is not left in .git/config for later steps.
-          persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
-        with:
-          python-version: "3.12"
-      - run: pip install --require-hashes -r ci/requirements-worker.lock
-      - name: Diagnose
-        # Inputs reach the shell as environment variables, never as text
+          fetch-depth: 0
+          persist-credentials: false   # the push below gets the token for itself only
+      - name: Request the diagnostics
+        # Inputs reach the script as environment variables, never as text
         # spliced into the command: a value containing quotes or `$(...)`
         # is data to the script, not syntax to the shell.
         env:
+          GH_TOKEN: ${{ github.token }}   # to push the request, never stored
           INPUT_CITY: ${{ inputs.city }}
           INPUT_GROUP: ${{ inputs.group }}
           INPUT_VENUE_URL: ${{ inputs.venue_url }}
           INPUT_CATEGORIES: ${{ inputs.categories }}
-        run: python tools/bms_diagnose.py --city "$INPUT_CITY" --group "$INPUT_GROUP" --venue-url "$INPUT_VENUE_URL" --categories "$INPUT_CATEGORIES"
+        run: python3 tools/bms_requests.py request diagnose
+      - name: Start the worker
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/bookmyshow-monitor.yml/dispatches" \
+            -f ref=main -f "inputs[force]=false" -f "inputs[dry_run]=false" -f "inputs[monitor_id]=" --silent
+          echo "Worker started: the report will be in its run's log."

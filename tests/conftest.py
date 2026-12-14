@@ -61,6 +61,21 @@ def fresh_orphan_sweep_clock():
 
 
 @pytest.fixture(autouse=True)
+def fresh_bookmyshow_cooldown():
+    """Each test starts as a new worker process would: no HTTP 429 pause in
+    memory (the shared document lives in the test's own data directory)."""
+    from monitor import ratelimit
+
+    # Each test is a fresh process that may talk to BookMyShow: the shared
+    # gate over the test's own isolated store, sleeping virtually (its
+    # pacing waits advance its clock instead of the test's wall time).
+    ratelimit.reset_memory()
+    ratelimit.install().virtual_sleep = True
+    yield
+    ratelimit.reset_memory()                     # back to the fail-closed default
+
+
+@pytest.fixture(autouse=True)
 def isolated_data(tmp_path, monkeypatch):
     """Point every persistence path at a throwaway directory."""
     from config import store

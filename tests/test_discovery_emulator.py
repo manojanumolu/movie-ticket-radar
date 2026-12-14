@@ -83,7 +83,11 @@ class Emulator:
         if method == "GET" and self.fail_get_times.get(url.rsplit("/", 1)[-1], 0) > 0:
             self.fail_get_times[url.rsplit("/", 1)[-1]] -= 1
             return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "injected outage"}}
-        if url.endswith(":beginTransaction") and self.before_transaction is not None:
+        # Fires as the monitor-state transaction reads (its first batchGet), never
+        # on the BookMyShow rate-limit gate's own transaction on worker_runtime.
+        if (url.endswith(":batchGet") and self.before_transaction is not None
+                and (body or {}).get("transaction")
+                and not all("/worker_runtime/" in d for d in (body or {}).get("documents", []))):
             hook, self.before_transaction = self.before_transaction, None
             hook()
         writes = (body or {}).get("writes") or []

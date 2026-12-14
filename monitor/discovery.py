@@ -136,6 +136,11 @@ class ExpeditedWatch:
     #: interval. What :func:`expedited_watches` falls back to when no valid
     #: private configuration names a document (see there).
     by_content: bool = False
+    #: Other intervals the same watch may hold. The admin-only two-minute
+    #: interval is the same release-day watch checked more often: it keeps
+    #: the expedited discovery (still on its own five-minute clock,
+    #: EXPEDITED_TTL) and the failure/recovery emails.
+    also_intervals: tuple[int, ...] = ()
 
     @property
     def configured(self) -> bool:
@@ -150,7 +155,7 @@ class ExpeditedWatch:
                 or movie.platform != self.platform
                 or (movie.region_slug or "").strip().lower() != self.region_slug
                 or (movie.event_code or "").strip().upper() != self.event_code
-                or monitor.interval_minutes != self.interval_minutes):
+                or monitor.interval_minutes not in (self.interval_minutes, *self.also_intervals)):
             return False, []
         targets = [t for t in monitor.targets
                    if (t.venue_code or "").strip().upper() == self.venue_code
@@ -166,7 +171,8 @@ class ExpeditedWatch:
 #: (see :func:`expedited_watches`). Nothing here names a monitor or a person.
 EXPEDITED_WATCH = ExpeditedWatch(monitor_id="", owner_uid="",
                                  platform="bookmyshow", region_slug="hyderabad", event_code="ET00439706",
-                                 venue_code="ALUC", fmt=normalise_format("Dolby Cinema"), interval_minutes=5)
+                                 venue_code="ALUC", fmt=normalise_format("Dolby Cinema"), interval_minutes=5,
+                                 also_intervals=(2,))
 
 #: ``worker_runtime/expedited_discovery``: ``{"monitor_id": "<12 hex>",
 #: "owner_uid": "<Firebase UID>"}`` and nothing else. Denied to every client
@@ -748,13 +754,40 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             print(f"[discover] {slug}: {age}; not re-listing ({why})")
             continue
 
+        if platform == "bookmyshow":
+            # BookMyShow is held (a 429's pause, recovery, or a state the gate
+            # cannot verify): the city listing waits too. Not re-listed, not
+            # recorded as tried — the next tick after it lists the city.
+            from monitor import ratelimit
+
+            held = ratelimit.current_hold(at)
+            if held is not None:
+                report.skipped.append(f"{slug} (BookMyShow held until {to_iso(held[0])})")
+                print(f"[discover] {slug}: BookMyShow held until {to_iso(held[0])} ({held[1]}); "
+                      "not re-listing")
+                continue
         watched = [m for m in running.values()
                    if _region_key(m) == region_key and m.id not in report.withdrawn]
         titles = sorted({m.movie.title for m in watched})
         print(f"[discover] {slug}: re-listing the city for {len(watched)} monitor(s) on "
               f"{len(titles)} movie(s) — {why}; {age}")
+        from platforms.base import PlatformRateLimited
+
         try:
             listed = provider_for(platform).list_movies(slug)
+        except PlatformRateLimited as exc:
+            if exc.refused:
+                # Held by the gate before anything was sent: not an attempt.
+                report.skipped.append(f"{slug} (BookMyShow held: {exc.reason or exc})")
+                print(f"[discover] {slug}: BookMyShow held ({exc.reason or exc}); not re-listing")
+                continue
+            report.failed.append(f"{slug}: {exc}")
+            print(f"[discover] {slug}: listing rate-limited ({exc}) — keeping known siblings, "
+                  f"retry in {int(DISCOVERY_RETRY.total_seconds() // 60)} min")
+            clock[region_key] = _carry_relist(clock, region_key,
+                                              {"at": to_iso(at), "ok": False, "message": str(exc)[:300]})
+            dirty = True
+            continue
         except PlatformBlocked as exc:
             report.failed.append(f"{slug}: {exc}")
             print(f"[discover] {slug}: listing refused ({exc}) — keeping known siblings, "

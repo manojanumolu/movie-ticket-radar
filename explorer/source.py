@@ -135,6 +135,12 @@ class GatedSession:
     def get(self, url, headers=None, params=None, timeout=20):
         self._bucket.acquire()
         with self._slots:
+            # The gate was asked before this request queued (``_send``);
+            # ask again now it leaves the queue: a 429 recorded meanwhile
+            # by any request must stop it here, unsent.
+            from platforms.request_gate import PLATFORM, request_gate
+
+            request_gate().recheck(PLATFORM)
             self.requests += 1
             return self._inner.get(url, headers=headers, params=params, timeout=timeout)
 

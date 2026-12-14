@@ -37,6 +37,9 @@ from monitor.models import (ANY_FORMAT, CheckOutcome, Monitor, MonitorStatus, Mo
 from monitor.state import MonitorState, Scope
 from tests.test_isolation import MemoryFirestore, PROJECT
 from tests.test_scheduling import Clock
+from monitor.ratelimit import COOLDOWN_DOC
+
+GATE_DOC = f"/worker_runtime/{COOLDOWN_DOC}"
 
 OWNER = "uid-friend-1"
 
@@ -55,7 +58,7 @@ def firestore_worker(monkeypatch):
     """The Actions worker against the rules-enforcing fake, with a tally of
     what each request cost: documents returned per query, GETs, writes."""
     store = MemoryFirestore()
-    tally = {"queries": [], "gets": 0, "writes": 0, "get_paths": []}
+    tally = {"queries": [], "gets": 0, "writes": 0, "get_paths": [], "tx_reads": []}
 
     def counting(method, url, token, body):
         status, payload = store(method, url, token, body)
@@ -66,8 +69,12 @@ def firestore_worker(monkeypatch):
         elif method == "GET":
             tally["gets"] += 1
             tally["get_paths"].append(url.split("/documents", 1)[1])
+        elif url.endswith(":batchGet"):
+            tally["tx_reads"] += [d.split("/documents", 1)[1] for d in body["documents"]]
         elif url.endswith(":commit"):
             tally["writes"] += len(body["writes"])
+            tally["gate_writes"] = tally.get("gate_writes", 0) + sum(
+                1 for x in body["writes"] if GATE_DOC in (x.get("update") or {}).get("name", ""))
         return status, payload
 
     monkeypatch.setattr(state_mod, "_transport", counting)
@@ -134,6 +141,8 @@ def firestore_worker(monkeypatch):
             tally["gets"] = 0
             tally["writes"] = 0
             tally["get_paths"].clear()
+            tally["tx_reads"].clear()
+            tally["gate_writes"] = 0
 
         @staticmethod
         def docs_read(collection: str) -> int:
@@ -154,6 +163,15 @@ def firestore_worker(monkeypatch):
         @staticmethod
         def get_paths() -> list[str]:
             return list(tally["get_paths"])
+
+        @staticmethod
+        def gate_writes() -> int:
+            return tally.get("gate_writes", 0)
+
+        @staticmethod
+        def gate_reads() -> int:
+            """Transactional reads of the shared HTTP 429 pause document."""
+            return tally["tx_reads"].count(GATE_DOC)
 
     yield Worker
     state_mod.set_scope_provider(None)
@@ -259,8 +277,10 @@ def test_one_tick_reads_each_collection_once(firestore_worker):
     assert w.docs_read("monitors") == 1
     # One document GET: the checked monitor, re-read just before its result
     # is accepted (deleted, stopped or changed meanwhile → not accepted).
-    # Never one per stored or finished monitor.
+    # Never one per stored or finished monitor. The shared HTTP 429 pause
+    # (monitor.ratelimit) is read inside transactions, never by a bare GET.
     assert w.get_paths() == [f"/monitors/{active.id}"]
+    assert w.gate_reads() >= 1
 
 
 def test_the_wake_up_decision_uses_the_state_the_tick_just_wrote(firestore_worker):
@@ -303,7 +323,9 @@ def test_monitors_are_read_every_tick_and_state_only_when_something_can_be_due(f
     assert [r.state_read_skipped for r in loop.reports] == [False, True]
     assert [len(r.checked) for r in loop.reports] == [1, 0]
     # One GET across both ticks: the first tick's check, re-read before its
-    # result was accepted. The second checks nothing and reads no document.
+    # result was accepted. The second checks nothing and reads no document
+    # at all — not even the shared HTTP 429 pause, which only a tick that
+    # reads BookMyShow consults.
     assert w.gets() == 1 and w.get_paths()[0].startswith("/monitors/")
 
 
@@ -514,11 +536,14 @@ def test_finished_monitors_state_keeps_its_owner_without_a_second_read(firestore
     w.reset()
     checker.run_once(at=w.now, force=True, mirror=False, notifier=lambda m, c: None)
 
-    # The one GET is the checked monitor's re-read before its result is
-    # accepted — never an owner lookup (the guarded save takes the owner
+    # The one monitor GET is the checked monitor's re-read before its result
+    # is accepted — never an owner lookup (the guarded save takes the owner
     # from the monitor document it reads in its own transaction).
     assert w.get_paths() == [f"/monitors/{active.id}"]
-    assert w.writes() == 1                             # the checked monitor's record, nothing else
+    # The checked monitor's record, plus the shared HTTP 429 gate's own
+    # worker_runtime record — never a finished monitor's state.
+    assert w.gate_writes() == 1                        # one per tick: the permit
+    assert w.writes() == 1 + w.gate_writes()
     assert {m.id: dict(w.docs["monitor_state"][m.id]) for m in finished} == docs_before
     assert {m.id: w.docs["monitor_state"][m.id][fs.OWNER] for m in finished} == owners_before
     assert w.docs["monitor_state"][active.id][fs.OWNER] == OWNER

@@ -150,15 +150,26 @@ def test_a_scheduled_dispatch_is_checked_like_the_cron_and_a_manual_one_is_not()
     assert due.is_due(f, "workflow_dispatch", NOW)[0] is True
 
 
-def test_the_sync_runs_only_when_due_and_its_steps_are_unchanged():
+def test_the_sync_runs_only_when_due_and_is_done_by_the_gated_worker():
+    """The due rule and the triggers are unchanged. The sync job now records
+    a person's request and starts the worker, whose job runs the sync through
+    the shared BookMyShow rate-limit gate (tools/bms_requests.py) and commits
+    the catalogue; a scheduled sync needs no request (the worker applies the
+    same due rule itself)."""
     jobs = load("catalogue-sync.yml")["jobs"]
     assert set(jobs) == {"due", "sync"}
     sync = jobs["sync"]
     assert sync["needs"] == "due" and sync["if"] == "${{ needs.due.outputs.due == 'true' }}"
-    assert sync["timeout-minutes"] == 25
-    names = [s.get("name") or s.get("uses", "").split("@")[0] or s.get("run", "")[:30] for s in sync["steps"]]
-    assert names == ["actions/checkout", "actions/setup-python", "pip install --require-hashes -",
-                     "Probe listing strategies", "Sync catalogue", "Commit catalogue"]
+    assert sync["permissions"] == {"contents": "write", "actions": "write"} and "environment" not in sync
+    names = [s.get("name") or s.get("uses", "").split("@")[0] for s in sync["steps"]]
+    assert names == ["actions/checkout", "Request the sync", "Start the worker"]
+    request, start = sync["steps"][1], sync["steps"][2]
+    assert request["if"] == "${{ github.event_name == 'workflow_dispatch' && !inputs.scheduled }}"
+    assert request["run"] == "python3 tools/bms_requests.py request catalogue"
+    assert set(request["env"]) == {"GH_TOKEN", "INPUT_CITY", "INPUT_PROBE", "INPUT_NO_DETAIL"}
+    assert sync["steps"][0]["with"]["persist-credentials"] is False
+    assert "actions/workflows/bookmyshow-monitor.yml/dispatches" in start["run"]
+    assert '"inputs[force]=false"' in start["run"] and start["env"] == {"GH_TOKEN": "${{ github.token }}"}
     [check] = [s for s in jobs["due"]["steps"] if s.get("id") == "due"]
     assert "tools/catalogue_due.py data/catalogue.json" in check["run"] and ">> \"$GITHUB_OUTPUT\"" in check["run"]
     checkout = jobs["due"]["steps"][0]["with"]["sparse-checkout"].split()

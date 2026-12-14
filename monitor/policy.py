@@ -45,7 +45,11 @@ from monitor.models import Monitor
 MAX_MONITOR_DAYS = 30
 #: Check intervals an ordinary account may choose, and the administrator's.
 MEMBER_INTERVALS = (10, 15, 30)
-ADMIN_INTERVALS = (5, 10, 15, 30)
+ADMIN_INTERVALS = (2, 5, 10, 15, 30)
+#: The intervals only the administrator may hold (ADMIN_INTERVALS minus
+#: MEMBER_INTERVALS). Two minutes exists for one release-day watch; it is
+#: never a default and never offered to an ordinary account.
+ADMIN_ONLY_INTERVALS = tuple(m for m in ADMIN_INTERVALS if m not in MEMBER_INTERVALS)
 #: Running monitors an ordinary account may have at once.
 ACTIVE_MONITOR_LIMIT = 5
 #: Size bounds. Far above anything the wizard produces (a whole city's
@@ -526,6 +530,7 @@ def screen(monitors: Iterable[Monitor], *, at: datetime,
 __all__ = [
     "ACTIVE_MONITOR_LIMIT",
     "ADMIN_INTERVALS",
+    "ADMIN_ONLY_INTERVALS",
     "ALLOWED_MONITOR_FIELDS",
     "FirebaseIdentityResolver",
     "IdentityUnavailable",

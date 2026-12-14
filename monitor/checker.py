@@ -40,10 +40,11 @@ from datetime import datetime, timedelta
 from typing import Callable
 
 from config import readonly
-from config.timezone import now_ist
+from config.timezone import fmt_time, now_ist
 from monitor.changes import Change, apply_outcome, detect_changes, mark_notified
 from monitor.discovery import DiscoveryReport, discover_siblings, pin_stored_identity, watch_identity
 from monitor import failure_alerts
+from monitor import ratelimit
 from monitor.models import (
     Availability,
     CheckOutcome,
@@ -69,7 +70,7 @@ from monitor.state import (
     save_state,
 )
 from platforms import get_provider, is_enabled, platform_name
-from platforms.base import PlatformBlocked, PlatformError
+from platforms.base import PlatformBlocked, PlatformError, PlatformRateLimited
 
 
 MAX_ALIGNMENT_WAIT = timedelta(seconds=60)
@@ -117,6 +118,9 @@ class RunReport:
     budgeted_requests: int = 0
     #: One due monitor held until its matching watch is due. Valid for this tick only.
     alignment_wait: tuple[str, datetime] | None = None
+    #: BookMyShow is paused after HTTP 429 until then (``monitor.ratelimit``);
+    #: the worker sleeps until it rather than ticking for due monitors.
+    rate_limited_until: datetime | None = None
     #: A dry run (``run_once(dry_run=True)``): everything was evaluated and
     #: nothing was sent or written. ``would_send`` is every alert a real run
     #: would have emailed this tick; ``would_expire`` every monitor it would
@@ -156,6 +160,8 @@ class RunReport:
             text += f" saved={self.sharing.saved}"
         if self.alignment_wait:
             text += f' alignment_wait_until={self.alignment_wait[1].isoformat()}'
+        if self.rate_limited_until:
+            text += f" bookmyshow_paused_until={self.rate_limited_until.isoformat()}"
         if self.discovery.ran:
             text += f" discovery[{self.discovery.summary()}]"
         if self.dry_run:
@@ -491,6 +497,14 @@ class Listing:
     snapshot: Snapshot | None = None
     error: str = ""
     blocked: bool = False
+    #: BookMyShow rate-limited the read (``platforms.request_gate``):
+    #: ``refused`` — the gate held it, nothing was sent (a pause in force, a
+    #: recovery probe elsewhere, or state it could not verify): not a check
+    #: at all. Otherwise BookMyShow answered 429: a failed check.
+    rate_limited: bool = False
+    refused: bool = False
+    retry_after: float | None = None
+    until: datetime | None = None
 
     @property
     def ok(self) -> bool:
@@ -521,6 +535,9 @@ def fetch_listing(movie: MovieRef, date_codes: list[str] | None = None,
             snapshot = provider.fetch(movie, date_codes or None)
     except PlatformBlocked as exc:
         return Listing(error=str(exc), blocked=True)
+    except PlatformRateLimited as exc:
+        return Listing(error=str(exc), rate_limited=True, refused=exc.refused,
+                       retry_after=exc.retry_after, until=exc.until)
     except PlatformError as exc:
         return Listing(error=str(exc))
     except Exception as exc:  # noqa: BLE001 - a parser bug must not kill the run
@@ -528,6 +545,16 @@ def fetch_listing(movie: MovieRef, date_codes: list[str] | None = None,
             error=f"Unexpected failure while reading the listing: {type(exc).__name__}: {exc}",
         )
     return Listing(snapshot=snapshot)
+
+
+def _rate_limited(listing: Listing) -> bool:
+    """Did this read meet HTTP 429 — the whole read, or any part of it?"""
+    if listing is None:
+        return False
+    if getattr(listing, "rate_limited", False) or ratelimit.is_rate_limited(getattr(listing, "error", "")):
+        return True
+    failures = getattr(listing.snapshot, "failures", None) or []
+    return any(ratelimit.is_rate_limited(getattr(f, "message", "")) for f in failures)
 
 
 def reads_per_venue(platform: str) -> bool:
@@ -1125,6 +1152,23 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         if report.alignment_wait:
             due.clear()
 
+    # BookMyShow answered 429 recently (this worker or another): no request
+    # to it at all until the shared pause ends (``monitor.ratelimit``) — not
+    # the city listing (discovery) and not a showtimes read (below). The
+    # monitors stay due, nothing is recorded for them, and they are checked
+    # on the first tick after it. The shared document is read once, and only
+    # when a BookMyShow read is about to happen: an idle tick costs nothing.
+    pause, pause_reason = None, ""
+    if any(m.movie.platform == "bookmyshow" for m in due):
+        gate = ratelimit.install(clock=lambda: _decision_time(at))
+        # The tick's permit: a write to the shared cooldown (a store that
+        # cannot record a pause is never requested past), then the state.
+        held = gate.begin(at)
+        if held is not None:
+            pause, pause_reason = held
+            report.rate_limited_until = pause
+            print(f"[checker] BookMyShow held until {fmt_time(pause)}: {pause_reason}", flush=True)
+
     # A theatre that is "not listed yet" may be listed under a sibling event
     # BookMyShow created after the monitor was saved. Learn of such events
     # *before* fetching, so this tick's sweep is the film as it is now.
@@ -1179,10 +1223,39 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         if group.riders:
             print(f"[checker] aligned {', '.join(short_id(r) for r in group.riders)} "
                   f"to this read; due together from now on")
+        if group.movie.platform == "bookmyshow" and pause is None:
+            # The gate's view as of the start of the tick (or of this tick's
+            # last answer): a 429 an earlier read met holds every later one.
+            held = ratelimit.current_hold(_decision_time(at))
+            if held is not None:
+                pause, pause_reason = held
+        if group.movie.platform == "bookmyshow" and pause is not None:
+            report.rate_limited_until = pause
+            for monitor in group.monitors:
+                report.skipped.append(f"{short_id(monitor.id)} (BookMyShow held until "
+                                      f"{fmt_time(pause)}: {pause_reason}; still due)")
+            continue
         if reads_per_venue(group.movie.platform):
             listing = fetch_listing(group.movie, group.date_codes, venue_codes=group.venue_codes)
         else:
             listing = fetch_listing(group.movie, group.date_codes)
+        if group.movie.platform == "bookmyshow" and listing is not None and listing.refused:
+            # The gate held the read before anything was sent: not a check.
+            # Nothing is recorded for these monitors; they stay due.
+            pause = listing.until or _decision_time(at) + ratelimit.UNVERIFIED_RETRY
+            pause_reason = listing.error
+            report.rate_limited_until = pause
+            for monitor in group.monitors:
+                report.skipped.append(f"{short_id(monitor.id)} (BookMyShow held until "
+                                      f"{fmt_time(pause)}; still due)")
+            continue
+        if group.movie.platform == "bookmyshow" and _rate_limited(listing):
+            # BookMyShow answered 429 (the adapter has told the gate): this
+            # read is a failed check, and every later read waits.
+            held = ratelimit.current_hold(_decision_time(at))
+            pause, pause_reason = held if held is not None else (
+                _decision_time(at) + ratelimit.BASE_COOLDOWN, "HTTP 429")
+            report.rate_limited_until = pause
         report.fetches += 1
         report.budgeted_requests += group.key.request_count
         _warn_if_listing_vanished(group, listing, state)

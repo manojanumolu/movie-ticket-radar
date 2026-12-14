@@ -896,24 +896,31 @@ def sale_dates_for_catalogue() -> list[str]:
 
 
 def _rate_limited_text() -> str:
-    """The BookMyShow adapter's own error text for a request whose attempts
-    ended in HTTP 429 (``platforms.bookmyshow._get``) — raised as the
-    ``PlatformError`` of a terminal read, and kept verbatim as the
-    ``ReadFailure.message`` of a sibling or date read inside a snapshot."""
-    from platforms.bookmyshow import MAX_ATTEMPTS
+    """The BookMyShow adapter's own error text for a request BookMyShow
+    answered with HTTP 429 (``platforms.bookmyshow.RATE_LIMITED_TEXT``) —
+    raised as the ``PlatformRateLimited`` of a terminal read, and kept
+    verbatim as the ``ReadFailure.message`` of a sibling or date read inside
+    a snapshot. A 429 is never retried, so it is one attempt."""
+    from platforms.bookmyshow import RATE_LIMITED_TEXT
 
-    return f"Could not reach BookMyShow after {MAX_ATTEMPTS} attempts — HTTP 429 (rate limited)."
+    return RATE_LIMITED_TEXT
 
 
 def rate_limited(error: BaseException | str) -> bool:
-    """Is this the adapter's rate-limited error — exactly, not any text that
-    happens to mention 429?"""
-    return str(error) == _rate_limited_text()
+    """Is this the adapter's rate-limited error — its typed exception (a 429,
+    or a request the gate held during a pause), or exactly its text — and
+    not any text that merely mentions 429?"""
+    from platforms.base import PlatformRateLimited
+    from platforms.bookmyshow import NOT_REQUESTED_TEXT
+
+    if isinstance(error, PlatformRateLimited):
+        return True
+    return str(error) in (_rate_limited_text(), NOT_REQUESTED_TEXT)
 
 
 def snapshot_rate_limited(snapshot: Snapshot) -> bool:
     """Did any request behind this snapshot (a sibling event, a date) end in
-    HTTP 429?"""
+    HTTP 429 — or go unsent after one?"""
     return any(rate_limited(failure.message) for failure in snapshot.failures)
 
 

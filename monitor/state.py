@@ -69,6 +69,14 @@ NEW_SHOWTIME_COOLDOWN = timedelta(minutes=45)
 DUE_TOLERANCE_SECONDS = 30
 
 
+def due_tolerance(interval_minutes: int) -> float:
+    """The early-run tolerance for one interval: :data:`DUE_TOLERANCE_SECONDS`
+    (30 s) for every interval of five minutes or more — unchanged — and a
+    tenth of the interval below that, so the two-minute admin interval may
+    run at most 12 s early, never 30 s (a quarter of its interval) early."""
+    return float(min(DUE_TOLERANCE_SECONDS, max(0, int(interval_minutes or 0)) * 6))
+
+
 # ──────────────────────────────────────────────────────────────────────────
 # Which store, for whom
 # ──────────────────────────────────────────────────────────────────────────
@@ -718,14 +726,69 @@ class _JsonStore:
         raw = read_json(self._worker_file(name))
         return raw if isinstance(raw, dict) else None
 
-    def save_worker_doc(self, name: str, fields: dict[str, Any]) -> None:
+    def load_worker_doc_strict(self, name: str) -> dict[str, Any] | None:
+        """The document, or None when it has never been written. Unlike
+        :meth:`load_worker_doc` a damaged file is an error, never "empty":
+        the BookMyShow cooldown must not read a corrupt record as "no pause"."""
         if self.uid is not None:
             raise PermissionError("worker-only document")
         import json
 
         path = self._worker_file(name)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        raw = json.loads(text)                     # ValueError on a damaged file
+        if not isinstance(raw, dict):
+            raise ValueError(f"{path.name} is not a JSON object")
+        return raw
+
+    def save_worker_doc(self, name: str, fields: dict[str, Any]) -> None:
+        if self.uid is not None:
+            raise PermissionError("worker-only document")
+        import json
+        import os
+        import tempfile
+
+        from config import filelock, readonly
+
+        path = self._worker_file(name)
+        readonly.refuse(path.name)                  # a dry run writes nothing
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(fields, indent=2, sort_keys=True), encoding="utf-8")
+        with filelock.locked(path):                 # re-entrant inside update_worker_doc
+            # Atomic: a reader sees the old file or the new one, never half of it.
+            fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(fields, indent=2, sort_keys=True))
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+
+    def update_worker_doc(self, name: str,
+                          change: Callable[[dict[str, Any] | None], dict[str, Any] | None]) -> dict[str, Any] | None:
+        """Read-modify-write one worker-only document under the file's lock
+        (other processes on this machine wait for it): ``change(current)``
+        returns the new fields (None: leave it). A damaged file raises.
+        Returns the document as stored afterwards."""
+        if self.uid is not None:
+            raise PermissionError("worker-only document")
+        from config import filelock
+
+        path = self._worker_file(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with filelock.locked(path):
+            current = self.load_worker_doc_strict(name)
+            new = change(current)
+            if new is None:
+                return current
+            self.save_worker_doc(name, new)
+            return new
 
     def clear_monitor_state(self, monitor_id: str, *, mirror: bool = True) -> None:
         if self.uid is not None and monitor_id not in {m.id for m in self.load_monitors()}:
@@ -1376,6 +1439,43 @@ class _FirestoreStore:
             raise PermissionError("worker-only document")
         self.client.set(WORKER_RUNTIME, name, fields)
 
+    def load_worker_doc_strict(self, name: str) -> dict[str, Any] | None:
+        """As :meth:`load_worker_doc`: a Firestore read either answers (the
+        document, or None if it was never written) or raises."""
+        return self.load_worker_doc(name)
+
+    #: A contended worker-document transaction is begun again this many times.
+    WORKER_DOC_ATTEMPTS = 4
+
+    def update_worker_doc(self, name: str,
+                          change: Callable[[dict[str, Any] | None], dict[str, Any] | None]) -> dict[str, Any] | None:
+        """Read-modify-write one worker-only document in a Firestore
+        read-write transaction: ``change(current)`` returns the new fields
+        (None: leave it). Firestore aborts the commit if anyone wrote the
+        document after it was read, and the change is re-applied to what
+        they wrote — so two workers can never overwrite each other's view.
+        Raises when the store cannot be read or written (the caller decides
+        what that means; the BookMyShow gate fails closed)."""
+        if self.uid is not None:
+            raise PermissionError("worker-only document")
+        for attempt in range(1, self.WORKER_DOC_ATTEMPTS + 1):
+            tx = self.client.begin_transaction()
+            try:
+                current = self.client.get_many_in(tx, WORKER_RUNTIME, [name]).get(name)
+                new = change(current)
+                if new is None:
+                    self.client.rollback(tx)
+                    return current
+                self.client.commit_in(tx, [(WORKER_RUNTIME, name, new)])
+                return new
+            except fs.FirestoreError as exc:
+                self.client.rollback(tx)
+                if attempt < self.WORKER_DOC_ATTEMPTS and (exc.conflict or exc.transient):
+                    fs._sleep(fs.backoff_delay(attempt))
+                    continue
+                raise
+        raise AssertionError("unreachable")  # pragma: no cover
+
     def clear_monitor_state(self, monitor_id: str, *, mirror: bool = True) -> None:
         # Absent and not-ours are one answer here (see ``states_for``), and
         # both mean there is nothing of this person's to clear.
@@ -1745,7 +1845,7 @@ def _assert_may_run(monitor: Monitor, monitors: list[Monitor], *, at: datetime |
 
 
 def _assert_interval_allowed(monitor: Monitor) -> None:
-    """Enforce the admin-only five-minute interval at the write boundary.
+    """Enforce the admin-only intervals (two and five minutes) at the write boundary.
 
     The worker may read existing monitors without a user scope, while a
     signed-in UI write has the Firebase claim available through the scope
@@ -1758,8 +1858,8 @@ def _assert_interval_allowed(monitor: Monitor) -> None:
         return
     if monitor.interval_minutes not in policy.ADMIN_INTERVALS:
         raise policy.MonitorNotAllowed("That check interval isn't one TicketRadar offers.")
-    if monitor.interval_minutes == 5 and not scope.admin:
-        raise ValueError("Only the admin account may use a five-minute interval")
+    if monitor.interval_minutes in policy.ADMIN_ONLY_INTERVALS and not scope.admin:
+        raise ValueError(f"Only the admin account may use a {monitor.interval_minutes}-minute interval")
 
 
 def _signed_in_scope() -> "Scope | None":
@@ -2439,7 +2539,7 @@ class MonitorState:
             return True
         at = at or now_ist()
         elapsed = (at - self.last_check_at).total_seconds()
-        return elapsed >= interval_minutes * 60 - DUE_TOLERANCE_SECONDS
+        return elapsed >= interval_minutes * 60 - due_tolerance(interval_minutes)
 
     def next_check_at(self, interval_minutes: int) -> datetime | None:
         if self.last_check_at is None:
@@ -2550,6 +2650,25 @@ def load_worker_doc(name: str) -> dict[str, Any] | None:
 
 def save_worker_doc(name: str, fields: dict[str, Any]) -> None:
     _backend().save_worker_doc(name, fields)
+
+
+def update_worker_doc(name: str, change: Callable[[dict[str, Any] | None], dict[str, Any] | None]
+                      ) -> dict[str, Any] | None:
+    """Atomic read-modify-write of a worker-only document (a Firestore
+    transaction; a file lock locally). See the stores' own methods."""
+    return _backend().update_worker_doc(name, change)
+
+
+def worker_store() -> "_Store":
+    """Where worker-only documents live for this process: the worker's own
+    store. On a developer's machine (the local JSON files) that is the
+    unscoped files whoever is signed in; a signed-in *Firestore* store is
+    returned as it is — and refuses worker documents, so nothing in the app
+    can read or write them (the BookMyShow gate then fails closed)."""
+    store = _backend()
+    if isinstance(store, _JsonStore) and store.uid is not None:
+        return _JSON
+    return store
 
 
 def get_monitor_state(monitor_id: str) -> MonitorState:
@@ -2674,5 +2793,7 @@ __all__ = [
     "sweep_orphan_states",
     "load_worker_doc",
     "save_worker_doc",
+    "update_worker_doc",
+    "worker_store",
     "upsert_monitor",
 ]

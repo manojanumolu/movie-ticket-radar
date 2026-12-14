@@ -87,67 +87,40 @@ jobs:
         run: python3 tools/catalogue_due.py data/catalogue.json "$EVENT" >> "$GITHUB_OUTPUT"
 
   sync:
+    # The sync itself runs in the worker job, beside its segment, through the
+    # one shared BookMyShow rate-limit gate (tools/bms_requests.py): only that
+    # job's service account can reach the gate, and this workflow holds no
+    # production secret. A scheduled sync needs no request — the worker
+    # applies the same due rule itself; a person's dispatch is recorded as a
+    # request on main (durable: a superseded dispatch loses nothing). Then
+    # the worker is started. Its run commits the catalogue as before.
     needs: due
     if: ${{ needs.due.outputs.due == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 5
+    permissions:
+      contents: write   # the request file
+      actions: write    # start the worker job
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false   # the push below gets the token for itself only
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - run: pip install --require-hashes -r ci/requirements-worker.lock
-
-      - name: Probe listing strategies
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.probe }}
+      - name: Request the sync
+        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.scheduled }}
         env:
-          TZ: Asia/Kolkata
+          GH_TOKEN: ${{ github.token }}   # to push the request, never stored
           INPUT_CITY: ${{ inputs.city }}
-        run: python sync_catalogue.py --probe --city "${INPUT_CITY:-hyderabad}"
-
-      - name: Sync catalogue
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.probe) }}
-        env:
-          TZ: Asia/Kolkata
-          DISPATCHED: ${{ github.event_name == 'workflow_dispatch' }}
-          INPUT_CITY: ${{ inputs.city }}
+          INPUT_PROBE: ${{ inputs.probe }}
           INPUT_NO_DETAIL: ${{ inputs.no_detail }}
-        run: |
-          args=()
-          if [ "$DISPATCHED" = "true" ]; then
-            [ -n "$INPUT_CITY" ] && args+=(--city "$INPUT_CITY")
-            [ "$INPUT_NO_DETAIL" = "true" ] && args+=(--no-detail)
-          fi
-          python sync_catalogue.py "${args[@]}"
+        run: python3 tools/bms_requests.py request catalogue
 
-      - name: Commit catalogue
-        # Probe runs change nothing, so this is a no-op for them.
-        if: ${{ !cancelled() }}
+      - name: Start the worker
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          # The Showtime Explorer's snapshot: the times this same sync read
-          # (explorer/snapshot.py). Absent until the first sync writes it.
-          git add data/catalogue.json
-          if [ -f data/showtimes.json ]; then git add data/showtimes.json; fi
-          if git diff --cached --quiet; then
-            echo "Catalogue unchanged"
-            exit 0
-          fi
-          git commit -m "chore: sync movie catalogue [skip ci]"
-          for attempt in 1 2 3; do
-            if git pull --rebase -X ours origin "${GITHUB_REF_NAME}" && git push; then
-              echo "Catalogue pushed"
-              exit 0
-            fi
-            echo "push attempt $attempt failed, retrying…"
-            sleep $((attempt * 5))
-          done
-          echo "::error::could not push the catalogue after 3 attempts"
-          exit 1
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/bookmyshow-monitor.yml/dispatches" \
+            -f ref=main -f "inputs[force]=false" -f "inputs[dry_run]=false" -f "inputs[monitor_id]=" --silent
+          echo "Worker started: the sync runs there, through the shared BookMyShow rate-limit gate."

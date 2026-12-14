@@ -62,9 +62,15 @@ from monitor.models import (
     dedupe,
     merge_categories,
 )
-from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound
+from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound, PlatformRateLimited
+from platforms.request_gate import PLATFORM as _GATED, report_429, request_gate
 
 API_URL = "https://in.bookmyshow.com/api/movies-data/v4/showtimes-by-event/primary-dynamic"
+#: The error of a request BookMyShow answered with HTTP 429. One attempt: a
+#: 429 is never retried (``BookMyShowProvider._send``).
+RATE_LIMITED_TEXT = "BookMyShow rate-limited the request (HTTP 429 (rate limited))."
+#: A request of a read that was not sent because an earlier one met HTTP 429.
+NOT_REQUESTED_TEXT = "Not requested: BookMyShow rate-limited an earlier request of this read (HTTP 429)."
 SITE = "https://in.bookmyshow.com"
 
 #: City -> (regionCode, regionSlug, latitude, longitude, geohash).
@@ -641,14 +647,37 @@ class BookMyShowProvider:
         approach is refused we want to fall through to the next rather than
         spend three retries proving the same block.
         """
-        return self._session.get(url, headers=headers, params=params or {}, timeout=TIMEOUT)
+        return self._send(url, headers, params or {})
+
+    def _send(self, url: str, headers: dict[str, str], params: dict[str, str]):
+        """Every BookMyShow request goes through here, and through the
+        process's request gate (``platforms.request_gate``).
+
+        The request itself — URL, headers, parameters, timeout — and what a
+        non-429 response does are unchanged. Two things are added: the gate
+        may hold the request (``PlatformRateLimited``, ``refused=True``:
+        nothing is sent), and an HTTP 429 is reported to the gate with the
+        server's ``Retry-After`` and the moment it arrived, then raised at
+        once — never retried, never followed by another request of the read.
+        """
+        gate = request_gate()
+        gate.before_request(_GATED)
+        resp = self._session.get(url, headers=headers, params=params, timeout=TIMEOUT)
+        status = getattr(resp, "status_code", None)
+        if status == 429:
+            # Recorded, then raised — always, whatever the header holds.
+            report_429(gate, resp, where=url.rsplit("/", 1)[-1][:40])
+        if status == 200:
+            gate.answered(_GATED)
+        return resp
 
     def _get(self, event_code: str, date_code: str, region: tuple[str, str, str, str, str]) -> dict[str, Any]:
         """One API read, with bounded retries.
 
-        Retries only what retrying can fix: timeouts, connection resets, 429
-        and 5xx. A 403 is a bot-check — hammering it is both useless and rude,
-        so it fails immediately as :class:`PlatformBlocked`.
+        Retries only what retrying can fix: timeouts, connection resets and
+        5xx. A 403 is a bot-check — hammering it is both useless and rude,
+        so it fails immediately as :class:`PlatformBlocked`. A 429 is never
+        retried: :meth:`_send` raises :class:`PlatformRateLimited` at once.
         """
         region_code, region_slug, lat, lon, geohash = region
         headers = self._headers(region_code, region_slug, lat, lon, geohash, event_code)
@@ -668,7 +697,7 @@ class BookMyShowProvider:
         last_error = "unknown error"
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
-                resp = self._session.get(API_URL, headers=headers, params=params, timeout=TIMEOUT)
+                resp = self._send(API_URL, headers, params)
             except REQUEST_ERRORS as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
             else:
@@ -693,9 +722,7 @@ class BookMyShowProvider:
                     )
                 if resp.status_code == 404:
                     raise PlatformNotFound(f"BookMyShow has no listing for {event_code} (HTTP 404).")
-                if resp.status_code == 429:
-                    last_error = "HTTP 429 (rate limited)"
-                elif 500 <= resp.status_code < 600:
+                if 500 <= resp.status_code < 600:
                     last_error = f"HTTP {resp.status_code} (BookMyShow server error)"
                 else:
                     raise PlatformError(f"Unexpected HTTP {resp.status_code} from BookMyShow.")
@@ -751,6 +778,8 @@ class BookMyShowProvider:
         for name, strategy in self.listing_strategies():
             try:
                 result = strategy(region)
+            except PlatformRateLimited:
+                raise          # 429 (or held by the gate): no other strategy is tried
             except PlatformError as exc:
                 failures.append(f"{name}: {exc}")
                 continue
@@ -1036,12 +1065,26 @@ class BookMyShowProvider:
         #: must know that before it reads "not listed" out of what is left.
         failures: list[ReadFailure] = []
         named = False
+        #: The first HTTP 429 of this read: nothing more is requested after it.
+        #: Every request it leaves unsent is a failure of the read, so the
+        #: snapshot can never pass for a complete answer.
+        limited: PlatformRateLimited | None = None
 
         for idx, date_code in enumerate(wanted):
+            if limited is not None:
+                failures.append(self._not_requested(movie.event_code, date_code))
+                continue
             if idx:  # be a polite client when sweeping several dates
                 self._sleep(1.0)
             try:
                 payload = self._get(movie.event_code, date_code, region)
+            except PlatformRateLimited as exc:
+                if exc.refused or not named:
+                    raise            # held by the gate, or nothing answered yet: the read is the 429
+                limited = exc
+                errors.append(exc)
+                failures.append(self._failure(movie.event_code, date_code, exc))
+                continue
             except PlatformError as exc:
                 errors.append(exc)
                 failures.append(self._failure(movie.event_code, date_code, exc))
@@ -1082,10 +1125,19 @@ class BookMyShowProvider:
                               source_url=self._sibling_url(resolved, code))
             fallback = dict(resolved.variants).get(code, "")
             for date_code in wanted:
+                if limited is not None:
+                    failures.append(self._not_requested(code, date_code, label=fallback))
+                    continue
                 self._sleep(1.0)
                 try:
                     payload = self._get(code, date_code, region)
                     snap = self._snapshot(payload, sibling, default_format=fallback)
+                except PlatformRateLimited as exc:
+                    if exc.refused:
+                        raise        # the gate holds the rest: the read is not complete
+                    limited = exc
+                    failures.append(self._failure(code, date_code, exc, label=fallback))
+                    continue
                 except PlatformNotFound:
                     # The one failure that is an answer: an event BookMyShow
                     # no longer has holds no shows. The read stays complete.
@@ -1121,6 +1173,12 @@ class BookMyShowProvider:
         return ReadFailure(event_code=event_code, date_code=date_code or "", message=str(exc),
                            blocked=isinstance(exc, PlatformBlocked), label=label)
 
+    @staticmethod
+    def _not_requested(event_code: str, date_code: str, *, label: str = "") -> ReadFailure:
+        """A request of the read left unsent after an earlier HTTP 429."""
+        return ReadFailure(event_code=event_code, date_code=date_code or "", message=NOT_REQUESTED_TEXT,
+                           label=label)
+
     def read_day(self, movie: MovieRef, date_code: str) -> "DayRead":
         """One film's listing on one date — its base event and every premium
         sibling — with each event's failure kept, not swallowed.
@@ -1145,11 +1203,21 @@ class BookMyShowProvider:
         showtimes: list[Showtime] = []
         venues: dict[str, Venue] = {}
         errors: list[tuple[str, str]] = []
+        limited = False
         for index, (code, label, ref) in enumerate(events):
+            if limited:
+                errors.append((code, NOT_REQUESTED_TEXT))
+                continue
             if index:
                 self._sleep(1.0)  # the same politeness gap fetch() keeps between events
             try:
                 payload = self._get(code, date_code, region)
+            except PlatformRateLimited as exc:
+                if index == 0 or exc.refused:
+                    raise        # nothing known, or the gate holds the rest
+                limited = True   # no further event is requested after a 429
+                errors.append((code, str(exc)))
+                continue
             except PlatformBlocked:
                 if index == 0:
                     raise

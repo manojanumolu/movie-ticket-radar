@@ -12,6 +12,7 @@ RUNTIME = (
     "notifications", "platforms", "static", "ui", "run_monitor.py", "sync_catalogue.py",
     "resolve_movie.py", "firestore.rules", "requirements.txt", "ci/requirements-worker.lock",
     "tools/grant_admin.py", "tools/rules_audit.py", "tools/bms_diagnose.py", "tools/pvr_diagnose.py",
+    "tools/bms_requests.py",
     ".github/workflows/bookmyshow-monitor.yml", ".github/workflows/catalogue-sync.yml",
     ".github/workflows/grant-admin.yml", ".github/workflows/rules-audit.yml",
     ".github/workflows/bms-diagnose.yml", ".github/workflows/pvr-diagnose.yml",
@@ -89,6 +90,22 @@ STALE_CHECK_STATUS = ["ui/detail.py", "ui/home.py"]
 #: modules instead of running the new app.py against the old ones (14 Dec:
 #: "module 'ui.home' has no attribute 'live_status'" until a reboot).
 STALE_MODULE_RELOAD = ["ui/stale_modules.py"]
+#: The administrator's two-minute interval (policy) and one shared pause on
+#: every BookMyShow read after an HTTP 429 (ratelimit). checker, discovery,
+#: state, worker, ui/flow and firestore.rules are already listed above;
+#: platforms/ (the adapter) is unchanged.
+TWO_MINUTE_INTERVAL = ["monitor/policy.py", "monitor/ratelimit.py"]
+#: Every BookMyShow request behind one rate-limit gate (the first 429 stops
+#: the request and the read; platforms/request_gate.py). The catalogue's
+#: recognition of the adapter's new 429 is in monitor/catalogue.py, already
+#: listed above. The diagnostic's raw BookMyShow probes go through the gate
+#: too (tools/bms_diagnose.py).
+RATE_LIMIT_GATE = ["platforms/base.py", "platforms/bookmyshow.py", "platforms/http.py", "resolve_movie.py",
+                   "platforms/request_gate.py", "tools/bms_diagnose.py",
+                   # The credential-free workflows request BookMyShow work; the
+                   # worker job does it through the shared gate.
+                   "tools/bms_requests.py", ".github/workflows/bms-diagnose.yml",
+                   ".github/workflows/resolve-movie.yml"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -99,7 +116,8 @@ def test_production_runtime_files_match_the_baseline():
                              + CATALOGUE_SCHEDULE + CATALOGUE_NEXT_SYNC_DISPLAY
                              + ALLU_FAILURE_ALERTS + MONITOR_WATCHDOG
                              + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR + HISTORICAL_ALERTS
-                             + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD), changed
+                             + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD + TWO_MINUTE_INTERVAL
+                             + RATE_LIMIT_GATE), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
@@ -126,9 +144,14 @@ def test_only_test_ci_can_change_on_release():
     # (test_single_pass_monitor pins the exact change).
     # monitor-watchdog.yml: the read-only monitoring watchdog (monitor/watchdog.py).
     # monitor-supervisor.yml: the handover supervisor (monitor/supervisor.py).
-    assert changed == [".github/workflows/bookmyshow-monitor.yml", ".github/workflows/catalogue-sync.yml",
+    # bms-diagnose.yml, resolve-movie.yml (and catalogue-sync.yml's sync job):
+    # credential-free requesters; the worker job does their BookMyShow work
+    # through the shared rate-limit gate (tools/bms_requests.py).
+    assert changed == [".github/workflows/bms-diagnose.yml", ".github/workflows/bookmyshow-monitor.yml",
+                       ".github/workflows/catalogue-sync.yml",
                        ".github/workflows/monitor-maintenance.yml", ".github/workflows/monitor-supervisor.yml",
-                       ".github/workflows/monitor-watchdog.yml", ".github/workflows/tests.yml"]
+                       ".github/workflows/monitor-watchdog.yml", ".github/workflows/resolve-movie.yml",
+                       ".github/workflows/tests.yml"]
     catalogue = git("show", "HEAD:.github/workflows/catalogue-sync.yml")
     assert re.findall(r'cron:\s*"([^"]+)"', catalogue) == ["17 1,7,13,19 * * *", "47 2,8,14,20 * * *", "37 4,10,16,22 * * *"]
     tests = git("show", "HEAD:.github/workflows/tests.yml")
