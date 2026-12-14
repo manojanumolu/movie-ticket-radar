@@ -85,6 +85,10 @@ LOCAL_FILE_LOCKING = ["config/filelock.py", "config/store.py"]
 #: its card, its detail view and the Home radar (ui/components.py is listed
 #: above; display only).
 STALE_CHECK_STATUS = ["ui/detail.py", "ui/home.py"]
+#: A deploy pulled into the running Streamlit server reloads the app's own
+#: modules instead of running the new app.py against the old ones (14 Dec:
+#: "module 'ui.home' has no attribute 'live_status'" until a reboot).
+STALE_MODULE_RELOAD = ["ui/stale_modules.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -95,7 +99,7 @@ def test_production_runtime_files_match_the_baseline():
                              + CATALOGUE_SCHEDULE + CATALOGUE_NEXT_SYNC_DISPLAY
                              + ALLU_FAILURE_ALERTS + MONITOR_WATCHDOG
                              + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR + HISTORICAL_ALERTS
-                             + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS), changed
+                             + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
