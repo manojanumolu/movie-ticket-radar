@@ -44,6 +44,7 @@ from config.timezone import fmt_time, now_ist
 from monitor.changes import Change, apply_outcome, detect_changes, mark_notified
 from monitor.discovery import DiscoveryReport, discover_siblings, pin_stored_identity, watch_identity
 from monitor import failure_alerts
+from monitor import ratelimit
 from monitor.models import (
     Availability,
     CheckOutcome,
@@ -57,7 +58,6 @@ from monitor.models import (
     TheatreTarget,
 )
 from monitor import policy
-from monitor import ratelimit
 from monitor.sharing import SharingReport, describe, fetch_identity, select_for_fetch
 from monitor.state import (
     MonitorState,
@@ -1150,6 +1150,15 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         if report.alignment_wait:
             due.clear()
 
+    # BookMyShow answered 429 recently (this worker or another): no request
+    # to it at all until the shared pause ends (``monitor.ratelimit``) — not
+    # the city listing (discovery) and not a showtimes read (below). The
+    # monitors stay due, nothing is recorded for them, and they are checked
+    # on the first tick after it. The shared document is read once, and only
+    # when a BookMyShow read is about to happen: an idle tick costs nothing.
+    pause = (ratelimit.active_until(at)
+             if any(m.movie.platform == "bookmyshow" for m in due) else None)
+
     # A theatre that is "not listed yet" may be listed under a sibling event
     # BookMyShow created after the monitor was saved. Learn of such events
     # *before* fetching, so this tick's sweep is the film as it is now.
@@ -1159,19 +1168,9 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     # ``state.update_monitor_variants`` — so nothing here writes the tick's
     # stale copy of a monitor back over a stop, an expiry change or a
     # deletion made in the app since the tick began.
-    # BookMyShow answered 429 recently (this worker or another): no request
-    # to it at all until the shared pause ends (``monitor.ratelimit``). The
-    # monitors stay due — nothing is recorded for them — and are checked on
-    # the first tick after it. Read only when a BookMyShow read is about to
-    # happen, so an idle tick costs nothing.
-    pause = (ratelimit.active_until(at)
-             if any(m.movie.platform == "bookmyshow" for m in due) else None)
-    if not dry_run and pause is None:
+    if not dry_run:
         report.discovery = discover_siblings(monitors, due, state, at=at, mirror=mirror,
                                              naturally_due=naturally_due, decide=_decision_time)
-        limited = [f for f in report.discovery.failed if ratelimit.is_rate_limited(f)]
-        if limited:
-            pause = ratelimit.record(at, where="city listing")
     if report.discovery.withdrawn:
         # Found deleted, stopped, expired or changed in the store while its
         # new events were being saved: not checked, emailed or recorded this

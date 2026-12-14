@@ -754,6 +754,18 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             print(f"[discover] {slug}: {age}; not re-listing ({why})")
             continue
 
+        if platform == "bookmyshow":
+            # BookMyShow answered 429 recently: the shared pause covers the
+            # city listing too (monitor.ratelimit). Not re-listed, not
+            # recorded as tried — the next tick after the pause lists it.
+            from monitor import ratelimit
+
+            paused = ratelimit.active_until(at, read=False)
+            if paused is not None:
+                report.skipped.append(f"{slug} (BookMyShow paused after HTTP 429 until {to_iso(paused)})")
+                print(f"[discover] {slug}: BookMyShow paused after HTTP 429 until {to_iso(paused)}; "
+                      "not re-listing")
+                continue
         watched = [m for m in running.values()
                    if _region_key(m) == region_key and m.id not in report.withdrawn]
         titles = sorted({m.movie.title for m in watched})
@@ -771,6 +783,10 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             continue
         except PlatformError as exc:
             report.failed.append(f"{slug}: {exc}")
+            if platform == "bookmyshow" and "HTTP 429" in str(exc):
+                from monitor import ratelimit
+
+                ratelimit.record(at, where="city listing")
             print(f"[discover] {slug}: listing failed ({exc}) — keeping known siblings, "
                   f"retry in {int(DISCOVERY_RETRY.total_seconds() // 60)} min")
             clock[region_key] = _carry_relist(clock, region_key,
