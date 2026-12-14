@@ -56,6 +56,12 @@ def main(argv: list[str] | None = None) -> int:
     if not targets:
         parser.error("give a URL, --refresh <id>, or --refresh-all")
 
+    if args.platform == "bookmyshow":
+        # Through the one shared BookMyShow cooldown (monitor.ratelimit), or not at all.
+        from monitor import ratelimit
+
+        ratelimit.require("URL resolution")
+
     failures = 0
     for label, action in targets:
         print(f"Resolving {label} …")

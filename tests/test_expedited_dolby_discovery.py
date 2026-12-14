@@ -569,6 +569,10 @@ class VersionedFirestore:
     ``fail_conditional`` makes conditional writes answer with that status.
     """
 
+    #: The race hooks normally skip the BookMyShow rate-limit gate's own
+    #: ``worker_runtime`` transactions; the gate's tests race those instead.
+    hook_gate_transactions = False
+
     def __init__(self):
         self.docs: dict[tuple[str, str], dict[str, Any]] = {}
         self.versions: dict[tuple[str, str], str] = {}
@@ -638,11 +642,15 @@ class VersionedFirestore:
             self._tx_counter = getattr(self, "_tx_counter", 0) + 1
             tx = f"tx-{self._tx_counter}"
             self.transactions[tx] = {}
-            if self.before_transaction is not None:
-                hook, self.before_transaction = self.before_transaction, None
-                hook()
             return 200, {"transaction": tx}
         if path == ":batchGet":
+            # The hooks target the monitor-state transaction, not the
+            # BookMyShow rate-limit gate's own transaction on worker_runtime.
+            gate_only = (not self.hook_gate_transactions
+                         and all("/worker_runtime/" in name for name in body["documents"]))
+            if self.before_transaction is not None and not gate_only:
+                hook, self.before_transaction = self.before_transaction, None
+                hook()                       # lands before this transaction reads
             reads = self.transactions.setdefault(body.get("transaction", ""), {})
             rows = []
             for name in body["documents"]:
@@ -653,7 +661,7 @@ class VersionedFirestore:
                                            "fields": {k: fs.encode(v, field=k) for k, v in self.docs[key].items()}}})
                 else:
                     rows.append({"missing": name})
-            if self.during_transaction is not None:
+            if self.during_transaction is not None and not gate_only:
                 hook, self.during_transaction = self.during_transaction, None
                 hook()                       # someone else's write lands mid-transaction
             return 200, rows

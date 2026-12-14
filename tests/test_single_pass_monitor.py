@@ -210,7 +210,8 @@ def test_a_working_store_still_runs_one_pass(monkeypatch, capsys):
 # ── the BookMyShow integration is exactly the production baseline ─────────
 #: The rate-limit remediation (14 Dec 2026) is the one authorised change to
 #: the adapter: the request gate and stopping at the first 429.
-RATE_LIMIT_FILES = ["platforms/base.py", "platforms/bookmyshow.py", "platforms/request_gate.py"]
+RATE_LIMIT_FILES = ["platforms/base.py", "platforms/bookmyshow.py", "platforms/http.py",
+                    "platforms/request_gate.py"]
 #: The only adapter methods it may touch: where a request is sent, and where
 #: a read stops after a 429. Everything that builds a request (URLs,
 #: headers, parameters) or reads an answer (parsing, validation) is pinned.
@@ -249,6 +250,14 @@ def test_the_bookmyshow_adapter_is_byte_identical_to_the_baseline():
                    "BookMyShowProvider._snapshot", "BookMyShowProvider._parse_shows",
                    "BookMyShowProvider._listing_quickbook", "region_for", "validate_showtimes_payload"):
         assert pinned in after and before[pinned] == after[pinned], pinned
+
+    # The transport: only its retry loop asks the gate before each retry;
+    # the profiles, sessions and rotation are as they were.
+    before = functions(subprocess.check_output(["git", "show", f"{base}:platforms/http.py"],
+                                               cwd=root, encoding="utf-8"))
+    after = functions((root / "platforms" / "http.py").read_text(encoding="utf-8"))
+    assert {n for n in before.keys() | after.keys() if before.get(n) != after.get(n)} <= {
+        "ImpersonatingSession.get"}
 
 
 # ── targeted "Check now" ──────────────────────────────────────────────────

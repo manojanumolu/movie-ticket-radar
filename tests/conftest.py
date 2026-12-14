@@ -65,13 +65,14 @@ def fresh_bookmyshow_cooldown():
     """Each test starts as a new worker process would: no HTTP 429 pause in
     memory (the shared document lives in the test's own data directory)."""
     from monitor import ratelimit
-    from platforms import request_gate
 
+    # Each test is a fresh process that may talk to BookMyShow: the shared
+    # gate over the test's own isolated store, sleeping virtually (its
+    # pacing waits advance its clock instead of the test's wall time).
     ratelimit.reset_memory()
-    request_gate.set_request_gate(None)          # a fresh process-local gate, as a new process has
+    ratelimit.install().virtual_sleep = True
     yield
-    ratelimit.reset_memory()
-    request_gate.set_request_gate(None)
+    ratelimit.reset_memory()                     # back to the fail-closed default
 
 
 @pytest.fixture(autouse=True)

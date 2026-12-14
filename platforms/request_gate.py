@@ -3,72 +3,64 @@
 Why: on 14 Dec 2026 BookMyShow rate-limited the worker during a release and
 every read kept asking — three attempts per request, every sibling listing,
 every monitor — so the refusal was renewed instead of lifting. A 429 is about
-the *client*, not about one listing: the answer is for every request this
-client makes to stop for a while, then come back carefully.
+the *client*, not one listing: every request must stop for a while, then come
+back carefully, and every process must agree on when.
 
-How it works:
+One authority
+-------------
+There is exactly one authoritative pause: the worker-only Firestore document
+``worker_runtime/bookmyshow_cooldown``, kept by ``monitor.ratelimit.SharedGate``
+(atomic transactions; see there). A process sends a BookMyShow request only
+through a gate (:func:`request_gate`), and the default gate in every process
+is :class:`DeniedGate` — it refuses everything. A process that can reach the
+shared document installs the shared gate (``monitor.ratelimit.install``); one
+that cannot stays denied. There is no process-local fallback that could send
+while a shared pause is in force.
 
-* ``platforms.bookmyshow`` sends every request through :func:`request_gate`
-  (``BookMyShowProvider._send``). Before a request the gate may hold it
-  (:class:`~platforms.base.PlatformRateLimited` with ``refused=True``: no
-  request is sent). On a 429 the adapter tells the gate — with the server's
-  ``Retry-After`` and the moment the response arrived — and stops at once:
-  no retry, no further date or sibling event, no other listing strategy.
-* The pause is :data:`BASE_COOLDOWN` doubling per 429 of one episode up to
-  :data:`MAX_BACKOFF` (2, 4, 8, 15 minutes), or the server's ``Retry-After``
-  when valid (held between :data:`RETRY_AFTER_MIN` and
-  :data:`RETRY_AFTER_MAX`). A pause's end only ever moves later
-  (:func:`after_429` takes the later of the two), so nothing shortens it.
-* Recovery: when the pause ends, the episode is still open. The next request
-  is a single **probe**, leased to one client (:data:`PROBE_LEASE`) so two
-  workers cannot both come back at once. After a short pause a good probe
-  ends the episode. After a *prolonged* one (a second 429 in the episode, or
-  a pause of :data:`PROLONGED` or more) a good probe opens a **spacing**
-  (:data:`RECOVERY_SPACING`) before full reads (every sibling and date)
-  resume, and the first good request after it ends the episode. A 429 at any
-  point starts the next, longer pause.
-* A success never clears a pause in force (:func:`after_answer`): a stale
-  or out-of-order answer cannot erase a newer 429.
+Every BookMyShow request path (``tests/test_bookmyshow_rate_limit_gate.py``
+scans the repository to keep this inventory complete):
 
-Every entry point (all BookMyShow HTTP goes through ``_send``: there is no
-other request site in the adapter, and nothing else in the code base talks
-to BookMyShow):
+=============================================  ===========================  ==========================
+Path                                           Request site                 Gate
+=============================================  ===========================  ==========================
+Scheduled worker checks, "Check now"           ``BookMyShowProvider._send``  shared (checker installs)
+City / sibling discovery (worker)              ``_send`` via ``_raw_get``    shared
+``checker.fetch_listing`` / ``check_monitor``  ``_send``                    shared in the worker
+Catalogue sync, probes (``sync_catalogue.py``)  ``_send``                    shared (``require`` in main) (*)
+URL resolution (``resolve_movie.py``)          ``_send``                    shared (``require`` in main) (*)
+Diagnostics (``tools/bms_diagnose.py``)        ``_send`` and                shared (``require`` in main) (*)
+                                               :class:`GatedTransport`
+Transport retries on a bot check               ``ImpersonatingSession.get``  shared — every attempt
+The app's live Explorer (Streamlit)            ``_send``, then               denied: the app may not
+                                               ``GatedSession.get``          read worker documents, so
+                                               (re-checked after its queue)  it serves the sync snapshot
+=============================================  ===========================  ==========================
 
-==========================================  ======================================
-Path                                        Gate
-==========================================  ======================================
-Scheduled monitor checks (worker)           shared (``monitor.ratelimit``)
-"Check now" (a worker run for one monitor)  shared — the same worker code path
-City / sibling discovery (worker)           shared; held reads are skipped
-``checker.fetch_listing`` / ``check_monitor``  shared in the worker; local elsewhere
-Catalogue sync (``sync_catalogue.py``)      local, per run (see below)
-URL resolution (``resolve_movie.py``)       local (one manual run, one URL)
-Diagnostics (``tools/bms_diagnose.py``)     local (manual runs)
-The app's live Explorer (Streamlit)         local, plus its own token bucket
-==========================================  ======================================
+(*) Their GitHub workflows hold no production credential (by policy:
+``tests/test_phase7_environments.py``), and a runner's local files are never
+the shared pause, so in Actions these fail closed (exit 2, nothing sent)
+until they are given a way to reach the shared cooldown.
 
-The catalogue sync, URL resolution and diagnostics run on their own GitHub
-runners with no Firestore credential (their workflows have none, and giving
-them one would widen what they can touch), and the Explorer runs in the
-Streamlit process, which may not read worker documents by design. They
-cannot see the worker's pause, and the worker cannot see theirs. What keeps
-them from undermining it: each is a different machine — a different client
-to BookMyShow — and each now stops at its own first 429 (no retry, no
-further request in that process for the pause, a probe after it). The
-catalogue sync additionally stops its whole pass at a 429 and holds a
-two-hour cooldown of its own across runs, and its per-run request budget is
-far below a monitor's daily volume; a worker-dispatched sync that is not
-due makes no BookMyShow request at all.
-
-This module holds the rules (pure functions over :class:`Cooldown`) and the
-process-local :class:`LocalGate` — the default in every process. The worker
-installs a shared gate over the same rules whose state lives in Firestore
-(``monitor.ratelimit.SharedGate``): atomic, shared by every segment and
-every concurrent worker, and failing closed when it cannot be verified.
+The rules (pure functions over :class:`Cooldown`)
+--------------------------------------------------
+* A 429 opens an episode: a pause of :data:`BASE_COOLDOWN` doubling per 429
+  within :data:`STRIKE_WINDOW` (2, 4, 8, 15 minutes), or the server's
+  ``Retry-After`` held between :data:`RETRY_AFTER_MIN` and
+  :data:`RETRY_AFTER_MAX`. A pause's end only moves later.
+* When the pause ends, one request — the **probe** — is leased to one client
+  (:data:`PROBE_LEASE`). Every other request waits.
+* A good probe starts the **ramp**: after a prolonged pause (a second 429, or
+  :data:`PROLONGED` or more) a further :data:`RECOVERY_SPACING`, then for
+  :data:`RAMP` every request takes a shared slot, :data:`RAMP_STEP` apart,
+  across every process. No two full reads can run at once at the boundary.
+* After the ramp the episode closes. Strikes decay only with the window (a
+  success on one endpoint does not prove another has recovered).
+* A success never touches a pause in force.
 """
 
 from __future__ import annotations
 
+import math
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -79,73 +71,91 @@ from platforms.base import PlatformRateLimited
 
 PLATFORM = "bookmyshow"
 
-#: The first pause of an episode when BookMyShow sends no usable Retry-After.
 BASE_COOLDOWN = timedelta(minutes=2)
-#: The longest backoff pause: 2, 4, 8, then 15 minutes.
 MAX_BACKOFF = timedelta(minutes=15)
-#: A Retry-After below this is lengthened to it (waiting longer honours it).
 RETRY_AFTER_MIN = timedelta(seconds=60)
-#: A Retry-After above this is capped at it: a bad header cannot park a watch for hours.
 RETRY_AFTER_MAX = timedelta(minutes=30)
-#: A 429 within this long of the previous one continues the same episode.
 STRIKE_WINDOW = timedelta(minutes=30)
-#: How long one client holds the recovery probe before another may try.
 PROBE_LEASE = timedelta(seconds=90)
-#: After a good probe that ends a *prolonged* pause, full reads wait this
-#: long: never a whole sibling/date sweep straight after a long block.
 RECOVERY_SPACING = timedelta(seconds=60)
-#: A pause this long (or a second 429 in one episode) counts as prolonged.
 PROLONGED = timedelta(minutes=5)
+#: After the probe, requests are paced through shared slots for this long…
+RAMP = timedelta(minutes=2)
+#: …one slot per this interval, across every process.
+RAMP_STEP = timedelta(seconds=1)
+#: A slot this close is waited for (the adapter's own gap is 1 s); further is a hold.
+MAX_SLOT_WAIT = timedelta(seconds=3)
+#: Any Retry-After beyond this (decades, overflowing numbers) is not a wait
+#: anyone means; it is read as this and then capped at RETRY_AFTER_MAX.
+RETRY_AFTER_CEILING_S = 10 * 365 * 24 * 3600.0
 
 
 def parse_retry_after(value, *, now: datetime | None = None) -> float | None:
     """Seconds from a ``Retry-After`` header — delta-seconds or an HTTP date —
-    or None when it is missing, malformed, zero, negative or in the past."""
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    if text.isdigit():
-        seconds = float(int(text))
-        return seconds if seconds > 0 else None
+    or None when it is missing, malformed, zero, negative or in the past.
+    Never raises; enormous values come back as :data:`RETRY_AFTER_CEILING_S`."""
     try:
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text or len(text) > 64:
+            return None if not text else (RETRY_AFTER_CEILING_S if text.isdigit() else None)
+        if text.isdigit():
+            if len(text) > 12:                       # beyond any float worth reading
+                return RETRY_AFTER_CEILING_S
+            seconds = float(int(text))
+            return min(seconds, RETRY_AFTER_CEILING_S) if seconds > 0 else None
         when = parsedate_to_datetime(text)
-    except (TypeError, ValueError, IndexError, OverflowError):
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - (now or datetime.now(timezone.utc))).total_seconds()
+        if not math.isfinite(seconds) or seconds <= 0:
+            return None
+        return min(seconds, RETRY_AFTER_CEILING_S)
+    except Exception:  # noqa: BLE001 - a header can never be allowed to break the gate
         return None
-    if when is None:
-        return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    seconds = (when - (now or datetime.now(timezone.utc))).total_seconds()
-    return seconds if seconds > 0 else None
 
 
 def pause_for(strikes: int, retry_after: float | None) -> tuple[timedelta, str]:
-    """``(pause, why)`` for the ``strikes``-th 429 of an episode."""
-    if retry_after is not None:
-        try:
+    """``(pause, why)`` for the ``strikes``-th 429 of an episode. Clamped
+    before any ``timedelta`` is built, so no value can overflow it."""
+    seconds = None
+    try:
+        if retry_after is not None:
             seconds = float(retry_after)
-        except (TypeError, ValueError):
-            seconds = -1.0
-        if 0 < seconds < float("inf"):
-            asked = timedelta(seconds=seconds)
-            return min(max(asked, RETRY_AFTER_MIN), RETRY_AFTER_MAX), f"Retry-After {int(seconds)}s"
-    pause = BASE_COOLDOWN * (2 ** max(0, min(int(strikes) - 1, 8)))
-    return min(pause, MAX_BACKOFF), f"backoff, 429 #{max(1, int(strikes))}"
+    except (TypeError, ValueError, OverflowError):
+        seconds = None
+    if seconds is not None and math.isfinite(seconds) and seconds > 0:
+        clamped = min(max(seconds, RETRY_AFTER_MIN.total_seconds()), RETRY_AFTER_MAX.total_seconds())
+        shown = int(min(seconds, RETRY_AFTER_CEILING_S))
+        return timedelta(seconds=clamped), f"Retry-After {shown}s"
+    n = max(1, min(int(strikes or 1), 8))
+    pause = BASE_COOLDOWN * (2 ** (n - 1))
+    return min(pause, MAX_BACKOFF), f"backoff, 429 #{n}"
+
+
+# ── the state ──────────────────────────────────────────────────────────────
+class CorruptState(ValueError):
+    """The stored state is not something these rules wrote. Unsafe: never
+    read as "no pause"."""
 
 
 def _iso(value: datetime | None) -> str:
     return value.isoformat() if value is not None else ""
 
 
-def _when(value) -> datetime | None:
-    if not value or not isinstance(value, str):
+def _when(raw, name: str) -> datetime | None:
+    value = raw.get(name)
+    if value in (None, ""):
         return None
+    if not isinstance(value, str):
+        raise CorruptState(f"{name} is not a timestamp")
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError:
-        return None
+        raise CorruptState(f"{name} is not a timestamp") from None
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
@@ -155,24 +165,20 @@ def _later(a: datetime | None, b: datetime | None) -> datetime | None:
 
 @dataclass(frozen=True)
 class Cooldown:
-    """The rate-limit state.
-
-    ``open`` — an episode is in progress: a pause, then a probe, then (after
-    a prolonged pause) spacing, until a good read closes it. ``strikes`` —
-    how many 429s within :data:`STRIKE_WINDOW` of each other: the backoff's
-    memory. A success closes the episode but never resets the strikes: on
-    14 Dec-style blocks the city listing kept answering while showtimes kept
-    answering 429, and a reset-on-success kept every pause at 2 minutes."""
-
     until: datetime | None = None
     strikes: int = 0
     open: bool = False
     last_429_at: datetime | None = None
+    pause_s: float = 0.0
     probe_owner: str = ""
     probe_until: datetime | None = None
-    sweep_after: datetime | None = None
-    #: The length of the last pause set, in seconds (decides "prolonged").
-    pause_s: float = 0.0
+    ramp_until: datetime | None = None
+    next_slot_at: datetime | None = None
+    #: Who took the last ramp slot: two processes deciding at the same
+    #: instant would otherwise both read the same ``next_slot_at`` as theirs.
+    slot_owner: str = ""
+    permit_at: datetime | None = None
+    permit_owner: str = ""
     reason: str = ""
 
     @property
@@ -181,96 +187,129 @@ class Cooldown:
 
     def to_dict(self) -> dict:
         return {"until": _iso(self.until), "strikes": int(self.strikes), "open": bool(self.open),
-                "last_429_at": _iso(self.last_429_at), "probe_owner": self.probe_owner,
-                "probe_until": _iso(self.probe_until), "sweep_after": _iso(self.sweep_after),
-                "pause_s": float(self.pause_s), "reason": self.reason[:200]}
+                "last_429_at": _iso(self.last_429_at), "pause_s": float(self.pause_s),
+                "probe_owner": self.probe_owner, "probe_until": _iso(self.probe_until),
+                "ramp_until": _iso(self.ramp_until), "next_slot_at": _iso(self.next_slot_at),
+                "slot_owner": self.slot_owner,
+                "permit_at": _iso(self.permit_at), "permit_owner": self.permit_owner,
+                "reason": self.reason[:200]}
 
     @classmethod
-    def from_dict(cls, raw) -> "Cooldown":
-        if not isinstance(raw, dict):
+    def parse(cls, raw) -> "Cooldown":
+        """Strict: None (never written) is no pause; anything malformed raises
+        :class:`CorruptState` — a damaged record must never read as "go"."""
+        if raw is None:
             return cls()
-        try:
-            strikes = max(0, int(raw.get("strikes") or 0))
-        except (TypeError, ValueError):
-            strikes = 0
-        try:
-            pause_s = max(0.0, float(raw.get("pause_s") or 0.0))
-        except (TypeError, ValueError):
-            pause_s = 0.0
-        return cls(until=_when(raw.get("until")), strikes=strikes, pause_s=pause_s,
-                   open=bool(raw.get("open", strikes > 0)),
-                   last_429_at=_when(raw.get("last_429_at")),
-                   probe_owner=str(raw.get("probe_owner") or ""),
-                   probe_until=_when(raw.get("probe_until")),
-                   sweep_after=_when(raw.get("sweep_after")),
-                   reason=str(raw.get("reason") or "")[:200])
+        if not isinstance(raw, dict):
+            raise CorruptState("the cooldown record is not a mapping")
+        strikes = raw.get("strikes", 0)
+        if isinstance(strikes, bool) or not isinstance(strikes, (int, float)) or strikes < 0:
+            raise CorruptState("strikes is not a count")
+        pause_s = raw.get("pause_s", 0.0)
+        if isinstance(pause_s, bool) or not isinstance(pause_s, (int, float)) or not math.isfinite(pause_s):
+            raise CorruptState("pause_s is not a number")
+        opened = raw.get("open", int(strikes) > 0)
+        if not isinstance(opened, bool):
+            raise CorruptState("open is not a flag")
+        for name in ("probe_owner", "slot_owner", "permit_owner", "reason"):
+            if not isinstance(raw.get(name, ""), str):
+                raise CorruptState(f"{name} is not text")
+        return cls(until=_when(raw, "until"), strikes=int(strikes), open=opened,
+                   last_429_at=_when(raw, "last_429_at"), pause_s=float(pause_s),
+                   probe_owner=raw.get("probe_owner", ""), probe_until=_when(raw, "probe_until"),
+                   ramp_until=_when(raw, "ramp_until"), next_slot_at=_when(raw, "next_slot_at"),
+                   slot_owner=raw.get("slot_owner", ""),
+                   permit_at=_when(raw, "permit_at"), permit_owner=raw.get("permit_owner", ""),
+                   reason=raw.get("reason", "")[:200])
+
+    from_dict = parse
 
 
-# ── the rules ───────────────────────────────────────────────────────────────
+# ── the rules ──────────────────────────────────────────────────────────────
 def after_429(cur: Cooldown, at: datetime, retry_after: float | None, where: str = "") -> Cooldown:
-    """BookMyShow answered 429 at ``at``. The pause's end only moves later;
-    the strike count goes up by one (from zero when the last 429 is more than
-    :data:`STRIKE_WINDOW` away); the episode is open."""
     same = cur.last_429_at is not None and abs(at - cur.last_429_at) <= STRIKE_WINDOW
     strikes = (cur.strikes if same else 0) + 1
     pause, why = pause_for(strikes, retry_after)
     until = _later(cur.until, at + pause)
     return Cooldown(until=until, strikes=strikes, open=True, last_429_at=_later(cur.last_429_at, at),
                     pause_s=max(pause.total_seconds(), (until - at).total_seconds()),
+                    permit_at=cur.permit_at, permit_owner=cur.permit_owner,
                     reason=f"HTTP 429{f' ({where})' if where else ''}; {why}")
 
 
-def decide(cur: Cooldown, now: datetime, owner: str) -> tuple[str, Cooldown | None, datetime | None, str]:
-    """Before a request: ``(action, new_state, hold_until, reason)`` where
-    ``action`` is ``"allow"``, ``"probe"`` (allowed, as this client's
-    recovery probe — ``new_state`` takes the lease) or ``"hold"``."""
+@dataclass(frozen=True)
+class Decision:
+    action: str                      # allow · take (write `new`, then allowed) · wait · hold
+    new: Cooldown | None = None
+    until: datetime | None = None
+    reason: str = ""
+
+
+def decide(cur: Cooldown, now: datetime, owner: str) -> Decision:
+    """May ``owner`` send a request at ``now``?"""
     if cur.until is not None and now < cur.until:
-        return "hold", None, cur.until, f"paused after HTTP 429 ({cur.reason or 'rate limited'})"
+        return Decision("hold", until=cur.until, reason=f"paused after HTTP 429 ({cur.reason or 'rate limited'})")
     if not cur.open:
-        return "allow", None, None, ""
-    if cur.sweep_after is not None:
-        if now < cur.sweep_after:
-            return "hold", None, cur.sweep_after, "recovering after HTTP 429: full reads resume shortly"
-        return "allow", None, None, ""
-    if cur.probe_until is not None and now < cur.probe_until:
-        who = "this worker's" if cur.probe_owner == owner else "another worker's"
-        return "hold", None, cur.probe_until, f"{who} recovery probe is in flight"
-    return "probe", replace(cur, probe_owner=owner, probe_until=now + PROBE_LEASE), None, "recovery probe"
+        return Decision("allow")
+    if cur.ramp_until is None:                              # the probe phase
+        if cur.probe_until is not None and now < cur.probe_until:
+            who = "this process's" if cur.probe_owner == owner else "another process's"
+            return Decision("hold", until=cur.probe_until, reason=f"{who} recovery probe is in flight")
+        return Decision("take", new=replace(cur, probe_owner=owner, probe_until=now + PROBE_LEASE),
+                        reason="recovery probe")
+    if now >= cur.ramp_until:                               # recovered: close the episode
+        return Decision("take", new=replace(cur, open=False, probe_owner="", probe_until=None,
+                                            ramp_until=None, next_slot_at=None, slot_owner="",
+                                            reason="recovered"),
+                        reason="recovered")
+    if cur.next_slot_at is not None and now < cur.next_slot_at:
+        if cur.next_slot_at - now <= MAX_SLOT_WAIT:
+            return Decision("wait", until=cur.next_slot_at, reason="recovering: paced")
+        return Decision("hold", until=cur.next_slot_at, reason="recovering after HTTP 429: paced")
+    return Decision("take", new=replace(cur, next_slot_at=now + RAMP_STEP, slot_owner=owner),
+                    reason="recovering: paced slot")
+
+
+def granted(stored: Cooldown, decision: Decision) -> bool:
+    """Did the transaction that wrote ``decision.new`` land as ours?"""
+    new = decision.new
+    if new is None:
+        return False
+    if decision.reason == "recovery probe":
+        return stored.probe_owner == new.probe_owner and stored.probe_until == new.probe_until
+    if decision.reason == "recovered":
+        return not stored.open or stored.until == new.until
+    return stored.next_slot_at == new.next_slot_at and stored.slot_owner == new.slot_owner
 
 
 def after_answer(cur: Cooldown, now: datetime, owner: str) -> Cooldown | None:
-    """BookMyShow answered a request. The new state, or None for no change.
-    A pause in force is never touched: a stale or out-of-order success
-    cannot clear a newer 429."""
+    """BookMyShow answered. Only this owner's probe answer changes anything
+    (it starts the ramp); a pause in force is never touched."""
     if not cur.open or (cur.until is not None and now < cur.until):
         return None
-    closed = replace(cur, open=False, probe_owner="", probe_until=None, sweep_after=None,
-                     reason="recovered")     # the strikes stay: they decay with STRIKE_WINDOW
-    if cur.sweep_after is None:
-        if cur.probe_owner != owner:
-            return None                       # not this client's probe: no say in recovery
-        if not cur.prolonged:
-            return closed
-        return replace(cur, probe_owner="", probe_until=None, sweep_after=now + RECOVERY_SPACING,
-                       reason="recovery probe answered after a prolonged pause")
-    if now < cur.sweep_after:
-        return None
-    return closed
+    if cur.ramp_until is None and cur.probe_owner == owner and cur.probe_until is not None:
+        start = now + (RECOVERY_SPACING if cur.prolonged else timedelta(0))
+        return replace(cur, probe_owner="", probe_until=None, next_slot_at=start, ramp_until=start + RAMP,
+                       reason="recovery probe answered" + (" after a prolonged pause" if cur.prolonged else ""))
+    return None
 
 
 def hold_of(cur: Cooldown, now: datetime, owner: str) -> tuple[datetime, str] | None:
-    """Would a request be held right now? ``(until, reason)`` or None (a
-    probe counts as allowed). Changes nothing."""
-    action, _new, until, reason = decide(cur, now, owner)
-    return (until, reason) if action == "hold" else None
+    """Would a request be held at ``now``? A probe, a slot or a short wait
+    count as allowed. Changes nothing."""
+    d = decide(cur, now, owner)
+    return (d.until, d.reason) if d.action == "hold" else None
 
 
-# ── the gate ────────────────────────────────────────────────────────────────
+# ── the gates ──────────────────────────────────────────────────────────────
 class RequestGate(Protocol):
     def now(self) -> datetime: ...
 
     def before_request(self, platform: str) -> None:
-        """Raise :class:`PlatformRateLimited` (``refused=True``) to hold it."""
+        """Authorise one request, or raise ``PlatformRateLimited(refused=True)``."""
+
+    def recheck(self, platform: str) -> None:
+        """Raise if a pause is now in force (a request about to leave a queue)."""
 
     def rate_limited(self, platform: str, *, at: datetime, retry_after: float | None,
                      where: str = "") -> None: ...
@@ -284,61 +323,46 @@ def _default_clock() -> datetime:
     return tz.now_ist()
 
 
-class LocalGate:
-    """The rules over in-process state: the default gate in every process
-    (catalogue sync, URL resolution, diagnostics, the app's live Explorer).
-    It cannot see other processes — see ``monitor.ratelimit`` for the
-    worker's shared gate."""
+class DeniedGate:
+    """The default in every process: no shared gate, no BookMyShow request.
+    A process that can reach the shared cooldown installs the shared gate
+    (``monitor.ratelimit.install``); one that cannot fails closed here."""
 
-    owner = "local"
-
-    def __init__(self, clock: Callable[[], datetime] | None = None):
-        self._lock = threading.Lock()
-        self.state = Cooldown()
-        self.clock = clock or _default_clock
+    reason = ("no shared BookMyShow rate-limit gate in this process (it cannot reach the "
+              "shared cooldown); failing closed")
 
     def now(self) -> datetime:
-        return self.clock()
+        return _default_clock()
+
+    def _refuse(self):
+        now = self.now()
+        raise PlatformRateLimited(f"BookMyShow request held: {self.reason}.", refused=True, at=now,
+                                  until=now + RETRY_AFTER_MIN, reason=self.reason)
 
     def before_request(self, platform: str) -> None:
-        if platform != PLATFORM:
-            return
-        with self._lock:
-            now = self.now()
-            action, new, until, reason = decide(self.state, now, self.owner)
-            if action == "hold":
-                raise PlatformRateLimited(f"BookMyShow request held: {reason}.", refused=True,
-                                          at=now, until=until, reason=reason)
-            if new is not None:
-                self.state = new
+        if platform == PLATFORM:
+            self._refuse()
+
+    def recheck(self, platform: str) -> None:
+        if platform == PLATFORM:
+            self._refuse()
 
     def rate_limited(self, platform: str, *, at: datetime, retry_after: float | None,
                      where: str = "") -> None:
-        if platform != PLATFORM:
-            return
-        with self._lock:
-            self.state = after_429(self.state, at, retry_after, where)
+        return None
 
     def answered(self, platform: str) -> None:
-        if platform != PLATFORM:
-            return
-        with self._lock:
-            new = after_answer(self.state, self.now(), self.owner)
-            if new is not None:
-                self.state = new
+        return None
 
-    def hold(self, now: datetime | None = None) -> tuple[datetime, str] | None:
-        with self._lock:
-            return hold_of(self.state, now or self.now(), self.owner)
+    def hold(self, now: datetime | None = None) -> tuple[datetime, str]:
+        now = now or self.now()
+        return now + RETRY_AFTER_MIN, self.reason
 
 
 class GatedTransport:
-    """Any HTTP session or module (``requests``, a ``requests.Session``, a
-    ``curl_cffi`` session) with every BookMyShow request put through the
-    process's gate — for tools that must talk to BookMyShow without the
-    adapter (``tools/bms_diagnose.py`` compares raw HTTP stacks). Held
-    requests raise :class:`PlatformRateLimited` (``refused``) unsent; a 429
-    is reported with its ``Retry-After`` and raised. Nothing else changes."""
+    """Any HTTP session or module with every BookMyShow request put through
+    the process's gate — for tools that must talk to BookMyShow without the
+    adapter (``tools/bms_diagnose.py`` compares raw HTTP stacks)."""
 
     def __init__(self, inner):
         self._inner = inner
@@ -349,11 +373,7 @@ class GatedTransport:
         resp = self._inner.get(url, *args, **kwargs)
         status = getattr(resp, "status_code", None)
         if status == 429:
-            at = gate.now()
-            retry_after = parse_retry_after((getattr(resp, "headers", None) or {}).get("Retry-After"))
-            gate.rate_limited(PLATFORM, at=at, retry_after=retry_after, where="diagnostics")
-            raise PlatformRateLimited("BookMyShow rate-limited the request (HTTP 429 (rate limited)).",
-                                      retry_after=retry_after, at=at)
+            report_429(gate, resp, where="diagnostics")
         if status == 200:
             gate.answered(PLATFORM)
         return resp
@@ -362,8 +382,24 @@ class GatedTransport:
         return getattr(self._inner, name)
 
 
+RATE_LIMITED_TEXT = "BookMyShow rate-limited the request (HTTP 429 (rate limited))."
+
+
+def report_429(gate: RequestGate, resp, *, where: str = "") -> None:
+    """Tell ``gate`` about a 429 and raise ``PlatformRateLimited`` — always,
+    whatever the header or the gate does."""
+    at = None
+    retry_after = None
+    try:
+        at = gate.now()
+        retry_after = parse_retry_after((getattr(resp, "headers", None) or {}).get("Retry-After"), now=at)
+        gate.rate_limited(PLATFORM, at=at, retry_after=retry_after, where=where)
+    finally:
+        raise PlatformRateLimited(RATE_LIMITED_TEXT, retry_after=retry_after, at=at)
+
+
 _gate_lock = threading.Lock()
-_gate: RequestGate = LocalGate()
+_gate: RequestGate = DeniedGate()
 
 
 def request_gate() -> RequestGate:
@@ -372,16 +408,17 @@ def request_gate() -> RequestGate:
 
 
 def set_request_gate(gate: RequestGate | None) -> RequestGate:
-    """Install ``gate`` (None: a fresh process-local gate). Returns the old one."""
+    """Install ``gate`` (None: the fail-closed :class:`DeniedGate`). Returns the old one."""
     global _gate
     with _gate_lock:
-        previous, _gate = _gate, (gate if gate is not None else LocalGate())
+        previous, _gate = _gate, (gate if gate is not None else DeniedGate())
     return previous
 
 
 __all__ = [
-    "BASE_COOLDOWN", "Cooldown", "GatedTransport", "LocalGate", "MAX_BACKOFF", "PLATFORM", "PROBE_LEASE", "PROLONGED",
-    "RECOVERY_SPACING", "RETRY_AFTER_MAX", "RETRY_AFTER_MIN", "RequestGate", "STRIKE_WINDOW",
-    "after_429", "after_answer", "decide", "hold_of", "parse_retry_after", "pause_for",
+    "BASE_COOLDOWN", "Cooldown", "CorruptState", "Decision", "DeniedGate", "GatedTransport", "MAX_BACKOFF",
+    "MAX_SLOT_WAIT", "PLATFORM", "PROBE_LEASE", "PROLONGED", "RAMP", "RAMP_STEP", "RATE_LIMITED_TEXT",
+    "RECOVERY_SPACING", "RETRY_AFTER_MAX", "RETRY_AFTER_MIN", "RequestGate", "STRIKE_WINDOW", "after_429",
+    "after_answer", "decide", "granted", "hold_of", "parse_retry_after", "pause_for", "report_429",
     "request_gate", "set_request_gate",
 ]

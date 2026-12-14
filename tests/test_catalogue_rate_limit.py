@@ -354,8 +354,9 @@ def test_a_first_time_partial_read_is_stored_flagged_and_retried(make_monitor, m
     assert explorer_snapshot.load()["movies"][a.id].get("missing_dates") == [""]
     advance(monkeypatch, 7)
     assert catalogue.is_stale(entry(a))                                # eligible again
-    from platforms import request_gate
-    request_gate.set_request_gate(None)                                # the next sync: a new run, a new process
+    from monitor import ratelimit
+    ratelimit.reset_memory()                                           # the next sync: a new run, a new process…
+    ratelimit.install().virtual_sleep = True                           # …on the same shared cooldown (long over)
     p = RealDetail([a], [FakeResponse(200, build_payload(shows(D1))), FakeResponse(200, build_payload([]))])
     _patch_provider(monkeypatch, p)
     catalogue.sync_region("hyderabad")

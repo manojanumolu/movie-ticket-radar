@@ -63,7 +63,7 @@ from monitor.models import (
     merge_categories,
 )
 from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound, PlatformRateLimited
-from platforms.request_gate import PLATFORM as _GATED, parse_retry_after, request_gate
+from platforms.request_gate import PLATFORM as _GATED, report_429, request_gate
 
 API_URL = "https://in.bookmyshow.com/api/movies-data/v4/showtimes-by-event/primary-dynamic"
 #: The error of a request BookMyShow answered with HTTP 429. One attempt: a
@@ -665,10 +665,8 @@ class BookMyShowProvider:
         resp = self._session.get(url, headers=headers, params=params, timeout=TIMEOUT)
         status = getattr(resp, "status_code", None)
         if status == 429:
-            at = gate.now()
-            retry_after = parse_retry_after((getattr(resp, "headers", None) or {}).get("Retry-After"))
-            gate.rate_limited(_GATED, at=at, retry_after=retry_after, where=url.rsplit("/", 1)[-1][:40])
-            raise PlatformRateLimited(RATE_LIMITED_TEXT, retry_after=retry_after, at=at)
+            # Recorded, then raised — always, whatever the header holds.
+            report_429(gate, resp, where=url.rsplit("/", 1)[-1][:40])
         if status == 200:
             gate.answered(_GATED)
         return resp

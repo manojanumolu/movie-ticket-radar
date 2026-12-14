@@ -99,6 +99,13 @@ class ImpersonatingSession:
     def get(self, url, headers=None, params=None, timeout=20):
         last = None
         for attempt in range(self._retries):
+            if attempt:
+                # Every attempt is a request: a retry asks the rate-limit gate
+                # again (the first was asked by the caller, ``_send``), so no
+                # retry is sent during a pause another request recorded.
+                from platforms.request_gate import PLATFORM, request_gate
+
+                request_gate().before_request(PLATFORM)
             session = self._open()
             try:
                 response = session.get(url, headers=headers, params=params, timeout=timeout)

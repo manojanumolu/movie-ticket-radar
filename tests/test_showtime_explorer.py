@@ -419,8 +419,13 @@ def test_rate_limits_and_timeouts_are_failures_not_empty_listings():
     held = FakeBMS({"ET00900001": "garbage"})
     md = S.read_one(w, TOMORROW, rd=make_reader(held), force=True)
     assert md.origin == S.FAILED and "paused" in md.error
-    from platforms import request_gate
-    request_gate.set_request_gate(None)                      # a fresh process for the next cases
+    # The next cases are independent of that 429: clear this test's own
+    # shared cooldown record (never touched by anything outside the test).
+    from monitor import ratelimit
+    from monitor import state as state_mod
+    state_mod.worker_store()._worker_file(ratelimit.COOLDOWN_DOC).unlink(missing_ok=True)
+    ratelimit.reset_memory()
+    ratelimit.install().virtual_sleep = True
     md = S.read_one(w, TOMORROW, rd=make_reader(FakeBMS({"ET00900001": "garbage"})))
     assert md.origin == S.FAILED and md.error == "BookMyShow sent a response that couldn't be read"
 

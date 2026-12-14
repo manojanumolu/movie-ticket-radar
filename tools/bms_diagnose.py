@@ -315,6 +315,13 @@ def main(argv=None) -> int:
                         help="EVENT:VENUE:date — print one theatre's seat categories, raw, per show")
     args = parser.parse_args(argv)
 
+    # Every BookMyShow request below goes through the one shared cooldown
+    # (monitor.ratelimit): during a pause, or without the shared state,
+    # nothing is sent.
+    from monitor import ratelimit
+
+    ratelimit.require("BookMyShow diagnostics")
+
     if args.categories:
         event, venue, date = (args.categories.split(":") + ["", "", ""])[:3]
         return probe_categories(args.city, event, venue, date)

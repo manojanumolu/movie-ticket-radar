@@ -63,6 +63,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="report what every listing strategy does, then exit")
     args = parser.parse_args(argv)
 
+    if args.platform == "bookmyshow":
+        # Every BookMyShow request of this run goes through the one shared
+        # cooldown (monitor.ratelimit); without it nothing is requested.
+        from monitor import ratelimit
+
+        ratelimit.require("catalogue sync")
+
     if args.probe:
         return probe(args.city or DEFAULT_LOCATION, args.platform)
 

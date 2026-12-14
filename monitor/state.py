@@ -726,20 +726,56 @@ class _JsonStore:
         raw = read_json(self._worker_file(name))
         return raw if isinstance(raw, dict) else None
 
-    def save_worker_doc(self, name: str, fields: dict[str, Any]) -> None:
+    def load_worker_doc_strict(self, name: str) -> dict[str, Any] | None:
+        """The document, or None when it has never been written. Unlike
+        :meth:`load_worker_doc` a damaged file is an error, never "empty":
+        the BookMyShow cooldown must not read a corrupt record as "no pause"."""
         if self.uid is not None:
             raise PermissionError("worker-only document")
         import json
 
         path = self._worker_file(name)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        raw = json.loads(text)                     # ValueError on a damaged file
+        if not isinstance(raw, dict):
+            raise ValueError(f"{path.name} is not a JSON object")
+        return raw
+
+    def save_worker_doc(self, name: str, fields: dict[str, Any]) -> None:
+        if self.uid is not None:
+            raise PermissionError("worker-only document")
+        import json
+        import os
+        import tempfile
+
+        from config import filelock, readonly
+
+        path = self._worker_file(name)
+        readonly.refuse(path.name)                  # a dry run writes nothing
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(fields, indent=2, sort_keys=True), encoding="utf-8")
+        with filelock.locked(path):                 # re-entrant inside update_worker_doc
+            # Atomic: a reader sees the old file or the new one, never half of it.
+            fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(fields, indent=2, sort_keys=True))
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
 
     def update_worker_doc(self, name: str,
                           change: Callable[[dict[str, Any] | None], dict[str, Any] | None]) -> dict[str, Any] | None:
-        """Read-modify-write one worker-only document under the file's lock:
-        ``change(current)`` returns the new fields (None: leave it). Returns
-        the document as stored afterwards."""
+        """Read-modify-write one worker-only document under the file's lock
+        (other processes on this machine wait for it): ``change(current)``
+        returns the new fields (None: leave it). A damaged file raises.
+        Returns the document as stored afterwards."""
         if self.uid is not None:
             raise PermissionError("worker-only document")
         from config import filelock
@@ -747,7 +783,7 @@ class _JsonStore:
         path = self._worker_file(name)
         path.parent.mkdir(parents=True, exist_ok=True)
         with filelock.locked(path):
-            current = self.load_worker_doc(name)
+            current = self.load_worker_doc_strict(name)
             new = change(current)
             if new is None:
                 return current
@@ -1402,6 +1438,11 @@ class _FirestoreStore:
         if self.uid is not None:
             raise PermissionError("worker-only document")
         self.client.set(WORKER_RUNTIME, name, fields)
+
+    def load_worker_doc_strict(self, name: str) -> dict[str, Any] | None:
+        """As :meth:`load_worker_doc`: a Firestore read either answers (the
+        document, or None if it was never written) or raises."""
+        return self.load_worker_doc(name)
 
     #: A contended worker-document transaction is begun again this many times.
     WORKER_DOC_ATTEMPTS = 4

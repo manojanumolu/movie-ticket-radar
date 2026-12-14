@@ -99,8 +99,8 @@ TWO_MINUTE_INTERVAL = ["monitor/policy.py", "monitor/ratelimit.py"]
 #: recognition of the adapter's new 429 is in monitor/catalogue.py, already
 #: listed above. The diagnostic's raw BookMyShow probes go through the gate
 #: too (tools/bms_diagnose.py).
-RATE_LIMIT_GATE = ["platforms/base.py", "platforms/bookmyshow.py", "platforms/request_gate.py",
-                   "tools/bms_diagnose.py"]
+RATE_LIMIT_GATE = ["platforms/base.py", "platforms/bookmyshow.py", "platforms/http.py", "resolve_movie.py",
+                   "platforms/request_gate.py", "tools/bms_diagnose.py"]
 
 
 def test_production_runtime_files_match_the_baseline():

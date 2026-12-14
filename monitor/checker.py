@@ -1161,7 +1161,9 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     pause, pause_reason = None, ""
     if any(m.movie.platform == "bookmyshow" for m in due):
         gate = ratelimit.install(clock=lambda: _decision_time(at))
-        held = gate.hold(at, force=True)           # the one store read of the tick
+        # The tick's permit: a write to the shared cooldown (a store that
+        # cannot record a pause is never requested past), then the state.
+        held = gate.begin(at)
         if held is not None:
             pause, pause_reason = held
             report.rate_limited_until = pause
