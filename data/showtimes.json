@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-14T06:33:47.876018+05:30",
+  "updated_at": "2026-12-14T13:14:30.045995+05:30",
   "movies": {
     "bookmyshow:ET00516269": {
       "region": "hyderabad",
@@ -35355,39 +35355,19 @@
     },
     "bookmyshow:ET00525360": {
       "region": "hyderabad",
-      "read_at": "2026-12-10T13:07:05.599586+05:30",
+      "read_at": "2026-12-14T13:14:05.639872+05:30",
       "venues": {
-        "ACAS": [
-          "AAA Cinemas",
-          "Ameerpet"
-        ],
-        "AMBH": [
-          "AMB Cinemas",
-          "Gachibowli"
-        ],
-        "AACN": [
-          "Aparna Cinemas",
-          "Nallagandla"
-        ],
-        "APNS": [
-          "Aparna Cinemas",
-          "Shamshabad"
-        ],
-        "CPHY": [
-          "Asian Cineplanet Multiplex",
-          "Kompally"
-        ],
         "AMCA": [
           "Asian M Cube Mall",
           "Attapur"
         ],
-        "ARMH": [
-          "Asian Radhika Multiplex",
-          "ECIL"
+        "CTNR": [
+          "Cinepolis",
+          "TNR North City, Suchitra, Hyderabad"
         ],
-        "ISTN": [
-          "INOX",
-          "Sattva Necklace Mall, Kavadiguda"
+        "CMMA": [
+          "Cinepolis",
+          "Mantra Mall, Attapur"
         ],
         "PIMH": [
           "PVR",
@@ -35396,37 +35376,112 @@
         "PVUM": [
           "PVR",
           "Musarambagh, Hyderabad"
-        ],
-        "PVYH": [
-          "PVR",
-          "Central Mall, Panjagutta"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "CTNR",
+          "20261214",
+          "1420",
+          "02:20 PM",
+          "2K Laser Dolby 7.1",
+          "",
+          "19531",
+          0
+        ],
+        [
+          "PIMH",
+          "20261214",
+          "1330",
+          "01:30 PM",
+          "",
+          "",
+          "37858",
+          0
+        ],
+        [
+          "PVUM",
+          "20261214",
+          "2000",
+          "08:00 PM",
+          "",
+          "",
+          "31898",
+          0
+        ],
+        [
+          "CTNR",
+          "20261215",
+          "1400",
+          "02:00 PM",
+          "2K Laser Dolby 7.1",
+          "",
+          "19581",
+          0
+        ],
+        [
+          "AMCA",
+          "20261215",
+          "1350",
+          "01:50 PM",
+          "Dolby 7.1",
+          "",
+          "75813",
+          0
+        ],
+        [
+          "CMMA",
+          "20261215",
+          "1005",
+          "10:05 AM",
+          "",
+          "",
+          "10413",
+          0
+        ],
+        [
+          "PIMH",
+          "20261215",
+          "1330",
+          "01:30 PM",
+          "",
+          "",
+          "37895",
+          0
+        ],
+        [
+          "PVUM",
+          "20261215",
+          "2000",
+          "08:00 PM",
+          "",
+          "",
+          "31913",
+          0
+        ],
+        [
+          "AMCA",
+          "20261216",
+          "1350",
+          "01:50 PM",
+          "Dolby 7.1",
+          "",
+          "75834",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00526534": {
       "region": "hyderabad",
-      "read_at": "2026-12-10T13:07:11.480926+05:30",
+      "read_at": "2026-12-14T13:14:13.064090+05:30",
       "venues": {
-        "ACEV": [
-          "ART CINEMAS",
-          "Vanasthalipuram"
-        ],
         "IGMH": [
           "INOX",
           "GSM Mall, Hyderabad"
         ],
-        "AKYJ": [
-          "INOX",
-          "Ashoka One, 4K LASER Dolby ATMOS: Kukatpally"
-        ],
         "IOMH": [
           "INOX",
           "Odeon 4K, LASER, ATMOS, DTS-X: RTC X Roads"
-        ],
-        "MCSS": [
-          "Miraj Cinemas",
-          "Shalini Shivani, Kothapet"
         ],
         "MRAA": [
           "Miraj Cinemas",
@@ -35435,21 +35490,84 @@
         "MRGT": [
           "Miraj Cinemas",
           "Geeta, Chandanagar"
-        ],
-        "PRHN": [
-          "Prasads Multiplex",
-          "Hyderabad"
-        ],
-        "PVYH": [
-          "PVR",
-          "Central Mall, Panjagutta"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "IGMH",
+          "20261214",
+          "1610",
+          "04:10 PM",
+          "",
+          "",
+          "90535",
+          0
+        ],
+        [
+          "IOMH",
+          "20261214",
+          "2005",
+          "08:05 PM",
+          "",
+          "",
+          "13183",
+          0
+        ],
+        [
+          "MRAA",
+          "20261214",
+          "2300",
+          "11:00 PM",
+          "",
+          "",
+          "46795",
+          0
+        ],
+        [
+          "IGMH",
+          "20261215",
+          "1610",
+          "04:10 PM",
+          "",
+          "",
+          "90558",
+          0
+        ],
+        [
+          "IOMH",
+          "20261215",
+          "2230",
+          "10:30 PM",
+          "",
+          "",
+          "13230",
+          0
+        ],
+        [
+          "MRAA",
+          "20261215",
+          "2300",
+          "11:00 PM",
+          "",
+          "",
+          "46816",
+          0
+        ],
+        [
+          "MRGT",
+          "20261215",
+          "1000",
+          "10:00 AM",
+          "",
+          "",
+          "40941",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00526465": {
       "region": "hyderabad",
-      "read_at": "2026-12-10T13:07:17.328437+05:30",
+      "read_at": "2026-12-14T13:14:17.645700+05:30",
       "venues": {
         "IGMH": [
           "INOX",
@@ -35463,102 +35581,243 @@
           "INOX",
           "Odeon 4K, LASER, ATMOS, DTS-X: RTC X Roads"
         ],
-        "IVNM": [
-          "INOX",
-          "SMR Vinay Metro Mall, Dolby ATMOS: Miyapur"
-        ],
-        "PNNG": [
-          "PVR",
-          "Next Galleria Mall, Panjagutta"
-        ],
         "ILKS": [
           "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
           ""
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "ILKS",
+          "20261214",
+          "1550",
+          "03:50 PM",
+          "",
+          "",
+          "15396",
+          0
+        ],
+        [
+          "IGMH",
+          "20261214",
+          "1650",
+          "04:50 PM",
+          "",
+          "",
+          "90544",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261214",
+          "1345",
+          "01:45 PM",
+          "",
+          "",
+          "36147",
+          0
+        ],
+        [
+          "IOMH",
+          "20261214",
+          "1435",
+          "02:35 PM",
+          "",
+          "",
+          "13191",
+          0
+        ],
+        [
+          "ILKS",
+          "20261215",
+          "1550",
+          "03:50 PM",
+          "",
+          "",
+          "15438",
+          0
+        ],
+        [
+          "IGMH",
+          "20261215",
+          "1650",
+          "04:50 PM",
+          "",
+          "",
+          "90577",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261215",
+          "1345",
+          "01:45 PM",
+          "",
+          "",
+          "36175",
+          0
+        ],
+        [
+          "IOMH",
+          "20261215",
+          "1940",
+          "07:40 PM",
+          "",
+          "",
+          "13229",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00521927": {
       "region": "hyderabad",
-      "read_at": "2026-12-10T13:07:23.262880+05:30",
+      "read_at": "2026-12-14T13:14:22.746131+05:30",
       "venues": {
-        "AMBH": [
-          "AMB Cinemas",
-          "Gachibowli"
-        ],
-        "AACN": [
-          "Aparna Cinemas",
-          "Nallagandla"
-        ],
-        "APNS": [
-          "Aparna Cinemas",
-          "Shamshabad"
-        ],
-        "STHD": [
+        "CTNR": [
           "Cinepolis",
-          "Sudha Cinemas, Hyderabad"
+          "TNR North City, Suchitra, Hyderabad"
         ],
-        "ISTN": [
-          "INOX",
-          "Sattva Necklace Mall, Kavadiguda"
-        ],
-        "INMH": [
-          "INOX",
-          "Maheshwari Parmeshwari Mall, Kachiguda"
+        "CMMA": [
+          "Cinepolis",
+          "Mantra Mall, Attapur"
         ],
         "PVUM": [
           "PVR",
           "Musarambagh, Hyderabad"
-        ],
-        "PVYH": [
-          "PVR",
-          "Central Mall, Panjagutta"
-        ],
-        "TVHY": [
-          "Tivoli Cinemas",
-          "Secunderabad"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "CTNR",
+          "20261214",
+          "1625",
+          "04:25 PM",
+          "2K Laser Dolby 7.1",
+          "",
+          "19507",
+          0
+        ],
+        [
+          "CMMA",
+          "20261214",
+          "1700",
+          "05:00 PM",
+          "",
+          "",
+          "10419",
+          0
+        ],
+        [
+          "PVUM",
+          "20261214",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "31891",
+          0
+        ],
+        [
+          "CTNR",
+          "20261215",
+          "1655",
+          "04:55 PM",
+          "2K Laser Dolby 7.1",
+          "",
+          "19557",
+          0
+        ],
+        [
+          "PVUM",
+          "20261215",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "31923",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00526280": {
       "region": "hyderabad",
-      "read_at": "2026-12-10T13:07:29.144856+05:30",
+      "read_at": "2026-12-14T13:14:27.928147+05:30",
       "venues": {
-        "AACN": [
-          "Aparna Cinemas",
-          "Nallagandla"
-        ],
-        "APNS": [
-          "Aparna Cinemas",
-          "Shamshabad"
-        ],
-        "CPCL": [
-          "Cinepolis",
-          "CCPL Mall Malkajgiri, Hyderabad"
-        ],
         "IGMH": [
           "INOX",
           "GSM Mall, Hyderabad"
         ],
+        "MMAH": [
+          "MovieMax",
+          "AMR, ECIL Secunderabad"
+        ],
         "PRHN": [
           "Prasads Multiplex",
           "Hyderabad"
-        ],
-        "PVFS": [
-          "PVR",
-          "Nexus Mall Kukatpally, Hyderabad"
-        ],
-        "PNNG": [
-          "PVR",
-          "Next Galleria Mall, Panjagutta"
-        ],
-        "PVTP": [
-          "PVR",
-          "Preston, Gachibowli Hyderabad"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "PRHN",
+          "20261214",
+          "1800",
+          "06:00 PM",
+          "",
+          "",
+          "260240",
+          0
+        ],
+        [
+          "IGMH",
+          "20261214",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "90545",
+          0
+        ],
+        [
+          "PRHN",
+          "20261215",
+          "1800",
+          "06:00 PM",
+          "",
+          "",
+          "260279",
+          0
+        ],
+        [
+          "MMAH",
+          "20261215",
+          "1035",
+          "10:35 AM",
+          "Atmos",
+          "",
+          "65361",
+          0
+        ],
+        [
+          "IGMH",
+          "20261215",
+          "2250",
+          "10:50 PM",
+          "",
+          "",
+          "90579",
+          0
+        ],
+        [
+          "MMAH",
+          "20261216",
+          "1020",
+          "10:20 AM",
+          "Atmos",
+          "",
+          "65395",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00526608": {
       "region": "hyderabad",
@@ -36043,6 +36302,28 @@
           "",
           "",
           "22519",
+          0
+        ]
+      ]
+    },
+    "bookmyshow:ET00466071": {
+      "region": "hyderabad",
+      "read_at": "2026-12-14T13:14:01.330056+05:30",
+      "venues": {
+        "SNDY": [
+          "Sandhya 35mm 4k Laser & Dolby Atmos",
+          "RTC X Roads"
+        ]
+      },
+      "shows": [
+        [
+          "SNDY",
+          "20261218",
+          "0800",
+          "08:00 AM",
+          "Dolby Atmos",
+          "",
+          "6270",
           0
         ]
       ]
