@@ -28,13 +28,16 @@ What:
   cannot shorten each other's pause. If the store cannot be read or
   written, the cooldown still holds in this process (logged, never fatal).
 
-Nothing here builds, sends or parses a BookMyShow request.
+Nothing here builds, sends or parses a BookMyShow request, and the adapter
+(``platforms/``) is not changed: a ``Retry-After`` is read by a pass-through
+around the provider's session (:class:`RetryAfterProbe`).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 
 from config.timezone import fmt_time, now_ist, parse_iso, to_iso
 
@@ -204,6 +207,63 @@ def note_success(at: datetime | None = None, *, persist: bool = True) -> None:
         _write_store(_memory)
 
 
+def parse_retry_after(value, *, now: datetime | None = None) -> float | None:
+    """Seconds from a ``Retry-After`` header — delta-seconds or an HTTP
+    date — or None when it is missing or not a positive, finite wait."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        seconds = float(int(text))
+        return seconds if seconds > 0 else None
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    seconds = (when - (now or datetime.now(timezone.utc))).total_seconds()
+    return seconds if seconds > 0 else None
+
+
+class RetryAfterProbe:
+    """A pass-through around a provider's HTTP session. Every call goes to
+    the real session with exactly the arguments it was given and its answer
+    is returned untouched; the only addition is that a 429's ``Retry-After``
+    is noted here for :func:`record`. The adapter is not changed at all."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.last_retry_after: float | None = None
+
+    def get(self, *args, **kwargs):
+        resp = self._inner.get(*args, **kwargs)
+        if getattr(resp, "status_code", None) == 429:
+            headers = getattr(resp, "headers", None) or {}
+            self.last_retry_after = parse_retry_after(headers.get("Retry-After"))
+        return resp
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def watch_retry_after(provider) -> "RetryAfterProbe | None":
+    """Put a :class:`RetryAfterProbe` around ``provider``'s session (once)
+    and clear what it noted. None when the provider has no session."""
+    session = getattr(provider, "_session", None)
+    if session is None:
+        return None
+    if not isinstance(session, RetryAfterProbe):
+        session = RetryAfterProbe(session)
+        provider._session = session
+    session.last_retry_after = None
+    return session
+
+
 def is_rate_limited(text: str) -> bool:
     """Does an error text say BookMyShow answered 429?"""
     return "HTTP 429" in (text or "")
@@ -222,6 +282,9 @@ __all__ = [
     "current",
     "is_rate_limited",
     "note_success",
+    "parse_retry_after",
     "record",
+    "RetryAfterProbe",
+    "watch_retry_after",
     "reset_memory",
 ]

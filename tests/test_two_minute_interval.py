@@ -27,7 +27,8 @@ from monitor import state as state_mod
 from monitor.checker import run_once
 from monitor.models import Availability, Monitor, MonitorStatus
 from monitor.state import DUE_TOLERANCE_SECONDS, MonitorState, due_tolerance
-from platforms.base import PlatformBlocked, PlatformError, parse_retry_after
+from monitor.ratelimit import parse_retry_after
+from platforms.base import PlatformBlocked, PlatformError
 from tests.conftest import FakeResponse
 from tests.test_admin_only_creation import MEMBER, _monitor, as_account  # noqa: F401 - fixture
 from tests.test_worker_reads import firestore_worker  # noqa: F401 - fixture
@@ -316,7 +317,16 @@ def test_11_the_adapter_s_requests_and_429_text_are_unchanged_and_retry_after_is
     assert len(provider.session.calls) == 3                     # unchanged
     from monitor.catalogue import rate_limited
     assert rate_limited(exc.value)                              # the catalogue's exact text, unchanged
-    assert provider.last_retry_after == 240.0
+
+
+def test_11a_the_adapter_is_byte_identical_to_main():
+    import subprocess
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    changed = subprocess.check_output(["git", "diff", "--name-only", "origin/main", "--", "platforms/"],
+                                      cwd=root, encoding="utf-8").split()
+    assert changed == []
 
 
 def test_11b_a_429_read_reaches_the_worker_with_its_retry_after(monkeypatch, provider_factory):
@@ -331,6 +341,10 @@ def test_11b_a_429_read_reaches_the_worker_with_its_retry_after(monkeypatch, pro
     listing = checker.fetch_listing(movie, ["20261217"])
     assert listing.rate_limited and listing.retry_after == 300.0 and not listing.ok
     assert checker._rate_limited(listing)
+    # The probe passed every request through unchanged: the adapter's own
+    # three attempts, the same URL and parameters each time.
+    assert len(provider.session.calls) == 3
+    assert len({(c["url"], tuple(sorted(c["params"].items()))) for c in provider.session.calls}) == 1
 
 
 def test_11c_repeated_429s_back_off_to_a_bounded_pause(live, monkeypatch):
@@ -418,7 +432,7 @@ def test_14_other_errors_are_handled_exactly_as_before(provider_factory, listing
     provider = provider_factory([FakeResponse(status)] * 3)
     with pytest.raises(kind) as exc:
         provider.resolve(listing_url)
-    assert "HTTP 429" not in str(exc.value) and provider.last_retry_after is None
+    assert "HTTP 429" not in str(exc.value)
     assert len(provider.session.calls) == calls
 
 
@@ -458,3 +472,38 @@ def test_the_monitor_status_stays_running_through_a_pause(live, monkeypatch):
     stored = next(x for x in state_mod.load_monitors() if x.id == m.id)
     assert stored.status is MonitorStatus.ACTIVE and stored.interval_minutes == 2
     assert isinstance(live.stored(m), MonitorState)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# The city listing (discovery) shares the pause
+# ══════════════════════════════════════════════════════════════════════════
+def test_16_while_paused_neither_the_city_listing_nor_showtimes_are_requested(monkeypatch, at):
+    from monitor.state import upsert_monitor
+    from tests.test_expedited_dolby_discovery import BookMyShow, tick, watch
+
+    bms = BookMyShow(monkeypatch)
+    allu = watch(at, interval=2)
+    upsert_monitor(allu, mirror=False)
+    ratelimit.record(at, retry_after=600)                       # another worker met 429
+    ratelimit.reset_memory()                                    # this worker: a fresh process
+    report = tick(at + timedelta(minutes=1))
+    assert bms.tick_counts() == (0, [])                         # not one BookMyShow request
+    assert report.rate_limited_until == at + timedelta(minutes=10)
+    tick(at + timedelta(minutes=10))                            # the pause over
+    listings, requests = bms.tick_counts()
+    assert listings == 1 and requests                           # listed and read again
+
+
+def test_17_a_429_on_the_city_listing_pauses_the_showtimes_reads_too(monkeypatch, at):
+    from monitor.state import upsert_monitor
+    from tests.test_expedited_dolby_discovery import BookMyShow, tick, watch
+
+    bms = BookMyShow(monkeypatch)
+    bms.listing_error = PlatformError("Could not read the BookMyShow city listing — quickbook: HTTP 429")
+    allu = watch(at, interval=2)
+    upsert_monitor(allu, mirror=False)
+    report = tick(at)
+    listings, requests = bms.tick_counts()
+    assert listings == 1 and requests == []                     # the showtimes read was held off
+    assert report.rate_limited_until == at + ratelimit.BASE_COOLDOWN
+    assert any("BookMyShow paused after HTTP 429" in s for s in report.skipped)

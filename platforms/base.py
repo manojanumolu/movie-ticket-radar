@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from typing import Protocol
 
 from monitor.models import MovieRef, Snapshot  # noqa: F401 - used in the Protocol
@@ -25,29 +23,6 @@ class PlatformBlocked(PlatformError):
     harder makes it worse, and the honest UI copy is "we couldn't look",
     not "try again now".
     """
-
-
-def parse_retry_after(value, *, now: datetime | None = None) -> float | None:
-    """Seconds from a ``Retry-After`` header — delta-seconds or an HTTP
-    date — or None when it is missing or not a positive, finite wait."""
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    if text.isdigit():
-        seconds = float(int(text))
-        return seconds if seconds > 0 else None
-    try:
-        when = parsedate_to_datetime(text)
-    except (TypeError, ValueError, IndexError, OverflowError):
-        return None
-    if when is None:
-        return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    seconds = (when - (now or datetime.now(timezone.utc))).total_seconds()
-    return seconds if seconds > 0 else None
 
 
 class PlatformNotFound(PlatformError):

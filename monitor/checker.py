@@ -523,11 +523,11 @@ def fetch_listing(movie: MovieRef, date_codes: list[str] | None = None,
     if not is_enabled(movie.platform):
         return Listing(error=f"{platform_name(movie.platform)} is not enabled in TicketRadar; "
                              "nothing was checked.")
-    provider = None
+    probe = None
     try:
         provider = get_provider(movie.platform)
-        if hasattr(provider, "last_retry_after"):
-            provider.last_retry_after = None       # this read's Retry-After only
+        if movie.platform == "bookmyshow":
+            probe = ratelimit.watch_retry_after(provider)     # reads only; requests unchanged
         if getattr(provider, "reads_per_venue", False):
             snapshot = provider.fetch(movie, date_codes or None, venue_codes=list(venue_codes or []))
         else:
@@ -538,18 +538,20 @@ def fetch_listing(movie: MovieRef, date_codes: list[str] | None = None,
         text = str(exc)
         if ratelimit.is_rate_limited(text):
             return Listing(error=text, rate_limited=True,
-                           retry_after=getattr(provider, "last_retry_after", None))
+                           retry_after=getattr(probe, "last_retry_after", None))
         return Listing(error=text)
     except Exception as exc:  # noqa: BLE001 - a parser bug must not kill the run
         return Listing(
             error=f"Unexpected failure while reading the listing: {type(exc).__name__}: {exc}",
         )
-    return Listing(snapshot=snapshot, retry_after=getattr(provider, "last_retry_after", None))
+    return Listing(snapshot=snapshot, retry_after=getattr(probe, "last_retry_after", None))
 
 
 def _rate_limited(listing: Listing) -> bool:
     """Did this read meet HTTP 429 — the whole read, or any part of it?"""
-    if listing.rate_limited or ratelimit.is_rate_limited(listing.error):
+    if listing is None:
+        return False
+    if getattr(listing, "rate_limited", False) or ratelimit.is_rate_limited(getattr(listing, "error", "")):
         return True
     failures = getattr(listing.snapshot, "failures", None) or []
     return any(ratelimit.is_rate_limited(getattr(f, "message", "")) for f in failures)
@@ -1233,7 +1235,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                 pause = ratelimit.record(at, retry_after=listing.retry_after,
                                          where=group.key.label, persist=not dry_run)
                 report.rate_limited_until = pause
-            elif listing.ok:
+            elif listing is not None and listing.ok:
                 ratelimit.note_success(at, persist=not dry_run)
         report.fetches += 1
         report.budgeted_requests += group.key.request_count

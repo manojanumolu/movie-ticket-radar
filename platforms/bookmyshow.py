@@ -62,7 +62,7 @@ from monitor.models import (
     dedupe,
     merge_categories,
 )
-from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound, parse_retry_after
+from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound
 
 API_URL = "https://in.bookmyshow.com/api/movies-data/v4/showtimes-by-event/primary-dynamic"
 SITE = "https://in.bookmyshow.com"
@@ -566,9 +566,6 @@ def clean_format(raw: str) -> str:
 class BookMyShowProvider:
     slug = "bookmyshow"
     name = "BookMyShow"
-    #: The ``Retry-After`` (seconds) of the last HTTP 429, if it sent a valid
-    #: one. Read by the worker's shared pause; never changes a request.
-    last_retry_after: float | None = None
 
     def __init__(self, session=None, sleeper=time.sleep) -> None:
         # Default to the TLS-impersonating client; BookMyShow refuses plain
@@ -698,10 +695,6 @@ class BookMyShowProvider:
                     raise PlatformNotFound(f"BookMyShow has no listing for {event_code} (HTTP 404).")
                 if resp.status_code == 429:
                     last_error = "HTTP 429 (rate limited)"
-                    # Remembered only, for the worker's shared pause
-                    # (monitor.ratelimit); the request and its retries are unchanged.
-                    self.last_retry_after = parse_retry_after(
-                        (getattr(resp, "headers", None) or {}).get("Retry-After"))
                 elif 500 <= resp.status_code < 600:
                     last_error = f"HTTP {resp.status_code} (BookMyShow server error)"
                 else:
