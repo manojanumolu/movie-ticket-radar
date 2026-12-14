@@ -48,6 +48,7 @@ every request and every tick.
 
 from __future__ import annotations
 
+import os
 import secrets
 import threading
 import time
@@ -358,8 +359,18 @@ def require(name: str) -> SharedGate:
         print(f"::{'notice' if verified else 'error'}::{name}: BookMyShow is not being asked now — {reason} "
               f"(until {until.isoformat()}). Nothing was requested.", flush=True)
         # A pause in force is a normal skip; an unreachable shared state is
-        # a failure the run must show (it fails closed).
-        raise SystemExit(0 if verified else 2)
+        # a failure the run must show (it fails closed). The worker's request
+        # runner (tools/bms_requests.py) asks for a distinct code for a pause,
+        # so it keeps the request for later instead of counting it done.
+        if not verified:
+            try:
+                raise SystemExit(int(os.environ.get("TICKETRADAR_UNVERIFIED_EXIT_CODE") or 2))
+            except ValueError:
+                raise SystemExit(2) from None
+        try:
+            raise SystemExit(int(os.environ.get("TICKETRADAR_PAUSE_EXIT_CODE") or 0))
+        except ValueError:
+            raise SystemExit(0) from None
     return gate
 
 

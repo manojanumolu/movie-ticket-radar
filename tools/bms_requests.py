@@ -1,0 +1,456 @@
+"""BookMyShow work requested by unprivileged workflows, done by the worker job.
+
+Why
+---
+Every BookMyShow request must pass the one authoritative rate-limit gate,
+``worker_runtime/bookmyshow_cooldown`` in Firestore (``monitor.ratelimit``).
+Only the worker's service account can reach it: the Firestore rules deny
+every client, Firestore has no per-document IAM, and the key is full admin.
+By policy (``tests/test_phase7_environments.py``) that key lives only in the
+``production`` environment's jobs — never in the catalogue sync, URL
+resolution or diagnostics workflows. So those workflows no longer talk to
+BookMyShow at all. They *request* the work, and the worker job — already
+authorised, already holding the gate — does it, through the same gate as
+every monitor check.
+
+The two halves
+--------------
+``request`` (in ``catalogue-sync.yml``, ``resolve-movie.yml``,
+``bms-diagnose.yml``; no secret, no environment) validates the dispatch's
+inputs and commits one small file, ``data/bms_requests/<id>.json``, to
+``main``. The workflow then dispatches the worker. The file is the durable
+request: a dispatch that GitHub's concurrency group supersedes loses
+nothing, because whichever worker run comes next finds the file. A
+scheduled catalogue sync needs no file at all: its "due" rule is a function
+of time and ``data/catalogue.json`` (``tools/catalogue_due.py``), which the
+runner evaluates itself.
+
+``serve`` (in the worker job, beside the monitor segment) finds pending
+requests and a due scheduled sync, and runs each one with the unchanged
+entry point — ``sync_catalogue.py``, ``resolve_movie.py``,
+``tools/bms_diagnose.py`` — in a separate Git worktree of ``main``, as its
+own process. Each entry point calls ``ratelimit.require`` first: the shared
+Firestore gate, or nothing is sent (exit 2). A 429 stops it and pauses the
+monitor checks too, and the other way round. Results (the catalogue files)
+and the request's removal are committed from that worktree exactly as the
+old workflows committed them, so the worker's own working tree and Git state
+are never touched.
+
+Pacing: a task starts only if its time budget (the old workflows' timeouts)
+fits before the segment's end, so it can never hold the next segment back.
+After the segment, if it ended at once (nothing to monitor), pending work is
+drained until the job's deadline.
+
+No credential, token or secret is read or written here; inputs are data,
+validated and passed as argument lists (never through a shell).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable
+
+ROOT = Path(__file__).resolve().parents[1]
+REQUESTS_DIR = "data/bms_requests"
+CATALOGUE_FILE = "data/catalogue.json"
+SHOWTIMES_FILE = "data/showtimes.json"
+#: The old workflows' timeouts: a task's budget, and the most it may run.
+BUDGET = {"catalogue": timedelta(minutes=25), "resolve": timedelta(minutes=10),
+          "diagnose": timedelta(minutes=15)}
+#: The segment's length (bookmyshow-monitor.yml: --max-minutes 50) and the
+#: job's hard limit (timeout-minutes 65, less setup and the final commit).
+SEGMENT = timedelta(minutes=50)
+JOB = timedelta(minutes=60)
+#: A segment that ended this soon had nothing to monitor: no successor waits.
+SHORT_SEGMENT = timedelta(minutes=3)
+POLL_SECONDS = 20.0
+#: ``monitor.ratelimit.require`` exits with this (instead of 0) when it finds
+#: a shared pause in force, so the request is kept rather than counted done.
+PAUSE_EXIT_ENV = "TICKETRADAR_PAUSE_EXIT_CODE"
+PAUSED = 75
+#: ...and this when the shared gate cannot be verified (fail closed): nothing
+#: was sent, the request is kept, and the run reports the failure.
+UNVERIFIED_EXIT_ENV = "TICKETRADAR_UNVERIFIED_EXIT_CODE"
+UNVERIFIED = 76
+PUSH_ATTEMPTS = 3
+
+_CITY = re.compile(r"^[a-z][a-z0-9-]{1,40}$")
+_SPEC = re.compile(r"^[A-Za-z0-9:_.-]{0,120}$")
+_ID = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9]{1,20}-[0-9]{1,6}$")
+
+
+class RequestError(ValueError):
+    """A dispatch input that is not a well-formed request."""
+
+
+def _text(value: str, *, limit: int, name: str) -> str:
+    value = (value or "").strip()
+    if len(value) > limit or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise RequestError(f"{name} is not a short, single line of text")
+    return value
+
+
+def validate(kind: str, fields: dict[str, object]) -> dict[str, object]:
+    """The request's arguments, checked. Raises :class:`RequestError`."""
+    if kind == "catalogue":
+        city = _text(str(fields.get("city") or ""), limit=41, name="city")
+        if city and not _CITY.match(city):
+            raise RequestError("city is not a city slug")
+        return {"city": city, "probe": bool(fields.get("probe")), "no_detail": bool(fields.get("no_detail"))}
+    if kind == "resolve":
+        url = _text(str(fields.get("url") or ""), limit=400, name="url")
+        refresh_all = bool(fields.get("refresh_all"))
+        if not url and not refresh_all:
+            raise RequestError("give a url, or tick refresh_all")
+        return {"url": "" if refresh_all else url, "refresh_all": refresh_all}
+    if kind == "diagnose":
+        city = _text(str(fields.get("city") or "hyderabad"), limit=41, name="city") or "hyderabad"
+        if not _CITY.match(city):
+            raise RequestError("city is not a city slug")
+        group = _text(str(fields.get("group") or ""), limit=100, name="group")
+        venue_url = _text(str(fields.get("venue_url") or ""), limit=120, name="venue_url")
+        categories = _text(str(fields.get("categories") or ""), limit=120, name="categories")
+        for name, value in (("venue_url", venue_url), ("categories", categories)):
+            if not _SPEC.match(value):
+                raise RequestError(f"{name} has characters it never needs")
+        return {"city": city, "group": group, "venue_url": venue_url, "categories": categories}
+    raise RequestError(f"unknown request kind {kind!r}")
+
+
+def argv_for(kind: str, args: dict[str, object]) -> list[str]:
+    """The unchanged entry point and its arguments, as the old workflows ran it."""
+    if kind == "catalogue":
+        if args.get("probe"):
+            return ["sync_catalogue.py", "--probe", "--city", str(args.get("city") or "hyderabad")]
+        out = ["sync_catalogue.py"]
+        if args.get("city"):
+            out += ["--city", str(args["city"])]
+        if args.get("no_detail"):
+            out.append("--no-detail")
+        return out
+    if kind == "resolve":
+        return ["resolve_movie.py", "--refresh-all"] if args.get("refresh_all") else ["resolve_movie.py", str(args["url"])]
+    if kind == "diagnose":
+        return ["tools/bms_diagnose.py", "--city", str(args["city"]), "--group", str(args["group"]),
+                "--venue-url", str(args["venue_url"]), "--categories", str(args["categories"])]
+    raise RequestError(f"unknown request kind {kind!r}")
+
+
+@dataclass(frozen=True)
+class Request:
+    id: str
+    kind: str
+    args: dict
+    requested_at: str = ""
+
+    @property
+    def path(self) -> str:
+        return f"{REQUESTS_DIR}/{self.id}.json"
+
+    def to_json(self) -> str:
+        return json.dumps({"id": self.id, "kind": self.kind, "args": self.args,
+                           "requested_at": self.requested_at}, indent=2, sort_keys=True) + "\n"
+
+
+def parse_request(text: str, name: str) -> Request:
+    """A stored request, re-validated: the file is untrusted input."""
+    raw = json.loads(text)
+    if not isinstance(raw, dict) or raw.get("id") != name or not _ID.match(name):
+        raise RequestError("not a request file")
+    kind = str(raw.get("kind") or "")
+    args = raw.get("args")
+    if not isinstance(args, dict):
+        raise RequestError("a request has no arguments")
+    return Request(id=name, kind=kind, args=validate(kind, args), requested_at=str(raw.get("requested_at") or ""))
+
+
+def pending(root: Path) -> list[Request]:
+    """The well-formed requests under ``root``, oldest first. A malformed file
+    is reported and skipped (it is never run)."""
+    folder = root / REQUESTS_DIR
+    out = []
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        try:
+            out.append(parse_request(path.read_text(encoding="utf-8"), path.stem))
+        except (RequestError, ValueError, OSError) as exc:
+            print(f"::warning::BookMyShow request {path.name} ignored: {exc}", flush=True)
+    return out
+
+
+# ── git ────────────────────────────────────────────────────────────────────
+Git = Callable[..., subprocess.CompletedProcess]
+
+
+def _git_in(root: Path, env: dict[str, str] | None = None) -> Git:
+    def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-c", "gc.auto=0", *args], cwd=root, check=check, text=True,
+                              capture_output=True, env=env)
+    return git
+
+
+def token_env(token: str) -> dict[str, str]:
+    """Git's environment with the job token as an HTTP header for github.com,
+    for these git commands only: the requester checks out with
+    ``persist-credentials: false``, so the token is never kept in
+    ``.git/config`` (nor put on a command line)."""
+    import base64
+
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    env = dict(os.environ)
+    count = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
+    env.update({"GIT_CONFIG_COUNT": str(count + 1),
+                f"GIT_CONFIG_KEY_{count}": "http.https://github.com/.extraheader",
+                f"GIT_CONFIG_VALUE_{count}": f"AUTHORIZATION: basic {basic}"})
+    return env
+
+
+def push_commit(git: Git, message: str, *, branch: str = "main", sleep=time.sleep, remote: str = "origin") -> bool:
+    """Commit what is staged and push it to ``branch``: rebased on the
+    remote, upstream winning any conflict (as the old workflows did)."""
+    if git("diff", "--cached", "--quiet", check=False).returncode == 0:
+        return True
+    git("-c", "user.name=github-actions[bot]",
+        "-c", "user.email=github-actions[bot]@users.noreply.github.com", "commit", "-q", "-m", message)
+    for attempt in range(1, PUSH_ATTEMPTS + 1):
+        if (git("fetch", "-q", remote, branch, check=False).returncode == 0
+                and git("rebase", "-q", "-X", "ours", "FETCH_HEAD", check=False).returncode == 0
+                and git("push", "-q", remote, f"HEAD:{branch}", check=False).returncode == 0):
+            return True
+        git("rebase", "--abort", check=False)
+        if attempt < PUSH_ATTEMPTS:
+            sleep(attempt * 5)
+    print(f"::error::could not push to {branch} after {PUSH_ATTEMPTS} attempts", flush=True)
+    return False
+
+
+# ── the requester (unprivileged workflows) ─────────────────────────────────
+def request(kind: str, fields: dict[str, object], *, root: Path = ROOT, run_id: str = "", attempt: str = "1",
+            now: datetime | None = None, git: Git | None = None, branch: str = "main") -> Request:
+    """Validate, write and push one request. Raises on a bad input or a push
+    that did not land (the workflow then fails, visibly)."""
+    args = validate(kind, fields)
+    now = now or datetime.now(timezone.utc)
+    rid = f"{now.astimezone(timezone.utc):%Y%m%dT%H%M%SZ}-{int(run_id or 0)}-{int(attempt or 1)}"
+    req = Request(id=rid, kind=kind, args=args, requested_at=now.astimezone(timezone.utc).isoformat())
+    path = root / req.path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(req.to_json(), encoding="utf-8")
+    git = git or _git_in(root)
+    git("add", req.path)
+    if not push_commit(git, f"chore: request BookMyShow {kind} from the gated worker [skip ci]", branch=branch):
+        raise RuntimeError("the request could not be pushed")
+    print(f"[bms-requests] requested {kind} as {rid}; the worker job runs it through the shared "
+          "BookMyShow rate-limit gate", flush=True)
+    return req
+
+
+# ── the runner (inside the worker job) ─────────────────────────────────────
+@dataclass
+class Runner:
+    """Runs requested and scheduled BookMyShow work beside a monitor segment."""
+
+    workspace: Path                      # the worker's checkout (kept current by its pulls)
+    worktree: Path                       # a separate worktree of main, for this work only
+    stop_file: Path
+    started: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
+    sleep: Callable[[float], None] = time.sleep
+    execute: Callable[[list[str], Path, float], int] | None = None
+    branch: str = "main"
+    #: origin's URL: fetched and pushed by URL, so the runner never updates a
+    #: remote-tracking ref (or FETCH_HEAD) the worker's own pulls use.
+    url: str = ""
+    done: set[str] = field(default_factory=set)
+    scheduled_tried: bool = False
+    failures: int = 0
+
+    # -- the worktree ------------------------------------------------------
+    def _git(self) -> Git:
+        return _git_in(self.worktree)
+
+    def prepare(self) -> None:
+        ws = _git_in(self.workspace)
+        ws("worktree", "remove", "--force", str(self.worktree), check=False)
+        self.url = self.url or ws("remote", "get-url", "origin").stdout.strip()
+        ws("worktree", "add", "-q", "--detach", str(self.worktree), "HEAD")
+        self.refresh()
+
+    def refresh(self) -> None:
+        git = self._git()
+        git("fetch", "-q", self.url, self.branch)          # this worktree's own FETCH_HEAD
+        git("checkout", "-q", "--detach", "-f", "FETCH_HEAD")
+        git("clean", "-q", "-fd", "--", "data")
+
+    # -- what is due -------------------------------------------------------
+    def _scheduled_due(self, root: Path) -> bool:
+        if self.scheduled_tried:
+            return False
+        sys.path.insert(0, str(ROOT / "tools"))
+        try:
+            import catalogue_due
+        finally:
+            sys.path.pop(0)
+        due, why = catalogue_due.is_due(root / CATALOGUE_FILE, "worker", self.clock())
+        if due:
+            print(f"[bms-requests] scheduled catalogue sync due — {why}", flush=True)
+        return due
+
+    def next_task(self) -> Request | None:
+        """Requests first (oldest), then a due scheduled sync — evaluated on
+        what this process last saw, then confirmed on a fresh ``main``."""
+        candidates = [r for r in pending(self.workspace) + pending(self.worktree) if r.id not in self.done]
+        if not candidates and not self._scheduled_due(self.worktree):
+            return None
+        self.refresh()
+        for req in pending(self.worktree):
+            if req.id not in self.done:
+                return req
+        if self._scheduled_due(self.worktree):
+            return Request(id="", kind="catalogue", args={"city": "", "probe": False, "no_detail": False})
+        self.done.update(r.id for r in candidates)        # already served (by an earlier run)
+        return None
+
+    # -- time --------------------------------------------------------------
+    def stopped(self) -> bool:
+        return self.stop_file.exists()
+
+    def drain(self) -> bool:
+        """After the segment: carry on only if it ended at once (nothing to
+        monitor, so no successor is waiting behind this job)."""
+        try:
+            return self.stop_file.read_text(encoding="utf-8").strip() == "drain"
+        except OSError:
+            return False
+
+    def may_start(self, kind: str) -> bool:
+        now = self.clock()
+        if self.stopped():
+            limit = self.started + JOB if self.drain() else now     # stop: start nothing new
+        else:
+            limit = self.started + SEGMENT
+        return now + BUDGET[kind] <= limit
+
+    # -- doing it ----------------------------------------------------------
+    def _execute(self, argv: list[str], cwd: Path, timeout: float) -> int:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GMAIL_")}
+        env["PYTHONUNBUFFERED"] = "1"
+        env[PAUSE_EXIT_ENV] = str(PAUSED)
+        env[UNVERIFIED_EXIT_ENV] = str(UNVERIFIED)
+        try:
+            return subprocess.run([sys.executable, *argv], cwd=cwd, env=env, timeout=timeout).returncode
+        except subprocess.TimeoutExpired:
+            print(f"::warning::{argv[0]} ran out of its {timeout / 60:.0f}-minute budget", flush=True)
+            return 124
+
+    def run_one(self, req: Request) -> int:
+        argv = argv_for(req.kind, req.args)
+        what = req.id or "scheduled"
+        print(f"::group::BookMyShow {req.kind} ({what}): {' '.join(argv[:1])}", flush=True)
+        code = (self.execute or self._execute)(argv, self.worktree, BUDGET[req.kind].total_seconds())
+        print("::endgroup::", flush=True)
+        if code in (PAUSED, UNVERIFIED):
+            # Nothing was sent: a shared pause was in force, or the shared
+            # gate could not be verified (failed closed). Kept for the next run.
+            if code == UNVERIFIED:
+                self.failures += 1
+                print(f"::error::BookMyShow {req.kind} ({what}) not run: the shared rate-limit gate could "
+                      "not be verified (failed closed); it stays queued", flush=True)
+            else:
+                print(f"[bms-requests] BookMyShow {req.kind} ({what}) waits: the shared rate-limit pause "
+                      "is in force; it stays queued", flush=True)
+            if req.id:
+                self.done.add(req.id)
+            else:
+                self.scheduled_tried = True
+            return code
+        git = self._git()
+        if req.kind in ("catalogue", "resolve"):
+            for path in (CATALOGUE_FILE, SHOWTIMES_FILE):
+                if (self.worktree / path).exists():
+                    git("add", path)
+        if req.id:
+            git("rm", "-q", "--ignore-unmatch", req.path)
+            self.done.add(req.id)
+        else:
+            self.scheduled_tried = True
+        message = {"catalogue": "chore: sync movie catalogue [skip ci]",
+                   "resolve": "chore: update movie catalogue [skip ci]",
+                   "diagnose": "chore: complete a BookMyShow diagnostics request [skip ci]"}[req.kind]
+        pushed = push_commit(git, message, branch=self.branch, sleep=self.sleep, remote=self.url)
+        if code != 0 or not pushed:
+            self.failures += 1
+            print(f"::error::BookMyShow {req.kind} ({what}) ended with exit code {code}"
+                  + ("" if pushed else "; its result could not be pushed"), flush=True)
+        else:
+            print(f"[bms-requests] BookMyShow {req.kind} ({what}) done", flush=True)
+        return code
+
+    def serve(self) -> int:
+        self.prepare()
+        while True:
+            if self.clock() >= self.started + JOB:
+                break
+            task = self.next_task()
+            if task is None:
+                if self.stopped():
+                    break
+                self.sleep(POLL_SECONDS)
+                continue
+            if not self.may_start(task.kind):
+                if self.stopped():
+                    print(f"[bms-requests] BookMyShow {task.kind} ({task.id or 'scheduled'}) left for the "
+                          "next run: its time budget does not fit in this one", flush=True)
+                    break
+                # Not before the segment ends: wait for it (no fetching meanwhile).
+                while not self.stopped() and self.clock() < self.started + JOB:
+                    self.sleep(POLL_SECONDS)
+                continue
+            self.run_one(task)
+        _git_in(self.workspace)("worktree", "remove", "--force", str(self.worktree), check=False)
+        return 1 if self.failures else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="BookMyShow work through the worker's shared gate")
+    sub = parser.add_subparsers(dest="command", required=True)
+    req = sub.add_parser("request", help="(unprivileged) record one request on main")
+    req.add_argument("kind", choices=sorted(BUDGET))
+    srv = sub.add_parser("serve", help="(worker job) run requests beside the segment")
+    srv.add_argument("--worktree", required=True, type=Path)
+    srv.add_argument("--stop-file", required=True, type=Path)
+    args = parser.parse_args(argv)
+
+    branch = os.environ.get("GITHUB_REF_NAME") or "main"
+    if branch != "main":
+        # Requests are served from main only, by the worker's production job.
+        print(f"::error::BookMyShow requests are served from main only (this run is on {branch!r})")
+        return 2
+    if args.command == "request":
+        fields = {name: os.environ.get(f"INPUT_{name.upper()}", "") for name in
+                  ("city", "url", "group", "venue_url", "categories")}
+        for flag in ("probe", "no_detail", "refresh_all"):
+            fields[flag] = os.environ.get(f"INPUT_{flag.upper()}", "").lower() == "true"
+        token = os.environ.get("GH_TOKEN", "")
+        try:
+            request(args.kind, fields, run_id=os.environ.get("GITHUB_RUN_ID", "0"),
+                    attempt=os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
+                    git=_git_in(ROOT, token_env(token)) if token else None)
+        except RequestError as exc:
+            print(f"::error::{exc}")
+            return 1
+        return 0
+    runner = Runner(workspace=ROOT, worktree=args.worktree, stop_file=args.stop_file)
+    return runner.serve()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

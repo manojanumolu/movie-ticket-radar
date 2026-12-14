@@ -12,6 +12,7 @@ RUNTIME = (
     "notifications", "platforms", "static", "ui", "run_monitor.py", "sync_catalogue.py",
     "resolve_movie.py", "firestore.rules", "requirements.txt", "ci/requirements-worker.lock",
     "tools/grant_admin.py", "tools/rules_audit.py", "tools/bms_diagnose.py", "tools/pvr_diagnose.py",
+    "tools/bms_requests.py",
     ".github/workflows/bookmyshow-monitor.yml", ".github/workflows/catalogue-sync.yml",
     ".github/workflows/grant-admin.yml", ".github/workflows/rules-audit.yml",
     ".github/workflows/bms-diagnose.yml", ".github/workflows/pvr-diagnose.yml",
@@ -100,7 +101,11 @@ TWO_MINUTE_INTERVAL = ["monitor/policy.py", "monitor/ratelimit.py"]
 #: listed above. The diagnostic's raw BookMyShow probes go through the gate
 #: too (tools/bms_diagnose.py).
 RATE_LIMIT_GATE = ["platforms/base.py", "platforms/bookmyshow.py", "platforms/http.py", "resolve_movie.py",
-                   "platforms/request_gate.py", "tools/bms_diagnose.py"]
+                   "platforms/request_gate.py", "tools/bms_diagnose.py",
+                   # The credential-free workflows request BookMyShow work; the
+                   # worker job does it through the shared gate.
+                   "tools/bms_requests.py", ".github/workflows/bms-diagnose.yml",
+                   ".github/workflows/resolve-movie.yml"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -139,9 +144,14 @@ def test_only_test_ci_can_change_on_release():
     # (test_single_pass_monitor pins the exact change).
     # monitor-watchdog.yml: the read-only monitoring watchdog (monitor/watchdog.py).
     # monitor-supervisor.yml: the handover supervisor (monitor/supervisor.py).
-    assert changed == [".github/workflows/bookmyshow-monitor.yml", ".github/workflows/catalogue-sync.yml",
+    # bms-diagnose.yml, resolve-movie.yml (and catalogue-sync.yml's sync job):
+    # credential-free requesters; the worker job does their BookMyShow work
+    # through the shared rate-limit gate (tools/bms_requests.py).
+    assert changed == [".github/workflows/bms-diagnose.yml", ".github/workflows/bookmyshow-monitor.yml",
+                       ".github/workflows/catalogue-sync.yml",
                        ".github/workflows/monitor-maintenance.yml", ".github/workflows/monitor-supervisor.yml",
-                       ".github/workflows/monitor-watchdog.yml", ".github/workflows/tests.yml"]
+                       ".github/workflows/monitor-watchdog.yml", ".github/workflows/resolve-movie.yml",
+                       ".github/workflows/tests.yml"]
     catalogue = git("show", "HEAD:.github/workflows/catalogue-sync.yml")
     assert re.findall(r'cron:\s*"([^"]+)"', catalogue) == ["17 1,7,13,19 * * *", "47 2,8,14,20 * * *", "37 4,10,16,22 * * *"]
     tests = git("show", "HEAD:.github/workflows/tests.yml")

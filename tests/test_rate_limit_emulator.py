@@ -106,3 +106,38 @@ def test_concurrent_429s_from_processes_are_all_counted(emulator):
     limited = [r for r in out if r[1] == "limited"]
     assert limited, out
     assert _stored(emulator).strikes == len(limited)             # no 429 lost to a race
+
+
+# ── the requested catalogue / resolve / diagnose work, in the worker job ──
+from tests.test_bms_requests import World, template  # noqa: E402,F401 - fixture used by name
+
+
+@pytest.fixture
+def requested(tmp_path, template, emulator):  # noqa: F811
+    world = World(tmp_path, template)
+    world.kind, world.where = "emulator", FIRESTORE
+    return world
+
+
+def test_a_worker_429_holds_the_requested_resolution(requested, emulator):
+    out = _spawn(1, datetime.now().astimezone(), status=429)          # the worker's monitor read
+    assert out[0][1] == "limited" and _stored(emulator).until is not None
+    req = requested.request("resolve", url="ET00439706")
+    requested.serve(scheduled=False)
+    assert requested.sent() == [] and req.id in requested.requests_on_main()
+
+
+def test_a_429_met_by_the_requested_sync_holds_the_worker(requested, emulator):
+    requested.answers(429)
+    requested.request("catalogue", city="hyderabad", no_detail=True)
+    requested.serve(scheduled=False)
+    assert len(requested.sent()) == 1 and _stored(emulator).strikes == 1
+    out = _spawn(3, datetime.now().astimezone())
+    assert [r[2] for r in out] == [0, 0, 0] and {r[1] for r in out} == {"held"}
+
+
+def test_the_requested_diagnostics_run_through_the_emulator_gate(requested, emulator):
+    req = requested.request("diagnose", city="hyderabad")
+    requested.serve(scheduled=False)
+    assert requested.sent() and req.id not in requested.requests_on_main()
+    assert _stored(emulator).permit_owner                             # it verified the shared gate first

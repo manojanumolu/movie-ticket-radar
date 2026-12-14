@@ -92,6 +92,24 @@ jobs:
       - name: Install dependencies
         run: pip install --require-hashes -r ci/requirements-worker.lock
 
+      - name: Start requested BookMyShow work
+        # Work the credential-free workflows request (tools/bms_requests.py):
+        # their sync, URL resolution and diagnostics run here, beside the
+        # segment, as a separate process in its own worktree of main — so
+        # every BookMyShow request passes the one shared rate-limit gate,
+        # which only this job's service account can reach. No mail secret.
+        # Only from main: on any other branch the runner refuses at once.
+        env:
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          TZ: Asia/Kolkata
+        run: |
+          date +%s > "$RUNNER_TEMP/bms-requests.started"
+          ( python tools/bms_requests.py serve --worktree "$RUNNER_TEMP/bms-requests" \
+              --stop-file "$RUNNER_TEMP/bms-requests.stop" > "$RUNNER_TEMP/bms-requests.log" 2>&1
+            echo $? > "$RUNNER_TEMP/bms-requests.rc" ) < /dev/null > /dev/null 2>&1 &
+          echo "[bms-requests] runner started beside the segment"
+
       - name: Run monitor segment
         id: monitor
         env:
@@ -120,6 +138,23 @@ jobs:
             args+=(--monitor-from-event)
           fi
           python run_monitor.py --loop --max-minutes 50 --poll-seconds 30 "${args[@]}"
+
+      - name: Finish requested BookMyShow work
+        # A segment that ended at once had nothing to monitor: nobody waits
+        # behind this job, so pending requests are drained (within the job's
+        # time). Otherwise the runner starts nothing new and this waits only
+        # for the task in hand, which by its budget ends with the segment.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          started=$(cat "$RUNNER_TEMP/bms-requests.started" 2>/dev/null || date +%s)
+          if [ $(( $(date +%s) - started )) -lt 180 ]; then mode=drain; else mode=stop; fi
+          echo "$mode" > "$RUNNER_TEMP/bms-requests.stop"
+          while [ ! -f "$RUNNER_TEMP/bms-requests.rc" ] && [ $(( $(date +%s) - started )) -lt 3720 ]; do sleep 5; done
+          echo "::group::Requested BookMyShow work ($mode)"
+          cat "$RUNNER_TEMP/bms-requests.log" 2>/dev/null || true
+          echo "::endgroup::"
+          exit "$(cat "$RUNNER_TEMP/bms-requests.rc" 2>/dev/null || echo 1)"
 
       - name: Commit state
         # Publish the deferred discovery clock and any commit a tick could not

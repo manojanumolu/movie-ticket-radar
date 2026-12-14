@@ -36,10 +36,14 @@ The app's live Explorer (Streamlit)            ``_send``, then               den
                                                (re-checked after its queue)  it serves the sync snapshot
 =============================================  ===========================  ==========================
 
-(*) Their GitHub workflows hold no production credential (by policy:
-``tests/test_phase7_environments.py``), and a runner's local files are never
-the shared pause, so in Actions these fail closed (exit 2, nothing sent)
-until they are given a way to reach the shared cooldown.
+(*) In production these run inside the worker job — the only job holding the
+service account that reaches the shared cooldown (``tests/
+test_phase7_environments.py``). Their workflows (catalogue-sync, resolve-movie,
+bms-diagnose) hold no secret: they record a request on ``main`` and start the
+worker, whose request runner (``tools/bms_requests.py``) runs the unchanged
+entry point as its own process beside the monitor segment. Run anywhere
+without the shared store (a credential-free Actions job, whose local files
+are never the shared pause), they fail closed: exit 2, nothing sent.
 
 The rules (pure functions over :class:`Cooldown`)
 --------------------------------------------------
