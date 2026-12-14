@@ -414,6 +414,13 @@ def test_rate_limits_and_timeouts_are_failures_not_empty_listings():
     w = S.Wanted(ramayana(variants=()), "m")
     md = S.read_one(w, TOMORROW, rd=make_reader(FakeBMS({"ET00900001": 429})))
     assert md.origin == S.FAILED and md.error == "BookMyShow is rate-limiting requests right now"
+    # The 429 holds every BookMyShow request in this process for its pause
+    # (platforms.request_gate): the next live read is not even sent.
+    held = FakeBMS({"ET00900001": "garbage"})
+    md = S.read_one(w, TOMORROW, rd=make_reader(held), force=True)
+    assert md.origin == S.FAILED and "paused" in md.error
+    from platforms import request_gate
+    request_gate.set_request_gate(None)                      # a fresh process for the next cases
     md = S.read_one(w, TOMORROW, rd=make_reader(FakeBMS({"ET00900001": "garbage"})))
     assert md.origin == S.FAILED and md.error == "BookMyShow sent a response that couldn't be read"
 

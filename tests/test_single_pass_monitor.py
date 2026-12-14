@@ -208,13 +208,47 @@ def test_a_working_store_still_runs_one_pass(monkeypatch, capsys):
 
 
 # ── the BookMyShow integration is exactly the production baseline ─────────
+#: The rate-limit remediation (14 Dec 2026) is the one authorised change to
+#: the adapter: the request gate and stopping at the first 429.
+RATE_LIMIT_FILES = ["platforms/base.py", "platforms/bookmyshow.py", "platforms/request_gate.py"]
+#: The only adapter methods it may touch: where a request is sent, and where
+#: a read stops after a 429. Everything that builds a request (URLs,
+#: headers, parameters) or reads an answer (parsing, validation) is pinned.
+RATE_LIMIT_METHODS = {"_raw_get", "_send", "_get", "list_movies", "fetch", "read_day", "_not_requested"}
+
+
 def test_the_bookmyshow_adapter_is_byte_identical_to_the_baseline():
-    """This release must not change how BookMyShow is requested."""
+    """This release must not change how BookMyShow is requested — beyond the
+    authorised rate-limit gate, which changes no request and no parse."""
+    import ast
+
     root = Path(__file__).resolve().parents[1]
-    changed = subprocess.check_output(
-        ["git", "diff", "--name-only", "1f4650104bc153a8bab794ddd82d55da8cb86e70", "HEAD", "--", "platforms/"],
-        cwd=root, encoding="utf-8").split()
-    assert changed == []
+    base = "1f4650104bc153a8bab794ddd82d55da8cb86e70"
+    changed = subprocess.check_output(["git", "diff", "--name-only", base, "HEAD", "--", "platforms/"],
+                                      cwd=root, encoding="utf-8").split()
+    assert sorted(changed) == RATE_LIMIT_FILES or set(changed) <= set(RATE_LIMIT_FILES)
+
+    def functions(source: str) -> dict[str, str]:
+        out = {}
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        out[f"{node.name}.{item.name}"] = ast.dump(item)
+        for node in ast.parse(source).body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                out[node.name] = ast.dump(node)
+        return out
+
+    before = functions(subprocess.check_output(["git", "show", f"{base}:platforms/bookmyshow.py"],
+                                               cwd=root, encoding="utf-8"))
+    after = functions((root / "platforms" / "bookmyshow.py").read_text(encoding="utf-8"))
+    differ = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
+    assert {name.split(".")[-1] for name in differ} <= RATE_LIMIT_METHODS, sorted(differ)
+    for pinned in ("BookMyShowProvider._headers", "BookMyShowProvider._browse_headers",
+                   "BookMyShowProvider._snapshot", "BookMyShowProvider._parse_shows",
+                   "BookMyShowProvider._listing_quickbook", "region_for", "validate_showtimes_payload"):
+        assert pinned in after and before[pinned] == after[pinned], pinned
 
 
 # ── targeted "Check now" ──────────────────────────────────────────────────

@@ -117,10 +117,16 @@ def entry(movie):
 # Recognising the adapter's 429, exactly
 # ──────────────────────────────────────────────────────────────────────────
 def test_only_the_adapters_exact_429_text_counts():
+    from platforms.base import PlatformRateLimited
+    from platforms.bookmyshow import NOT_REQUESTED_TEXT
+
     text = rate_limited_text()
-    assert text == "Could not reach BookMyShow after 3 attempts — HTTP 429 (rate limited)."
+    assert text == "BookMyShow rate-limited the request (HTTP 429 (rate limited))."   # one attempt, never retried
     assert catalogue.rate_limited(text) and catalogue.rate_limited(PlatformError(text))
-    for other in ("HTTP 429 (rate limited)", "Could not reach BookMyShow after 3 attempts — HTTP 503 "
+    assert catalogue.rate_limited(NOT_REQUESTED_TEXT)                 # a request left unsent after it
+    assert catalogue.rate_limited(PlatformRateLimited("held", refused=True))   # held by the request gate
+    for other in ("HTTP 429 (rate limited)", "Could not reach BookMyShow after 3 attempts — HTTP 429 "
+                  "(rate limited).", "Could not reach BookMyShow after 3 attempts — HTTP 503 "
                   "(BookMyShow server error).", "BookMyShow has no listing for ET1 (HTTP 404).",
                   "Could not reach BookMyShow after 3 attempts — Timeout: read timed out.", "HTTP 4290"):
         assert not catalogue.rate_limited(other), other
@@ -134,7 +140,7 @@ def test_a_terminal_429_stops_the_pass(make_monitor, monkeypatch):
     p = RealDetail([a, b], [R429, R429, R429])
     _patch_provider(monkeypatch, p)
     result = catalogue.sync_region("hyderabad")
-    assert p.requested() == [(a.event_code, "")] * 3                  # b never asked
+    assert p.requested() == [(a.event_code, "")]                      # one request: a 429 is never retried; b never asked
     assert result["throttled"] is True and result["failed"] == 1 and result["deferred"] == 1
 
 
@@ -144,7 +150,7 @@ def test_a_429_in_a_sibling_of_the_default_read_stops_before_any_extra_date(make
     p = RealDetail([a, b], [FakeResponse(200, payload), R429, R429, R429])
     _patch_provider(monkeypatch, p)
     result = catalogue.sync_region("hyderabad")
-    assert p.requested() == [(a.event_code, ""), ("ET00999901", ""), ("ET00999901", ""), ("ET00999901", "")]
+    assert p.requested() == [(a.event_code, ""), ("ET00999901", "")]   # the 429 is the last request
     assert result["throttled"] is True and result["partial"] == 1 and result["deferred"] == 1
 
 
@@ -155,8 +161,7 @@ def test_a_429_on_one_extra_date_stops_the_pass(make_monitor, monkeypatch):
                             R429, R429, R429])
     _patch_provider(monkeypatch, p)
     result = catalogue.sync_region("hyderabad")
-    assert p.requested() == [(a.event_code, ""), (a.event_code, D2), (a.event_code, D3),
-                             (a.event_code, D3), (a.event_code, D3)]
+    assert p.requested() == [(a.event_code, ""), (a.event_code, D2), (a.event_code, D3)]
     assert result["throttled"] is True and result["deferred"] == 1
 
 
@@ -168,7 +173,7 @@ def test_a_429_in_a_sibling_of_an_extra_date_response_stops_the_pass(make_monito
                             R429, R429, R429])                                           # sibling, D2
     _patch_provider(monkeypatch, p)
     result = catalogue.sync_region("hyderabad")
-    assert [e for e, _ in p.requested()] == [a.event_code, "ET00999901", a.event_code] + ["ET00999901"] * 3
+    assert [e for e, _ in p.requested()] == [a.event_code, "ET00999901", a.event_code, "ET00999901"]
     assert result["throttled"] is True and result["deferred"] == 1
 
 
@@ -178,7 +183,7 @@ def test_an_extra_date_read_that_raises_429_stops_the_pass(make_monitor, monkeyp
                             R429, R429, R429])
     _patch_provider(monkeypatch, p)
     result = catalogue.sync_region("hyderabad")
-    assert p.requested() == [(a.event_code, ""), (a.event_code, D2), (a.event_code, D2), (a.event_code, D2)]
+    assert p.requested() == [(a.event_code, ""), (a.event_code, D2)]
     assert result["throttled"] is True and result["deferred"] == 1
     assert entry(a)["detail_incomplete"] is True                      # what it did read is kept, flagged
 
@@ -219,14 +224,22 @@ def test_complete_answers_are_a_complete_sync(make_monitor, monkeypatch):
     assert all(not e.get("detail_incomplete") for e in catalogue.list_entries("hyderabad"))
 
 
-def test_on_demand_reads_are_unchanged_by_the_scheduled_stop(make_monitor, monkeypatch):
-    """``refresh_entry`` (the page's own read) still asks for the extra dates
-    after a default read that carried a 429; only the scheduled pass stops."""
+def test_on_demand_reads_respect_the_request_gate_after_a_429(make_monitor, monkeypatch):
+    """``refresh_entry`` (the page's own read) used to ask for the extra
+    dates even after its default read carried a 429 — only the scheduled
+    pass stopped. Every BookMyShow request now goes through the request gate
+    (``platforms.request_gate``): after that 429 the extra dates are held,
+    not requested, and the read is flagged rate-limited, never complete."""
+    from platforms import request_gate
+
     a = films(make_monitor, 1, siblings=(("ET00999901", "4DX 3D"),))[0]
-    p = RealDetail([a], [FakeResponse(200, build_payload(shows(D1), bookable_dates=(D1, D2))), R429, R429, R429,
-                         FakeResponse(200, build_payload(shows(D2), bookable_dates=(D2,), closed_dates=())), FakeResponse(200, build_payload([]))])
+    p = RealDetail([a], [FakeResponse(200, build_payload(shows(D1), bookable_dates=(D1, D2))), R429,
+                         FakeResponse(200, build_payload(shows(D2), bookable_dates=(D2,), closed_dates=())),
+                         FakeResponse(200, build_payload([]))])
     snapshot = catalogue.read_detail(p, a)
-    assert (a.event_code, D2) in p.requested() and catalogue.snapshot_rate_limited(snapshot)
+    assert p.requested() == [(a.event_code, ""), ("ET00999901", "")]   # nothing after the 429
+    assert catalogue.snapshot_rate_limited(snapshot)
+    assert request_gate.request_gate().hold() is not None              # the pause holds this process
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -341,6 +354,8 @@ def test_a_first_time_partial_read_is_stored_flagged_and_retried(make_monitor, m
     assert explorer_snapshot.load()["movies"][a.id].get("missing_dates") == [""]
     advance(monkeypatch, 7)
     assert catalogue.is_stale(entry(a))                                # eligible again
+    from platforms import request_gate
+    request_gate.set_request_gate(None)                                # the next sync: a new run, a new process
     p = RealDetail([a], [FakeResponse(200, build_payload(shows(D1))), FakeResponse(200, build_payload([]))])
     _patch_provider(monkeypatch, p)
     catalogue.sync_region("hyderabad")

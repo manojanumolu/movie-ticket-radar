@@ -755,15 +755,15 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             continue
 
         if platform == "bookmyshow":
-            # BookMyShow answered 429 recently: the shared pause covers the
-            # city listing too (monitor.ratelimit). Not re-listed, not
-            # recorded as tried — the next tick after the pause lists it.
+            # BookMyShow is held (a 429's pause, recovery, or a state the gate
+            # cannot verify): the city listing waits too. Not re-listed, not
+            # recorded as tried — the next tick after it lists the city.
             from monitor import ratelimit
 
-            paused = ratelimit.active_until(at, read=False)
-            if paused is not None:
-                report.skipped.append(f"{slug} (BookMyShow paused after HTTP 429 until {to_iso(paused)})")
-                print(f"[discover] {slug}: BookMyShow paused after HTTP 429 until {to_iso(paused)}; "
+            held = ratelimit.current_hold(at)
+            if held is not None:
+                report.skipped.append(f"{slug} (BookMyShow held until {to_iso(held[0])})")
+                print(f"[discover] {slug}: BookMyShow held until {to_iso(held[0])} ({held[1]}); "
                       "not re-listing")
                 continue
         watched = [m for m in running.values()
@@ -771,8 +771,23 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
         titles = sorted({m.movie.title for m in watched})
         print(f"[discover] {slug}: re-listing the city for {len(watched)} monitor(s) on "
               f"{len(titles)} movie(s) — {why}; {age}")
+        from platforms.base import PlatformRateLimited
+
         try:
             listed = provider_for(platform).list_movies(slug)
+        except PlatformRateLimited as exc:
+            if exc.refused:
+                # Held by the gate before anything was sent: not an attempt.
+                report.skipped.append(f"{slug} (BookMyShow held: {exc.reason or exc})")
+                print(f"[discover] {slug}: BookMyShow held ({exc.reason or exc}); not re-listing")
+                continue
+            report.failed.append(f"{slug}: {exc}")
+            print(f"[discover] {slug}: listing rate-limited ({exc}) — keeping known siblings, "
+                  f"retry in {int(DISCOVERY_RETRY.total_seconds() // 60)} min")
+            clock[region_key] = _carry_relist(clock, region_key,
+                                              {"at": to_iso(at), "ok": False, "message": str(exc)[:300]})
+            dirty = True
+            continue
         except PlatformBlocked as exc:
             report.failed.append(f"{slug}: {exc}")
             print(f"[discover] {slug}: listing refused ({exc}) — keeping known siblings, "
@@ -783,10 +798,6 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             continue
         except PlatformError as exc:
             report.failed.append(f"{slug}: {exc}")
-            if platform == "bookmyshow" and "HTTP 429" in str(exc):
-                from monitor import ratelimit
-
-                ratelimit.record(at, where="city listing")
             print(f"[discover] {slug}: listing failed ({exc}) — keeping known siblings, "
                   f"retry in {int(DISCOVERY_RETRY.total_seconds() // 60)} min")
             clock[region_key] = _carry_relist(clock, region_key,

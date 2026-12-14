@@ -533,6 +533,10 @@ def test_twelve_syncs_on_the_production_catalogue_reach_every_film_fairly(make_m
     rows, first_full_round = [], None
     for run in range(1, 13):
         advance(monkeypatch, 6)
+        # Each sync is its own workflow run: a new process, with its own
+        # request gate (platforms.request_gate), as in production.
+        from platforms import request_gate
+        request_gate.set_request_gate(None)
         before = {m.id: (entry(m) or {}).get("resolved_at") for m in movies}
         p = LimitedBookMyShow(movies, dates_by_code)
         _patch_provider(monkeypatch, p)

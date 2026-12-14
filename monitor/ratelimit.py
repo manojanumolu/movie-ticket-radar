@@ -1,290 +1,272 @@
-"""One shared pause on BookMyShow after it answers HTTP 429.
+"""The worker's BookMyShow request gate, shared through Firestore.
 
-Why: on 14 Dec 2026 BookMyShow rate-limited the worker during a release.
-Every monitor and every sibling listing kept asking, a few seconds apart,
-each read retrying three times, so the refusal was renewed instead of
-lifting (worker log, 3:43–3:50 PM IST). A 429 is about *us*, not about one
-monitor: the right answer is for the whole worker to stop asking for a
-while, then try again.
+``platforms.request_gate`` holds the rules (when a request is held, how a
+429 extends the pause, how recovery proceeds) and a process-local gate. This
+module is the same rules with their state kept where every worker sees it —
+the worker-only document ``worker_runtime/bookmyshow_cooldown``
+(:data:`COOLDOWN_DOC`) — so a later 50-minute segment, a restarted worker,
+a "Check now" run and two workers overlapping all obey one pause.
 
-What:
+Concurrency: every change is an atomic read-modify-write
+(``monitor.state.update_worker_doc``: a Firestore read-write transaction,
+re-applied if another writer got there first; a file lock locally). The
+rules themselves are monotonic — a pause's end only moves later
+(``after_429`` keeps the later end), a success never touches a pause in
+force (``after_answer``), the strike count is read and raised inside the
+same transaction — so neither a stale worker nor two concurrent 429s can
+shorten or erase a pause.
 
-* When any BookMyShow read in the worker comes back 429, :func:`record`
-  sets a cooldown: the server's ``Retry-After`` when it sent a valid one
-  (never less than :data:`RETRY_AFTER_MIN`, never more than
-  :data:`RETRY_AFTER_MAX`), otherwise :data:`BASE_COOLDOWN` doubling with
-  each 429 that follows within :data:`STRIKE_WINDOW`, up to
-  :data:`MAX_BACKOFF`. Bounded both ways: checks always resume.
-* Until it ends, :func:`active_until` says so and the checker makes no
-  BookMyShow request at all — no listing read, no city re-listing. The
-  monitors simply stay due: nothing is recorded for them, nothing reads as
-  "sold out" or "not listed", and they are checked on the first tick after
-  the pause.
-* The cooldown is kept in the worker-only store document
-  ``worker_runtime/bookmyshow_cooldown`` (:data:`COOLDOWN_DOC`), read before
-  BookMyShow is asked, so the next 50-minute segment, a restarted worker or
-  a second worker overlapping this one all honour it. A write takes the
-  later of the stored and the new end, so two workers recording at once
-  cannot shorten each other's pause. If the store cannot be read or
-  written, the cooldown still holds in this process (logged, never fatal).
+Fail closed: if the shared state cannot be read, or a 429 cannot be
+recorded in it, this worker sends no BookMyShow request
+(``PlatformRateLimited``, ``refused=True``) and says why, until the state is
+verified again (:data:`UNVERIFIED_RETRY`). It never carries on with a
+private, unshared idea of the pause.
 
-Nothing here builds, sends or parses a BookMyShow request, and the adapter
-(``platforms/``) is not changed: a ``Retry-After`` is read by a pass-through
-around the provider's session (:class:`RetryAfterProbe`).
+Installed by the checker for every tick that will read BookMyShow
+(:func:`install`); in the worker process every BookMyShow request — monitor
+reads, "Check now", city discovery, the ``fetch_listing`` and
+``check_monitor`` helpers — goes through it (``platforms.bookmyshow._send``).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
+import secrets
+import threading
+import time
+from datetime import datetime, timedelta
+from typing import Callable
 
-from config.timezone import fmt_time, now_ist, parse_iso, to_iso
+from platforms import request_gate as rg
+from platforms.base import PlatformRateLimited
+from platforms.request_gate import (  # noqa: F401 - re-exported: one vocabulary for callers
+    BASE_COOLDOWN,
+    MAX_BACKOFF,
+    PROBE_LEASE,
+    RECOVERY_SPACING,
+    RETRY_AFTER_MAX,
+    RETRY_AFTER_MIN,
+    STRIKE_WINDOW,
+    Cooldown,
+    after_429,
+    after_answer,
+    decide,
+    hold_of,
+    parse_retry_after,
+    pause_for,
+)
 
 #: ``worker_runtime/<COOLDOWN_DOC>`` — worker-only (the rules deny clients).
 COOLDOWN_DOC = "bookmyshow_cooldown"
-#: The first pause after a 429 with no usable ``Retry-After``.
-BASE_COOLDOWN = timedelta(minutes=2)
-#: The longest backoff pause (2, 4, 8, then 15 minutes).
-MAX_BACKOFF = timedelta(minutes=15)
-#: A ``Retry-After`` shorter than this is lengthened to it: waiting a little
-#: longer than asked still honours it, and a tiny value must not let a burst
-#: of reads straight back in.
-RETRY_AFTER_MIN = timedelta(seconds=60)
-#: A ``Retry-After`` longer than this is capped at it, so a bad header can
-#: never park the watch for hours.
-RETRY_AFTER_MAX = timedelta(minutes=30)
-#: A 429 within this long of the previous one continues the same episode
-#: (the backoff doubles); later than that it starts again from the base.
-STRIKE_WINDOW = timedelta(minutes=30)
+#: A view of the shared state is trusted this long (monotonic seconds)
+#: before the next request re-reads it. Every tick re-reads it once anyway.
+VERIFY_TTL = 5.0
+#: When the shared state cannot be verified: hold, and look again after this.
+UNVERIFIED_RETRY = timedelta(seconds=60)
 
 
-@dataclass
-class Cooldown:
-    until: datetime | None = None
-    strikes: int = 0
-    last_429_at: datetime | None = None
-    reason: str = ""
+class GateUnverified(Exception):
+    """The shared rate-limit state could not be read or written."""
 
-    def to_dict(self) -> dict:
-        return {
-            "until": to_iso(self.until) if self.until else "",
-            "strikes": int(self.strikes),
-            "last_429_at": to_iso(self.last_429_at) if self.last_429_at else "",
-            "reason": self.reason[:200],
-        }
 
-    @classmethod
-    def from_dict(cls, raw) -> "Cooldown":
-        if not isinstance(raw, dict):
-            return cls()
+class SharedGate:
+    """The request gate over the shared document (see the module docstring)."""
+
+    def __init__(self, *, clock: Callable[[], datetime] | None = None, owner: str = "",
+                 monotonic: Callable[[], float] = time.monotonic):
+        self.owner = owner or f"worker-{secrets.token_hex(4)}"
+        self.clock = clock or rg._default_clock
+        self._monotonic = monotonic
+        self._lock = threading.RLock()
+        self._view: Cooldown | None = None
+        self._verified_at: float | None = None
+        #: A 429 this worker met but could not yet record in the shared
+        #: document. While it is pending, every request is held.
+        self._pending: tuple[datetime, float | None, str] | None = None
+
+    # -- the clock ---------------------------------------------------------
+    def now(self) -> datetime:
+        return self.clock()
+
+    def use_clock(self, clock: Callable[[], datetime]) -> None:
+        self.clock = clock
+
+    # -- the shared document -----------------------------------------------
+    def _transact(self, change: Callable[[Cooldown], Cooldown | None]) -> Cooldown:
+        from monitor import state
+
+        def apply(raw):
+            new = change(Cooldown.from_dict(raw))
+            return None if new is None else new.to_dict()
+
         try:
-            strikes = max(0, int(raw.get("strikes") or 0))
-        except (TypeError, ValueError):
-            strikes = 0
-        return cls(until=_when(raw.get("until")), strikes=strikes,
-                   last_429_at=_when(raw.get("last_429_at")), reason=str(raw.get("reason") or "")[:200])
+            stored = state.worker_store().update_worker_doc(COOLDOWN_DOC, apply)
+        except Exception as exc:  # noqa: BLE001 - any store failure is "unverified"
+            self._verified_at = None
+            raise GateUnverified(type(exc).__name__) from exc
+        self._view = Cooldown.from_dict(stored)
+        self._verified_at = self._monotonic()
+        return self._view
+
+    def _read(self) -> Cooldown:
+        from monitor import state
+
+        try:
+            raw = state.worker_store().load_worker_doc(COOLDOWN_DOC)
+        except Exception as exc:  # noqa: BLE001
+            self._verified_at = None
+            raise GateUnverified(type(exc).__name__) from exc
+        self._view = Cooldown.from_dict(raw)
+        self._verified_at = self._monotonic()
+        return self._view
+
+    def _flush_pending(self) -> None:
+        if self._pending is None:
+            return
+        at, retry_after, where = self._pending
+        self._transact(lambda cur: after_429(cur, at, retry_after, where))
+        self._pending = None
+        print("[ratelimit] the earlier HTTP 429 is now recorded in the shared cooldown", flush=True)
+
+    def verified(self, *, force: bool = False) -> Cooldown:
+        """The shared state, verified: re-read unless a fresh view is held.
+        Raises :class:`GateUnverified` when it cannot be."""
+        with self._lock:
+            self._flush_pending()
+            fresh = (self._view is not None and self._verified_at is not None
+                     and self._monotonic() - self._verified_at < VERIFY_TTL)
+            return self._view if (fresh and not force) else self._read()
+
+    # -- what the checker asks ---------------------------------------------
+    def hold(self, now: datetime | None = None, *, force: bool = False) -> tuple[datetime, str] | None:
+        """Would a BookMyShow request be held at ``now``? ``(until, reason)``
+        or None. Unverifiable state holds (fail closed). Changes nothing."""
+        now = now or self.now()
+        try:
+            view = self.verified(force=force)
+        except GateUnverified as exc:
+            return now + UNVERIFIED_RETRY, (f"the shared BookMyShow rate-limit state could not be verified "
+                                            f"({exc}); no BookMyShow request until it can")
+        return hold_of(view, now, self.owner)
+
+    # -- the RequestGate protocol (platforms.bookmyshow._send) --------------
+    def before_request(self, platform: str) -> None:
+        if platform != rg.PLATFORM:
+            return
+        with self._lock:
+            now = self.now()
+            try:
+                view = self.verified()
+                action, _new, until, reason = decide(view, now, self.owner)
+                if action == "probe":
+                    # Take the recovery lease atomically: of two workers
+                    # coming back at once, exactly one sends the probe.
+                    view = self._transact(lambda cur: decide(cur, now, self.owner)[1])
+                    mine = (view.probe_owner == self.owner and view.probe_until is not None
+                            and now < view.probe_until)
+                    if mine:
+                        print(f"[ratelimit] recovery probe: one BookMyShow request after the pause "
+                              f"({view.reason or 'rate limited'})", flush=True)
+                        return
+                    action, _new, until, reason = decide(view, now, self.owner)
+                    if action != "hold":
+                        until, reason = view.probe_until or now, "another worker took the recovery probe"
+                    action = "hold"
+                if action == "hold":
+                    raise PlatformRateLimited(f"BookMyShow request held: {reason}.", refused=True,
+                                              at=now, until=until, reason=reason)
+            except GateUnverified as exc:
+                reason = (f"the shared BookMyShow rate-limit state could not be verified ({exc}); "
+                          "failing closed")
+                print(f"::warning::BookMyShow request held: {reason}", flush=True)
+                raise PlatformRateLimited(f"BookMyShow request held: {reason}.", refused=True, at=now,
+                                          until=now + UNVERIFIED_RETRY, reason=reason) from None
+
+    def rate_limited(self, platform: str, *, at: datetime, retry_after: float | None,
+                     where: str = "") -> None:
+        if platform != rg.PLATFORM:
+            return
+        with self._lock:
+            try:
+                view = self._transact(lambda cur: after_429(cur, at, retry_after, where))
+            except GateUnverified as exc:
+                # Not shared yet: this worker holds every request until it is
+                # (``_flush_pending``) — never a private pause it carries on past.
+                self._pending = (at, retry_after, where)
+                self._view = after_429(self._view or Cooldown(), at, retry_after, where)
+                print(f"::warning::BookMyShow answered HTTP 429 but the shared cooldown could not be "
+                      f"written ({exc}); holding every BookMyShow request until it is", flush=True)
+                return
+            print(f"::warning::BookMyShow answered HTTP 429 ({where or 'a read'}): no BookMyShow request "
+                  f"until {view.until.isoformat() if view.until else '?'} ({view.reason}). "
+                  "Monitors stay due; nothing is recorded as sold out.", flush=True)
+
+    def answered(self, platform: str) -> None:
+        if platform != rg.PLATFORM:
+            return
+        with self._lock:
+            view = self._view
+            now = self.now()
+            # Nothing to close (the common case): no write per success.
+            if view is None or not view.open or after_answer(view, now, self.owner) is None:
+                return
+            try:
+                new = self._transact(lambda cur: after_answer(cur, now, self.owner))
+            except GateUnverified:
+                return                       # the episode stays open: more caution, never less
+            print(f"[ratelimit] {new.reason or 'recovering'}"
+                  + (f"; full reads from {new.sweep_after.isoformat()}" if new.open and new.sweep_after else ""),
+                  flush=True)
 
 
-def _when(value) -> datetime | None:
-    if not value or not isinstance(value, str):
-        return None
-    try:
-        return parse_iso(value)
-    except (TypeError, ValueError):
-        return None
+_shared: SharedGate | None = None
+_install_lock = threading.Lock()
 
 
-#: This process's copy: what it last read or wrote. Holds the pause even
-#: when the store cannot be reached.
-_memory = Cooldown()
+def install(clock: Callable[[], datetime] | None = None) -> SharedGate:
+    """Put this process's BookMyShow requests behind the shared gate (once)
+    and return it. ``clock`` (the tick's decision time) dates its decisions."""
+    global _shared
+    with _install_lock:
+        if _shared is None:
+            _shared = SharedGate()
+        if rg.request_gate() is not _shared:
+            rg.set_request_gate(_shared)
+    if clock is not None:
+        _shared.use_clock(clock)
+    return _shared
+
+
+def installed() -> SharedGate | None:
+    return _shared if _shared is not None and rg.request_gate() is _shared else None
+
+
+def current_hold(at: datetime) -> tuple[datetime, str] | None:
+    """Would a BookMyShow request be held now in this process, by whichever
+    gate it has? Uses the gate's current view (no extra store read)."""
+    gate = rg.request_gate()
+    if isinstance(gate, SharedGate):
+        return gate.hold(at)
+    hold = getattr(gate, "hold", None)
+    return hold(at) if callable(hold) else None
 
 
 def reset_memory() -> None:
-    """Forget this process's copy (tests; a fresh worker starts empty)."""
-    global _memory
-    _memory = Cooldown()
-
-
-def _merge(a: Cooldown, b: Cooldown) -> Cooldown:
-    """The stricter of two views: the later end, the later 429, more strikes."""
-    until = max((x for x in (a.until, b.until) if x is not None), default=None)
-    last = max((x for x in (a.last_429_at, b.last_429_at) if x is not None), default=None)
-    reason = a.reason if a.until == until else b.reason
-    return Cooldown(until=until, strikes=max(a.strikes, b.strikes), last_429_at=last, reason=reason)
-
-
-def _read_store() -> Cooldown | None:
-    try:
-        from monitor import state
-
-        return Cooldown.from_dict(state.load_worker_doc(COOLDOWN_DOC))
-    except Exception as exc:  # noqa: BLE001 - the pause must never stop a tick
-        print(f"[ratelimit] shared cooldown unreadable ({type(exc).__name__}); using this worker's copy",
-              flush=True)
-        return None
-
-
-def _write_store(cooldown: Cooldown) -> None:
-    try:
-        from monitor import state
-
-        state.save_worker_doc(COOLDOWN_DOC, cooldown.to_dict())
-    except Exception as exc:  # noqa: BLE001
-        print(f"::warning::BookMyShow cooldown not shared ({type(exc).__name__}); "
-              "it still holds in this worker", flush=True)
-
-
-def current(*, read: bool = True) -> Cooldown:
-    """The cooldown as this worker knows it — refreshed from the shared
-    document unless ``read`` is False."""
-    global _memory
-    if read:
-        stored = _read_store()
-        if stored is not None:
-            _memory = _merge(_memory, stored)
-    return _memory
-
-
-def active_until(at: datetime | None = None, *, read: bool = True) -> datetime | None:
-    """When the pause ends, if BookMyShow must not be asked at ``at``."""
-    at = at or now_ist()
-    until = current(read=read).until
-    return until if until is not None and until > at else None
-
-
-def cooldown_for(strikes: int, retry_after: float | None) -> tuple[timedelta, str]:
-    """``(pause, why)`` for the ``strikes``-th 429 of an episode."""
-    if retry_after is not None:
-        try:
-            seconds = float(retry_after)
-        except (TypeError, ValueError):
-            seconds = -1.0
-        if seconds > 0 and seconds == seconds and seconds != float("inf"):
-            asked = timedelta(seconds=seconds)
-            return min(max(asked, RETRY_AFTER_MIN), RETRY_AFTER_MAX), f"Retry-After {int(seconds)}s"
-    pause = BASE_COOLDOWN * (2 ** max(0, min(int(strikes) - 1, 8)))
-    return min(pause, MAX_BACKOFF), f"backoff, 429 #{max(1, int(strikes))}"
-
-
-def record(at: datetime | None = None, *, retry_after: float | None = None, where: str = "",
-           persist: bool = True) -> datetime:
-    """BookMyShow answered 429 at ``at``: start (or extend) the shared pause.
-    Returns when it ends. Never shortens a pause already in force."""
-    global _memory
-    at = at or now_ist()
-    known = current(read=persist)
-    same_episode = known.last_429_at is not None and at - known.last_429_at <= STRIKE_WINDOW
-    strikes = known.strikes + 1 if same_episode else 1
-    pause, why = cooldown_for(strikes, retry_after)
-    until = max(at + pause, known.until or at)
-    _memory = Cooldown(until=until, strikes=strikes, last_429_at=at,
-                       reason=f"HTTP 429{f' ({where})' if where else ''}; {why}")
-    print(f"::warning::BookMyShow answered HTTP 429{f' ({where})' if where else ''}: no BookMyShow "
-          f"request until {fmt_time(until)} ({why}, pause {int(pause.total_seconds())}s). "
-          "Monitors stay due; nothing is recorded as sold out.", flush=True)
-    if persist:
-        # Re-read just before writing: another worker may have recorded a
-        # longer pause meanwhile. Keep the later end.
-        stored = _read_store()
-        if stored is not None and stored.until is not None and stored.until > _memory.until:
-            _memory.until = stored.until
-        _write_store(_memory)
-    return _memory.until
-
-
-def note_success(at: datetime | None = None, *, persist: bool = True) -> None:
-    """A BookMyShow read answered: once the pause is over, the episode is
-    over and the next 429 starts again from :data:`BASE_COOLDOWN`. Writes
-    only when there is an episode to close (no write per check)."""
-    global _memory
-    at = at or now_ist()
-    if _memory.strikes <= 0 or (_memory.until is not None and _memory.until > at):
-        return
-    _memory = Cooldown(until=_memory.until, strikes=0, last_429_at=_memory.last_429_at,
-                       reason=_memory.reason)
-    if persist:
-        _write_store(_memory)
-
-
-def parse_retry_after(value, *, now: datetime | None = None) -> float | None:
-    """Seconds from a ``Retry-After`` header — delta-seconds or an HTTP
-    date — or None when it is missing or not a positive, finite wait."""
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    if text.isdigit():
-        seconds = float(int(text))
-        return seconds if seconds > 0 else None
-    try:
-        when = parsedate_to_datetime(text)
-    except (TypeError, ValueError, IndexError, OverflowError):
-        return None
-    if when is None:
-        return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    seconds = (when - (now or datetime.now(timezone.utc))).total_seconds()
-    return seconds if seconds > 0 else None
-
-
-class RetryAfterProbe:
-    """A pass-through around a provider's HTTP session. Every call goes to
-    the real session with exactly the arguments it was given and its answer
-    is returned untouched; the only addition is that a 429's ``Retry-After``
-    is noted here for :func:`record`. The adapter is not changed at all."""
-
-    def __init__(self, inner):
-        self._inner = inner
-        self.last_retry_after: float | None = None
-
-    def get(self, *args, **kwargs):
-        resp = self._inner.get(*args, **kwargs)
-        if getattr(resp, "status_code", None) == 429:
-            headers = getattr(resp, "headers", None) or {}
-            self.last_retry_after = parse_retry_after(headers.get("Retry-After"))
-        return resp
-
-    def __getattr__(self, name):
-        return getattr(self._inner, name)
-
-
-def watch_retry_after(provider) -> "RetryAfterProbe | None":
-    """Put a :class:`RetryAfterProbe` around ``provider``'s session (once)
-    and clear what it noted. None when the provider has no session."""
-    session = getattr(provider, "_session", None)
-    if session is None:
-        return None
-    if not isinstance(session, RetryAfterProbe):
-        session = RetryAfterProbe(session)
-        provider._session = session
-    session.last_retry_after = None
-    return session
+    """Forget this process's gate (tests: each starts as a new process)."""
+    global _shared
+    with _install_lock:
+        if _shared is not None and rg.request_gate() is _shared:
+            rg.set_request_gate(None)
+        _shared = None
 
 
 def is_rate_limited(text: str) -> bool:
-    """Does an error text say BookMyShow answered 429?"""
+    """Does an error text say BookMyShow rate-limited the read?"""
     return "HTTP 429" in (text or "")
 
 
 __all__ = [
-    "BASE_COOLDOWN",
-    "COOLDOWN_DOC",
-    "Cooldown",
-    "MAX_BACKOFF",
-    "RETRY_AFTER_MAX",
-    "RETRY_AFTER_MIN",
-    "STRIKE_WINDOW",
-    "active_until",
-    "cooldown_for",
-    "current",
-    "is_rate_limited",
-    "note_success",
-    "parse_retry_after",
-    "record",
-    "RetryAfterProbe",
-    "watch_retry_after",
-    "reset_memory",
+    "BASE_COOLDOWN", "COOLDOWN_DOC", "Cooldown", "GateUnverified", "MAX_BACKOFF", "PROBE_LEASE",
+    "RECOVERY_SPACING", "RETRY_AFTER_MAX", "RETRY_AFTER_MIN", "STRIKE_WINDOW", "SharedGate",
+    "UNVERIFIED_RETRY", "VERIFY_TTL", "after_429", "after_answer", "current_hold", "decide", "hold_of",
+    "install", "installed", "is_rate_limited", "parse_retry_after", "pause_for", "reset_memory",
 ]

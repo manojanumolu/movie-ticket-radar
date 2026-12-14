@@ -25,6 +25,33 @@ class PlatformBlocked(PlatformError):
     """
 
 
+class PlatformRateLimited(PlatformError):
+    """The platform answered HTTP 429, or the request gate held the request
+    back because a rate-limit pause is in force (``platforms.request_gate``).
+
+    Always an error to the caller — never "no tickets", never a success — and
+    separate from :class:`PlatformBlocked`: a bot check (403) is not a rate
+    limit, and the remedy differs.
+
+    * ``refused`` — True when no request was sent at all: the gate held it
+      (a pause in force, a recovery probe elsewhere, or a pause that could
+      not be verified). False when BookMyShow itself answered 429.
+    * ``retry_after`` — the server's ``Retry-After`` in seconds, if valid.
+    * ``at`` — when BookMyShow answered (the response's own moment), or when
+      the gate refused.
+    * ``until`` — when the pause in force ends, if known.
+    """
+
+    def __init__(self, message: str, *, refused: bool = False, retry_after: float | None = None,
+                 at=None, until=None, reason: str = ""):
+        super().__init__(message)
+        self.refused = refused
+        self.retry_after = retry_after
+        self.at = at
+        self.until = until
+        self.reason = reason
+
+
 class PlatformNotFound(PlatformError):
     """The platform said the thing asked for does not exist (HTTP 404).
 
@@ -75,4 +102,4 @@ class Provider(Protocol):
         ...
 
 
-__all__ = ["Platform", "PlatformBlocked", "PlatformError", "PlatformNotFound", "Provider"]
+__all__ = ["Platform", "PlatformBlocked", "PlatformError", "PlatformNotFound", "PlatformRateLimited", "Provider"]

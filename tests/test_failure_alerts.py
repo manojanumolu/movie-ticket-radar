@@ -95,8 +95,36 @@ def recoveries(outbox):
     return [s for _, s, _ in outbox if "checking BookMyShow again" in s]
 
 
+#: The test's own clock: the last moment a tick ran. Time never runs back.
+_CLOCK: dict = {"t": None}
+
+
+@pytest.fixture(autouse=True)
+def fresh_clock():
+    _CLOCK["t"] = None
+    yield
+    _CLOCK["t"] = None
+
+
+def check_at(t, sent=None, **kw):
+    """One check as the worker makes it. BookMyShow answering 429 holds
+    every read for a while (``platforms.request_gate``); the worker polls
+    every 30 s and sleeps until a hold ends — so does this: it ticks at
+    ``t`` and again (on the next poll, or when the hold ends) until the
+    monitor is actually checked."""
+    if _CLOCK["t"] is not None and t < _CLOCK["t"]:
+        t = _CLOCK["t"]
+    for _ in range(80):
+        report = tick(t, sent, **kw)
+        _CLOCK["t"] = t
+        if report.checked or report.failed:
+            return report
+        t = max(report.rate_limited_until or t, t + timedelta(seconds=30))
+    return report
+
+
 def run(at, steps, start=0):
-    return [tick(at + timedelta(minutes=5 * (start + i))) for i in range(steps)]
+    return [check_at(at + timedelta(minutes=5 * (start + i))) for i in range(steps)]
 
 
 # ── when the emails go out ─────────────────────────────────────────────────
@@ -207,10 +235,10 @@ def test_the_ticket_alert_and_the_recovery_email_both_go_out_when_checks_resume_
     tick(at, sent)
     refuse_everything(bms)
     for i in (1, 2):
-        tick(at + timedelta(minutes=5 * i), sent)
+        check_at(at + timedelta(minutes=5 * i), sent)
     bms.publish_dolby()
     recover(bms)
-    tick(at + timedelta(minutes=15), sent)
+    check_at(at + timedelta(minutes=15), sent)
     assert len(sent) == 1                                            # the ticket alert, unchanged
     assert len(failures(outbox)) == 1 and len(recoveries(outbox)) == 1
 
@@ -260,14 +288,10 @@ def test_an_smtp_failure_never_stops_monitoring_and_is_retried_a_bounded_number_
     tick(at)
     refuse_everything(bms)
     reports = run(at, 8, start=1)
-    # Every tick either checked (and failed) or held off inside the shared
-    # HTTP 429 pause (monitor.ratelimit); the monitor never stopped.
-    assert all(r.failed == [allu.id] or (r.rate_limited_until and not r.failed) for r in reports)
-    assert sum(1 for r in reports if r.failed) >= failure_alerts.MAX_TRIES + 1
+    assert all(r.failed == [allu.id] for r in reports)               # every check still ran (after each pause)
     assert len(calls) == failure_alerts.MAX_TRIES                    # tried, then given up
     recover(bms)
-    resume = max(r.rate_limited_until for r in reports if r.rate_limited_until)
-    report = tick(resume)                                            # the first tick after the pause
+    report = check_at(at + timedelta(minutes=45))
     assert report.checked == [allu.id] and len(calls) == failure_alerts.MAX_TRIES   # nothing to recover from
 
 
@@ -335,11 +359,9 @@ def test_under_the_new_rule_5_dec_would_have_sent_one_failure_and_one_recovery_a
     run(at, 1, start=2)
     assert outbox == []                                              # 1 Dec: no email
     refuse_everything(bms)
-    reports = run(at, 6, start=3)
+    run(at, 6, start=3)
     recover(bms)
-    # The next check is the first tick after the shared HTTP 429 pause.
-    resume = max(r.rate_limited_until for r in reports if r.rate_limited_until)
-    tick(max(resume, at + timedelta(minutes=45)))
+    check_at(at + timedelta(minutes=45))                             # the next check after the pause
     assert len(failures(outbox)) == 1 and len(recoveries(outbox)) == 1   # 5 Dec: one of each
 
 

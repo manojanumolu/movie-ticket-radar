@@ -132,16 +132,24 @@ def test_the_page_now_says_which_listing_a_monitor_watches(make_monitor):
 
 
 def test_other_language_listings_reads_the_real_catalogue():
+    """The real catalogue rows of the 6 Nov incident — Ramayana in Telugu
+    and in Hindi, both at ALLU Cinemas — frozen from the synced catalogue
+    (``tests/fixtures/ramayana_catalogue_rows.json``, commit 2adf748d).
+
+    This used to read the live ``data/catalogue.json``, which the scheduled
+    sync rewrites from BookMyShow several times a day: on 13 Dec 2026 13:23
+    UTC (commit 2c0dbbcd) BookMyShow stopped listing the Hindi Ramayana at
+    ALLU and the test failed on every branch without any code changing. The
+    rows are real, unedited sync output; only their date is fixed."""
     import json
+    from pathlib import Path
 
     from monitor import catalogue
     from ui import catalogue_view as cv
 
-    with open("data/catalogue.json", encoding="utf-8") as fh:
-        rows = json.load(fh)["movies"]
-    telugu = next((r for r in rows if r["movie"]["event_code"] == "ET00518312"), None)
-    if telugu is None:
-        pytest.skip("the synced catalogue no longer lists Ramayana (Telugu)")
+    fixture = Path(__file__).resolve().parent / "fixtures" / "ramayana_catalogue_rows.json"
+    rows = json.loads(fixture.read_text(encoding="utf-8"))["movies"]
+    telugu = next(r for r in rows if r["movie"]["event_code"] == "ET00518312")
     langs = cv.other_language_listings(catalogue.movie_from_entry(telugu), "ALUC", rows=rows)
     assert "Hindi" in langs and "Telugu" not in langs
 

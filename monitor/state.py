@@ -735,6 +735,25 @@ class _JsonStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(fields, indent=2, sort_keys=True), encoding="utf-8")
 
+    def update_worker_doc(self, name: str,
+                          change: Callable[[dict[str, Any] | None], dict[str, Any] | None]) -> dict[str, Any] | None:
+        """Read-modify-write one worker-only document under the file's lock:
+        ``change(current)`` returns the new fields (None: leave it). Returns
+        the document as stored afterwards."""
+        if self.uid is not None:
+            raise PermissionError("worker-only document")
+        from config import filelock
+
+        path = self._worker_file(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with filelock.locked(path):
+            current = self.load_worker_doc(name)
+            new = change(current)
+            if new is None:
+                return current
+            self.save_worker_doc(name, new)
+            return new
+
     def clear_monitor_state(self, monitor_id: str, *, mirror: bool = True) -> None:
         if self.uid is not None and monitor_id not in {m.id for m in self.load_monitors()}:
             return                                  # not this account's
@@ -1383,6 +1402,38 @@ class _FirestoreStore:
         if self.uid is not None:
             raise PermissionError("worker-only document")
         self.client.set(WORKER_RUNTIME, name, fields)
+
+    #: A contended worker-document transaction is begun again this many times.
+    WORKER_DOC_ATTEMPTS = 4
+
+    def update_worker_doc(self, name: str,
+                          change: Callable[[dict[str, Any] | None], dict[str, Any] | None]) -> dict[str, Any] | None:
+        """Read-modify-write one worker-only document in a Firestore
+        read-write transaction: ``change(current)`` returns the new fields
+        (None: leave it). Firestore aborts the commit if anyone wrote the
+        document after it was read, and the change is re-applied to what
+        they wrote — so two workers can never overwrite each other's view.
+        Raises when the store cannot be read or written (the caller decides
+        what that means; the BookMyShow gate fails closed)."""
+        if self.uid is not None:
+            raise PermissionError("worker-only document")
+        for attempt in range(1, self.WORKER_DOC_ATTEMPTS + 1):
+            tx = self.client.begin_transaction()
+            try:
+                current = self.client.get_many_in(tx, WORKER_RUNTIME, [name]).get(name)
+                new = change(current)
+                if new is None:
+                    self.client.rollback(tx)
+                    return current
+                self.client.commit_in(tx, [(WORKER_RUNTIME, name, new)])
+                return new
+            except fs.FirestoreError as exc:
+                self.client.rollback(tx)
+                if attempt < self.WORKER_DOC_ATTEMPTS and (exc.conflict or exc.transient):
+                    fs._sleep(fs.backoff_delay(attempt))
+                    continue
+                raise
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def clear_monitor_state(self, monitor_id: str, *, mirror: bool = True) -> None:
         # Absent and not-ours are one answer here (see ``states_for``), and
@@ -2560,6 +2611,25 @@ def save_worker_doc(name: str, fields: dict[str, Any]) -> None:
     _backend().save_worker_doc(name, fields)
 
 
+def update_worker_doc(name: str, change: Callable[[dict[str, Any] | None], dict[str, Any] | None]
+                      ) -> dict[str, Any] | None:
+    """Atomic read-modify-write of a worker-only document (a Firestore
+    transaction; a file lock locally). See the stores' own methods."""
+    return _backend().update_worker_doc(name, change)
+
+
+def worker_store() -> "_Store":
+    """Where worker-only documents live for this process: the worker's own
+    store. On a developer's machine (the local JSON files) that is the
+    unscoped files whoever is signed in; a signed-in *Firestore* store is
+    returned as it is — and refuses worker documents, so nothing in the app
+    can read or write them (the BookMyShow gate then fails closed)."""
+    store = _backend()
+    if isinstance(store, _JsonStore) and store.uid is not None:
+        return _JSON
+    return store
+
+
 def get_monitor_state(monitor_id: str) -> MonitorState:
     return load_state().get(monitor_id, MonitorState())
 
@@ -2682,5 +2752,7 @@ __all__ = [
     "sweep_orphan_states",
     "load_worker_doc",
     "save_worker_doc",
+    "update_worker_doc",
+    "worker_store",
     "upsert_monitor",
 ]

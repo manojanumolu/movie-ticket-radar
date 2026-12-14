@@ -128,9 +128,16 @@ def test_transient_500_recovers(provider_factory, listing_url):
     assert len(provider.session.calls) == 2
 
 
-def test_rate_limit_is_retried(provider_factory, listing_url):
+def test_a_rate_limit_is_never_retried(provider_factory, listing_url):
+    """A 429 used to be retried (three attempts, seconds apart), renewing the
+    refusal. Now the first 429 ends the read: one request, a
+    PlatformRateLimited carrying when it arrived, and nothing after it."""
+    from platforms.base import PlatformRateLimited
+
     provider = provider_factory([FakeResponse(429), build_payload(ALLU_LIVE)])
-    assert provider.resolve(listing_url).showtimes
+    with pytest.raises(PlatformRateLimited) as exc:
+        provider.resolve(listing_url)
+    assert len(provider.session.calls) == 1 and not exc.value.refused and exc.value.at is not None
 
 
 def test_malformed_json_raises(provider_factory, listing_url):

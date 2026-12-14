@@ -101,16 +101,20 @@ def probe_requests(city: str) -> None:
         ("requests: explore api", f"{SITE}/api/explore/v1/discover/movies-{city}",
          API_HEADERS, {"regionCode": "HYD"}),
     ]
+    # Every BookMyShow request goes through the process's rate-limit gate
+    # (platforms.request_gate): held during a pause, stopped by a 429.
+    from platforms.request_gate import GatedTransport
+
     for name, url, headers, params in targets:
         try:
-            r = requests.get(url, headers=headers, params=params, timeout=20)
+            r = GatedTransport(requests).get(url, headers=headers, params=params, timeout=20)
             record(name, r.status_code, "", r.text, r.headers)
         except Exception as exc:
             record(name, "ERR", f"{type(exc).__name__}: {exc}")
 
     print("\n-- `requests` with homepage warm-up (cookie carry) --")
     try:
-        s = requests.Session()
+        s = GatedTransport(requests.Session())
         home = s.get(f"{SITE}/", headers=BROWSER_HEADERS, timeout=20)
         record("session: homepage", home.status_code,
                f"cookies={len(s.cookies)}", home.text, home.headers)
@@ -131,7 +135,9 @@ def probe_curl_cffi(city: str) -> None:
 
     for impersonate in ("chrome", "chrome131", "safari"):
         try:
-            s = creq.Session(impersonate=impersonate)
+            from platforms.request_gate import GatedTransport
+
+            s = GatedTransport(creq.Session(impersonate=impersonate))
             home = s.get(f"{SITE}/", timeout=25)
             record(f"curl_cffi[{impersonate}]: homepage", home.status_code,
                    "", home.text, home.headers)

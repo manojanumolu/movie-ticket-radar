@@ -94,6 +94,11 @@ STALE_MODULE_RELOAD = ["ui/stale_modules.py"]
 #: state, worker, ui/flow and firestore.rules are already listed above;
 #: platforms/ (the adapter) is unchanged.
 TWO_MINUTE_INTERVAL = ["monitor/policy.py", "monitor/ratelimit.py"]
+#: Every BookMyShow request behind one rate-limit gate (the first 429 stops
+#: the request and the read; platforms/request_gate.py), and the catalogue
+#: recognising the adapter's new 429 (monitor/catalogue.py).
+RATE_LIMIT_GATE = ["monitor/catalogue.py", "platforms/base.py", "platforms/bookmyshow.py",
+                   "platforms/request_gate.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -104,7 +109,8 @@ def test_production_runtime_files_match_the_baseline():
                              + CATALOGUE_SCHEDULE + CATALOGUE_NEXT_SYNC_DISPLAY
                              + ALLU_FAILURE_ALERTS + MONITOR_WATCHDOG
                              + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR + HISTORICAL_ALERTS
-                             + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD + TWO_MINUTE_INTERVAL), changed
+                             + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD + TWO_MINUTE_INTERVAL
+                             + RATE_LIMIT_GATE), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
