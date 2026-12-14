@@ -10,7 +10,7 @@ These run the production architecture end to end, with no network:
 
 * a bare ``origin`` and a clone of it as the worker's checkout, from the
   repository's own files;
-* the runner's real Git worktree of ``main``, its real commits and pushes;
+* the runner's real clone of ``main`` (refs of its own), its real commits and pushes;
 * each entry point (``sync_catalogue.py``, ``resolve_movie.py``,
   ``tools/bms_diagnose.py``) as its own OS process, from that worktree
   (``tests/bms_request_child.py``), against a gate store every process of
@@ -366,7 +366,7 @@ def test_10c_the_requester_imports_no_bookmyshow_code():
     tree = ast.parse((ROOT / "tools" / "bms_requests.py").read_text(encoding="utf-8"))
     imported = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | {
         a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    assert imported <= {"__future__", "argparse", "base64", "json", "os", "re", "subprocess", "sys", "time",
+    assert imported <= {"__future__", "argparse", "base64", "json", "shutil", "os", "re", "subprocess", "sys", "time",
                         "dataclasses", "datetime", "pathlib", "typing", "catalogue_due"}, imported
 
 
@@ -479,7 +479,7 @@ def test_12e_the_runner_never_touches_the_workers_checkout(world):
     runner = world.runner()
     assert runner.serve() == 0 and world.sent()
     # Neither the worker's branch nor its remote-tracking ref moved: the
-    # runner fetches and pushes by URL, from its own worktree.
+    # runner fetches and pushes from its own clone (refs of its own).
     assert _git(world.workspace, "rev-parse", "HEAD") == head
     assert _git(world.workspace, "rev-parse", "refs/remotes/origin/main") == tracking
     world.request("catalogue", city="hyderabad", no_detail=True)

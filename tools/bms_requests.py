@@ -28,7 +28,7 @@ runner evaluates itself.
 ``serve`` (in the worker job, beside the monitor segment) finds pending
 requests and a due scheduled sync, and runs each one with the unchanged
 entry point — ``sync_catalogue.py``, ``resolve_movie.py``,
-``tools/bms_diagnose.py`` — in a separate Git worktree of ``main``, as its
+``tools/bms_diagnose.py`` — in a separate clone of ``main`` (its own refs), as its
 own process. Each entry point calls ``ratelimit.require`` first: the shared
 Firestore gate, or nothing is sent (exit 2). A 429 stops it and pauses the
 monitor checks too, and the other way round. Results (the catalogue files)
@@ -259,34 +259,49 @@ class Runner:
     """Runs requested and scheduled BookMyShow work beside a monitor segment."""
 
     workspace: Path                      # the worker's checkout (kept current by its pulls)
-    worktree: Path                       # a separate worktree of main, for this work only
+    worktree: Path                       # a separate clone of main, for this work only
     stop_file: Path
     started: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
     sleep: Callable[[float], None] = time.sleep
     execute: Callable[[list[str], Path, float], int] | None = None
     branch: str = "main"
-    #: origin's URL: fetched and pushed by URL, so the runner never updates a
-    #: remote-tracking ref (or FETCH_HEAD) the worker's own pulls use.
-    url: str = ""
+    #: Git's environment for the clone: the checkout's GitHub auth header,
+    #: passed per command (never written to the clone's config).
+    git_env: dict | None = None
     done: set[str] = field(default_factory=set)
     scheduled_tried: bool = False
     failures: int = 0
 
-    # -- the worktree ------------------------------------------------------
+    # -- the clone ---------------------------------------------------------
+    # A separate repository (objects borrowed from the worker's checkout via
+    # alternates, refs entirely its own): nothing the runner fetches, rebases
+    # or pushes can move a ref, FETCH_HEAD or index the worker's Git uses,
+    # whatever Git version maps a URL to a configured remote.
     def _git(self) -> Git:
-        return _git_in(self.worktree)
+        return _git_in(self.worktree, self.git_env)
 
     def prepare(self) -> None:
+        import shutil
+
         ws = _git_in(self.workspace)
-        ws("worktree", "remove", "--force", str(self.worktree), check=False)
-        self.url = self.url or ws("remote", "get-url", "origin").stdout.strip()
-        ws("worktree", "add", "-q", "--detach", str(self.worktree), "HEAD")
+        shutil.rmtree(self.worktree, ignore_errors=True)
+        url = ws("remote", "get-url", "origin").stdout.strip()
+        header = ws("config", "--get", "http.https://github.com/.extraheader", check=False).stdout.strip()
+        if header and self.git_env is None:
+            env = dict(os.environ)
+            count = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
+            env.update({"GIT_CONFIG_COUNT": str(count + 1),
+                        f"GIT_CONFIG_KEY_{count}": "http.https://github.com/.extraheader",
+                        f"GIT_CONFIG_VALUE_{count}": header})
+            self.git_env = env
+        ws("clone", "-q", "--shared", "--no-checkout", str(self.workspace), str(self.worktree))
+        self._git()("remote", "set-url", "origin", url)
         self.refresh()
 
     def refresh(self) -> None:
         git = self._git()
-        git("fetch", "-q", self.url, self.branch)          # this worktree's own FETCH_HEAD
+        git("fetch", "-q", "origin", self.branch)
         git("checkout", "-q", "--detach", "-f", "FETCH_HEAD")
         git("clean", "-q", "-fd", "--", "data")
 
@@ -385,7 +400,7 @@ class Runner:
         message = {"catalogue": "chore: sync movie catalogue [skip ci]",
                    "resolve": "chore: update movie catalogue [skip ci]",
                    "diagnose": "chore: complete a BookMyShow diagnostics request [skip ci]"}[req.kind]
-        pushed = push_commit(git, message, branch=self.branch, sleep=self.sleep, remote=self.url)
+        pushed = push_commit(git, message, branch=self.branch, sleep=self.sleep)
         if code != 0 or not pushed:
             self.failures += 1
             print(f"::error::BookMyShow {req.kind} ({what}) ended with exit code {code}"
@@ -415,7 +430,7 @@ class Runner:
                     self.sleep(POLL_SECONDS)
                 continue
             self.run_one(task)
-        _git_in(self.workspace)("worktree", "remove", "--force", str(self.worktree), check=False)
+        __import__("shutil").rmtree(self.worktree, ignore_errors=True)
         return 1 if self.failures else 0
 
 
