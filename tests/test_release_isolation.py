@@ -95,10 +95,10 @@ STALE_MODULE_RELOAD = ["ui/stale_modules.py"]
 #: platforms/ (the adapter) is unchanged.
 TWO_MINUTE_INTERVAL = ["monitor/policy.py", "monitor/ratelimit.py"]
 #: Every BookMyShow request behind one rate-limit gate (the first 429 stops
-#: the request and the read; platforms/request_gate.py), and the catalogue
-#: recognising the adapter's new 429 (monitor/catalogue.py).
-RATE_LIMIT_GATE = ["monitor/catalogue.py", "platforms/base.py", "platforms/bookmyshow.py",
-                   "platforms/request_gate.py"]
+#: the request and the read; platforms/request_gate.py). The catalogue's
+#: recognition of the adapter's new 429 is in monitor/catalogue.py, already
+#: listed above.
+RATE_LIMIT_GATE = ["platforms/base.py", "platforms/bookmyshow.py", "platforms/request_gate.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
