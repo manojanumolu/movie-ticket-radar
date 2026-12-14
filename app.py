@@ -41,6 +41,13 @@ st.set_page_config(
     initial_sidebar_state="auto",
 )
 
+# Before any project import: a deploy pulled into the running server leaves
+# the old ``ui.*``/``monitor.*`` modules loaded under the new app.py unless
+# a session happened to rerun after it (see ui/stale_modules.py).
+from ui import stale_modules as _stale_modules  # noqa: E402
+
+_stale_modules.drop_stale()
+
 from auth import firebase  # noqa: E402
 from auth.firebase import AuthError  # noqa: E402
 from auth import session as auth_session  # noqa: E402
@@ -87,6 +94,8 @@ from ui import components as C  # noqa: E402
 from ui import flow  # noqa: E402
 from ui import widget_state  # noqa: E402
 from ui.theme import inject  # noqa: E402
+
+_stale_modules.remember()
 
 APP_VERSION = "2.6.0"
 

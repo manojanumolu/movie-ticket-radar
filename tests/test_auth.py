@@ -516,8 +516,9 @@ def test_a_fresh_browser_lands_on_the_login_page_not_home(monkeypatch):
 
 
 def test_the_gate_is_the_first_thing_main_does():
-    """``app.py`` runs ``set_page_config`` → ``inject()`` (CSS only) →
-    ``main()``, and ``main()``'s first statement is ``require_user()``. Pinned
+    """``app.py`` runs ``set_page_config`` → the stale-module reload (no
+    rendering; it only drops modules a deploy changed on disk) → ``inject()``
+    (CSS only) → ``main()``, and ``main()``'s first statement is ``require_user()``. Pinned
     so nothing authenticated-only can ever be drawn ahead of the gate."""
     import ast
     from pathlib import Path
@@ -527,7 +528,8 @@ def test_the_gate_is_the_first_thing_main_does():
              if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)]
     # set_page_config → the CSS → the store learns how to find the signed-in
     # user (no rendering) → main(), whose first statement is the gate.
-    assert calls == ["st.set_page_config", "inject", "state_store.set_scope_provider", "main"]
+    assert calls == ["st.set_page_config", "_stale_modules.drop_stale", "_stale_modules.remember",
+                     "inject", "state_store.set_scope_provider", "main"]
     main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
     first = main.body[0]
     assert isinstance(first, ast.Assign) and ast.unparse(first.value) == "require_user()"
