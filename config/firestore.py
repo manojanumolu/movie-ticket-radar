@@ -448,15 +448,25 @@ class FirestoreClient:
         return fields_of(payload) if payload else None
 
     def query(self, collection: str, *, equals: dict[str, Any] | None = None,
-              limit: int = 0) -> dict[str, dict[str, Any]]:
+              limit: int = 0, id_from: str = "") -> dict[str, dict[str, Any]]:
         """``{doc_id: fields}`` for a collection, optionally filtered on
         equality — only ever ``owner_uid`` or ``status`` here, each of which
-        Firestore indexes on its own."""
+        Firestore indexes on its own.
+
+        ``id_from``: only documents whose id sorts at or after it. Every
+        single-field index ends in the document name, so this range rides the
+        equality filter's own index (no composite index). For ids that start
+        with their timestamp (history) it reads only the recent ones: every
+        document a query returns is a billed read."""
         query: dict[str, Any] = {"from": [{"collectionId": collection}]}
         filters = [
             {"fieldFilter": {"field": {"fieldPath": k}, "op": "EQUAL", "value": encode(v)}}
             for k, v in (equals or {}).items()
         ]
+        if id_from:
+            filters.append({"fieldFilter": {
+                "field": {"fieldPath": "__name__"}, "op": "GREATER_THAN_OR_EQUAL",
+                "value": {"referenceValue": f"{self.root}/{collection}/{id_from}"}}})
         if len(filters) == 1:
             query["where"] = filters[0]
         elif filters:

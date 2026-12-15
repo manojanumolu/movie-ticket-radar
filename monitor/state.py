@@ -888,6 +888,9 @@ MONITORS, STATES, HISTORY, USERS = "monitors", "monitor_state", "history", "user
 #: ``match /{document=**}``; only the worker's service account reads them.
 WORKER_RUNTIME = "worker_runtime"
 HISTORY_LIMIT = 50
+#: How far back the app's activity list reads (Firestore). Older entries are
+#: kept, just not re-read on every page.
+HISTORY_WINDOW = timedelta(days=14)
 #: monitor id → owner, remembered from the last load so the worker (which
 #: has no UID of its own) can write each state document to its owner.
 _owner_of: dict[str, str] = {}
@@ -1519,17 +1522,35 @@ class _FirestoreStore:
         return out
 
     # -- history ----------------------------------------------------------
-    def _history_docs(self, owner: str | None) -> list[dict[str, Any]]:
+    def _history_docs(self, owner: str | None, *, since: timedelta | None = None) -> list[dict[str, Any]]:
+        """The owner's history, newest first. With ``since``, only entries
+        whose id (it starts with the entry's own timestamp, ``append_history``)
+        is that recent: every document a query returns is a billed read, and
+        reading all of an account's history on every page and every write
+        spent Firestore's free daily quota (15 Dec 2026)."""
         equals = {fs.OWNER: owner} if owner else None
-        docs = [d for d in self.client.query(HISTORY, equals=equals).values() if self._owned(d)]
+        id_from = ""
+        if since is not None:
+            id_from = (now_ist() - since).strftime("%Y%m%dT%H%M%S")
+        try:
+            rows = self.client.query(HISTORY, equals=equals, id_from=id_from)
+        except fs.FirestoreError as exc:
+            if not id_from or exc.reason != "FAILED_PRECONDITION":
+                raise
+            # Firestore asked for an index this range should not need: read
+            # as before rather than show nothing.
+            print("[state] history range needs an index; reading the whole history", flush=True)
+            rows = self.client.query(HISTORY, equals=equals)
+        docs = [d for d in rows.values() if self._owned(d)]
         docs.sort(key=lambda d: str(d.get("at", "")), reverse=True)
         return docs
 
     def load_history(self) -> list[dict[str, Any]]:
-        return self._history_docs(self.uid)[:HISTORY_LIMIT]
+        return self._history_docs(self.uid, since=HISTORY_WINDOW)[:HISTORY_LIMIT]
 
     def recent_history_for(self, monitor: Monitor) -> list[dict[str, Any]]:
-        return self._history_docs(self.uid or monitor.owner_uid or None)[:8]
+        # record_history de-duplicates within one hour: two is plenty.
+        return self._history_docs(self.uid or monitor.owner_uid or None, since=timedelta(hours=2))[:8]
 
     def append_history(self, monitor: Monitor, item: dict[str, Any], *, mirror: bool = True) -> None:
         owner = self.uid or monitor.owner_uid

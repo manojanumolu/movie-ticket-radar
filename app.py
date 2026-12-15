@@ -155,6 +155,16 @@ def flash(kind: str, message: str) -> None:
     st.session_state["flash"] = (kind, message)
 
 
+QUOTA_MESSAGE = ("TicketRadar has reached its database's free daily limit, so this page can't load just "
+                 "now. Nothing is lost: your monitors and their history are saved. The limit resets at "
+                 "1:30 PM IST (midnight Pacific).")
+
+
+def _quota_exhausted(exc: Exception) -> bool:
+    """Firestore refused for its daily quota (HTTP 429 RESOURCE_EXHAUSTED)."""
+    return isinstance(exc, FirestoreError) and (exc.status == 429 or exc.reason == "RESOURCE_EXHAUSTED")
+
+
 def drain_flash() -> None:
     payload = st.session_state.pop("flash", None)
     if not payload:
@@ -727,12 +737,17 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
     try:
         fresh_states = state_store.load_states_for(list(dict.fromkeys([monitor.id, *sources])))
     except (FirestoreError, auth_session.TokenUnavailable) as exc:
-        if not _renewal_pending(exc):
+        if _quota_exhausted(exc):
+            # Keep the last state on screen; the next tick tries again.
+            fresh_states = {}
+            st.caption("Live updates are paused: the database's free daily limit is reached.")
+        elif not _renewal_pending(exc):
             raise
-        # Sign-in renewal pending: keep showing the last state, judge nothing
-        # new, and try again on the next tick. Never a crash, never empty.
-        fresh_states = {}
-        st.caption("Sign-in is being renewed — showing the last update.")
+        else:
+            # Sign-in renewal pending: keep showing the last state, judge nothing
+            # new, and try again on the next tick. Never a crash, never empty.
+            fresh_states = {}
+            st.caption("Sign-in is being renewed — showing the last update.")
     fresh = fresh_states.get(monitor.id, state)
     if fresh_states and _home_status_changed(fresh_states):
         # The hero radar and the live banner sit outside this fragment (their
@@ -1328,6 +1343,13 @@ def main() -> None:
         try:
             monitors, states, history, settings = load_view(current)
         except (FirestoreError, auth_session.TokenUnavailable) as exc:
+            if _quota_exhausted(exc):
+                # Firestore's free daily quota is spent: every read is refused
+                # until it resets (midnight Pacific). Nothing is lost and the
+                # worker's monitors keep their stored state: say so plainly.
+                print("[app] storage read refused: Firestore daily quota exhausted", flush=True)
+                st.error(QUOTA_MESSAGE)
+                st.stop()
             if not _renewal_pending(exc):
                 raise
             # The session's ID token expired and Google could not renew it just
