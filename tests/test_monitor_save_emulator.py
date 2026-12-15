@@ -128,3 +128,21 @@ def test_with_the_rules_production_still_had_two_minutes_is_refused_and_nothing_
     five = allu_dolby(5)                                                                 # and creation still works
     state_mod.upsert_monitor(five, mirror=False)
     assert stored(five.id)["interval_minutes"] == 5
+
+
+def test_the_recent_history_range_is_allowed_by_the_rules_and_reads_only_recent_lines(signed_in_admin):
+    """The id-range history query (15 Dec 2026: the full read spent the daily
+    quota), as the signed-in account, judged by the repository's rules."""
+    from datetime import timedelta as td
+
+    from config.timezone import to_iso
+
+    publish(repository_rules())
+    admin = fs.FirestoreClient(PROJECT, lambda: "owner", transport=transport)
+    for days in (40, 30, 1):
+        at = now_ist() - td(days=days)
+        stamp = to_iso(at).replace(":", "").replace("-", "")[:15]
+        admin.set("history", f"{stamp}-m1-{days:06x}", {"monitor_id": "m1", "kind": "ERROR", "message": f"{days}",
+                                                        "at": to_iso(at), "owner_uid": ADMIN["uid"]})
+    state_mod.invalidate_cache()
+    assert [h["message"] for h in state_mod.load_history()] == ["1"]

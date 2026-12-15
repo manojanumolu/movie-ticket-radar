@@ -183,13 +183,17 @@ class MemoryFirestore:
         where = q.get("where") or {}
         filters = ([where["fieldFilter"]] if "fieldFilter" in where else
                    [f["fieldFilter"] for f in where.get("compositeFilter", {}).get("filters", [])])
-        equals = {f["field"]["fieldPath"]: fs.decode(f["value"]) for f in filters}
+        # ``__name__ >= ref`` (an id range, as Firestore applies it); the rest are equalities.
+        id_from = next((f["value"]["referenceValue"].rsplit("/", 1)[-1] for f in filters
+                        if f["field"]["fieldPath"] == "__name__"), "")
+        equals = {f["field"]["fieldPath"]: fs.decode(f["value"]) for f in filters
+                  if f["field"]["fieldPath"] != "__name__"}
         if who is not None and equals.get(fs.OWNER) != who:
             # Firestore refuses a query the rules can't prove safe.
             raise Denied("query is not restricted to the caller's documents")
         rows = []
         for doc, fields in self.docs.get(collection, {}).items():
-            if all(fields.get(k) == v for k, v in equals.items()):
+            if doc >= id_from and all(fields.get(k) == v for k, v in equals.items()):
                 rows.append({"document": {"name": f"{ROOT}/{collection}/{doc}",
                                           "fields": {k: fs.encode(v, field=k) for k, v in fields.items()}}})
         limit = q.get("limit")
