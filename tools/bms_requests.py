@@ -51,6 +51,8 @@ import argparse
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -83,6 +85,7 @@ UNVERIFIED_EXIT_ENV = "TICKETRADAR_UNVERIFIED_EXIT_CODE"
 UNVERIFIED = 76
 PUSH_ATTEMPTS = 3
 
+
 _CITY = re.compile(r"^[a-z][a-z0-9-]{1,40}$")
 _SPEC = re.compile(r"^[A-Za-z0-9:_.-]{0,120}$")
 _ID = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9]{1,20}-[0-9]{1,6}$")
@@ -90,6 +93,39 @@ _ID = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9]{1,20}-[0-9]{1,6}$")
 
 class RequestError(ValueError):
     """A dispatch input that is not a well-formed request."""
+
+
+def _is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _runner_worktree(path: Path, *, workspace: Path = ROOT) -> Path:
+    """Accept only the dedicated clone path beneath this Actions runner's temp."""
+    runner_temp = os.environ.get("RUNNER_TEMP")
+    if not runner_temp:
+        raise RequestError("RUNNER_TEMP is not configured; refusing to remove a worktree")
+    temp = Path(runner_temp)
+    expected = temp / "bms-requests"
+    if path != expected or not temp.is_absolute() or ".." in temp.parts:
+        raise RequestError("the worker worktree must be RUNNER_TEMP/bms-requests")
+    if temp in (Path(temp.anchor), Path.home().resolve()):
+        raise RequestError("RUNNER_TEMP must be a dedicated temporary directory")
+    for checkout in (ROOT, workspace.resolve()):
+        if expected == checkout or expected in checkout.parents or checkout in expected.parents:
+            raise RequestError("the runner worktree overlaps a repository checkout")
+    for entry in reversed((expected, *expected.parents)):
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            if entry == expected:
+                continue
+            raise RequestError("RUNNER_TEMP must already exist") from None
+        if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise RequestError("the runner worktree and its parents must be directories without links")
+    if expected.resolve() != expected:
+        raise RequestError("the runner worktree must use its canonical temporary path")
+    return expected
 
 
 def _text(value: str, *, limit: int, name: str) -> str:
@@ -272,6 +308,7 @@ class Runner:
     done: set[str] = field(default_factory=set)
     scheduled_tried: bool = False
     failures: int = 0
+    _clone_identity: tuple[int, int] | None = field(default=None, init=False, repr=False)
 
     # -- the clone ---------------------------------------------------------
     # A separate repository (objects borrowed from the worker's checkout via
@@ -281,11 +318,58 @@ class Runner:
     def _git(self) -> Git:
         return _git_in(self.worktree, self.git_env)
 
-    def prepare(self) -> None:
-        import shutil
+    def _claim_worktree(self) -> None:
+        path = _runner_worktree(self.worktree, workspace=self.workspace)
+        try:
+            path.mkdir()
+        except FileExistsError:
+            raise RequestError("the runner worktree already exists; refusing to reuse it") from None
+        info = path.lstat()
+        self._clone_identity = (info.st_dev, info.st_ino)
 
+    def _clean_worktree(self) -> None:
+        if self._clone_identity is None:
+            return
+        path = _runner_worktree(self.worktree, workspace=self.workspace)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            self._clone_identity = None
+            return
+        if _is_link(info) or (info.st_dev, info.st_ino) != self._clone_identity:
+            raise RequestError("the runner worktree was replaced; refusing to remove it")
+        if os.name == "nt":
+            # rmtree unlinks symlinks and junctions. Refuse other Windows
+            # reparse tags before allowing it to descend into the tree.
+            pending = [path]
+            while pending:
+                for child in pending.pop().iterdir():
+                    info = child.lstat()
+                    if _is_link(info):
+                        if info.st_reparse_tag not in (stat.IO_REPARSE_TAG_SYMLINK,
+                                                        stat.IO_REPARSE_TAG_MOUNT_POINT):
+                            raise RequestError("unrecognised reparse point in the runner worktree")
+                    elif stat.S_ISDIR(info.st_mode):
+                        pending.append(child)
+
+        def make_writable(function, child, exc):
+            if isinstance(exc[1], FileNotFoundError):
+                return
+            if os.name != "nt" or not isinstance(exc[1], PermissionError):
+                raise exc[1]
+            info = os.lstat(child)
+            if (_is_link(info) or function not in (os.unlink, os.rmdir)
+                    or (function is os.unlink and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))):
+                raise exc[1]
+            os.chmod(child, info.st_mode | stat.S_IWRITE)
+            function(child)
+
+        shutil.rmtree(path, onerror=make_writable)
+        self._clone_identity = None
+
+    def prepare(self) -> None:
         ws = _git_in(self.workspace)
-        shutil.rmtree(self.worktree, ignore_errors=True)
+
         url = ws("remote", "get-url", "origin").stdout.strip()
         header = ws("config", "--get", "http.https://github.com/.extraheader", check=False).stdout.strip()
         if header and self.git_env is None:
@@ -295,7 +379,20 @@ class Runner:
                         f"GIT_CONFIG_KEY_{count}": "http.https://github.com/.extraheader",
                         f"GIT_CONFIG_VALUE_{count}": header})
             self.git_env = env
-        ws("clone", "-q", "--shared", "--no-checkout", str(self.workspace), str(self.worktree))
+        clone_error = ""
+        for attempt in range(3):
+            if attempt:
+                self._clean_worktree()
+                time.sleep(0.05)
+            self._claim_worktree()
+            result = ws("clone", "-q", "--shared", "--no-checkout",
+                        str(self.workspace), str(self.worktree), check=False)
+            if result.returncode == 0:
+                clone_error = ""
+                break
+            clone_error = result.stderr or f"git clone exited {result.returncode}"
+        if clone_error:
+            raise RuntimeError(f"could not prepare runner worktree: {clone_error}")
         self._git()("remote", "set-url", "origin", url)
         self.refresh()
 
@@ -410,6 +507,12 @@ class Runner:
         return code
 
     def serve(self) -> int:
+        try:
+            return self._serve()
+        finally:
+            self._clean_worktree()
+
+    def _serve(self) -> int:
         self.prepare()
         while True:
             if self.clock() >= self.started + JOB:
@@ -430,7 +533,6 @@ class Runner:
                     self.sleep(POLL_SECONDS)
                 continue
             self.run_one(task)
-        __import__("shutil").rmtree(self.worktree, ignore_errors=True)
         return 1 if self.failures else 0
 
 
@@ -463,8 +565,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"::error::{exc}")
             return 1
         return 0
-    runner = Runner(workspace=ROOT, worktree=args.worktree, stop_file=args.stop_file)
-    return runner.serve()
+    try:
+        worktree = _runner_worktree(args.worktree)
+        runner = Runner(workspace=ROOT, worktree=worktree, stop_file=args.stop_file)
+        return runner.serve()
+    except RequestError as exc:
+        print(f"::error::{exc}")
+        return 2
 
 
 if __name__ == "__main__":

@@ -78,7 +78,7 @@ PLATFORM = "bookmyshow"
 BASE_COOLDOWN = timedelta(minutes=2)
 MAX_BACKOFF = timedelta(minutes=15)
 RETRY_AFTER_MIN = timedelta(seconds=60)
-RETRY_AFTER_MAX = timedelta(minutes=30)
+RETRY_AFTER_MAX = timedelta(days=7)
 STRIKE_WINDOW = timedelta(minutes=30)
 PROBE_LEASE = timedelta(seconds=90)
 RECOVERY_SPACING = timedelta(seconds=60)

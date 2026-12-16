@@ -1,0 +1,284 @@
+"""Offline document-count probe using the worker's Firestore transport fake."""
+
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from monitor import checker, state, supervisor, watchdog, worker
+from monitor.discovery import EXPEDITED_WATCH, is_expedited_watch
+from monitor.ratelimit import COOLDOWN_DOC, reset_memory
+from platforms.request_gate import Cooldown
+from tests.test_scheduling import Clock
+from tests.conftest import FakeResponse, build_payload
+from tests.test_worker_reads import _monitor, firestore_worker  # noqa: F401
+from monitor.checker import fetch_listing as real_fetch_listing
+from monitor.models import ANY_FORMAT, TheatreTarget, normalise_format
+
+
+def _read_total(store):
+    return (sum(max(1, count) for _, count, _ in store.queries())
+            + store.gets() + store.transaction_reads())
+
+
+def _supervise(clock, *, after_run_id=1):
+    baseline = (clock.now - timedelta(minutes=11)).isoformat()
+
+    def api(path, **_kwargs):
+        if path.startswith("/actions/runs/"):
+            return {"status": "completed", "updated_at": baseline, "run_number": 1}
+        if path.startswith("/issues?"):
+            return []
+        raise AssertionError(f"unexpected supervisor API request: {path}")
+
+    return supervisor.supervise(
+        after_run_id=after_run_id,
+        api=api,
+        read=lambda: watchdog._read_store(clock.now),
+        notify=lambda *_args: None,
+        operator=lambda: "",
+        now=lambda: clock.now,
+        sleep=clock.sleep,
+        say=lambda _message: None,
+    )
+
+
+def _capacity_monitor(title, *, until, interval, index):
+    monitor = _monitor(title, until=until, interval=interval)
+    monitor.movie = replace(monitor.movie, event_code=EXPEDITED_WATCH.event_code)
+    targets = [
+        TheatreTarget("AMB", "AMB Cinemas", "Gachibowli", ANY_FORMAT),
+        TheatreTarget("ALUC", "ALLU Cinemas", "Kokapet", normalise_format("Dolby Cinema")),
+        TheatreTarget("PVR", "PVR Cinemas", "Madhapur", ANY_FORMAT),
+        TheatreTarget("INOX", "INOX", "Banjara Hills", ANY_FORMAT),
+        TheatreTarget("CINEPOLIS", "Cinepolis", "Kukatpally", ANY_FORMAT),
+    ]
+    monitor.targets = [targets[index]]
+    return monitor
+
+
+def _assert_allu_dolby_is_five_minutes(monitors):
+    watched = [
+        monitor for monitor in monitors
+        if any(target.venue_code == "ALUC" and target.fmt == normalise_format("Dolby Cinema")
+               for target in monitor.targets)
+    ]
+    assert len(watched) == 1
+    assert watched[0].interval_minutes == 5 and is_expedited_watch(watched[0])
+
+
+def _fake_bms_provider(transient_failures=0):
+    from platforms.bookmyshow import BookMyShowProvider
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+            self.attempts = {}
+
+        def get(self, url, headers=None, params=None, timeout=None):
+            self.calls.append({"url": url, "params": params or {}})
+            key = ((params or {}).get("eventCode"), (params or {}).get("dateCode"))
+            self.attempts[key] = self.attempts.get(key, 0) + 1
+            if self.attempts[key] <= transient_failures:
+                return FakeResponse(503, {})
+            self.attempts[key] = 0
+            payload = build_payload([])
+            payload["data"]["additionalData"]["eventCode"] = (params or {}).get("eventCode", "")
+            payload["data"]["additionalData"]["dateCode"] = (params or {}).get("dateCode", "")
+            return FakeResponse(200, payload)
+
+    session = Session()
+    provider = BookMyShowProvider(session=session, sleeper=lambda _seconds: None)
+    return provider, session
+
+
+@pytest.mark.parametrize(("intervals", "expected"), [
+    ([5], (131, 20, 10, 90, 10, 2)),
+    ([5, 5], (251, 30, 10, 90, 20, 4)),
+    ([5, 5, 5], (361, 40, 10, 90, 30, 6)),
+    ([5] * 5, (581, 60, 10, 90, 50, 10)),
+    ([2, 5, 5, 10, 10], (531, 85, 30, 70, 55, 10)),
+])
+def test_segment_capacity_counts(firestore_worker, intervals, expected, monkeypatch, capsys):
+    w = firestore_worker
+    provider, session = _fake_bms_provider()
+    monkeypatch.setattr(checker, "fetch_listing", real_fetch_listing)
+    monkeypatch.setattr(checker, "get_provider", lambda _slug: provider)
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **_kwargs: "firestore")
+    monitors = []
+    for i, interval in enumerate(intervals):
+        monitor = _capacity_monitor(f"Capacity {i}", until=w.now + timedelta(days=2),
+                                    interval=interval, index=i)
+        monitors.append(monitor)
+        w.seed(monitor, checked=False)
+    if intervals == [2, 5, 5, 10, 10]:
+        _assert_allu_dolby_is_five_minutes(monitors)
+    clock = Clock(w.now)
+    reset_memory()
+    w.reset()
+    result = worker.run_loop(max_minutes=50, poll_seconds=30, use_git=False, chain=False,
+                             clock=clock, sleeper=clock.sleep, notifier=lambda m, c: None)
+    queries = sum(n for _, n, _ in w.queries())
+    query_reads = sum(max(1, n) for _, n, _ in w.queries())
+    reads = _read_total(w)
+    fetches = sum(report.fetches for report in result.reports)
+    due_ticks = sum(bool(report.checked) for report in result.reports)
+    monitor_checks = sum(len(report.checked) for report in result.reports)
+    state_gets = sum(path.startswith("/monitor_state/") for path in w.get_paths())
+    gate_reads = sum(path == f"/worker_runtime/{COOLDOWN_DOC}" for path in w.get_paths())
+    assert gate_reads == len(session.calls)
+
+    # A worker handover starts the supervisor, whose first health snapshot
+    # reads the ACTIVE query plus one state document for each active monitor.
+    before_handover = _read_total(w)
+    outcome = _supervise(clock)
+    handover_reads = _read_total(w) - before_handover
+    with capsys.disabled():
+        print(f"CAPACITY intervals={intervals} ticks={result.ticks} query_docs={queries} "
+              f"query_reads={query_reads} gets={w.gets()} transaction_reads={w.transaction_reads()} "
+              f"reads={reads} writes={w.writes()} listing_fetches={fetches} "
+              f"bms_http_requests={len(session.calls)} gate_reads={gate_reads} "
+              f"handover_snapshot_reads={handover_reads} due_ticks={due_ticks} "
+              f"monitor_checks={monitor_checks} state_gets={state_gets}")
+    assert result.failed_ticks == 0
+    assert outcome.verdict == "healthy"
+    expected_reads, expected_writes, expected_fetches, expected_wakes, expected_checks, expected_handover = expected
+    assert (reads, w.writes(), fetches, result.ticks, monitor_checks, handover_reads) == (
+        expected_reads, expected_writes, expected_fetches, expected_wakes, expected_checks, expected_handover)
+    assert gate_reads == len(session.calls) == fetches
+    if intervals == [2, 5, 5, 10, 10]:
+        before = _read_total(w)
+        assert _supervise(clock, after_run_id=None).verdict == "healthy"
+        assert _read_total(w) - before == 10
+        before = _read_total(w)
+        _, watched_states, unknown = watchdog._read_store(clock.now)
+        assert len(watched_states) == 5 and not unknown
+        assert _read_total(w) - before == 10
+        before = _read_total(w)
+        assert len(state.load_states_for([monitor.id for monitor in monitors])) == 5
+        assert _read_total(w) - before == 5
+        assert round((reads + handover_reads) * 28.8 + 14_400 + 61 + 960) == 31_002
+
+
+@pytest.mark.parametrize(("retries", "expected_reads", "expected_total"), [
+    (0, 556, 31722),
+    (1, 611, 33306),
+    (2, 666, 34890),
+])
+def test_incompatible_mixed_keys_capacity_counts(firestore_worker, retries, expected_reads,
+                                                 expected_total, monkeypatch, capsys):
+    w = firestore_worker
+    provider, session = _fake_bms_provider(transient_failures=retries)
+    monkeypatch.setattr(checker, "fetch_listing", real_fetch_listing)
+    monkeypatch.setattr(checker, "get_provider", lambda _slug: provider)
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **_kwargs: "firestore")
+    monitors = []
+    for i, interval in enumerate([2, 5, 5, 10, 10]):
+        monitor = _capacity_monitor(f"Incompatible {i}", until=w.now + timedelta(days=2),
+                                    interval=interval, index=i)
+        if i != 1:
+            monitor.movie = replace(monitor.movie, event_code=f"ET{i + 1:08d}")
+        monitors.append(monitor)
+        w.seed(monitor, checked=False)
+    _assert_allu_dolby_is_five_minutes(monitors)
+    clock = Clock(w.now)
+    reset_memory()
+    w.reset()
+    result = worker.run_loop(max_minutes=50, poll_seconds=30, use_git=False, chain=False,
+                             clock=clock, sleeper=clock.sleep, notifier=lambda m, c: None)
+    reads = _read_total(w)
+    fetches = sum(report.fetches for report in result.reports)
+    monitor_checks = sum(len(report.checked) for report in result.reports)
+    gate_reads = sum(path == f"/worker_runtime/{COOLDOWN_DOC}" for path in w.get_paths())
+    assert fetches == 55
+    assert gate_reads == len(session.calls) == fetches * (retries + 1)
+    assert result.failed_ticks == 0
+
+    before_handover = _read_total(w)
+    outcome = _supervise(clock)
+    handover_reads = _read_total(w) - before_handover
+    with capsys.disabled():
+        print(f"CAPACITY incompatible mixed retries={retries} ticks={result.ticks} reads={reads} writes={w.writes()} "
+              f"listing_fetches={fetches} bms_http_requests={len(session.calls)} "
+              f"gate_reads={gate_reads} handover_snapshot_reads={handover_reads} "
+              f"monitor_checks={monitor_checks}")
+    assert (reads, w.writes(), fetches, result.ticks, monitor_checks, handover_reads) == (
+        expected_reads, 85, 55, 70, 55, 10)
+    assert outcome.verdict == "healthy"
+    assert round((reads + handover_reads) * 28.8 + 14_400 + 61 + 960) == expected_total
+    assert expected_total < 35_000
+    assert round(w.writes() * 28.8) == 2_448
+
+
+@pytest.mark.parametrize(("retries", "expected_reads", "expected_http", "expected_total"), [
+    (1, 561, 60, 31_866),
+    (2, 591, 90, 32_730),
+])
+def test_mixed_retry_stress_capacity_counts(firestore_worker, retries, expected_reads,
+                                             expected_http, expected_total, monkeypatch, capsys):
+    w = firestore_worker
+    provider, session = _fake_bms_provider(transient_failures=retries)
+    monkeypatch.setattr(checker, "fetch_listing", real_fetch_listing)
+    monkeypatch.setattr(checker, "get_provider", lambda _slug: provider)
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **_kwargs: "firestore")
+    monitors = []
+    for i, interval in enumerate([2, 5, 5, 10, 10]):
+        monitor = _capacity_monitor(f"Retry stress {i}", until=w.now + timedelta(days=2),
+                                    interval=interval, index=i)
+        monitors.append(monitor)
+        w.seed(monitor, checked=False)
+    _assert_allu_dolby_is_five_minutes(monitors)
+    clock = Clock(w.now)
+    reset_memory()
+    w.reset()
+    result = worker.run_loop(max_minutes=50, poll_seconds=30, use_git=False, chain=False,
+                             clock=clock, sleeper=clock.sleep, notifier=lambda m, c: None)
+    reads = _read_total(w)
+    fetches = sum(report.fetches for report in result.reports)
+    monitor_checks = sum(len(report.checked) for report in result.reports)
+    gate_reads = sum(path == f"/worker_runtime/{COOLDOWN_DOC}" for path in w.get_paths())
+    assert result.failed_ticks == 0
+    assert (reads, w.writes(), fetches, len(session.calls), gate_reads, monitor_checks) == (
+        expected_reads, 85, 30, expected_http, expected_http, 55)
+
+    before_handover = _read_total(w)
+    outcome = _supervise(clock)
+    handover_reads = _read_total(w) - before_handover
+    with capsys.disabled():
+        print(f"CAPACITY mixed transient_retries={retries} reads={reads} writes={w.writes()} "
+              f"listing_fetches={fetches} bms_http_requests={len(session.calls)} "
+              f"gate_reads={gate_reads} handover_snapshot_reads={handover_reads} "
+              f"monitor_checks={monitor_checks}")
+    assert handover_reads == 10
+    assert outcome.verdict == "healthy"
+    assert round((reads + handover_reads) * 28.8 + 14_400 + 61 + 960) == expected_total
+
+
+def test_held_segment_capacity_counts(firestore_worker, monkeypatch, capsys):
+    w = firestore_worker
+    provider, session = _fake_bms_provider()
+    monkeypatch.setattr(checker, "fetch_listing", real_fetch_listing)
+    monkeypatch.setattr(checker, "get_provider", lambda _slug: provider)
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **_kwargs: "firestore")
+    monitors = []
+    for i, interval in enumerate([2, 5, 5, 10, 10]):
+        monitor = _capacity_monitor(f"Held {i}", until=w.now + timedelta(days=2),
+                                    interval=interval, index=i)
+        monitors.append(monitor)
+        w.seed(monitor, checked=True)
+    _assert_allu_dolby_is_five_minutes(monitors)
+    w.docs.setdefault("worker_runtime", {})[COOLDOWN_DOC] = Cooldown(
+        until=w.now + timedelta(days=1), open=True, strikes=2, pause_s=86400).to_dict()
+    reset_memory()
+    clock = Clock(w.now)
+    w.reset()
+    result = worker.run_loop(max_minutes=50, poll_seconds=30, use_git=False, chain=False,
+                             clock=clock, sleeper=clock.sleep, notifier=lambda m, c: None)
+    reads = sum(max(1, n) for _, n, _ in w.queries()) + w.gets() + w.transaction_reads()
+    with capsys.disabled():
+        print(f"CAPACITY held ticks={result.ticks} reads={reads} writes={w.writes()} "
+              f"gate_writes={w.gate_writes()} listing_fetches={sum(r.fetches for r in result.reports)}")
+    assert result.failed_ticks == 0
+    assert (reads, w.writes(), w.gate_writes(), result.ticks) == (610, 0, 0, 100)
+    assert not session.calls
+    assert sum(r.fetches for r in result.reports) == sum(len(r.checked) for r in result.reports) == 0
