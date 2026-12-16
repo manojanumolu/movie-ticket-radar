@@ -305,12 +305,18 @@ def _newest_success(snapshot: Snapshot, running: list) -> datetime | None:
 # ──────────────────────────────────────────────────────────────────────────
 # Alerting
 # ──────────────────────────────────────────────────────────────────────────
-def _open_issues(api: Api) -> dict[str, dict]:
-    """The open bot-owned outage and pause issues, by title (one scan)."""
+def _open_issues(api: Api, *, strict: bool = False) -> dict[str, dict]:
+    """The open bot-owned outage and pause issues, by title (one scan).
+    ``strict``: an unexpected answer or more open issues than the scan
+    covers raises instead of reading as "none open" — the pause notice is
+    the only record that its email was sent, so "not found" must be
+    certain before a new one (and a new email) goes out."""
     found: dict[str, dict] = {}
     for page in range(1, 6):
         issues = api(f"/issues?state=open&per_page=100&page={page}")
         if not isinstance(issues, list):
+            if strict:
+                raise ValueError("unexpected answer listing open issues")
             return found
         for issue in issues:
             if (isinstance(issue, dict) and issue.get("title") in (OUTAGE_TITLE, PAUSE_TITLE)
@@ -319,6 +325,8 @@ def _open_issues(api: Api) -> dict[str, dict]:
                 found.setdefault(issue["title"], issue)
         if len(issues) < 100:
             return found
+    if strict:
+        raise ValueError("more open issues than the scan covers")
     return found
 
 
@@ -366,7 +374,40 @@ def _alert(api: Api, notify, recipients: list[str], body: str, say) -> None:
     _email(notify, recipients, "TicketRadar monitoring has STOPPED — ticket alerts are not being checked", body, say)
 
 
-def _resolve(api: Api, notify, recipients: list[str], checked: datetime | None, say) -> None:
+def _pause_announced(body: Any) -> datetime | None:
+    """The 429 time a pause notice's marker names, or None."""
+    if not isinstance(body, str):
+        return None
+    prefix, _, suffix = PAUSE_MARKER.partition("{}")
+    start = body.rfind(prefix)
+    end = body.find(suffix, start + len(prefix)) if start >= 0 else -1
+    return _ts(body[start + len(prefix):end]) if end >= 0 else None
+
+
+def _close_pause_notice(api: Api, notice: dict, checked: datetime | None, idle: bool, say) -> None:
+    """Close the pause notice only with evidence: a successful check after
+    the 429 it announces (checks resumed), or no running monitor left (said
+    as that, never as "resumed"). Otherwise it stays open."""
+    announced = _pause_announced(notice.get("body"))
+    if checked is not None and announced is not None and checked > announced:
+        text = (f"A check was recorded at {fmt_datetime(checked)} IST, after the pause: checks are running "
+                "again. This pause notice is closed.")
+    elif idle:
+        text = ("No monitor is running any more (stopped or expired), so there is nothing left for this "
+                "pause to hold. This notice is closed; it does not mean checks resumed.")
+    else:
+        say(f"[supervisor] pause notice #{notice.get('number')} kept open: no check recorded after its 429 yet")
+        return
+    try:
+        api(f"/issues/{notice['number']}/comments", method="POST", data={"body": text})
+        api(f"/issues/{notice['number']}", method="PATCH", data={"state": "closed"})
+        say(f"[supervisor] closed pause notice #{notice['number']}")
+    except Exception as exc:  # noqa: BLE001
+        say(f"::warning::[supervisor] could not close pause notice ({_detail(exc)})")
+
+
+def _resolve(api: Api, notify, recipients: list[str], checked: datetime | None, say, *,
+             idle: bool = False) -> None:
     try:
         issues = _open_issues(api)
     except Exception as exc:  # noqa: BLE001
@@ -374,15 +415,8 @@ def _resolve(api: Api, notify, recipients: list[str], checked: datetime | None, 
         return
     notice = issues.get(PAUSE_TITLE)
     if notice is not None:
-        # The pause is over and checks are running: close quietly (the
-        # pause email said checks resume on their own).
-        try:
-            api(f"/issues/{notice['number']}/comments", method="POST",
-                data={"body": "Checks are running again; this pause notice is closed."})
-            api(f"/issues/{notice['number']}", method="PATCH", data={"state": "closed"})
-            say(f"[supervisor] closed pause notice #{notice['number']}")
-        except Exception as exc:  # noqa: BLE001
-            say(f"::warning::[supervisor] could not close pause notice ({_detail(exc)})")
+        # No email either way: the pause email said checks resume on their own.
+        _close_pause_notice(api, notice, checked, idle, say)
     existing = issues.get(OUTAGE_TITLE)
     if existing is None:
         return
@@ -423,8 +457,15 @@ def _outage_body(*, baseline: datetime, after_run: dict | None, runs: list[dict]
 def _announce_pause(api: Api, notify, recipients: list[str], hold, say) -> None:
     """One notice per pause (per recorded 429): a bot-owned issue whose body
     names the 429, and one email. A notice already naming this 429 sends
-    nothing. If GitHub cannot record the notice, no email is sent either:
-    without the record a later run could not tell it was sent."""
+    nothing. If GitHub cannot record the notice, or the open issues cannot be
+    listed with certainty, no email is sent either: without the record a
+    later run could not tell it was sent.
+
+    At most once, not exactly once: the record is written before the email,
+    so an email SMTP refuses or loses is not retried (the run logs it). The
+    supervisor workflow's single concurrency group keeps two runs from
+    racing to create the notice. Closing the notice by hand during a pause
+    lets the next run open a new one with one more email."""
     marker = PAUSE_MARKER.format(hold.last_429_at.isoformat())
     until = f"{fmt_datetime(hold.until)} IST"
     text = "\n".join([
@@ -441,7 +482,7 @@ def _announce_pause(api: Api, notify, recipients: list[str], hold, say) -> None:
         "alert follows. This notice closes itself when checks resume.",
     ])
     try:
-        existing = _open_issue(api, PAUSE_TITLE)
+        existing = _open_issues(api, strict=True).get(PAUSE_TITLE)
         if existing is not None and marker in (existing.get("body") or ""):
             say(f"[supervisor] pause notice #{existing.get('number')} already announces this pause; no repeat email")
             return
@@ -535,7 +576,7 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
         unknown = _unreadable(snapshot)
         if not running and not unknown:
             say("[supervisor] no running monitor: nothing to supervise")
-            _resolve(api, notify, recipients, None, say)
+            _resolve(api, notify, recipients, None, say, idle=True)
             return Outcome("idle")
         stale = _stale(snapshot, running, started)
         if unknown and not stale:

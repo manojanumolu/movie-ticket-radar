@@ -139,12 +139,11 @@ def provider_hold(read_cooldown: Callable[[], Any] | None, at: datetime,
                   say: Callable[[str], None], who: str = "watchdog"):
     """The shared BookMyShow pause (``worker_runtime/bookmyshow_cooldown``),
     when it is one the request gate wrote and it could explain missing
-    checks: opened by an HTTP 429 (``open`` with ``last_429_at`` and
-    ``until``), not recorded in the future and no longer than the gate's
-    longest pause. Missing, unreadable, corrupt or implausible: None, so the
-    caller keeps its ordinary outage behaviour. Expiry is judged by the
-    caller (:func:`hold_explains`). One document read; never a write."""
-    from platforms.request_gate import RETRY_AFTER_MAX, Cooldown
+    checks (:func:`_hold_inconsistency` lists what is required). Missing,
+    unreadable, corrupt, inconsistent or implausible: None, so the caller
+    keeps its ordinary outage behaviour. Expiry is judged by the caller
+    (:func:`hold_explains`). One document read; never a write."""
+    from platforms.request_gate import Cooldown
 
     if read_cooldown is None:
         return None
@@ -155,13 +154,39 @@ def provider_hold(read_cooldown: Callable[[], Any] | None, at: datetime,
         say(f"::warning::[{who}] could not read the shared BookMyShow pause ({type(exc).__name__}); "
             "missing checks are judged as usual")
         return None
-    if not view.open or view.until is None or view.last_429_at is None:
-        return None
-    if view.last_429_at > at + HOLD_SKEW or view.until - view.last_429_at > RETRY_AFTER_MAX + HOLD_SKEW:
-        say(f"::warning::[{who}] the shared BookMyShow pause has implausible times; missing checks are "
-            "judged as usual")
+    if not view.open:
+        return None                       # no pause, or the episode is closed: nothing to explain
+    problem = _hold_inconsistency(view, at)
+    if problem is not None:
+        say(f"::warning::[{who}] the shared BookMyShow pause is inconsistent ({problem}); missing checks "
+            "are judged as usual")
         return None
     return view
+
+
+def _hold_inconsistency(view, at: datetime) -> str | None:
+    """Why an open cooldown record is not one ``request_gate.after_429``
+    could have written, or None. That function always records
+    ``last_429_at``, an ``until`` after it, ``strikes >= 1`` and ``pause_s``
+    of at least the shortest pause (``RETRY_AFTER_MIN``) and at least
+    ``until - <the 429>``, and never more than ``RETRY_AFTER_MAX`` (the
+    probe and ramp phases keep those fields). Parseable but defaulted
+    fields (a missing ``strikes`` or ``pause_s`` reads as 0) fail here."""
+    from platforms.request_gate import RETRY_AFTER_MAX, RETRY_AFTER_MIN
+
+    if view.until is None or view.last_429_at is None:
+        return "no pause end or no 429 time"
+    if view.strikes < 1:
+        return "no 429 counted"
+    if not RETRY_AFTER_MIN.total_seconds() <= view.pause_s <= (RETRY_AFTER_MAX + HOLD_SKEW).total_seconds():
+        return "pause length out of range"
+    if view.until <= view.last_429_at:
+        return "pause ends before the 429"
+    if view.last_429_at > at + HOLD_SKEW:
+        return "429 recorded in the future"
+    if (view.until - view.last_429_at).total_seconds() > view.pause_s + 1:
+        return "pause end later than its recorded length"
+    return None
 
 
 def hold_explains(hold, since: datetime | None, interval_minutes: int, at: datetime) -> bool:

@@ -39,9 +39,13 @@ overdue (a healthy run reads nothing extra), and treat a monitor as **paused
 by BookMyShow**, not stale, only when all of these hold:
 
 * a worker run is `in_progress` (GitHub's run list);
-* the document is readable and is a pause the gate wrote: `open`, with a
-  `last_429_at` not in the future (two minutes of clock skew allowed) and an
-  `until` at most seven days (plus that skew) after it;
+* the document is readable and consistent with what the gate writes after
+  a 429: `open`, `strikes` at least 1, `pause_s` between 60 seconds and seven
+  days (plus two minutes of clock skew), a `last_429_at` not in the future
+  (same skew), and an `until` after `last_429_at` and no later than
+  `pause_s` after it. A parseable record that breaks any of these — for
+  example a missing `strikes` or `pause_s`, which read as 0 — is treated as
+  no pause and logged as inconsistent;
 * the monitor was not already stale when the 429 arrived — a gap that began
   before the pause is not BookMyShow's doing;
 * the pause is still in force, or ended less than the monitor's ordinary
@@ -67,9 +71,20 @@ What you see during a pause:
   address. Later runs during the same pause find the marker and send
   nothing; a new 429 updates the same issue and sends one more email. If
   GitHub cannot record the notice, no email is sent (it could not be
-  deduplicated). The notice says ticket availability is unknown — never that
-  there are no tickets — and closes itself, without another email, when a
-  scheduled or handover run finds checks running again.
+  deduplicated), and none when the open issues cannot be listed with
+  certainty (an unexpected answer, or more than 500 open issues). The notice
+  says ticket availability is unknown — never that there are no tickets.
+* The notice closes, without another email, only with evidence: a run
+  finds a successful check recorded after the 429 the notice names ("checks
+  are running again"), or finds no running monitor left — stopped, expired
+  or past its end time — in which case the closing comment says so and that
+  checks did not resume. A healthy-looking snapshot whose checks all predate
+  the 429 leaves it open.
+* Delivery is at most once, not exactly once: the notice is recorded before
+  the email, so an email SMTP refuses or loses is not retried (the run logs
+  it). The supervisor's single concurrency group keeps two runs from both
+  creating a notice. Closing the notice by hand during a pause makes the
+  next run open a new one with one more email.
 * A pause that has just ended within the grace gives verdict `paused` without
   a new notice. If monitors are still unchecked after the grace, the ordinary
   outage issue and emails follow.

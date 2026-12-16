@@ -416,3 +416,125 @@ def test_without_the_pause_reader_a_held_snapshot_is_an_outage(firestore_worker,
                             operator=lambda: "", now=lambda: clock.now, sleep=sleep, say=lambda _m: None)
     assert outcome.verdict == "outage"
     assert _reads(w) == expected and _cooldown_reads(w) == 0 and w.writes() == 0
+
+
+# ── Review corrections ────────────────────────────────────────────────────
+#: Parseable records that request_gate.after_429 could never have written.
+INCONSISTENT = {
+    "strikes_missing": {k: v for k, v in pause().items() if k != "strikes"},
+    "strikes_zero": {**pause(), "strikes": 0},
+    "pause_s_missing": {k: v for k, v in pause().items() if k != "pause_s"},
+    "pause_s_zero": {**pause(), "pause_s": 0.0},
+    "pause_s_below_minimum": {**pause(), "pause_s": 5.0},
+    "until_before_429": {**pause(), "until": (HIT - timedelta(minutes=1)).isoformat()},
+    "until_equals_429": {**pause(), "until": HIT.isoformat()},
+    "until_beyond_pause_s": {**pause(), "pause_s": 3600.0},
+    "only_open_and_until": {"open": True, "until": (HIT + timedelta(days=1)).isoformat(),
+                            "last_429_at": HIT.isoformat()},
+}
+
+
+def test_the_inconsistent_records_still_parse():
+    """They are 'corrupt but parseable': Cooldown.parse accepts every one."""
+    for raw in INCONSISTENT.values():
+        assert Cooldown.parse(raw).open
+
+
+@pytest.mark.parametrize("case", sorted(INCONSISTENT))
+def test_an_inconsistent_pause_record_never_hides_an_outage(case):
+    world = HeldWorld(cooldown=INCONSISTENT[case])
+    world.running_worker()
+    assert world.supervise(after_run_id=None).verdict == "outage"
+    assert sup.OUTAGE_TITLE in world.titles() and sup.PAUSE_TITLE not in world.titles()
+    assert any("inconsistent" in line for line in world.log)
+    result = watch(cooldown=INCONSISTENT[case])
+    assert result.outbox == ["TicketRadar monitoring is interrupted"]
+
+
+def test_the_gate_s_own_records_are_consistent():
+    """Every phase the gate writes for an open episode passes validation:
+    the 429 itself (Retry-After and backoff), a second strike, the probe
+    and the ramp."""
+    from platforms import request_gate as rg
+
+    at = T0
+    records = [rg.after_429(Cooldown(), HIT, 86_400.0), rg.after_429(Cooldown(), HIT, None),
+               rg.after_429(rg.after_429(Cooldown(), HIT, None), HIT + timedelta(seconds=30), 600.0),
+               rg.after_429(Cooldown(), HIT, 30.0)]
+    probe = rg.decide(rg.after_429(Cooldown(), HIT, 60.0), HIT + timedelta(minutes=2), "w").new
+    records += [probe, rg.after_answer(probe, HIT + timedelta(minutes=2, seconds=5), "w")]
+    for record in records:
+        assert watchdog._hold_inconsistency(Cooldown.parse(record.to_dict()), at) is None, record
+
+
+def _with_notice(world):
+    """A pause notice opened by an earlier paused run."""
+    world.running_worker()
+    assert world.supervise(after_run_id=None).verdict == "paused"
+    assert world.titles() == [sup.PAUSE_TITLE]
+
+
+@pytest.mark.parametrize("how", ["stopped", "expired", "inactive"])
+def test_no_running_monitor_closes_the_notice_without_claiming_checks_resumed(how):
+    world = HeldWorld()
+    _with_notice(world)
+    real = _monitor("Gone", until=world.now + timedelta(days=1), interval=5)
+    real.created_at = world.now - timedelta(days=10)
+    if how == "stopped":
+        real.stop(world.now - timedelta(minutes=5))
+    elif how == "expired":
+        real.expire(world.now - timedelta(minutes=5))
+    else:                                      # still ACTIVE, but past its end time
+        real.monitor_until = world.now - timedelta(minutes=5)
+    assert not real.is_running(world.now)
+    world.monitors, world.states = [real], {}
+    assert world.supervise(after_run_id=None).verdict == "idle"
+    assert world.titles() == [] and world.titles("closed") == [sup.PAUSE_TITLE]
+    closing = world.comments[-1][1]
+    assert "does not mean checks resumed" in closing and "running again" not in closing
+    assert len(world.mail) == 1                                       # only the pause notice
+
+
+def test_a_healthy_snapshot_without_a_check_after_the_429_keeps_the_notice_open():
+    """'Not stale' alone is no evidence: successes from before the 429 can
+    still be inside the stale limit."""
+    world = HeldWorld()
+    _with_notice(world)
+    for monitor_id in world.states:
+        world.states[monitor_id].last_success_at = HIT - timedelta(seconds=30)   # before the 429
+    world.now = HIT + timedelta(minutes=5)                                        # recent enough
+    assert world.supervise(after_run_id=None).verdict == "healthy"
+    assert world.titles() == [sup.PAUSE_TITLE]
+    assert any("kept open" in line for line in world.log)
+
+
+def test_a_check_after_the_429_closes_the_notice_as_resumed():
+    world = HeldWorld()
+    _with_notice(world)
+    for monitor in world.monitors:
+        world.check(monitor.id)
+    assert world.supervise(after_run_id=None).verdict == "healthy"
+    assert world.titles("closed") == [sup.PAUSE_TITLE]
+    assert "checks are running again" in world.comments[-1][1]
+
+
+@pytest.mark.parametrize("listing", ["not_a_list", "too_many"])
+def test_no_pause_email_unless_the_open_issues_were_listed_with_certainty(listing):
+    """A malformed or truncated listing must not read as 'no notice yet':
+    that would send a new notice and email on every run."""
+    world = HeldWorld()
+    world.running_worker()
+    real_api = world.api
+
+    def api(path, *, method="GET", data=None):
+        if path.startswith("/issues?state=open"):
+            if listing == "not_a_list":
+                return {"message": "Server Error"}
+            return [{"number": 9000 + i, "title": "other", "user": {"login": "someone"}} for i in range(100)]
+        return real_api(path, method=method, data=data)
+    world.api = api
+    for _ in range(3):
+        assert world.supervise(after_run_id=None).verdict == "paused"
+        world.sleep(30 * 60)
+    assert world.mail == [] and world.issues == []
+    assert sum("no email sent" in line for line in world.log) == 3
