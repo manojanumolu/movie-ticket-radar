@@ -896,6 +896,16 @@ HISTORY_WINDOW = timedelta(days=14)
 _owner_of: dict[str, str] = {}
 
 
+def _retry_transaction(exc: "fs.FirestoreError") -> bool:
+    """Whether a failed worker transaction is begun again: a conflict or a
+    transient failure — but never ``RESOURCE_EXHAUSTED``. A spent daily
+    quota does not come back within the seconds of backoff, and every retry
+    is more billed reads; the caller sees the error at once (the worker loop
+    then waits, :func:`monitor.worker.run_loop`; the BookMyShow gate fails
+    closed)."""
+    return (exc.conflict or exc.transient) and exc.reason != "RESOURCE_EXHAUSTED"
+
+
 class _FirestoreStore:
     """``uid`` set: the signed-in person's store — queries are filtered on
     their UID *and* every document that comes back is re-checked, so even a
@@ -1369,7 +1379,7 @@ class _FirestoreStore:
                     self.client.rollback(tx)
             except fs.FirestoreError as exc:
                 self.client.rollback(tx)
-                if attempt < self.STATE_SAVE_ATTEMPTS and (exc.conflict or exc.transient):
+                if attempt < self.STATE_SAVE_ATTEMPTS and _retry_transaction(exc):
                     fs._sleep(fs.backoff_delay(attempt))
                     continue
                 raise
@@ -1409,7 +1419,7 @@ class _FirestoreStore:
                         self.client.rollback(tx)
                 except fs.FirestoreError as exc:
                     self.client.rollback(tx)
-                    if attempt < self.STATE_SAVE_ATTEMPTS and (exc.conflict or exc.transient):
+                    if attempt < self.STATE_SAVE_ATTEMPTS and _retry_transaction(exc):
                         fs._sleep(fs.backoff_delay(attempt))
                         continue
                     raise
@@ -1473,7 +1483,7 @@ class _FirestoreStore:
                 return new
             except fs.FirestoreError as exc:
                 self.client.rollback(tx)
-                if attempt < self.WORKER_DOC_ATTEMPTS and (exc.conflict or exc.transient):
+                if attempt < self.WORKER_DOC_ATTEMPTS and _retry_transaction(exc):
                     fs._sleep(fs.backoff_delay(attempt))
                     continue
                 raise

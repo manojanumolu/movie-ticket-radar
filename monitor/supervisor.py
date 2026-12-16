@@ -46,6 +46,18 @@ A scheduled run (no ``after_run_id``) is the backstop for a worker that died
 without reaching its final step (a lost runner): it does the same when a
 running monitor has gone :func:`monitor.watchdog.stale_after` without a
 check, and exits at once otherwise.
+
+A BookMyShow pause is not an outage. While the shared cooldown
+(``worker_runtime/bookmyshow_cooldown``) holds every request after an HTTP
+429 — up to seven days — no check can succeed. When monitors look overdue
+and a worker run is in progress, the supervisor reads that one document
+(:func:`monitor.watchdog.provider_hold`); if a valid pause explains every
+overdue monitor (:func:`monitor.watchdog.hold_explains`), it reports
+``paused`` at once, announces the pause once per 429 through its own
+bot-owned issue and email, and stops. It never reports a pause without a
+running worker (recovery dispatch works as before), nor on a missing,
+corrupt, unreadable or expired pause, nor for a monitor that was already
+stale when the 429 arrived. Healthy snapshots do not read the document.
 """
 
 from __future__ import annotations
@@ -88,6 +100,12 @@ CRASH_LOOP = 3
 CRASH_LOOP_WINDOW = timedelta(hours=1)
 
 OUTAGE_TITLE = "TicketRadar alert: monitoring has stopped — no BookMyShow checks are running"
+PAUSE_TITLE = "TicketRadar notice: BookMyShow has paused checks (HTTP 429 rate limit)"
+#: Identifies the 429 a pause notice announces: one notice per pause.
+PAUSE_MARKER = "<!-- ticketradar-bookmyshow-pause:{} -->"
+#: While monitors are overdue without an explaining pause, the shared pause
+#: is read again at most this often (a 429 may arrive mid-supervision).
+HOLD_REREAD = timedelta(minutes=5)
 #: Only an issue this workflow's token opened counts. The repository is
 #: public: anyone may open an issue with the same title, and one that counted
 #: would make the supervisor believe an alert was already sent and stay quiet.
@@ -100,13 +118,13 @@ Snapshot = tuple[list, dict, set]
 
 @dataclass
 class Outcome:
-    verdict: str                     # idle | healthy | recovered | outage | degraded | unknown
+    verdict: str                     # idle | healthy | recovered | paused | outage | degraded | unknown
     recoveries: int = 0
     notes: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
-        return self.verdict in {"idle", "healthy", "recovered"}
+        return self.verdict in {"idle", "healthy", "recovered", "paused"}
 
 
 def _successor_vouches(snapshot, unknown: set[str], health, successors: list, at: datetime) -> bool:
@@ -287,19 +305,25 @@ def _newest_success(snapshot: Snapshot, running: list) -> datetime | None:
 # ──────────────────────────────────────────────────────────────────────────
 # Alerting
 # ──────────────────────────────────────────────────────────────────────────
-def _open_issue(api: Api) -> dict | None:
+def _open_issues(api: Api) -> dict[str, dict]:
+    """The open bot-owned outage and pause issues, by title (one scan)."""
+    found: dict[str, dict] = {}
     for page in range(1, 6):
         issues = api(f"/issues?state=open&per_page=100&page={page}")
         if not isinstance(issues, list):
-            return None
+            return found
         for issue in issues:
-            if (isinstance(issue, dict) and issue.get("title") == OUTAGE_TITLE
+            if (isinstance(issue, dict) and issue.get("title") in (OUTAGE_TITLE, PAUSE_TITLE)
                     and (issue.get("user") or {}).get("login") == ISSUE_BOT
                     and "pull_request" not in issue):
-                return issue
+                found.setdefault(issue["title"], issue)
         if len(issues) < 100:
-            return None
-    return None
+            return found
+    return found
+
+
+def _open_issue(api: Api, title: str = OUTAGE_TITLE) -> dict | None:
+    return _open_issues(api).get(title)
 
 
 def _recipients(snapshot: Snapshot | None, at: datetime, operator: Callable[[], str]) -> list[str]:
@@ -344,10 +368,22 @@ def _alert(api: Api, notify, recipients: list[str], body: str, say) -> None:
 
 def _resolve(api: Api, notify, recipients: list[str], checked: datetime | None, say) -> None:
     try:
-        existing = _open_issue(api)
+        issues = _open_issues(api)
     except Exception as exc:  # noqa: BLE001
         say(f"::warning::[supervisor] could not look for an open outage issue ({_detail(exc)})")
         return
+    notice = issues.get(PAUSE_TITLE)
+    if notice is not None:
+        # The pause is over and checks are running: close quietly (the
+        # pause email said checks resume on their own).
+        try:
+            api(f"/issues/{notice['number']}/comments", method="POST",
+                data={"body": "Checks are running again; this pause notice is closed."})
+            api(f"/issues/{notice['number']}", method="PATCH", data={"state": "closed"})
+            say(f"[supervisor] closed pause notice #{notice['number']}")
+        except Exception as exc:  # noqa: BLE001
+            say(f"::warning::[supervisor] could not close pause notice ({_detail(exc)})")
+    existing = issues.get(OUTAGE_TITLE)
     if existing is None:
         return
     when = f"{fmt_datetime(checked)} IST" if checked else "now"
@@ -382,6 +418,60 @@ def _outage_body(*, baseline: datetime, after_run: dict | None, runs: list[dict]
     lines += ["", "Start a check from the app (or run the BookMyShow monitor workflow) and look at BookMyShow "
               "yourself meanwhile. This issue closes itself when checks resume."]
     return "\n".join(lines)
+
+
+def _announce_pause(api: Api, notify, recipients: list[str], hold, say) -> None:
+    """One notice per pause (per recorded 429): a bot-owned issue whose body
+    names the 429, and one email. A notice already naming this 429 sends
+    nothing. If GitHub cannot record the notice, no email is sent either:
+    without the record a later run could not tell it was sent."""
+    marker = PAUSE_MARKER.format(hold.last_429_at.isoformat())
+    until = f"{fmt_datetime(hold.until)} IST"
+    text = "\n".join([
+        f"BookMyShow answered HTTP 429 (rate limited) at {fmt_datetime(hold.last_429_at)} IST and asked "
+        f"TicketRadar to wait until {until}.",
+        "",
+        "The monitoring worker is running and respects that pause, so no monitor is checked until it ends. "
+        "Checks resume automatically afterwards.",
+        "",
+        "Ticket availability is UNKNOWN during the pause: this is not a 'no tickets' result. Look at "
+        "BookMyShow yourself meanwhile if a release matters to you.",
+        "",
+        "If checks have not resumed within the usual grace period after the pause ends, the normal outage "
+        "alert follows. This notice closes itself when checks resume.",
+    ])
+    try:
+        existing = _open_issue(api, PAUSE_TITLE)
+        if existing is not None and marker in (existing.get("body") or ""):
+            say(f"[supervisor] pause notice #{existing.get('number')} already announces this pause; no repeat email")
+            return
+        if existing is not None:
+            api(f"/issues/{existing['number']}", method="PATCH", data={"body": f"{text}\n\n{marker}"})
+            say(f"[supervisor] updated pause notice #{existing['number']} for a new pause")
+        else:
+            created = api("/issues", method="POST", data={"title": PAUSE_TITLE, "body": f"{text}\n\n{marker}"})
+            say(f"[supervisor] opened pause notice #{(created or {}).get('number')}")
+    except Exception as exc:  # noqa: BLE001 - no record, no email: it could not be deduplicated
+        say(f"::warning::[supervisor] could not record the pause notice ({_detail(exc)}); no email sent")
+        return
+    _email(notify, recipients, f"TicketRadar: BookMyShow has paused checks until {until}", text, say)
+
+
+def _paused(snapshot: Snapshot | None, unknown: set[str], health: Health | None, successors: list,
+            hold, at: datetime) -> bool:
+    """Every running monitor that is due and unproven is explained by the
+    shared BookMyShow pause, with a successor worker in progress."""
+    from monitor.watchdog import hold_explains
+
+    if snapshot is None or unknown or health is None or health.settled or not successors or hold is None:
+        return False
+    _, states, _ = snapshot
+    for monitor in health.pending + health.overdue:
+        state = states.get(monitor.id)
+        since = (state.last_success_at if state else None) or monitor.created_at
+        if not hold_explains(hold, since, monitor.interval_minutes, at):
+            return False
+    return True
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -423,7 +513,9 @@ def _degraded(api: Api, notify, recipients: list[str], unknown: set[str], say) -
 def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot],
               notify: Callable[[str, str, str], None], operator: Callable[[], str],
               now: Callable[[], datetime] = now_ist, sleep: Callable[[float], None] = time.sleep,
-              say: Callable[[str], None] = print) -> Outcome:
+              say: Callable[[str], None] = print, cooldown: Callable[[], Any] | None = None) -> Outcome:
+    """``cooldown`` reads the shared BookMyShow pause document (raw); None
+    never reads it (no pause is ever reported)."""
     started = now()
     after_run: dict | None = None
     if after_run_id:
@@ -463,6 +555,8 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
     looping = False
     snapshot = None
     health: Health | None = None
+    hold_read_at: datetime | None = None
+    hold = None
     while True:
         at = now()
         snapshot = _read(read, say)
@@ -521,6 +615,27 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
                     say(f"[supervisor] healthy: worker {_describe(successors, 1)} is running and no monitor "
                         f"is due a check before {fmt_datetime(health.next_due)} IST")
                     return outcome
+                if (cooldown is not None and successors and snapshot is not None and not unknown
+                        and health is not None and not health.settled
+                        and (hold_read_at is None or at - hold_read_at >= HOLD_REREAD)):
+                    from monitor.watchdog import provider_hold
+
+                    hold, hold_read_at = provider_hold(cooldown, at, say, "supervisor"), at
+                    if _paused(snapshot, unknown, health, successors, hold, at):
+                        outcome.verdict = "paused"
+                        due = len(health.pending) + len(health.overdue)
+                        if hold.until > at:
+                            say(f"::notice::[supervisor] paused by BookMyShow: HTTP 429 at "
+                                f"{fmt_datetime(hold.last_429_at)} IST, requests held until "
+                                f"{fmt_datetime(hold.until)} IST; worker {_describe(successors, 1)} is running "
+                                f"and respects it ({due} monitor(s) due). Not an outage.")
+                            _announce_pause(api, notify, _recipients(snapshot, at, operator), hold, say)
+                        else:
+                            say(f"::notice::[supervisor] the BookMyShow pause ended at {fmt_datetime(hold.until)}"
+                                f" IST; worker {_describe(successors, 1)} is running and {due} monitor(s) "
+                                "are within their grace for a first check. The watchdog and the next "
+                                "scheduled supervisor alert if none arrives.")
+                        return outcome
                 say(f"[supervisor] waiting: {_describe(active, 2)}")
         if health is not None and health.overdue and at >= kicked_until:
             say(f"[supervisor] {len(health.overdue)} running monitor(s) overdue a successful check")
@@ -555,7 +670,7 @@ def _operator() -> str:
 
 
 def main() -> int:
-    from monitor.watchdog import _read_store
+    from monitor.watchdog import _read_cooldown, _read_store
 
     token, repo = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
     if not token or not repo:
@@ -564,7 +679,7 @@ def main() -> int:
     raw = (os.environ.get("AFTER_RUN_ID") or "").strip()
     after = int(raw) if raw.isdigit() else None
     outcome = supervise(after_run_id=after, api=github(token, repo), read=lambda: _read_store(now_ist()),
-                        notify=_notify, operator=_operator)
+                        notify=_notify, operator=_operator, cooldown=_read_cooldown)
     print(f"[supervisor] verdict={outcome.verdict} recoveries={outcome.recoveries}")
     return 0 if outcome.ok else 1
 

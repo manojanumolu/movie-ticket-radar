@@ -13,7 +13,8 @@ and its API. If GitHub Actions itself is down, nothing here can tell you.
 ## What counts as an outage
 
 * A running monitor whose last check is older than three of its intervals
-  (never less than 20 minutes).
+  (never less than 20 minutes), unless a BookMyShow pause explains it (see
+  "A BookMyShow pause is not an outage" below).
 * Firestore unreadable by the watchdog for about a minute (the client's own
   retries, then two more full attempts 20 s and 40 s apart). A refused
   credential (HTTP 401/403) is not retried.
@@ -26,6 +27,56 @@ skipped, counted in a `::warning::`, and never treated as stopped, checked or
 recovered: while an affected monitor's record is unreadable the episode stays
 open and each run fails with a warning. The worker skips such a record too,
 so it is not being checked; the watchdog reports it only in the run log.
+
+### A BookMyShow pause is not an outage
+
+After an HTTP 429 the shared request gate holds every BookMyShow request
+until the pause in `worker_runtime/bookmyshow_cooldown` ends — honouring a
+`Retry-After` of up to seven days. No check can run meanwhile, so check times
+stop moving. The watchdog and the supervisor (`monitor/supervisor.py`)
+therefore read that one document, only when a monitor already looks stale or
+overdue (a healthy run reads nothing extra), and treat a monitor as **paused
+by BookMyShow**, not stale, only when all of these hold:
+
+* a worker run is `in_progress` (GitHub's run list);
+* the document is readable and is a pause the gate wrote: `open`, with a
+  `last_429_at` not in the future (two minutes of clock skew allowed) and an
+  `until` at most seven days (plus that skew) after it;
+* the monitor was not already stale when the 429 arrived — a gap that began
+  before the pause is not BookMyShow's doing;
+* the pause is still in force, or ended less than the monitor's ordinary
+  limit ago (the same `max(20 min, 3 × interval)`), giving the recovered
+  worker time for a first check.
+
+Anything else keeps the ordinary behaviour: no running worker (the supervisor
+dispatches a recovery as usual; the watchdog sends its outage email), a
+missing, corrupt, unreadable or implausible document, a pause that ended
+longer ago than the grace, an unreadable monitor record. Neither job writes to
+Firestore or contacts BookMyShow.
+
+What you see during a pause:
+
+* The watchdog sends nothing and logs a `::notice::` with the count of paused
+  monitors and when the pause ends.
+* The supervisor ends at once with verdict `paused` (a successful run)
+  instead of waiting out its 15-minute window, and announces the pause once
+  per 429: an issue titled `TicketRadar notice: BookMyShow has paused checks
+  (HTTP 429 rate limit)`, created by `github-actions[bot]`, whose body names
+  the 429's time in a hidden marker, plus one email (`TicketRadar: BookMyShow
+  has paused checks until <time> IST`) to the operator and the ALLU watch's
+  address. Later runs during the same pause find the marker and send
+  nothing; a new 429 updates the same issue and sends one more email. If
+  GitHub cannot record the notice, no email is sent (it could not be
+  deduplicated). The notice says ticket availability is unknown — never that
+  there are no tickets — and closes itself, without another email, when a
+  scheduled or handover run finds checks running again.
+* A pause that has just ended within the grace gives verdict `paused` without
+  a new notice. If monitors are still unchecked after the grace, the ordinary
+  outage issue and emails follow.
+
+Cost: one extra document read per watchdog or supervisor run that finds
+stale monitors with a worker running; at most one per five minutes while a
+supervisor keeps polling without an explaining pause.
 
 If running monitors stop again after a recovery email whose delivery is
 uncertain, that is a new episode with a new outage email: the operator may
