@@ -434,10 +434,22 @@ INCONSISTENT = {
 }
 
 
-def test_the_inconsistent_records_still_parse():
-    """They are 'corrupt but parseable': Cooldown.parse accepts every one."""
-    for raw in INCONSISTENT.values():
-        assert Cooldown.parse(raw).open
+#: Records the parser itself now refuses (an open episode missing what
+#: after_429 always writes); the rest parse and are caught by the health
+#: checks' own consistency rule.
+REFUSED_AT_PARSE = {"strikes_missing", "strikes_zero", "pause_s_missing", "pause_s_zero",
+                    "until_before_429", "until_equals_429", "only_open_and_until"}
+
+
+def test_inconsistent_records_are_refused_at_parse_or_by_the_health_rule():
+    from platforms.request_gate import CorruptState
+
+    for name, raw in INCONSISTENT.items():
+        if name in REFUSED_AT_PARSE:
+            with pytest.raises(CorruptState):
+                Cooldown.parse(raw)
+        else:
+            assert watchdog._hold_inconsistency(Cooldown.parse(raw), T0) is not None, name
 
 
 @pytest.mark.parametrize("case", sorted(INCONSISTENT))
@@ -446,7 +458,8 @@ def test_an_inconsistent_pause_record_never_hides_an_outage(case):
     world.running_worker()
     assert world.supervise(after_run_id=None).verdict == "outage"
     assert sup.OUTAGE_TITLE in world.titles() and sup.PAUSE_TITLE not in world.titles()
-    assert any("inconsistent" in line for line in world.log)
+    assert any("inconsistent" in line or "could not read the shared BookMyShow pause" in line
+               for line in world.log)
     result = watch(cooldown=INCONSISTENT[case])
     assert result.outbox == ["TicketRadar monitoring is interrupted"]
 

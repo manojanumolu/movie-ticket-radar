@@ -182,6 +182,8 @@ def _hold_inconsistency(view, at: datetime) -> str | None:
         return "pause length out of range"
     if view.until <= view.last_429_at:
         return "pause ends before the 429"
+    if view.hold_started_at is not None and view.hold_started_at > view.last_429_at:
+        return "hold began after its latest 429"
     if view.last_429_at > at + HOLD_SKEW:
         return "429 recorded in the future"
     if (view.until - view.last_429_at).total_seconds() > view.pause_s + 1:
@@ -198,7 +200,8 @@ def hold_explains(hold, since: datetime | None, interval_minutes: int, at: datet
     if hold is None or since is None:
         return False
     limit = stale_after(interval_minutes)
-    if hold.last_429_at - since > limit:
+    began = hold.hold_started_at or hold.last_429_at
+    if began - since > limit:
         return False
     return at - hold.until <= limit
 

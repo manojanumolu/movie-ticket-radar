@@ -268,7 +268,8 @@ def test_held_segment_capacity_counts(firestore_worker, monkeypatch, capsys):
         w.seed(monitor, checked=True)
     _assert_allu_dolby_is_five_minutes(monitors)
     w.docs.setdefault("worker_runtime", {})[COOLDOWN_DOC] = Cooldown(
-        until=w.now + timedelta(days=1), open=True, strikes=2, pause_s=86400).to_dict()
+        until=w.now + timedelta(days=1), open=True, strikes=2, pause_s=86400,
+        last_429_at=w.now, hold_started_at=w.now).to_dict()
     reset_memory()
     clock = Clock(w.now)
     w.reset()

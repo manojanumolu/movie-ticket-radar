@@ -480,11 +480,16 @@ def _announce_pause(api: Api, notify, recipients: list[str], hold, say) -> None:
     supervisor workflow's single concurrency group keeps two runs from
     racing to create the notice. Closing the notice by hand during a pause
     lets the next run open a new one with one more email."""
-    marker = PAUSE_MARKER.format(hold.last_429_at.isoformat())
+    started = hold.hold_started_at or hold.last_429_at
+    # Keyed on the continuous hold's start: a 429 that renews the same pause
+    # (the recovery probe refused again) is the same pause, not a new one.
+    marker = PAUSE_MARKER.format(started.isoformat())
     until = f"{fmt_datetime(hold.until)} IST"
+    renewed = (f" BookMyShow has held requests since {fmt_datetime(started)} IST; it renewed the pause at "
+               f"{fmt_datetime(hold.last_429_at)} IST." if started < hold.last_429_at else "")
     text = "\n".join([
         f"BookMyShow answered HTTP 429 (rate limited) at {fmt_datetime(hold.last_429_at)} IST and asked "
-        f"TicketRadar to wait until {until}.",
+        f"TicketRadar to wait until {until}.{renewed}",
         "",
         "The monitoring worker is running and respects that pause, so no monitor is checked until it ends. "
         "Checks resume automatically afterwards.",
@@ -498,7 +503,15 @@ def _announce_pause(api: Api, notify, recipients: list[str], hold, say) -> None:
     try:
         existing = _open_issues(api, strict=True).get(PAUSE_TITLE)
         if existing is not None and marker in (existing.get("body") or ""):
-            say(f"[supervisor] pause notice #{existing.get('number')} already announces this pause; no repeat email")
+            if text not in (existing.get("body") or ""):
+                # The same pause, renewed: keep the notice's end time true,
+                # without another email.
+                api(f"/issues/{existing['number']}", method="PATCH", data={"body": f"{text}\n\n{marker}"})
+                say(f"[supervisor] pause notice #{existing.get('number')} updated: the same pause was renewed; "
+                    "no repeat email")
+            else:
+                say(f"[supervisor] pause notice #{existing.get('number')} already announces this pause; "
+                    "no repeat email")
             return
         if existing is not None:
             api(f"/issues/{existing['number']}", method="PATCH", data={"body": f"{text}\n\n{marker}"})
