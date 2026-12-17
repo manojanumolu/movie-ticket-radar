@@ -900,7 +900,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         say(f"budget: {used} of {budget} request(s) planned; next sync's budget {extra['request_budget']}"
             + (f"; cooldown until {to_iso(finished + RATE_LIMIT_COOLDOWN)[:16]}" if throttled else ""))
     say(f"outcome: {status.value} — listed {len(entries)}, planned {len(pending) if detail else 0}, "
-        f"requests {used}, complete {detailed}, partial {partial}, failed {failed}, "
+        f"planned requests {used}, complete {detailed}, partial {partial}, failed {failed}, "
         f"deferred {deferred + waiting}, overdue {overdue}"
         + (", rate limited by BookMyShow" if throttled else "")
         + (", held by the shared gate" if held is not None and not throttled else ""))
