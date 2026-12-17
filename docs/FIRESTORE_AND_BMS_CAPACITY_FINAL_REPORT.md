@@ -126,7 +126,7 @@ Measured on a simulated day (`tests/test_live_poll.py`; five monitors `[2,5,5,10
 | Worst modeled: incompatible keys, 2 retries, discovery | ≈ 26,754 | ≈ 8,246 |
 | Full day held by BookMyShow | ≈ 22,150 | ≈ 12,850 |
 | Recovery from a pause | normal + ≈ 21 | as normal |
-| Dead-worker outage day | ≈ 3,341 + supervisor ≈ 1,360 + watchdog 480 ≈ 5,200 | large |
+| Dead-worker outage day (dashboard ≈ 2,725 incl. overdue re-reads, supervisor ≈ 1,360, watchdog 480) | ≈ 4,565 | large |
 
 Writes are unchanged (about 2,472/day).
 
