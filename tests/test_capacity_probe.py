@@ -283,3 +283,34 @@ def test_held_segment_capacity_counts(firestore_worker, monkeypatch, capsys):
     assert (reads, w.writes(), w.gate_writes(), result.ticks) == (610, 0, 0, 100)
     assert not session.calls
     assert sum(r.fetches for r in result.reports) == sum(len(r.checked) for r in result.reports) == 0
+
+
+def test_mixed_segment_with_real_discovery_capacity_counts(firestore_worker, monkeypatch, capsys):
+    """The mixed workload with the real sibling discovery instead of the
+    fixture's stub: what discovery adds to a segment's Firestore cost. The
+    fake BookMyShow answers every request with an empty listing payload, so
+    discovery finds nothing new — its bookkeeping reads are what is counted."""
+    from monitor import discovery
+
+    w = firestore_worker
+    provider, session = _fake_bms_provider()
+    monkeypatch.setattr(checker, "fetch_listing", real_fetch_listing)
+    monkeypatch.setattr(checker, "get_provider", lambda _slug: provider)
+    monkeypatch.setattr(discovery, "get_provider", lambda _slug: provider, raising=False)
+    monkeypatch.setattr(checker, "discover_siblings", discovery.discover_siblings)
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **_kwargs: "firestore")
+    for i, interval in enumerate([2, 5, 5, 10, 10]):
+        w.seed(_capacity_monitor(f"Capacity {i}", until=w.now + timedelta(days=2), interval=interval, index=i),
+               checked=False)
+    clock = Clock(w.now)
+    reset_memory()
+    w.reset()
+    result = worker.run_loop(max_minutes=50, poll_seconds=30, use_git=False, chain=False,
+                             clock=clock, sleeper=clock.sleep, notifier=lambda m, c: None)
+    reads = _read_total(w)
+    worker_docs = sum(p.startswith("/worker_runtime/") and not p.endswith(COOLDOWN_DOC) for p in w.get_paths())
+    with capsys.disabled():
+        print(f"CAPACITY mixed+discovery reads={reads} writes={w.writes()} ticks={result.ticks} "
+              f"bms_http_requests={len(session.calls)} discovery_doc_gets={worker_docs}")
+    assert result.failed_ticks == 0
+    assert (reads, w.writes()) == (601, 85)       # +70 reads a segment over the stubbed 531

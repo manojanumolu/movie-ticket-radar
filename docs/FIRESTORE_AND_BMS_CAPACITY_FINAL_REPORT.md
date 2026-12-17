@@ -38,7 +38,7 @@ The stored ceiling of 10 that this defect produced persists in `data/catalogue.j
 
 The catalogue itself is a committed file, not Firestore. Four syncs a day at the current learned ceiling (about 10–20 requests) cost about 44–84 reads/day; at `BUDGET_MAX` (160) the theoretical maximum is 644.
 
-### Daily projections including the catalogue
+### Daily projections including the catalogue (superseded by "Capacity accounting rebuilt", below)
 
 | Scenario | Reads/day | Writes/day | Margin to 35,000 |
 |---|---:|---:|---:|
@@ -50,6 +50,56 @@ The catalogue itself is a committed file, not Firestore. Four syncs a day at the
 | Idle day (no running monitor) | well under 1,000 plus dashboard page loads | ≈0 | — |
 
 The worst modeled normal case has almost no margin and can exceed 35,000 once discovery, extra dashboard tabs or a larger catalogue budget are added. Running fewer monitors, or keeping retries rare, keeps it inside; nothing in this pass changed intervals.
+
+## Capacity accounting rebuilt (review pass, 17 December 2026)
+
+An independent review recalculated about 34,978 reads/day against the 35,000 target and listed omitted activity. This section replaces the earlier projections. Every per-operation count below is **measured offline** on the repository's Firestore fakes (`tests/test_capacity_probe.py`, `tests/test_capacity_accounting.py`, `tests/test_catalogue_capacity.py`, `tests/test_bookmyshow_pause_health.py`); every daily figure is a **projection** from those counts and the stated assumptions. There is no production measurement.
+
+### Measured per operation
+
+| Operation | Reads | Writes | Source |
+|---|---:|---:|---|
+| Worker segment, 5 monitors `[2,5,5,10,10]`, compatible keys, no retries, discovery stubbed | 531 | 85 | capacity probe |
+| Same, with the real sibling discovery (its listing re-reads fail in the fixture: an upper bound) | 601 | 85 | `test_mixed_segment_with_real_discovery_capacity_counts` |
+| Same, incompatible keys, 2 transient retries per fetch, discovery stubbed | 666 | 85 | capacity probe |
+| Worker segment during a confirmed hold | 610 | 0 | capacity probe |
+| Handover / scheduled supervisor / watchdog snapshot, healthy | 10 each | 0 | capacity probe |
+| Same during a valid hold (handover, scheduled, watchdog) | 11 / 21 / 11 | 0 | pause-health tests |
+| Scheduled supervisor, dead worker, both recoveries die | 220 | 0 | pause-health tests |
+| Dashboard page load (5 monitors, 5 states, newest 50 history, settings) | 61 | 0 | accounting tests |
+| Dashboard live panel tick (every 30 s while a tab is open) | 5 | 0 | accounting tests |
+| A second load in the same interaction (cached) | 0 | 0 | accounting tests |
+| History line with its de-duplication (≤ 8 read by design; 3 in the fixture) | ≤ 8 | 1 | accounting tests |
+| History read when its range index is missing (fallback) | the whole history (200 in the fixture) | 0 | accounting tests |
+| Catalogue / resolve / diagnostics CLI permit (`ratelimit.require`) | 1 | 1 | accounting tests |
+| Catalogue sync, per BookMyShow request sent / during a pause / recovering (6 requests) / 429 after 2 answers | 1 / 1 / 14 / 4 | 0 / 0 / 7 / 1 | catalogue capacity tests |
+| Discovery's worker documents (config, pending) per discovery pass | 2 | ≤ 1 | accounting tests |
+
+### Assumptions (not measured)
+
+- 28.8 worker segments, 28.8 handovers, 48 scheduled supervisor and 48 watchdog runs a day.
+- One dashboard tab open all day (14,400 live-panel reads); each additional always-open tab adds 14,400. A status change triggers one full rerun (61 reads); 20 a day assumed.
+- 20 alerts or history lines a day (≤ 9 reads each).
+- Four catalogue syncs a day at the current learned ceiling of about 20 requests (≤ 88 reads, 4 writes).
+- History range index present. If it is missing, every page load reads the whole history: unbounded.
+- Firestore client retries (up to 4 attempts on transient errors) and transaction re-runs on contention (up to 4) are not added: they multiply the affected operations by up to 4 while they last. Quota exhaustion is never retried.
+
+### Projected reads per day
+
+| Scenario | Reads/day | Writes/day | Against 35,000 |
+|---|---:|---:|---|
+| Normal: compatible keys, no retries, real discovery, 1 tab | 34,506 | ≈ 2,472 | 494 under: **not a defensible margin** |
+| Same with no tab left open (page loads only) | 20,106 | ≈ 2,472 | 14,894 under |
+| Worst modeled: incompatible keys, 2 retries, discovery, 1 tab | ≈ 38,394 | ≈ 2,472 | **over by ≈ 3,394** |
+| Normal with 2 tabs open all day | ≈ 48,906 | ≈ 2,472 | **over** |
+| Full day held, 1 tab, 20 reruns | 35,106 | ≈ 4 | **over by 106** |
+| Full day held, 1 tab, no reruns | 33,886 | ≈ 4 | 1,114 under |
+| Dead-worker outage day (2 × 220, then ~20/run), 1 tab | ≈ 16,301 | 0 | under |
+| Recovery from a pause | normal + ≈ 21 (probe and ramp transactions) | + ≈ 7 | as normal |
+
+Writes stay far under 14,000 in every scenario.
+
+**Conclusion.** Capacity safety under 35,000 reads/day is **not demonstrated** for five monitors at `[2,5,5,10,10]` with a dashboard tab left open all day: the live panel alone is 14,400 reads/day per tab, and the worker with discovery is about 17,300. The target is met with margin only if no tab stays open continuously, or with fewer or slower monitors. Neither the intervals nor the live panel were changed in this pass; reducing the live panel's 30-second polling (for example 60 seconds, or polling only while a monitor is due) is a product decision for the owner.
 
 ## Runtime changes on this branch
 
