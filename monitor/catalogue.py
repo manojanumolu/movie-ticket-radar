@@ -80,6 +80,13 @@ CEILING_PROBE = 2
 #: hours between slots, so the next slot always resumes.
 RATE_LIMIT_COOLDOWN = timedelta(hours=2)
 
+#: A request the shared gate held back (nothing was sent: ``held_by_gate``)
+#: whose hold ends within this long is waited for once, then retried: after a
+#: prolonged pause the gate spaces the first reads ``RECOVERY_SPACING`` apart,
+#: and a sync that stopped there would read nothing for six hours. A longer
+#: hold stops the pass. Waiting is all it does — the gate still decides.
+HELD_WAIT_MAX = timedelta(seconds=90)
+
 #: The scheduled sync re-reads a film's complete detail only once it is this
 #: old (``DETAIL_TTL`` still decides what the app itself treats as stale), so
 #: each film is read about twice a day instead of four times: what is new,
@@ -243,7 +250,8 @@ def listings_from_entry(entry: dict[str, Any]) -> dict[str, dict[str, tuple[str,
     return out
 
 
-def read_detail(provider, movie: MovieRef, *, stop_on_rate_limit: bool = False) -> Snapshot:
+def read_detail(provider, movie: MovieRef, *, stop_on_rate_limit: bool = False,
+                holds: list | None = None) -> Snapshot:
     """The platform's default date, then the next bookable dates it names,
     up to ``DATE_SWEEP`` in all — one snapshot, its shows dated. The extra
     dates are read only when the platform lists them, and only here, on the
@@ -251,7 +259,11 @@ def read_detail(provider, movie: MovieRef, *, stop_on_rate_limit: bool = False) 
 
     ``stop_on_rate_limit`` (the scheduled sync): when the default read already
     carries a rate-limited failure (:func:`snapshot_rate_limited`), the extra
-    dates are not requested."""
+    dates are not requested.
+
+    ``holds``: a gate hold on the extra-date read (``held_by_gate``: nothing
+    was sent) is appended there, so the caller can tell it from a refusal by
+    BookMyShow; the default date's answer is kept either way."""
     snapshot = provider.fetch(movie)
     if stop_on_rate_limit and snapshot_rate_limited(snapshot):
         return snapshot
@@ -262,6 +274,8 @@ def read_detail(provider, movie: MovieRef, *, stop_on_rate_limit: bool = False) 
     try:
         more = provider.fetch(snapshot.movie, extra)
     except Exception as exc:  # noqa: BLE001 - the extra dates are a bonus; the default date's read stands
+        if holds is not None and held_by_gate(exc):
+            holds.append(exc)
         print(f"[catalogue]   {snapshot.movie.title or snapshot.movie.event_code}: "
               f"further dates {extra} not read ({type(exc).__name__}); keeping the default date")
         # The error's own text, not just its type: it is how a rate-limited
@@ -636,6 +650,15 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         _record_sync(region_slug, SyncStatus.ERROR, str(exc), mirror=mirror, platform=platform)
         return {"ok": False, "status": SyncStatus.ERROR, "message": str(exc), "movies": 0}
 
+    # One row per film: a listing that names a film twice (two groups, a
+    # repeated row) must not store it twice or read its detail twice.
+    unique: dict[str, MovieRef] = {}
+    for movie in movies:
+        unique.setdefault(movie.id, movie)
+    if len(unique) != len(movies):
+        say(f"listing named {len(movies) - len(unique)} film(s) more than once; each is kept once")
+    movies = list(unique.values())
+
     if not movies:
         say("the city listing came back empty")
         _record_sync(region_slug, SyncStatus.EMPTY, "No movies listed.", mirror=mirror, platform=platform)
@@ -692,6 +715,11 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     #: BookMyShow accepted this run (``next_budget``).
     accepted: int | None = None
     throttled = False
+    #: The shared gate held a request back (nothing sent): the pass stops,
+    #: but BookMyShow refused nothing, so the budget, its ceiling and the
+    #: catalogue's own cooldown learn nothing from it (``held_by_gate``).
+    held: BaseException | None = None
+    pending: list[dict[str, Any]] = []
     #: This sync's reads, kept for the Showtime Explorer's snapshot (below).
     read: list[Snapshot] = []
     city_read = getattr(provider, "city_snapshots", None)
@@ -748,9 +776,26 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
             # the queue (no ``detail_failed_at``) and goes first next time.
             # Refused as the run's first film, it rotates back as before.
             run_limit = budgeted and index > 0
+            holds: list = []
             try:
-                snapshot = read_detail(provider, movie, stop_on_rate_limit=True)
+                try:
+                    snapshot = read_detail(provider, movie, stop_on_rate_limit=True, holds=holds)
+                except PlatformError as exc:
+                    wait = _short_hold(exc)
+                    if wait is None:
+                        raise
+                    say(f"  {movie.title or movie.event_code}: held by the shared BookMyShow gate for "
+                        f"{wait:.0f}s ({exc}); waiting once, then retrying")
+                    provider_sleep(provider, wait)
+                    holds = []
+                    snapshot = read_detail(provider, movie, stop_on_rate_limit=True, holds=holds)
             except PlatformError as exc:
+                if held_by_gate(exc):
+                    held = exc
+                    deferred = len(pending) - index
+                    used -= cost             # nothing of this film was sent
+                    say(f"  {movie.title or movie.event_code}: {exc} — nothing sent; kept in the queue")
+                    break
                 if rate_limited(exc) and run_limit:
                     throttled, accepted = True, used - cost
                     deferred = len(pending) - index
@@ -770,7 +815,8 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 say(f"  {movie.title or movie.event_code}: unexpected {type(exc).__name__}")
                 continue
             refused = snapshot_rate_limited(snapshot)
-            _store_detail(snapshot, attempted, record_failure=not (refused and run_limit))
+            _store_detail(snapshot, attempted,
+                          record_failure=not ((refused and run_limit) or (holds and not refused)))
             # Every read is kept for the Explorer; whether a partial one may
             # replace the film's record is decided when it is published
             # (``record_explorer_snapshot``), on the Explorer's own record —
@@ -788,6 +834,16 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 throttled, accepted = True, used - cost
                 deferred = len(pending) - index - 1
                 break
+            if holds:
+                held = holds[0]
+                deferred = len(pending) - index - 1
+                say(f"  {snapshot.movie.title}: further dates held by the shared BookMyShow gate; "
+                    "the pass stops here")
+                break
+        if held is not None:
+            say(f"  held by the shared BookMyShow gate ({held}); detail pass stopped, nothing more sent; "
+                f"{deferred} movie refresh(es) wait for the next sync. No BookMyShow refusal was "
+                "recorded: the request budget is unchanged")
         if throttled:
             say(f"  rate limited by BookMyShow (HTTP 429): detail pass stopped; "
                 f"{deferred} movie refresh(es) skipped until the next sync")
@@ -802,12 +858,15 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         current = {movie_from_entry(e).id: e for e in list_entries(region_slug, platform)}
         overdue = sum(_overdue(current.get(movie_from_entry(e).id, e), finished) for e in entries)
     paused = budget == 0 and waiting > 0
-    status = SyncStatus.PARTIAL if incomplete or throttled or overdue or paused else SyncStatus.OK
+    status = (SyncStatus.PARTIAL if incomplete or throttled or overdue or paused or held is not None
+              else SyncStatus.OK)
     message = " ".join(part for part in (
         (f"Showtime details could not be fully refreshed for {incomplete} movie(s). "
          "Some theatres, formats or showtimes may be missing.") if incomplete or throttled else "",
         (f"BookMyShow rate-limited the refresh (HTTP 429); it stopped early and skipped "
          f"{deferred} movie refresh(es).") if throttled else "",
+        (f"The shared BookMyShow rate-limit gate held the refresh; {deferred} movie refresh(es) wait for "
+         "the next sync.") if held is not None and not throttled else "",
         (f"Detail refresh paused until {to_iso(cooldown_until)[11:16]} after BookMyShow rate-limited a "
          f"sync; {waiting} movie(s) wait, their stored details kept.") if paused else "",
         (f"{overdue} movie(s) have details older than {int(DETAIL_OVERDUE.total_seconds() // 3600)} h "
@@ -840,12 +899,18 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         }
         say(f"budget: {used} of {budget} request(s) planned; next sync's budget {extra['request_budget']}"
             + (f"; cooldown until {to_iso(finished + RATE_LIMIT_COOLDOWN)[:16]}" if throttled else ""))
+    say(f"outcome: {status.value} — listed {len(entries)}, planned {len(pending) if detail else 0}, "
+        f"requests {used}, complete {detailed}, partial {partial}, failed {failed}, "
+        f"deferred {deferred + waiting}, overdue {overdue}"
+        + (", rate limited by BookMyShow" if throttled else "")
+        + (", held by the shared gate" if held is not None and not throttled else ""))
     _record_sync(region_slug, status, message, movie_count=len(entries), mirror=mirror, platform=platform,
                  extra=extra)
     return {
         "ok": True,
         "status": status,
         "movies": len(entries),
+        **({"held": True, "deferred": deferred} if held is not None and not throttled else {}),
         "detailed": detailed,
         "failed": failed,
         "partial": partial,
@@ -916,6 +981,34 @@ def rate_limited(error: BaseException | str) -> bool:
     if isinstance(error, PlatformRateLimited):
         return True
     return str(error) in (_rate_limited_text(), NOT_REQUESTED_TEXT)
+
+
+def held_by_gate(error: BaseException) -> bool:
+    """Did the shared request gate hold this request back — nothing was sent
+    (``PlatformRateLimited.refused``) — as opposed to BookMyShow answering
+    HTTP 429? Both stop the pass (``rate_limited``); only BookMyShow's own
+    refusal says anything about how much BookMyShow will answer."""
+    from platforms.base import PlatformRateLimited
+
+    return isinstance(error, PlatformRateLimited) and bool(getattr(error, "refused", False))
+
+
+def _short_hold(error: BaseException) -> float | None:
+    """Seconds to wait for a gate hold that ends within ``HELD_WAIT_MAX``,
+    or None (not a gate hold, no known end, or a longer one)."""
+    if not held_by_gate(error):
+        return None
+    until = getattr(error, "until", None)
+    at = getattr(error, "at", None) or now_ist()
+    if not isinstance(until, datetime) or not isinstance(at, datetime):
+        return None
+    try:
+        seconds = (until - at).total_seconds()
+    except TypeError:
+        return None
+    if 0 < seconds <= HELD_WAIT_MAX.total_seconds():
+        return seconds + 1.0
+    return None
 
 
 def snapshot_rate_limited(snapshot: Snapshot) -> bool:
