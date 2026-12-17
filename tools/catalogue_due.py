@@ -36,6 +36,26 @@ MIN_GAP = timedelta(hours=1)
 
 #: Statuses of an attempt that read nothing: it does not complete its slot.
 FAILED = frozenset({"ERROR", "BLOCKED"})
+#: monitor.catalogue.RATE_LIMIT_COOLDOWN: after BookMyShow refused a sync,
+#: the next run inside this window would read only the listing — no use.
+RATE_LIMIT_COOLDOWN = timedelta(hours=2)
+
+
+def completed(record: dict) -> bool:
+    """Did this attempt complete its slot? Not when it failed, and not when
+    it recorded itself ``incomplete`` (interrupted, refused, failed or
+    partly read details — what it read is kept, the rest is still owed).
+    An older record without ``outcome`` that read no detail while films
+    waited is incomplete too."""
+    if str(record.get("status", "")) in FAILED:
+        return False
+    outcome = record.get("outcome")
+    if outcome is not None:
+        return outcome == "complete"
+    if record.get("status") == "PARTIAL" and not record.get("details_refreshed") \
+            and (record.get("details_waiting") or record.get("details_overdue")):
+        return False
+    return True
 
 
 def sync_times(path: Path) -> tuple[datetime | None, datetime | None]:
@@ -54,9 +74,27 @@ def sync_times(path: Path) -> tuple[datetime | None, datetime | None]:
         if at.tzinfo is None:
             continue
         tried.append(at)
-        if str(record.get("status", "")) not in FAILED:
+        if completed(record):
             done.append(at)
     return (max(done) if done else None), (max(tried) if tried else None)
+
+
+def cooldown_until(path: Path) -> datetime | None:
+    """The end of the latest catalogue cooldown after a BookMyShow refusal
+    (``sync.<city>.rate_limited_at`` + RATE_LIMIT_COOLDOWN), or None."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    ends = []
+    for record in (data.get("sync") or {}).values() if isinstance(data, dict) else ():
+        try:
+            at = datetime.fromisoformat(str(record.get("rate_limited_at")))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if at.tzinfo is not None:
+            ends.append(at + RATE_LIMIT_COOLDOWN)
+    return max(ends) if ends else None
 
 
 def last_sync(path: Path) -> datetime | None:
@@ -84,6 +122,10 @@ def is_due(path: Path, event: str, now: datetime | None = None) -> tuple[bool, s
                        "this slot is already synced")
     if tried is not None and now - tried < MIN_GAP:
         return False, f"last attempt only {now - tried} ago (< {MIN_GAP}); not reading BookMyShow again yet"
+    cooled = cooldown_until(path)
+    if cooled is not None and now < cooled:
+        return False, (f"BookMyShow refused a sync; its cooldown runs to {cooled.astimezone(timezone.utc):%H:%M}Z, "
+                       "and a run before then would read nothing but the listing")
     if done is None:
         return True, "no readable completed sync"
     return True, f"last sync {now - done} ago, before the slot that began {start:%H:%M}Z"

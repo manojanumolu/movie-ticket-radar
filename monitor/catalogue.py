@@ -459,7 +459,7 @@ def _record_sync(region_slug: str, status: SyncStatus, message: str = "",
     }
     record.update({k: previous[k] for k in CARRIED if previous.get(k) is not None})
     record.update({k: v for k, v in (extra or {}).items() if v is not None})
-    if extra is not None and extra.get("rate_limited_at") is None:
+    if extra is not None and "rate_limited_at" in extra and extra["rate_limited_at"] is None:
         record.pop("rate_limited_at", None)
     catalogue.setdefault("sync", {})[region_slug] = record
     catalogue["updated_at"] = to_iso(now_ist())
@@ -865,6 +865,11 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         current = {movie_from_entry(e).id: e for e in list_entries(region_slug, platform)}
         overdue = sum(_overdue(current.get(movie_from_entry(e).id, e), finished) for e in entries)
     paused = budget == 0 and waiting > 0
+    #: Every planned detail read was carried out (a budget's backlog is
+    #: planned for later runs and does not make a run incomplete); an
+    #: interrupted, refused, failed or partly read pass, or a cooldown run
+    #: that read nothing, did not.
+    complete = not (held is not None or throttled or failed or partial or deferred or paused)
     status = (SyncStatus.PARTIAL if incomplete or throttled or overdue or paused or held is not None
               else SyncStatus.OK)
     message = " ".join(part for part in (
@@ -914,11 +919,13 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         f"deferred {deferred + waiting}, overdue {overdue}"
         + (", rate limited by BookMyShow" if throttled else "")
         + (", held by the shared gate" if held is not None and not throttled else ""))
+    extra = {**(extra or {}), "outcome": "complete" if complete else "incomplete"}
     _record_sync(region_slug, status, message, movie_count=len(entries), mirror=mirror, platform=platform,
                  extra=extra)
     return {
         "ok": True,
         "status": status,
+        "complete": complete,
         "movies": len(entries),
         **({"held": True, "deferred": deferred} if held is not None and not throttled else {}),
         "detailed": detailed,

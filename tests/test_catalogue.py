@@ -159,7 +159,7 @@ def test_detail_throttling_keeps_the_city_and_flags_failed_and_partial_movies(ma
 
     _patch_provider(monkeypatch, Provider())
     result = catalogue.sync_region("hyderabad")
-    assert result == {"ok": True, "status": SyncStatus.PARTIAL, "movies": 2, "detailed": 0,
+    assert result == {"ok": True, "status": SyncStatus.PARTIAL, "complete": False, "movies": 2, "detailed": 0,
                       "failed": 1, "partial": 1}
     assert calls == [(movie.id, None), (movie.id, ["20260926"]), (failed_movie.id, None)]
     state = catalogue.sync_state("hyderabad")

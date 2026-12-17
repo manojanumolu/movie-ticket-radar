@@ -219,7 +219,8 @@ def test_complete_answers_are_a_complete_sync(make_monitor, monkeypatch):
     p = RealDetail([a, b], [FakeResponse(200, build_payload(shows(D1)))] * 2)
     _patch_provider(monkeypatch, p)
     result = catalogue.sync_region("hyderabad")
-    assert result == {"ok": True, "status": SyncStatus.OK, "movies": 2, "detailed": 2, "failed": 0, "partial": 0}
+    assert result == {"ok": True, "status": SyncStatus.OK, "complete": True, "movies": 2, "detailed": 2,
+                      "failed": 0, "partial": 0}
     assert catalogue.sync_state("hyderabad")["status"] is SyncStatus.OK
     assert all(not e.get("detail_incomplete") for e in catalogue.list_entries("hyderabad"))
 
@@ -251,7 +252,7 @@ def test_a_429_on_the_last_film_is_reported_as_throttled_with_nothing_skipped(ma
     movies = films(make_monitor, 3)
     _patch_provider(monkeypatch, Scripted(movies, limit_after=2))
     monkeypatch.setattr(sync_catalogue, "enabled_locations", lambda: [sync_catalogue.get_location("hyderabad")])
-    assert sync_catalogue.main([]) == 0
+    assert sync_catalogue.main([]) == 3                 # kept what it read, but did not finish
     out = capsys.readouterr().out
     # The scheduled (budgeted) sync: the last film, refused after two others
     # answered, is the run's limit — deferred to the next sync, not failed.

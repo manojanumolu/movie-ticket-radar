@@ -83,6 +83,14 @@ PAUSED = 75
 #: was sent, the request is kept, and the run reports the failure.
 UNVERIFIED_EXIT_ENV = "TICKETRADAR_UNVERIFIED_EXIT_CODE"
 UNVERIFIED = 76
+#: ...and this when a catalogue sync kept partial work but did not finish
+#: (sync_catalogue.py): its output is committed, the request stays queued.
+INCOMPLETE_EXIT_ENV = "TICKETRADAR_INCOMPLETE_EXIT_CODE"
+INCOMPLETE = 77
+#: A catalogue request that did not finish is tried again no sooner than
+#: this, and given up (reported) after this many attempts.
+RETRY_GAP = timedelta(hours=1)
+MAX_ATTEMPTS = 4
 PUSH_ATTEMPTS = 3
 
 
@@ -187,14 +195,26 @@ class Request:
     kind: str
     args: dict
     requested_at: str = ""
+    #: Unfinished attempts so far, and when the last one ended (ISO, UTC).
+    attempts: int = 0
+    last_attempt_at: str = ""
 
     @property
     def path(self) -> str:
         return f"{REQUESTS_DIR}/{self.id}.json"
 
     def to_json(self) -> str:
-        return json.dumps({"id": self.id, "kind": self.kind, "args": self.args,
-                           "requested_at": self.requested_at}, indent=2, sort_keys=True) + "\n"
+        body = {"id": self.id, "kind": self.kind, "args": self.args, "requested_at": self.requested_at}
+        if self.attempts:
+            body.update(attempts=self.attempts, last_attempt_at=self.last_attempt_at)
+        return json.dumps(body, indent=2, sort_keys=True) + "\n"
+
+    def last_attempt(self) -> datetime | None:
+        try:
+            at = datetime.fromisoformat(self.last_attempt_at)
+        except ValueError:
+            return None
+        return at if at.tzinfo is not None else None
 
 
 def parse_request(text: str, name: str) -> Request:
@@ -206,7 +226,14 @@ def parse_request(text: str, name: str) -> Request:
     args = raw.get("args")
     if not isinstance(args, dict):
         raise RequestError("a request has no arguments")
-    return Request(id=name, kind=kind, args=validate(kind, args), requested_at=str(raw.get("requested_at") or ""))
+    attempts = raw.get("attempts", 0)
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or not 0 <= attempts <= 100:
+        raise RequestError("attempts is not a small count")
+    last = raw.get("last_attempt_at") or ""
+    if not isinstance(last, str) or len(last) > 40:
+        raise RequestError("last_attempt_at is not a time")
+    return Request(id=name, kind=kind, args=validate(kind, args), requested_at=str(raw.get("requested_at") or ""),
+                   attempts=attempts, last_attempt_at=last)
 
 
 def pending(root: Path) -> list[Request]:
@@ -419,17 +446,23 @@ class Runner:
     def next_task(self) -> Request | None:
         """Requests first (oldest), then a due scheduled sync — evaluated on
         what this process last saw, then confirmed on a fresh ``main``."""
-        candidates = [r for r in pending(self.workspace) + pending(self.worktree) if r.id not in self.done]
+        candidates = [r for r in pending(self.workspace) + pending(self.worktree)
+                      if r.id not in self.done and self._ready(r)]
         if not candidates and not self._scheduled_due(self.worktree):
             return None
         self.refresh()
         for req in pending(self.worktree):
-            if req.id not in self.done:
+            if req.id not in self.done and self._ready(req):
                 return req
         if self._scheduled_due(self.worktree):
             return Request(id="", kind="catalogue", args={"city": "", "probe": False, "no_detail": False})
         self.done.update(r.id for r in candidates)        # already served (by an earlier run)
         return None
+
+    def _ready(self, req: Request) -> bool:
+        """An unfinished request waits ``RETRY_GAP`` after its last attempt."""
+        last = req.last_attempt() if req.attempts else None
+        return last is None or self.clock() - last >= RETRY_GAP
 
     # -- time --------------------------------------------------------------
     def stopped(self) -> bool:
@@ -457,6 +490,7 @@ class Runner:
         env["PYTHONUNBUFFERED"] = "1"
         env[PAUSE_EXIT_ENV] = str(PAUSED)
         env[UNVERIFIED_EXIT_ENV] = str(UNVERIFIED)
+        env[INCOMPLETE_EXIT_ENV] = str(INCOMPLETE)
         try:
             return subprocess.run([sys.executable, *argv], cwd=cwd, env=env, timeout=timeout).returncode
         except subprocess.TimeoutExpired:
@@ -486,24 +520,48 @@ class Runner:
             return code
         git = self._git()
         if req.kind in ("catalogue", "resolve"):
+            # Whatever was read is kept, finished or not.
             for path in (CATALOGUE_FILE, SHOWTIMES_FILE):
                 if (self.worktree / path).exists():
                     git("add", path)
+        # A catalogue sync that did not finish (or failed) is not counted
+        # done: its request stays queued for a later attempt.
+        unfinished = req.kind == "catalogue" and code != 0
+        kept = False
         if req.id:
-            git("rm", "-q", "--ignore-unmatch", req.path)
-            self.done.add(req.id)
+            self.done.add(req.id)            # not again in this job, either way
+            if unfinished and req.attempts + 1 < MAX_ATTEMPTS:
+                retry = Request(id=req.id, kind=req.kind, args=req.args, requested_at=req.requested_at,
+                                attempts=req.attempts + 1, last_attempt_at=self.clock().isoformat())
+                (self.worktree / req.path).write_text(retry.to_json(), encoding="utf-8")
+                git("add", req.path)
+                kept = True
+            else:
+                git("rm", "-q", "--ignore-unmatch", req.path)
         else:
             self.scheduled_tried = True
         message = {"catalogue": "chore: sync movie catalogue [skip ci]",
                    "resolve": "chore: update movie catalogue [skip ci]",
                    "diagnose": "chore: complete a BookMyShow diagnostics request [skip ci]"}[req.kind]
+        if unfinished:
+            message = "chore: sync movie catalogue (incomplete; kept what was read) [skip ci]"
         pushed = push_commit(git, message, branch=self.branch, sleep=self.sleep)
-        if code != 0 or not pushed:
+        if (code != 0 and code != INCOMPLETE) or not pushed:
             self.failures += 1
             print(f"::error::BookMyShow {req.kind} ({what}) ended with exit code {code}"
-                  + ("" if pushed else "; its result could not be pushed"), flush=True)
+                  + ("" if pushed else "; its result could not be pushed")
+                  + ("; it stays queued" if kept else ""), flush=True)
+        elif code == INCOMPLETE:
+            print(f"::warning::BookMyShow {req.kind} ({what}) incomplete: what was read is kept; "
+                  + (f"the request stays queued (attempt {req.attempts + 1} of {MAX_ATTEMPTS})" if kept
+                     else "the slot stays due" if not req.id
+                     else f"given up after {MAX_ATTEMPTS} attempts"), flush=True)
         else:
             print(f"[bms-requests] BookMyShow {req.kind} ({what}) done", flush=True)
+        if req.id and unfinished and not kept:
+            self.failures += 1
+            print(f"::error::BookMyShow {req.kind} ({what}) did not finish after {MAX_ATTEMPTS} attempts; "
+                  "it is removed from the queue", flush=True)
         return code
 
     def serve(self) -> int:

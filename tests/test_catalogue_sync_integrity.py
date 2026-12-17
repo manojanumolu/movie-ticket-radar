@@ -310,3 +310,17 @@ def test_sync_catalogue_warns_when_details_are_overdue(monkeypatch, capsys):
 def test_state_store_used_here_is_the_test_store():
     # Guard: these tests never touch a production store.
     assert isinstance(state_mod.worker_store(), state_mod._JsonStore)
+
+
+@pytest.mark.parametrize("complete,code", [(True, 0), (False, 3)])
+def test_sync_catalogue_exit_code_says_whether_the_sync_finished(monkeypatch, capsys, complete, code):
+    import sync_catalogue
+
+    monkeypatch.setattr(sync_catalogue, "sync_region", lambda *a, **k: {
+        "ok": True, "status": SyncStatus.PARTIAL, "complete": complete, "movies": 35, "detailed": 3,
+        "failed": 0, "partial": 0, "budget": 10, "planned": 9, "waiting": 29, "overdue": 25})
+    monkeypatch.setattr(ratelimit, "require", lambda name: None)
+    monkeypatch.delenv(sync_catalogue.INCOMPLETE_EXIT_ENV, raising=False)
+    assert sync_catalogue.main(["--city", "hyderabad"]) == code
+    monkeypatch.setenv(sync_catalogue.INCOMPLETE_EXIT_ENV, "77")
+    assert sync_catalogue.main(["--city", "hyderabad"]) == (0 if complete else 77)

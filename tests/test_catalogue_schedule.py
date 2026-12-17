@@ -540,3 +540,33 @@ def test_the_catalogue_sync_depends_on_no_monitor_state():
     jobs = load("catalogue-sync.yml")["jobs"]
     text = (WORKFLOWS / "catalogue-sync.yml").read_text(encoding="utf-8")
     assert "needs" not in jobs["due"] and "MONITOR" not in text and "secrets." not in text
+
+
+# ── an incomplete sync does not complete its slot ──────────────────────────
+@pytest.mark.parametrize("record,completes", [
+    ({"status": "OK", "outcome": "complete"}, True),
+    ({"status": "PARTIAL", "outcome": "complete", "details_overdue": 25}, True),     # backlog only
+    ({"status": "PARTIAL", "outcome": "incomplete", "details_refreshed": 3}, False),
+    ({"status": "PARTIAL", "details_refreshed": 0, "details_waiting": 57}, False),   # older record, read nothing
+    ({"status": "PARTIAL", "details_refreshed": 3, "details_waiting": 29}, True),    # older record, read some
+    ({"status": "EMPTY"}, True),
+    ({"status": "ERROR", "outcome": "complete"}, False),
+])
+def test_only_a_completed_attempt_completes_its_slot(tmp_path, record, completes):
+    f = tmp_path / "catalogue.json"
+    slot = due.slot_start(NOW)                                         # 13:00Z
+    write_sync(f, None, hyderabad={**record, "at": (slot + timedelta(seconds=30)).isoformat()})
+    # An hour into the same slot: a completed attempt has synced it; any
+    # other attempt leaves it due (MIN_GAP has passed).
+    assert due.is_due(f, "schedule", slot + timedelta(minutes=65))[0] is (not completes)
+
+
+def test_no_sync_is_due_inside_the_catalogue_cooldown(tmp_path):
+    f = tmp_path / "catalogue.json"
+    limited = NOW - timedelta(hours=1, minutes=10)
+    write_sync(f, None, hyderabad={"status": "PARTIAL", "outcome": "incomplete", "at": limited.isoformat(),
+                                   "rate_limited_at": limited.isoformat()})
+    assert due.is_due(f, "schedule", NOW) == (False, due.is_due(f, "schedule", NOW)[1])
+    assert "cooldown" in due.is_due(f, "schedule", NOW)[1]
+    assert due.is_due(f, "schedule", limited + due.RATE_LIMIT_COOLDOWN + timedelta(minutes=1))[0] is True
+    assert due.is_due(f, "workflow_dispatch", NOW)[0] is True       # a person's dispatch always runs

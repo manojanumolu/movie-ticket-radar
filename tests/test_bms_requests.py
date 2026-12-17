@@ -136,7 +136,7 @@ class World:
         """The runner's own subprocess, with BookMyShow and the store swapped."""
         env = {k: v for k, v in __import__("os").environ.items() if not k.startswith("GMAIL_")}
         env.update({br.PAUSE_EXIT_ENV: str(br.PAUSED), br.UNVERIFIED_EXIT_ENV: str(br.UNVERIFIED),
-                    "PYTHONUNBUFFERED": "1"})
+                    br.INCOMPLETE_EXIT_ENV: str(br.INCOMPLETE), "PYTHONUNBUFFERED": "1"})
         where = self.where if self.kind == "emulator" else str(self.gate_dir)
         return subprocess.run([sys.executable, str(Path(cwd) / "tests" / "bms_request_child.py"), self.kind,
                                where, str(self.script), str(self.log), *argv],
@@ -303,7 +303,10 @@ def test_8_a_429_met_by_the_requested_sync_holds_the_worker_and_the_next_request
     first = world.request("catalogue", city="hyderabad", no_detail=True)
     world.serve()
     assert len(world.sent()) == 1                                # the first 429: nothing more
-    assert world.stored().until is not None and first.id not in world.requests_on_main()
+    # The sync failed (its listing met the 429): the request stays queued,
+    # one attempt recorded, retried no sooner than RETRY_GAP.
+    assert world.stored().until is not None and first.id in world.requests_on_main()
+    assert json.loads(world.on_main(first.path))["attempts"] == 1
     out = _worker_reads(world, 3, _now())                        # the worker's checks: held
     assert [r[2] for r in out] == [0, 0, 0] and {r[1] for r in out} == {"held"}
     second = world.request("resolve", url="ET00439706")
@@ -592,3 +595,66 @@ def test_12e_the_runner_never_touches_the_workers_checkout(world):
     world.serve()
     assert _git(world.workspace, "status", "--porcelain") == before
     assert not (world.tmp / "bms-requests").exists()                     # the worktree is removed
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# An unfinished catalogue sync: kept output, request still owed, slot still due
+# ══════════════════════════════════════════════════════════════════════════
+def _due(world, now):
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import catalogue_due
+    finally:
+        sys.path.pop(0)
+
+    path = world.tmp / "catalogue-on-main.json"
+    path.write_text(world.on_main(br.CATALOGUE_FILE) or "", encoding="utf-8")
+    return catalogue_due.is_due(path, "worker", now)
+
+
+def test_an_incomplete_sync_keeps_its_output_its_request_and_its_slot(world):
+    # Listing and the film's base event answer; its first sibling fails
+    # three times (503): the film is read only in part.
+    world.answers(200, 200, 503, 503, 503)
+    req = world.request("catalogue", city="hyderabad")
+    start = datetime.now(timezone.utc)
+    code, runner = world.serve(now=start)
+    first = len(world.sent())
+    assert code == 0 and runner.failures == 0                       # incomplete is not a failure…
+    assert req.id in world.requests_on_main()                        # …but not done either
+    kept = json.loads(world.on_main(req.path))
+    assert kept["attempts"] == 1 and kept["last_attempt_at"]
+    catalogue = json.loads(world.on_main(br.CATALOGUE_FILE))
+    assert catalogue["sync"]["hyderabad"]["outcome"] == "incomplete"
+    assert catalogue["movies"]                                       # what was read is kept
+    assert _due(world, start + timedelta(minutes=5))[0] is False     # an attempt this hour: not yet
+    assert _due(world, start + timedelta(minutes=70))[0] is True     # but the slot is still owed
+
+    world.answers()                                                  # BookMyShow answers everything now
+    code, _ = world.serve(now=start + timedelta(minutes=10))
+    assert len(world.sent()) == first and req.id in world.requests_on_main()   # inside RETRY_GAP: untouched
+
+    code, _ = world.serve(now=start + timedelta(minutes=70))
+    assert code == 0 and req.id not in world.requests_on_main()     # finished: consumed
+    catalogue = json.loads(world.on_main(br.CATALOGUE_FILE))
+    assert catalogue["sync"]["hyderabad"]["outcome"] == "complete"
+    assert _due(world, start + timedelta(minutes=75))[0] is False    # the slot is synced
+
+
+def test_a_catalogue_request_that_never_finishes_is_given_up_and_reported(world):
+    world.answers(*([503] * 60))                                     # the listing never answers
+    req = world.request("catalogue", city="hyderabad", no_detail=True)
+    start = datetime.now(timezone.utc)
+    for attempt in range(br.MAX_ATTEMPTS):
+        code, runner = world.serve(now=start + attempt * (br.RETRY_GAP + timedelta(minutes=1)), scheduled=False)
+        assert runner.failures >= 1
+        on_main = req.id in world.requests_on_main()
+        assert on_main is (attempt + 1 < br.MAX_ATTEMPTS)
+    assert req.id not in world.requests_on_main()
+
+
+def test_a_finished_resolve_or_diagnose_request_is_consumed_as_before(world):
+    world.answers(503, 503, 503)
+    req = world.request("resolve", url="ET00439706")
+    world.serve(scheduled=False)
+    assert req.id not in world.requests_on_main()                    # only catalogue requests are retried
