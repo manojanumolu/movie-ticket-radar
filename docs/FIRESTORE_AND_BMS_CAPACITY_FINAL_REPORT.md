@@ -12,6 +12,45 @@ This pass fixed one correctness bug and closed two test gaps:
 
 Evidence is labelled throughout as **measured offline** (counted by tests on fakes), **projected** (arithmetic on measured counts plus stated assumptions) or **production** (none available).
 
+## Release-reliability pass (17 December 2026)
+
+Integration branch `claude/release-reliability-2026-12-17`: current `main` (bot data commits only since `c1893eb`), merged with `claude/firestore-bms-capacity` at `9ada0ac`, plus the fixes below. Local only; nothing here has run in production.
+
+### Catalogue sync: why it "finished in seconds" with stale data
+
+The catalogue workflow only checks the due rule and starts the worker job; the sync itself runs inside that job (`tools/bms_requests.py` → `sync_catalogue.py`). Production evidence (worker run #1400, 15 Dec 20:11 IST): the city listing was the shared gate's recovery probe after a one-day pause; the gate then spaced the next read 60 s later and held the first film's detail request. Nothing was sent, but `sync_region` treated that local hold as BookMyShow's 429: it failed the film, set the request budget and its ceiling to the minimum (8), started its own two-hour cooldown and read no film. The ceiling then grows by 2 only after 4 clean runs, so on 17 Dec each run planned 10 requests (about three films of 35) and 25 films were overdue. A full detail pass for that listing costs 145 planned requests.
+
+Fix (`monitor/catalogue.py`): a request the gate held (`PlatformRateLimited.refused`, nothing sent) is distinguished from a BookMyShow 429. A hold that ends within 90 s is waited for once and retried — the gate still decides every request. A longer hold stops the pass with nothing sent, reports PARTIAL, and changes neither the budget, the ceiling nor the catalogue cooldown, and fails no film. A genuine 429 behaves exactly as before. A film named twice in the listing is stored and read once. Each run logs an `outcome:` line; `sync_catalogue.py` warns about overdue details and gate holds.
+
+Evidence, same fixtures before and after (`tests/test_catalogue_sync_integrity.py`): with `origin/main`'s code the #1400 scenario reads 0 of 6 films and logs `next sync's budget 8; cooldown until …`; with the fix it reads 6 of 6, status OK, budget unchanged at 18. Seven of the file's 20 tests fail on the old code. The quickbook listing is one non-paginated request, so there are no continuation tokens to lose; detail reads cover at most three dates per film by design (`DATE_SWEEP`).
+
+The stored ceiling of 10 that this defect produced persists in `data/catalogue.json` until a genuine 429 or the slow ceiling probe moves it. Resetting it is a production data change and needs approval.
+
+### Additional Firestore measurements (counting fake, offline)
+
+| Operation | Reads | Writes |
+|---|---:|---:|
+| Catalogue sync, open, per BookMyShow request sent | 1 | 0 |
+| Catalogue sync during a pause (listing held) | 1 | 0 |
+| Catalogue sync recovering (probe + ramp), 6 requests | 14 | 7 |
+| Catalogue sync stopped by a 429 after 2 answers | 4 | 1 |
+| Scheduled supervisor, dead worker, both recoveries die (10 min) | 220 | 0 |
+
+The catalogue itself is a committed file, not Firestore. Four syncs a day at the current learned ceiling (about 10–20 requests) cost about 44–84 reads/day; at `BUDGET_MAX` (160) the theoretical maximum is 644.
+
+### Daily projections including the catalogue
+
+| Scenario | Reads/day | Writes/day | Margin to 35,000 |
+|---|---:|---:|---:|
+| Normal, 5 monitors, compatible keys, no retries | 31,002 + ≤84 = ≤31,086 | 2,448 | ≥3,914 |
+| Normal, worst modeled (incompatible, 2 retries) | 34,890 + ≤84 = ≤34,974 | 2,448 | ≥26 |
+| Worst modeled with the catalogue at `BUDGET_MAX` | 35,534 | 2,448 | **−534 (over)** |
+| Full day held by BookMyShow | 33,882 + 4 = 33,886 | 0 | 1,114 |
+| Dead-worker outage day (2 runs × 220, then crash-loop guard ~20/run, watchdog, one dashboard tab) | ≈16,300 | 0 | ≈18,700 |
+| Idle day (no running monitor) | well under 1,000 plus dashboard page loads | ≈0 | — |
+
+The worst modeled normal case has almost no margin and can exceed 35,000 once discovery, extra dashboard tabs or a larger catalogue budget are added. Running fewer monitors, or keeping retries rare, keeps it inside; nothing in this pass changed intervals.
+
 ## Runtime changes on this branch
 
 Base `c1893eb`; first commit `3b0407d` (earlier capacity work); this pass adds the supervisor/watchdog and transaction changes.
