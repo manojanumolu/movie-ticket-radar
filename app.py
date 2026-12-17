@@ -85,6 +85,7 @@ from platforms import PLATFORMS, is_enabled  # noqa: E402
 from platforms.http import HAS_CURL_CFFI  # noqa: E402
 from ui import account  # noqa: E402
 from ui import avatar  # noqa: E402
+from ui import live_poll  # noqa: E402
 from ui import save_errors  # noqa: E402
 from ui import detail  # noqa: E402
 from ui import explorer  # noqa: E402
@@ -248,8 +249,8 @@ def load_view(page: str = "Home"):
     wiped), and every write — starting, stopping, extending or deleting a
     monitor, saving settings, choosing an avatar — goes through a run that
     was never marked, so it is read fresh exactly as before. The rail's live
-    card is unaffected either way: it re-reads its own monitor's state on its
-    own thirty-second fragment.
+    card is unaffected either way: it re-reads the states that can have changed
+    on its own one-minute fragment (``ui.live_poll``).
     """
     needs_history = page in HISTORY_PAGES
     if st.session_state.pop(HOME_REFRESH_KEY, False):
@@ -710,9 +711,9 @@ def _home_status_changed(fresh_states: dict[str, MonitorState]) -> bool:
                                st.session_state.get(VIEW_KEY), fresh_states)
 
 
-@st.fragment(run_every=30)
+@st.fragment(run_every=live_poll.POLL_SECONDS)
 def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
-    """The rail's live region, on its own 30s cycle (DESIGN-SPEC §10).
+    """The rail's live region, waking every minute (DESIGN-SPEC §10).
 
     Everything here changes underneath an open browser: the worker runs a
     check, a theatre goes AVAILABLE, "last checked" moves. The person must
@@ -726,17 +727,31 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
     open. ``state`` is still the argument because it is what the first paint
     draws and what a read failure falls back to.
 
-    This is one document read every thirty seconds — the displayed monitor's
-    state and nothing else — over the connection pool the rest of the app
-    already uses. Not a page load: no monitors, no history, no settings, no
-    catalogue, and nothing here disturbs the read cache those use.
+    It reads only what can have changed (``ui.live_poll``): the state of each
+    monitor — the rail's and every other one that can supply Home's radar or
+    live banner — whose next check has come due, one document read each, and
+    a due one whose state has not moved again after 1, 2, then every 5
+    minutes. A wake with nothing due reads nothing. "Refresh status" reads
+    them all at once. Not a page load: no monitors, no history, no settings,
+    no catalogue, and nothing here disturbs the read cache those use.
     """
-    # One read for the rail's monitor and every other monitor that can supply
-    # Home's radar or live banner (any running one, not only this first one).
-    sources = home.banner_sources(st.session_state.get(VIEW_KEY))
+    snapshot = st.session_state.get(VIEW_KEY)
+    sources = home.banner_sources(snapshot)
+    watched = {m.id: m for m in (snapshot[1][0] if isinstance(snapshot, tuple) else []) if m.id in sources}
+    watched.setdefault(monitor.id, monitor)
+    at = now_ist()
+    poll = live_poll.tracker(st.session_state)
+    live_poll.forget_others(poll, watched)
+    live_poll.seed(poll, watched.values(), {**(snapshot[1][1] if isinstance(snapshot, tuple) else {}),
+                                            monitor.id: state})
+    asked = live_poll.due_ids(poll, watched.values(), at, force=bool(st.session_state.pop(live_poll.FORCE_KEY, False)))
+    read_failed = False
     try:
-        fresh_states = state_store.load_states_for(list(dict.fromkeys([monitor.id, *sources])))
+        fresh_states = state_store.load_states_for(asked) if asked else {}
+        live_poll.record(poll, watched.values(), asked, fresh_states, at)
     except (FirestoreError, auth_session.TokenUnavailable) as exc:
+        read_failed = True
+        live_poll.failed(poll, asked, at)
         if _quota_exhausted(exc):
             # Keep the last state on screen; the next tick tries again.
             fresh_states = {}
@@ -748,8 +763,9 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
             # new, and try again on the next tick. Never a crash, never empty.
             fresh_states = {}
             st.caption("Sign-in is being renewed — showing the last update.")
-    fresh = fresh_states.get(monitor.id, state)
-    if fresh_states and _home_status_changed(fresh_states):
+    known = {i: poll.known[i] for i in watched if i in poll.known}
+    fresh = known.get(monitor.id, state)
+    if not read_failed and known and _home_status_changed(known):
         # The hero radar and the live banner sit outside this fragment (their
         # layout depends on it); one whole-app run redraws them. That run reads
         # state fresh (see HOME_REFRESH_KEY), so it draws what this read saw — and,
@@ -765,6 +781,10 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
     # is the page's (``detail.dialog`` in ``page_home``), drawn from the
     # data the page already holds; from inside this fragment the callback
     # asks for the whole app so it appears on this run.
+    # Reads every running monitor's state now, not when it next comes due.
+    st.button("Refresh status", key=f"live_refresh_{monitor.id}", use_container_width=True,
+              icon=":material/refresh:", on_click=st.session_state.__setitem__, args=(live_poll.FORCE_KEY, True),
+              help="Read the latest check results now. The panel also updates by itself when a check is due.")
     st.button("View details", key=f"detail_{monitor.id}", use_container_width=True,
               icon=":material/open_in_full:", on_click=detail.open_detail, args=(monitor.id,),
               help="Everything this monitor knows: show dates, schedule, every theatre and format, and the booking link once tickets are live.")

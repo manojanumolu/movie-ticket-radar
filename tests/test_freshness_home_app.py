@@ -81,16 +81,19 @@ def test_two_monitors_the_second_supplies_the_banner_then_sells_out(make_monitor
     body = text(app)
     assert "TICKETS ARE LIVE" in body and BOOK in body                  # supplied by the second one
     assert 'tr-hero-radar" data-state="success"' in body
+    # The page's own load read both; the panel reads again only what comes
+    # due (ui.live_poll) — or everything, on "Refresh status".
+    app.button(key=f"live_refresh_{rail.id}").click().run()
     assert any(rail.id in ids and banner.id in ids for ids in asked)    # the fragment watches both
 
-    sold = MonitorState(last_check_at=at - timedelta(minutes=1), last_success_at=at - timedelta(minutes=1),
+    sold = MonitorState(last_check_at=at, last_success_at=at,              # a later check wrote it
                         check_count=15, success_count=15)
     sold.target(banner.targets[0].key).availability = Availability.SOLD_OUT
     states = load_state()
     states[banner.id] = sold
     save_state(states, mirror=False)
     state_mod.invalidate_cache()
-    app.run()
+    app.button(key=f"live_refresh_{rail.id}").click().run()
     assert not app.exception
     body = text(app)
     assert "TICKETS ARE LIVE" not in body and BOOK not in body
@@ -124,13 +127,15 @@ def test_one_required_rerun_then_none_on_unchanged_state(make_monitor, at, monke
     app = run()
     assert not app.exception and verdicts and not any(verdicts)            # first paint: nothing to redraw
     verdicts.clear()
-    sold = MonitorState(last_check_at=at - timedelta(minutes=1), last_success_at=at - timedelta(minutes=1),
+    sold = MonitorState(last_check_at=at, last_success_at=at,              # a later check wrote it
                         check_count=15, success_count=15)
     sold.target(banner.targets[0].key).availability = Availability.SOLD_OUT
     states = load_state()
     states[banner.id] = sold
     save_state(states, mirror=False)
-    app.run()                                                              # page draws its cached view; the check sees SOLD OUT
+    # The page draws its cached view; the panel's read (here the manual
+    # refresh — the same read a due check triggers) sees SOLD OUT.
+    app.button(key=f"live_refresh_{rail.id}").click().run()
     assert not app.exception
     assert verdicts.count(True) == 1 and verdicts[-1] is False             # one rerun, then it agrees with itself
     assert "TICKETS ARE LIVE" not in text(app)

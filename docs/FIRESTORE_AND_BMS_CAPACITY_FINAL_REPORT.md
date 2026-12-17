@@ -99,7 +99,40 @@ An independent review recalculated about 34,978 reads/day against the 35,000 tar
 
 Writes stay far under 14,000 in every scenario.
 
-**Conclusion.** Capacity safety under 35,000 reads/day is **not demonstrated** for five monitors at `[2,5,5,10,10]` with a dashboard tab left open all day: the live panel alone is 14,400 reads/day per tab, and the worker with discovery is about 17,300. The target is met with margin only if no tab stays open continuously, or with fewer or slower monitors. Neither the intervals nor the live panel were changed in this pass; reducing the live panel's 30-second polling (for example 60 seconds, or polling only while a monitor is due) is a product decision for the owner.
+**Conclusion before the live-panel change.** Capacity safety under 35,000 reads/day was **not demonstrated** for five monitors at `[2,5,5,10,10]` with a dashboard tab left open all day: the live panel alone is 14,400 reads/day per tab, and the worker with discovery is about 17,300. The target is met with margin only if no tab stays open continuously, or with fewer or slower monitors. Neither the intervals nor the live panel were changed in this pass; reducing the live panel's 30-second polling (for example 60 seconds, or polling only while a monitor is due) is a product decision for the owner.
+
+## Dashboard live panel: read only what can have changed (approved change)
+
+`app.py::live_monitor_panel` used to wake every 30 s and read the state of every running monitor (5 reads per wake with five monitors): 14,400 reads/day per open tab. It now wakes every 60 s (`ui.live_poll.POLL_SECONDS`) and reads only monitors whose next check has come due (`last_check_at` + interval). A due monitor whose state has not moved yet is read again after 1, 2, then every 5 minutes. A full page load still reads every state, and the panel starts from those. A "Refresh status" button reads every running monitor at once. Display only: the worker, intervals, emails and alerts are untouched.
+
+Hidden-tab pausing was investigated and not implemented. Streamlit's `run_every` is a browser `setInterval` with no visibility handling, and browsers keep running it in background tabs, throttled to about once a minute. Pausing would need a custom component reporting `document.visibilityState`. Due-aware reads already make a hidden tab cost the same small amount.
+
+Measured on a simulated day (`tests/test_live_poll.py`; five monitors `[2,5,5,10,10]`, the worker writing 5–90 s after a check falls due):
+
+| | Reads/day per open tab | Longest delay from the worker's write to the panel |
+|---|---:|---:|
+| Before (30 s, every monitor) | 14,400 | ≤ 30 s |
+| 60 s alone (not chosen) | 7,200 | ≤ 60 s |
+| 60 s, due-aware, worker on time (5–40 s late) | 1,671–2,198 | ≤ 55 s |
+| 60 s, due-aware, worker 90 s late | 2,760 | 90 s |
+| 60 s, due-aware, full day held by BookMyShow | 1,444 | — |
+
+### Projections with the change (1 tab unless stated; page loads and 20 status re-runs a day kept)
+
+| Scenario | Reads/day | Margin to 35,000 |
+|---|---:|---:|
+| Normal: compatible keys, no retries, real discovery | ≈ 22,866 | ≈ 12,134 (35%) |
+| Normal, 2 tabs open all day | ≈ 25,626 | ≈ 9,374 |
+| Worst modeled: incompatible keys, 2 retries, discovery | ≈ 26,754 | ≈ 8,246 |
+| Full day held by BookMyShow | ≈ 22,150 | ≈ 12,850 |
+| Recovery from a pause | normal + ≈ 21 | as normal |
+| Dead-worker outage day | ≈ 3,341 + supervisor ≈ 1,360 + watchdog 480 ≈ 5,200 | large |
+
+Writes are unchanged (about 2,472/day).
+
+**Retries and contention.** If every worker state save re-ran its transaction four times all day (+≈ 7,344), the normal case is about 30,210. The normal margin absorbs a 70% increase in all worker reads for a whole day. Quota exhaustion is never retried. A missing history index remains unbounded (every page load reads the whole history) and is the one omission the margin cannot cover; the index must exist.
+
+**Conclusion.** With the live-panel change, the 35,000 reads/day target holds with a margin of about 8,000–13,000 reads in every modeled scenario, including two open tabs, the worst modeled retries and a full held day. These are offline measurements and projections, not production figures; production billing should be checked after release.
 
 ## Runtime changes on this branch
 
