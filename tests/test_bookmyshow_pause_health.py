@@ -538,3 +538,40 @@ def test_no_pause_email_unless_the_open_issues_were_listed_with_certainty(listin
         world.sleep(30 * 60)
     assert world.mail == [] and world.issues == []
     assert sum("no email sent" in line for line in world.log) == 3
+
+
+def test_a_dead_worker_outage_costs_a_bounded_number_of_reads(firestore_worker, monkeypatch, capsys):
+    """A real outage, measured: the scheduled supervisor finds stale monitors,
+    no worker runs, both recovery dispatches die on arrival. It polls until
+    the second recovery's window passes, then alerts — bounded, not a loop."""
+    w = firestore_worker
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **_kwargs: "firestore")
+    _fleet(w, success_at=w.now - timedelta(hours=2))
+    w.reset()
+    clock = SimpleNamespace(now=w.now)
+    runs = []
+
+    def sleep(seconds):
+        clock.now += timedelta(seconds=seconds)
+
+    def api(path, *, method="GET", data=None):
+        if path.endswith("/dispatches"):
+            runs.insert(0, {"id": 100 + len(runs), "run_number": 50 + len(runs), "status": "completed",
+                            "conclusion": "startup_failure", "created_at": clock.now.isoformat()})
+            return None
+        if path.startswith("/actions/workflows/"):
+            return {"workflow_runs": [dict(r) for r in runs]}
+        if path.startswith("/issues?"):
+            return []
+        if path == "/issues" and method == "POST":
+            return {"number": 1}
+        raise AssertionError(f"unexpected {method} {path}")
+
+    outcome = sup.supervise(after_run_id=None, api=api, read=lambda: watchdog._read_store(clock.now),
+                            notify=lambda *_a: None, operator=lambda: "", now=lambda: clock.now, sleep=sleep,
+                            say=lambda _m: None, cooldown=watchdog._read_cooldown)
+    with capsys.disabled():
+        print(f"OUTAGE_CAPACITY scheduled reads={_reads(w)} cooldown_reads={_cooldown_reads(w)} "
+              f"minutes={(clock.now - w.now).total_seconds() / 60:.1f} dispatches={len(runs)}")
+    assert outcome.verdict == "outage" and outcome.recoveries == sup.MAX_RECOVERIES
+    assert _reads(w) == 220 and w.writes() == 0      # 22 snapshots over ten minutes
