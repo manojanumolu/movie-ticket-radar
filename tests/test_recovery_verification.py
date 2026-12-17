@@ -46,15 +46,15 @@ def test_cli_reports_counts_and_rejects_live_destination(tmp_path, original, cap
     argv = ["--source", str(source), "--restored", str(target)]
     assert main(argv) == 1
     assert "private" not in capsys.readouterr().out
-    restored["project_id"] = "ticketradar03"
+    restored["project_id"] = "example-production-project"
     target.write_text(json.dumps(restored), encoding="utf-8")
     assert main(argv) == 2
-    assert "ticketradar03" not in capsys.readouterr().err
+    assert "example-production-project" not in capsys.readouterr().err
 
 
 def test_emulator_export_validates_project_before_opening_session():
     with pytest.raises(ValueError):
-        snapshot("ticketradar03", session=object())
+        snapshot("example-production-project", session=object())
 
 
 def test_export_uses_local_pagination_and_excludes_credential_material():
