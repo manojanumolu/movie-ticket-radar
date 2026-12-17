@@ -98,7 +98,8 @@ def test_the_rail_keeps_its_keys_callbacks_styling_and_recent_activity(make_moni
 
     rail = inspect.getsource(app.live_monitor_panel)
     assert "on_click=detail.open_detail" in rail and "on_click=do_stop_monitor_from_rail" in rail
-    assert "C.target_rows(monitor, fresh)" in rail and "load_states_for(list(dict.fromkeys([monitor.id, *sources])))" in rail
+    assert "C.target_rows(monitor, fresh)" in rail and "state_store.load_states_for(asked)" in rail
+    assert 'key=f"live_refresh_{monitor.id}"' in rail                       # the panel's manual refresh
     assert "recent_activity(monitors, history)" in inspect.getsource(app.rail)
     # the buttons keep the theme's original weights: nothing in Home's CSS touches them or the cards
     assert "st-key-detail_" not in home.CSS and "st-key-stop_" not in home.CSS

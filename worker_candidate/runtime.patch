@@ -1,8 +1,8 @@
 diff --git a/config/firestore.py b/config/firestore.py
-index 7d1bfe4..82e0135 100644
+index 6bfa488..f40606b 100644
 --- a/config/firestore.py
 +++ b/config/firestore.py
-@@ -380,18 +380,17 @@ class FirestoreClient:
+@@ -380,18 +380,17 @@
          conflict and never applied twice. A permanent refusal is raised on the
          first answer.
          """
@@ -11,7 +11,7 @@ index 7d1bfe4..82e0135 100644
              try:
                  return self._call_once(method, suffix, body, absent=absent)
              except FirestoreError as exc:
-                 if not exc.transient or attempt == MAX_ATTEMPTS:
+                 if exc.reason == "RESOURCE_EXHAUSTED" or not exc.transient or attempt == MAX_ATTEMPTS:
                      if exc.transient:
 -                        print(f"[firestore] {method} {where}: giving up after {attempt} attempts "
 +                        print(f"[firestore] {method}: giving up after {attempt} attempts "
@@ -23,7 +23,7 @@ index 7d1bfe4..82e0135 100644
                        f"{'HTTP ' + str(exc.status) if exc.status else 'unreachable'} — "
                        f"retry {attempt}/{MAX_ATTEMPTS - 1} in {delay:.1f}s", flush=True)
                  _sleep(delay)
-@@ -417,10 +416,8 @@ class FirestoreClient:
+@@ -417,10 +416,8 @@
              error = (payload or {}).get("error") if isinstance(payload, dict) else None
              message = (error or {}).get("message") or f"HTTP {status}"
              reason = (error or {}).get("status") if isinstance(error, dict) else ""
@@ -36,7 +36,7 @@ index 7d1bfe4..82e0135 100644
              raise FirestoreError(str(message), status, str(reason or ""))
          return payload
  
-@@ -562,6 +559,9 @@ class FirestoreClient:
+@@ -574,11 +571,77 @@
          except FirestoreError:
              pass
  
@@ -46,10 +46,10 @@ index 7d1bfe4..82e0135 100644
      def set(self, collection: str, doc: str, fields: dict[str, Any]) -> None:
          self.commit([(collection, doc, fields)])
  
-@@ -569,6 +569,69 @@ class FirestoreClient:
+     def delete(self, collection: str, doc: str) -> None:
          self.commit([(collection, doc, None)])
- 
- 
++
++
 +class FirestoreTransaction:
 +    """Single-attempt read/write transaction with versioned writes."""
 +
@@ -111,11 +111,9 @@ index 7d1bfe4..82e0135 100644
 +            "transaction": self.token, "writes": self.writes,
 +        })
 +        self.token = ""
-+
-+
+ 
+ 
  __all__ = [
-     "CONFLICT_REASONS",
-     "MAX_ATTEMPTS",
 diff --git a/config/store.py b/config/store.py
 index 3fd7ef2..24d7617 100644
 --- a/config/store.py
@@ -145,10 +143,10 @@ index 3fd7ef2..24d7617 100644
          return _default_for(path)
      data.setdefault("movies", [])
 diff --git a/monitor/checker.py b/monitor/checker.py
-index 04b066a..c14e62a 100644
+index fc483a0..0595e3e 100644
 --- a/monitor/checker.py
 +++ b/monitor/checker.py
-@@ -35,7 +35,8 @@ from __future__ import annotations
+@@ -35,7 +35,8 @@
  
  import copy
  import time
@@ -158,7 +156,7 @@ index 04b066a..c14e62a 100644
  from datetime import datetime, timedelta
  from typing import Callable
  
-@@ -58,6 +59,7 @@ from monitor.models import (
+@@ -60,6 +61,7 @@
  from monitor import policy
  from monitor.sharing import SharingReport, describe, fetch_identity, select_for_fetch
  from monitor.state import (
@@ -166,7 +164,7 @@ index 04b066a..c14e62a 100644
      MonitorState,
      backend_name,
      expire_due_monitors,
-@@ -857,7 +859,9 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
+@@ -999,7 +1001,9 @@
               mirror: bool = False, notifier=None,
               known_state: dict[str, MonitorState] | None = None,
               carry: dict[str, MonitorState] | None = None,
@@ -177,7 +175,7 @@ index 04b066a..c14e62a 100644
      """Check every monitor that is due (see :func:`_run_once`).
  
      A segment passes ``align_before`` to use exact due times and allow a
-@@ -874,9 +878,15 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
+@@ -1016,9 +1020,15 @@
      reached anyway is refused rather than performed. A later real run sees
      the store exactly as it was, and alerts exactly as it would have.
      """
@@ -194,7 +192,7 @@ index 04b066a..c14e62a 100644
      with readonly.read_only():
          return _run_once(at=at, force=force, monitor_id=monitor_id, mirror=False,
                           notifier=_no_mail_in_a_dry_run, known_state=known_state, carry=None,
-@@ -886,7 +896,8 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
+@@ -1028,7 +1038,8 @@
  def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool, notifier,
                known_state: dict[str, MonitorState] | None,
                carry: dict[str, MonitorState] | None, dry_run: bool,
@@ -204,7 +202,7 @@ index 04b066a..c14e62a 100644
      """Check every monitor that is due. This is what the workflow calls.
  
      ``mirror`` is False by default because inside Actions the workflow makes
-@@ -939,6 +950,17 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1081,6 +1092,17 @@
          # a monitor past its end time is not running either way.
          stored, newly_expired = load_monitors_for_checking(), []
          report.would_expire = [m.id for m in stored if m.status.is_running and m.is_expired(at)]
@@ -222,7 +220,7 @@ index 04b066a..c14e62a 100644
      else:
          stored, newly_expired = expire_due_monitors(load_monitors_for_checking(), at=at, mirror=mirror)
      report.expired = [m.id for m in newly_expired]
-@@ -948,6 +970,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1090,6 +1112,7 @@
      # owner's verified account address, enforces the intervals, the end-date
      # cap, admin-only features and the active-monitor limit, and refuses
      # anything malformed — whatever the document, the rules or the app said.
@@ -230,7 +228,7 @@ index 04b066a..c14e62a 100644
      # Pin each watch's identity as stored *before* the policy normalizes it in
      # memory: the store is compared with what it held, never with the
      # normalized copy (which would look "changed" on every attempt).
-@@ -959,7 +982,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1101,7 +1124,7 @@
          report.skipped.append(f"{short_id(monitor_ref.id)} (owner not verified yet)")
      for rejected_id in screened.rejected:
          report.skipped.append(f"{short_id(rejected_id)} (refused)")
@@ -239,7 +237,7 @@ index 04b066a..c14e62a 100644
          # The whole list: the JSON store rewrites its file from what it is
          # given, so a subset would drop every other monitor.
          save_monitors(stored, mirror=mirror, changed=screened.clamped)
-@@ -988,7 +1011,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1146,7 +1169,7 @@
              carry.pop(stale)
          state.update(carry)
      dirty = bool(newly_expired) or bool(carry)
@@ -248,7 +246,7 @@ index 04b066a..c14e62a 100644
          _sweep_orphans(state, {m.id for m in stored}, carry, report)
      running: list[Monitor] = []
      due: list[Monitor] = []
-@@ -1023,9 +1046,54 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1198,9 +1221,54 @@
      # ``state.update_monitor_variants`` — so nothing here writes the tick's
      # stale copy of a monitor back over a stop, an expiry change or a
      # deletion made in the app since the tick began.
@@ -304,7 +302,7 @@ index 04b066a..c14e62a 100644
      if report.discovery.withdrawn:
          # Found deleted, stopped, expired or changed in the store while its
          # new events were being saved: not checked, emailed or recorded this
-@@ -1062,6 +1130,20 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1238,6 +1306,20 @@
          print(f"[checker] sharing: {report.sharing.summary()}")
  
      for group in groups:
@@ -325,20 +323,9 @@ index 04b066a..c14e62a 100644
          if group.shared:
              print(f"[checker] one read for {len(group.monitors)} monitors "
                    f"({len(group.subscribers)} account(s)) — {group.key.label}")
-@@ -1083,7 +1165,9 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
-             # removed an event the read used — while the request was in
-             # flight. Nothing is accepted about a monitor that is not, right
-             # now, still the watch the request was made for.
--            withheld = _revalidate(monitor, at, read)
-+            # (The fenced execution's claim/finish transactions verify the
-+            # document against its original themselves.)
-+            withheld = _revalidate(monitor, at, read) if execution is None else ""
-             if withheld:
-                 report.withheld[monitor.id] = withheld
-                 if withheld == "missing":
-@@ -1102,6 +1186,16 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
-             state[monitor.id].observation_guard = (
-                 lambda fresh, m=monitor, r=read, when=accepted_at: _ineligible(fresh, m, when, r))
+@@ -1288,6 +1370,16 @@
+             # bookkeeping — is this monitor's problem this tick, and the
+             # next monitor is still checked.
              try:
 +                if execution is not None:
 +                    claim = claims.get(monitor.id)
@@ -351,9 +338,9 @@ index 04b066a..c14e62a 100644
 +                            (report.checked if outcome.ok else report.failed).append(monitor.id)
 +                    continue
                  if _check_one(monitor, listing, state, report, at=at, mirror=mirror,
-                               notifier=notifier, carry=carry, dry_run=dry_run, read=read):
-                     dirty = True
-@@ -1112,7 +1206,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+                               notifier=notifier, carry=carry, dry_run=dry_run, read=read,
+                               defer_validation=defer_validation):
+@@ -1299,7 +1391,7 @@
                  print(f"::warning::monitor {short_id(monitor.id)} could not be processed this tick "
                        f"({type(exc).__name__}); the others continue", flush=True)
  

@@ -904,8 +904,12 @@ def _discard_observation(monitor_id: str, state: dict[str, MonitorState],
 def _drop_refused(state: dict[str, MonitorState], carry: dict[str, MonitorState] | None,
                   report: RunReport, refused: dict[str, str]) -> None:
     for monitor_id, why in refused.items():
+        if monitor_id in report.checked:
+            report.withheld[monitor_id] = why
         if why == "missing":
             _forget(monitor_id, state, carry, report.gone)
+            if monitor_id in report.checked:
+                report.checked.remove(monitor_id)
         else:
             _discard_observation(monitor_id, state, carry, report, why)
 
@@ -1109,11 +1113,27 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         deadline = current.next_check_at(monitor.interval_minutes)
         return deadline is None or deadline <= at
 
-    if known_state is not None and not force and not monitor_id and all(
+    confirmed_hold = ratelimit.current_hold(at)
+    if known_state is not None and confirmed_hold is not None and not force and not monitor_id:
+        state = known_state
+        report.state_read_skipped = True
+    elif known_state is not None and not force and not monitor_id and all(
         m.id in known_state and not is_due(m, known_state[m.id])
         for m in monitors if m.is_running(at)
     ):
         state = known_state
+        report.state_read_skipped = True
+    elif (known_state is not None and backend_name() == "firestore" and not force and not monitor_id
+          and (_orphan_swept_at is not None and
+               _monotonic() - _orphan_swept_at < ORPHAN_SWEEP_EVERY.total_seconds())):
+        # Refresh only watches that are due. The guarded state write still
+        # checks the live monitor definition before any consequential action.
+        from monitor.state import load_states_for
+
+        state = dict(known_state)
+        due_ids = [m.id for m in monitors if m.is_running(at) and
+                   (m.id not in state or is_due(m, state[m.id]))]
+        state.update(load_states_for(due_ids))
         report.state_read_skipped = True
     else:
         state = load_state()
@@ -1213,6 +1233,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         elif monitor.id not in checked_ids and (not monitor_id or monitor.id == monitor_id):
             report.skipped.append(f"{short_id(monitor.id)} (not due)")
     report.sharing = describe(groups)
+    defer_validation = not dry_run and not force and not monitor_id and backend_name() == "firestore"
     if report.sharing.saved or report.sharing.aligned:
         print(f"[checker] sharing: {report.sharing.summary()}")
 
@@ -1262,32 +1283,14 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
 
         read = read_codes(group.movie)
         for monitor in group.monitors:
-            # The listing was read with this tick's copy of the monitor; the
-            # app may have deleted, stopped, shortened or changed it — or
-            # removed an event the read used — while the request was in
-            # flight. Nothing is accepted about a monitor that is not, right
-            # now, still the watch the request was made for.
-            withheld = _revalidate(monitor, at, read)
-            if withheld:
-                report.withheld[monitor.id] = withheld
-                if withheld == "missing":
-                    _forget(monitor.id, state, carry, report.gone)
-                elif withheld != "unverified" and state.get(monitor.id) is not None \
-                        and state[monitor.id].loaded_as is None:
-                    state.pop(monitor.id)
-                report.skipped.append(f"{short_id(monitor.id)} ({withheld.replace('_', ' ')} "
-                                      "when re-read; result not accepted)")
-                continue
             # One monitor is one unit of failure. Whatever goes wrong inside
             # it — a parser surprise in its evaluation, its alert, its
             # bookkeeping — is this monitor's problem this tick, and the
             # next monitor is still checked.
-            accepted_at = _decision_time(at)
-            state[monitor.id].observation_guard = (
-                lambda fresh, m=monitor, r=read, when=accepted_at: _ineligible(fresh, m, when, r))
             try:
                 if _check_one(monitor, listing, state, report, at=at, mirror=mirror,
-                              notifier=notifier, carry=carry, dry_run=dry_run, read=read):
+                              notifier=notifier, carry=carry, dry_run=dry_run, read=read,
+                              defer_validation=defer_validation):
                     dirty = True
             except Exception as exc:  # noqa: BLE001 - isolate, report, move on
                 dirty = True
@@ -1319,7 +1322,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
 def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState],
                report: RunReport, *, at: datetime, mirror: bool, notifier,
                carry: dict[str, MonitorState] | None, dry_run: bool = False,
-               read: frozenset[str] = frozenset()) -> bool:
+               read: frozenset[str] = frozenset(), defer_validation: bool = False) -> bool:
     """Evaluate one monitor against a listing already read, alert on what
     changed and record it. Returns True when its state record changed.
 
@@ -1329,6 +1332,31 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
     SMTP reply can leave acceptance unknown.
     """
     ms = state[monitor.id]
+    alerting_failures = not dry_run and failure_alerts.watched(monitor)
+    outcome = outcome_for(monitor, listing, at=at)
+    # The app may have changed the watch or removed an event during the read.
+    # Validate before history, delivery or fallback work. A successful check
+    # with only a state update can use the same transaction that saves it.
+    validate_on_save = (
+        defer_validation and outcome.ok and not alerting_failures
+        and all(not target.observations and target.delivery not in ("sending", "submitting")
+                for target in ms.targets.values())
+        and not detect_changes(monitor, outcome, ms)
+    )
+    if not validate_on_save:
+        withheld = _revalidate(monitor, at, read)
+        if withheld:
+            report.withheld[monitor.id] = withheld
+            if withheld == "missing":
+                _forget(monitor.id, state, carry, report.gone)
+            elif withheld != "unverified" and ms.loaded_as is None:
+                state.pop(monitor.id)
+            report.skipped.append(f"{short_id(monitor.id)} ({withheld.replace('_', ' ')} "
+                                  "when re-read; result not accepted)")
+            return False
+    accepted_at = _decision_time(at)
+    ms.observation_guard = lambda fresh: _ineligible(
+        fresh, monitor, _decision_time(at) if validate_on_save else accepted_at, read)
     #: The record as it was before this check: what a refused alert's
     #: reservation is taken back to.
     before = MonitorState.from_dict(ms.loaded_as or {})
@@ -1354,12 +1382,10 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
                 print(f"::error::monitor {short_id(monitor.id)}: an alert for {where} was interrupted while "
                       "being handed to Gmail; it may or may not have arrived and is not resent", flush=True)
         _settle_fallbacks(monitor, ms)
-    outcome = outcome_for(monitor, listing, at=at)
-    changes = detect_changes(monitor, outcome, ms)
+    changes = [] if validate_on_save else detect_changes(monitor, outcome, ms)
     if not dry_run:
         changes += _owed_observations(ms, changes)
     apply_outcome(outcome, ms)
-    alerting_failures = not dry_run and failure_alerts.watched(monitor)
     if alerting_failures:
         failure_alerts.track(ms, outcome.ok, outcome.checked_at)
 

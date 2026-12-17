@@ -1122,7 +1122,8 @@ def run_loop(
                           "successor; fix the cause and the schedule starts monitoring again.",
                           flush=True)
                     break
-                wait = float(poll_seconds) * min(2 ** (failures_in_a_row - 1), FAILURE_BACKOFF_CAP)
+                wait = (15 * 60 if getattr(exc, "reason", "") == "RESOURCE_EXHAUSTED" else
+                        float(poll_seconds) * min(2 ** (failures_in_a_row - 1), FAILURE_BACKOFF_CAP))
                 if clock() + timedelta(seconds=wait) >= deadline:
                     break
                 sleeper(wait)

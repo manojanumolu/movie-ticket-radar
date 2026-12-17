@@ -19,12 +19,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from config.locations import DEFAULT_LOCATION, enabled_locations, get_location
 from config.timezone import fmt_datetime, now_ist
 from monitor.catalogue import DETAIL_LIMIT, SyncStatus, sync_region
 from platforms import get_provider
+
+#: Set by tools/bms_requests.py: the exit code meaning "kept partial work,
+#: not finished" (a request stays queued, the slot stays due).
+INCOMPLETE_EXIT_ENV = "TICKETRADAR_INCOMPLETE_EXIT_CODE"
 
 
 def probe(city: str, platform: str) -> int:
@@ -103,6 +108,12 @@ def main(argv: list[str] | None = None) -> int:
             if "budget" in result:
                 print(f"  {city.name}: request budget {result['budget']}, {result['planned']} planned; "
                       f"{result['waiting']} refresh(es) waiting their turn, {result['overdue']} overdue")
+            if result.get("held"):
+                print(f"::warning::{city.name} catalogue refresh was held by the shared BookMyShow rate-limit "
+                      f"gate; {deferred} movie refresh(es) wait for the next sync (no BookMyShow refusal).")
+            if result.get("overdue"):
+                print(f"::warning::{city.name}: {result['overdue']} movie(s) have theatre/format details "
+                      "older than 30 h or none yet; the app may show out-of-date theatres or formats for them.")
             if failed or partial or deferred or throttled:
                 print(f"::warning::{city.name} catalogue details could not be fully refreshed "
                       f"for {failed + partial + deferred} movie(s)."
@@ -117,7 +128,22 @@ def main(argv: list[str] | None = None) -> int:
         # keeps working on yesterday's data. Fail the job so it's visible.
         print("::error::every city failed to sync; the existing catalogue was left unchanged")
         return 1
+    incomplete = [city.name for city, result in results
+                  if not result["ok"] or result.get("complete") is False]
+    if incomplete:
+        # What was read is kept (the caller commits it), but this is not a
+        # finished sync: a request stays queued and the slot stays due.
+        print(f"::warning::catalogue sync incomplete for {', '.join(incomplete)}: what was read is kept; "
+              "the rest is retried by a later run")
+        return incomplete_exit_code()
     return 0
+
+
+def incomplete_exit_code() -> int:
+    """The exit code of a sync that kept partial work: the requesting runner
+    names it (``TICKETRADAR_INCOMPLETE_EXIT_CODE``); otherwise 3."""
+    raw = os.environ.get(INCOMPLETE_EXIT_ENV, "")
+    return int(raw) if raw.isdigit() and 0 < int(raw) < 256 else 3
 
 
 if __name__ == "__main__":

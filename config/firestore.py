@@ -385,7 +385,7 @@ class FirestoreClient:
             try:
                 return self._call_once(method, suffix, body, absent=absent)
             except FirestoreError as exc:
-                if not exc.transient or attempt == MAX_ATTEMPTS:
+                if exc.reason == "RESOURCE_EXHAUSTED" or not exc.transient or attempt == MAX_ATTEMPTS:
                     if exc.transient:
                         print(f"[firestore] {method} {where}: giving up after {attempt} attempts "
                               f"({'HTTP ' + str(exc.status) if exc.status else 'unreachable'})", flush=True)
@@ -448,7 +448,7 @@ class FirestoreClient:
         return fields_of(payload) if payload else None
 
     def query(self, collection: str, *, equals: dict[str, Any] | None = None,
-              limit: int = 0, id_from: str = "") -> dict[str, dict[str, Any]]:
+              limit: int = 0, id_from: str = "", newest_first: bool = False) -> dict[str, dict[str, Any]]:
         """``{doc_id: fields}`` for a collection, optionally filtered on
         equality — only ever ``owner_uid`` or ``status`` here, each of which
         Firestore indexes on its own.
@@ -473,6 +473,8 @@ class FirestoreClient:
             query["where"] = {"compositeFilter": {"op": "AND", "filters": filters}}
         if limit:
             query["limit"] = limit
+        if newest_first:
+            query["orderBy"] = [{"field": {"fieldPath": "__name__"}, "direction": "DESCENDING"}]
         rows = self._call("POST", ":runQuery", {"structuredQuery": query}) or []
         out: dict[str, dict[str, Any]] = {}
         for row in rows:

@@ -113,7 +113,8 @@ from tests.test_bms_requests import World, template  # noqa: E402,F401 - fixture
 
 
 @pytest.fixture
-def requested(tmp_path, template, emulator):  # noqa: F811
+def requested(tmp_path, template, emulator, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     world = World(tmp_path, template)
     world.kind, world.where = "emulator", FIRESTORE
     return world

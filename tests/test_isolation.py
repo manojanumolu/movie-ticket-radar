@@ -196,6 +196,8 @@ class MemoryFirestore:
             if doc >= id_from and all(fields.get(k) == v for k, v in equals.items()):
                 rows.append({"document": {"name": f"{ROOT}/{collection}/{doc}",
                                           "fields": {k: fs.encode(v, field=k) for k, v in fields.items()}}})
+        if q.get("orderBy") and q["orderBy"][0].get("direction") == "DESCENDING":
+            rows.sort(key=lambda row: row["document"]["name"], reverse=True)
         limit = q.get("limit")
         return 200, rows[:limit] if limit else rows
 

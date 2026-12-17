@@ -45,7 +45,14 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 
 # ── the repository, as origin and the worker's checkout ────────────────────
 def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, check=True, text=True, capture_output=True).stdout
+    return subprocess.run(
+        ["git", "-c", "safe.bareRepository=all", *args],
+        cwd=cwd,
+        check=True,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+    ).stdout
 
 
 @pytest.fixture(scope="session")
@@ -129,7 +136,7 @@ class World:
         """The runner's own subprocess, with BookMyShow and the store swapped."""
         env = {k: v for k, v in __import__("os").environ.items() if not k.startswith("GMAIL_")}
         env.update({br.PAUSE_EXIT_ENV: str(br.PAUSED), br.UNVERIFIED_EXIT_ENV: str(br.UNVERIFIED),
-                    "PYTHONUNBUFFERED": "1"})
+                    br.INCOMPLETE_EXIT_ENV: str(br.INCOMPLETE), "PYTHONUNBUFFERED": "1"})
         where = self.where if self.kind == "emulator" else str(self.gate_dir)
         return subprocess.run([sys.executable, str(Path(cwd) / "tests" / "bms_request_child.py"), self.kind,
                                where, str(self.script), str(self.log), *argv],
@@ -139,7 +146,7 @@ class World:
         stop = self.tmp / "stop"
         stop.write_text(mode, encoding="utf-8")
         clock = Clock(now or datetime.now(timezone.utc))
-        return br.Runner(workspace=self.workspace, worktree=self.tmp / "worktree", stop_file=stop,
+        return br.Runner(workspace=self.workspace, worktree=self.tmp / "bms-requests", stop_file=stop,
                          started=clock(), clock=clock, sleep=lambda _s: None, execute=self.execute)
 
     def serve(self, *, scheduled: bool = True, **kw) -> tuple[int, br.Runner]:
@@ -150,17 +157,29 @@ class World:
         return runner.serve(), runner
 
     def on_main(self, path: str) -> str | None:
-        out = subprocess.run(["git", "show", f"main:{path}"], cwd=self.origin, capture_output=True, text=True)
+        out = subprocess.run(
+            ["git", "-c", "safe.bareRepository=all", "show", f"main:{path}"],
+            cwd=self.origin,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
         return out.stdout if out.returncode == 0 else None
 
     def requests_on_main(self) -> list[str]:
-        out = subprocess.run(["git", "ls-tree", "--name-only", "main", f"{br.REQUESTS_DIR}/"], cwd=self.origin,
-                             capture_output=True, text=True).stdout
+        out = subprocess.run(
+            ["git", "-c", "safe.bareRepository=all", "ls-tree", "--name-only", "main", f"{br.REQUESTS_DIR}/"],
+            cwd=self.origin,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        ).stdout
         return [Path(p).stem for p in out.split()]
 
 
 @pytest.fixture
-def world(tmp_path, template) -> World:
+def world(tmp_path, template, monkeypatch) -> World:
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     return World(tmp_path, template)
 
 
@@ -284,7 +303,10 @@ def test_8_a_429_met_by_the_requested_sync_holds_the_worker_and_the_next_request
     first = world.request("catalogue", city="hyderabad", no_detail=True)
     world.serve()
     assert len(world.sent()) == 1                                # the first 429: nothing more
-    assert world.stored().until is not None and first.id not in world.requests_on_main()
+    # The sync failed (its listing met the 429): the request stays queued,
+    # one attempt recorded, retried no sooner than RETRY_GAP.
+    assert world.stored().until is not None and first.id in world.requests_on_main()
+    assert json.loads(world.on_main(first.path))["attempts"] == 1
     out = _worker_reads(world, 3, _now())                        # the worker's checks: held
     assert [r[2] for r in out] == [0, 0, 0] and {r[1] for r in out} == {"held"}
     second = world.request("resolve", url="ET00439706")
@@ -366,7 +388,7 @@ def test_10c_the_requester_imports_no_bookmyshow_code():
     tree = ast.parse((ROOT / "tools" / "bms_requests.py").read_text(encoding="utf-8"))
     imported = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | {
         a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    assert imported <= {"__future__", "argparse", "base64", "json", "shutil", "os", "re", "subprocess", "sys", "time",
+    assert imported <= {"__future__", "argparse", "base64", "json", "shutil", "stat", "os", "re", "subprocess", "sys", "time",
                         "dataclasses", "datetime", "pathlib", "typing", "catalogue_due"}, imported
 
 
@@ -409,6 +431,93 @@ def test_11c_requests_are_served_from_main_only(monkeypatch, capsys):
     assert br.main(["request", "resolve"]) == 2
     assert br.main(["serve", "--worktree", "/nonexistent", "--stop-file", "/nonexistent"]) == 2
     assert "main only" in capsys.readouterr().out
+
+
+def test_11ca_runner_only_accepts_its_dedicated_temp_worktree(monkeypatch, tmp_path):
+    runner_temp = tmp_path / "runner"
+    runner_temp.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    expected = runner_temp / "bms-requests"
+    assert br._runner_worktree(expected) == expected
+
+    for outside in (runner_temp, tmp_path / "outside", expected / ".." / "outside",
+                    Path(expected.anchor), Path.home(), br.ROOT):
+        with pytest.raises(br.RequestError, match="RUNNER_TEMP/bms-requests"):
+            br._runner_worktree(outside)
+
+
+def test_runner_refuses_existing_clone_and_unsafe_temp_root(monkeypatch, tmp_path):
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    path = tmp_path / "bms-requests"
+    path.mkdir()
+    marker = path / ".git"
+    marker.write_text("keep", encoding="utf-8")
+    runner = br.Runner(workspace=tmp_path / "checkout", worktree=path, stop_file=tmp_path / "stop")
+    with pytest.raises(br.RequestError, match="already exists"):
+        runner._claim_worktree()
+    runner._clean_worktree()
+    assert marker.read_text(encoding="utf-8") == "keep"
+
+    for root in (Path(tmp_path.anchor), Path.home(), br.ROOT):
+        monkeypatch.setenv("RUNNER_TEMP", str(root))
+        with pytest.raises(br.RequestError, match="temporary directory|overlaps"):
+            br._runner_worktree(root / "bms-requests")
+
+
+def test_runner_cleans_only_its_own_clone(monkeypatch, tmp_path):
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    path = tmp_path / "bms-requests"
+    runner = br.Runner(workspace=tmp_path / "checkout", worktree=path, stop_file=tmp_path / "stop")
+    runner._claim_worktree()
+    displaced = tmp_path / "displaced"
+    path.rename(displaced)
+    path.mkdir()
+    marker = path / "keep"
+    marker.touch()
+    with pytest.raises(br.RequestError, match="replaced"):
+        runner._clean_worktree()
+    assert marker.is_file()
+    marker.unlink()
+    path.rmdir()
+    displaced.rename(path)
+    (path / "created-by-runner").touch()
+    runner._clean_worktree()
+    assert not path.exists()
+
+
+def test_runner_refuses_linked_root_and_never_traverses_nested_links(monkeypatch, tmp_path):
+    import os
+
+    temp = tmp_path / "runner"
+    temp.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "keep"
+    marker.touch()
+
+    def link(path, target):
+        if os.name == "nt":
+            result = subprocess.run(["cmd", "/c", "mklink", "/J", str(path), str(target)],
+                                    capture_output=True)
+            assert result.returncode == 0, result.stderr
+        else:
+            path.symlink_to(target, target_is_directory=True)
+
+    path = temp / "bms-requests"
+    monkeypatch.setenv("RUNNER_TEMP", str(temp))
+    link(path, outside)
+    with pytest.raises(br.RequestError, match="without links"):
+        br._runner_worktree(path)
+    monkeypatch.setenv("RUNNER_TEMP", str(path))
+    with pytest.raises(br.RequestError, match="without links"):
+        br._runner_worktree(path / "bms-requests")
+    monkeypatch.setenv("RUNNER_TEMP", str(temp))
+    path.rmdir() if os.name == "nt" else path.unlink()
+    runner = br.Runner(workspace=tmp_path / "checkout", worktree=path, stop_file=tmp_path / "stop")
+    runner._claim_worktree()
+    link(path / "nested-link", outside)
+    runner._clean_worktree()
+    assert not path.exists() and marker.is_file()
 
 
 def test_11d_an_entry_point_in_a_credential_free_actions_job_sends_nothing(world, monkeypatch):
@@ -485,4 +594,70 @@ def test_12e_the_runner_never_touches_the_workers_checkout(world):
     world.request("catalogue", city="hyderabad", no_detail=True)
     world.serve()
     assert _git(world.workspace, "status", "--porcelain") == before
-    assert not (world.tmp / "worktree").exists()                         # the worktree is removed
+    assert not (world.tmp / "bms-requests").exists()                     # the worktree is removed
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# An unfinished catalogue sync: kept output, request still owed, slot still due
+# ══════════════════════════════════════════════════════════════════════════
+def _due(world, now):
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import catalogue_due
+    finally:
+        sys.path.pop(0)
+
+    path = world.tmp / "catalogue-on-main.json"
+    path.write_text(world.on_main(br.CATALOGUE_FILE) or "", encoding="utf-8")
+    return catalogue_due.is_due(path, "worker", now)
+
+
+def test_an_incomplete_sync_keeps_its_output_its_request_and_its_slot(world):
+    # Listing and the film's base event answer; its first sibling fails
+    # three times (503): the film is read only in part.
+    world.answers(200, 200, 503, 503, 503)
+    req = world.request("catalogue", city="hyderabad")
+    start = datetime.now(timezone.utc)
+    code, runner = world.serve(now=start)
+    first = len(world.sent())
+    assert code == 0 and runner.failures == 0                       # incomplete is not a failure…
+    assert req.id in world.requests_on_main()                        # …but not done either
+    kept = json.loads(world.on_main(req.path))
+    assert kept["attempts"] == 1 and kept["last_attempt_at"]
+    catalogue = json.loads(world.on_main(br.CATALOGUE_FILE))
+    assert catalogue["sync"]["hyderabad"]["outcome"] == "incomplete"
+    assert catalogue["movies"]                                       # what was read is kept
+    assert _due(world, start + timedelta(minutes=5))[0] is False     # an attempt this hour: not yet
+    assert _due(world, start + timedelta(minutes=70))[0] is True     # but the slot is still owed
+
+    world.answers()                                                  # BookMyShow answers everything now
+    code, _ = world.serve(now=start + timedelta(minutes=10))
+    assert len(world.sent()) == first and req.id in world.requests_on_main()   # inside RETRY_GAP: untouched
+
+    code, _ = world.serve(now=start + timedelta(minutes=70))
+    assert code == 0 and req.id not in world.requests_on_main()     # finished: consumed
+    catalogue = json.loads(world.on_main(br.CATALOGUE_FILE))
+    record = catalogue["sync"]["hyderabad"]
+    assert record["outcome"] == "complete"
+    # Judged in the same six-hour slot as the completed run (the record's
+    # own time: this test runs at whatever wall-clock time it is).
+    assert _due(world, datetime.fromisoformat(record["at"]) + timedelta(seconds=1))[0] is False
+
+
+def test_a_catalogue_request_that_never_finishes_is_given_up_and_reported(world):
+    world.answers(*([503] * 60))                                     # the listing never answers
+    req = world.request("catalogue", city="hyderabad", no_detail=True)
+    start = datetime.now(timezone.utc)
+    for attempt in range(br.MAX_ATTEMPTS):
+        code, runner = world.serve(now=start + attempt * (br.RETRY_GAP + timedelta(minutes=1)), scheduled=False)
+        assert runner.failures >= 1
+        on_main = req.id in world.requests_on_main()
+        assert on_main is (attempt + 1 < br.MAX_ATTEMPTS)
+    assert req.id not in world.requests_on_main()
+
+
+def test_a_finished_resolve_or_diagnose_request_is_consumed_as_before(world):
+    world.answers(503, 503, 503)
+    req = world.request("resolve", url="ET00439706")
+    world.serve(scheduled=False)
+    assert req.id not in world.requests_on_main()                    # only catalogue requests are retried

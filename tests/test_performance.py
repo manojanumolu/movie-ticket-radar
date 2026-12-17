@@ -221,7 +221,7 @@ def test_the_live_panel_does_not_do_a_page_load(cloud):
     assert "load_settings" not in source
     assert "invalidate_cache" not in source
     # …and it does ask for the displayed monitor's own state.
-    assert "load_states_for(list(dict.fromkeys([monitor.id, *sources])))" in source   # + Home's banner sources (PR #33)
+    assert "load_states_for(asked)" in source and "home.banner_sources(snapshot)" in source  # + banner sources (PR #33)
     params = list(inspect.signature(app.live_monitor_panel.__wrapped__).parameters)
     assert params == ["monitor", "state"]
 

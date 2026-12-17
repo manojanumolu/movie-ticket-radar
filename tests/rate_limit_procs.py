@@ -105,3 +105,34 @@ def read_once(kind: str, where: str, owner: str, at_iso: str, status: int, barri
     except Exception as exc:  # noqa: BLE001 - reported to the parent, which fails the test
         outcome, detail = "error", f"{type(exc).__name__}: {exc}"
     results.put((owner, outcome, session.sent, sent_at, detail))
+
+
+def limited_without_store_writes(kind: str, where: str, at_iso: str, results) -> None:
+    """A short-lived process (the catalogue sync, say) meets HTTP 429 while
+    the shared cooldown cannot be written, then exits. Reports what it sent
+    and whether it still held its own 429 in memory when it ended."""
+    _use_store(kind, where)
+    from monitor import ratelimit
+    from monitor import state as state_mod
+    from monitor.models import MovieRef
+    from platforms import request_gate as rg
+    from platforms.base import PlatformRateLimited
+    from platforms.bookmyshow import BookMyShowProvider
+
+    store = state_mod.worker_store()
+
+    def refuse(*_a, **_k):
+        raise OSError("injected: the shared cooldown cannot be written")
+
+    store.update_worker_doc = refuse
+    at = datetime.fromisoformat(at_iso)
+    gate = ratelimit.SharedGate(owner="short-lived", clock=lambda: at, virtual_sleep=True)
+    rg.set_request_gate(gate)
+    session = _Session(429)
+    provider = BookMyShowProvider(session=session, sleeper=lambda _s: None)
+    try:
+        provider.fetch(MovieRef("bookmyshow", "ET00439706", "Doomsday", "HYD", "hyderabad"), ["20261217"])
+        outcome = "sent"
+    except PlatformRateLimited as exc:
+        outcome = "held" if exc.refused else "limited"
+    results.put((outcome, session.sent, len(gate._pending)))

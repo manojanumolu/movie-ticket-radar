@@ -78,7 +78,7 @@ PLATFORM = "bookmyshow"
 BASE_COOLDOWN = timedelta(minutes=2)
 MAX_BACKOFF = timedelta(minutes=15)
 RETRY_AFTER_MIN = timedelta(seconds=60)
-RETRY_AFTER_MAX = timedelta(minutes=30)
+RETRY_AFTER_MAX = timedelta(days=7)
 STRIKE_WINDOW = timedelta(minutes=30)
 PROBE_LEASE = timedelta(seconds=90)
 RECOVERY_SPACING = timedelta(seconds=60)
@@ -184,6 +184,11 @@ class Cooldown:
     permit_at: datetime | None = None
     permit_owner: str = ""
     reason: str = ""
+    #: When the uninterrupted provider hold began: the first 429 of this
+    #: episode. A 429 that renews the pause (the recovery probe refused
+    #: again) moves ``last_429_at``, never this, so health checks can still
+    #: tell a continuous pause from a gap that began before it.
+    hold_started_at: datetime | None = None
 
     @property
     def prolonged(self) -> bool:
@@ -196,7 +201,7 @@ class Cooldown:
                 "ramp_until": _iso(self.ramp_until), "next_slot_at": _iso(self.next_slot_at),
                 "slot_owner": self.slot_owner,
                 "permit_at": _iso(self.permit_at), "permit_owner": self.permit_owner,
-                "reason": self.reason[:200]}
+                "reason": self.reason[:200], "hold_started_at": _iso(self.hold_started_at)}
 
     @classmethod
     def parse(cls, raw) -> "Cooldown":
@@ -218,27 +223,52 @@ class Cooldown:
         for name in ("probe_owner", "slot_owner", "permit_owner", "reason"):
             if not isinstance(raw.get(name, ""), str):
                 raise CorruptState(f"{name} is not text")
-        return cls(until=_when(raw, "until"), strikes=int(strikes), open=opened,
+        view = cls(until=_when(raw, "until"), strikes=int(strikes), open=opened,
                    last_429_at=_when(raw, "last_429_at"), pause_s=float(pause_s),
                    probe_owner=raw.get("probe_owner", ""), probe_until=_when(raw, "probe_until"),
                    ramp_until=_when(raw, "ramp_until"), next_slot_at=_when(raw, "next_slot_at"),
                    slot_owner=raw.get("slot_owner", ""),
                    permit_at=_when(raw, "permit_at"), permit_owner=raw.get("permit_owner", ""),
-                   reason=raw.get("reason", "")[:200])
+                   reason=raw.get("reason", "")[:200], hold_started_at=_when(raw, "hold_started_at"))
+        if view.open:
+            # An open episode is one ``after_429`` wrote: it always records
+            # the 429, the pause's end after it, a counted strike and a
+            # pause length. Anything less could read as "no pause in force"
+            # and allow a probe; fail closed instead.
+            if view.until is None or view.last_429_at is None:
+                raise CorruptState("an open episode has no pause end or no 429 time")
+            if view.strikes < 1 or view.pause_s <= 0:
+                raise CorruptState("an open episode has no counted 429 or no pause length")
+            if view.until <= view.last_429_at:
+                raise CorruptState("the pause ends before its 429")
+            if view.hold_started_at is not None and view.hold_started_at > view.last_429_at:
+                raise CorruptState("the hold began after its latest 429")
+        return view
 
     from_dict = parse
 
 
 # ── the rules ──────────────────────────────────────────────────────────────
+#: A 429 within this long after the pause in force ended (the recovery probe
+#: refused) renews the same continuous hold; a later one starts a new hold.
+RENEWAL_GAP = timedelta(hours=1)
+
+
 def after_429(cur: Cooldown, at: datetime, retry_after: float | None, where: str = "") -> Cooldown:
     same = cur.last_429_at is not None and abs(at - cur.last_429_at) <= STRIKE_WINDOW
     strikes = (cur.strikes if same else 0) + 1
     pause, why = pause_for(strikes, retry_after)
     until = _later(cur.until, at + pause)
-    return Cooldown(until=until, strikes=strikes, open=True, last_429_at=_later(cur.last_429_at, at),
+    # The episode continues (a renewal) while the previous one is still
+    # open: its start stays. A closed or new episode starts here.
+    continuous = cur.open and cur.until is not None and at <= cur.until + RENEWAL_GAP
+    started = (cur.hold_started_at or cur.last_429_at) if continuous else None
+    last = _later(cur.last_429_at, at)
+    return Cooldown(until=until, strikes=strikes, open=True, last_429_at=last,
                     pause_s=max(pause.total_seconds(), (until - at).total_seconds()),
                     permit_at=cur.permit_at, permit_owner=cur.permit_owner,
-                    reason=f"HTTP 429{f' ({where})' if where else ''}; {why}")
+                    reason=f"HTTP 429{f' ({where})' if where else ''}; {why}",
+                    hold_started_at=min(started, at) if started is not None else at)
 
 
 @dataclass(frozen=True)

@@ -127,6 +127,95 @@ def stale_after(interval_minutes: int) -> timedelta:
     return max(timedelta(minutes=20), timedelta(minutes=3 * max(1, int(interval_minutes or 0))))
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# The shared BookMyShow pause (read-only)
+# ──────────────────────────────────────────────────────────────────────────
+#: Clock difference tolerated between the runner that recorded a 429 and the
+#: one judging it.
+HOLD_SKEW = timedelta(minutes=2)
+
+
+def provider_hold(read_cooldown: Callable[[], Any] | None, at: datetime,
+                  say: Callable[[str], None], who: str = "watchdog"):
+    """The shared BookMyShow pause (``worker_runtime/bookmyshow_cooldown``),
+    when it is one the request gate wrote and it could explain missing
+    checks (:func:`_hold_inconsistency` lists what is required). Missing,
+    unreadable, corrupt, inconsistent or implausible: None, so the caller
+    keeps its ordinary outage behaviour. Expiry is judged by the caller
+    (:func:`hold_explains`). One document read; never a write."""
+    from platforms.request_gate import Cooldown
+
+    if read_cooldown is None:
+        return None
+    try:
+        raw = read_cooldown()
+        view = raw if isinstance(raw, Cooldown) else Cooldown.parse(raw)
+    except Exception as exc:  # noqa: BLE001 - unreadable or corrupt never explains a gap
+        say(f"::warning::[{who}] could not read the shared BookMyShow pause ({type(exc).__name__}); "
+            "missing checks are judged as usual")
+        return None
+    if not view.open:
+        return None                       # no pause, or the episode is closed: nothing to explain
+    problem = _hold_inconsistency(view, at)
+    if problem is not None:
+        say(f"::warning::[{who}] the shared BookMyShow pause is inconsistent ({problem}); missing checks "
+            "are judged as usual")
+        return None
+    return view
+
+
+def _hold_inconsistency(view, at: datetime) -> str | None:
+    """Why an open cooldown record is not one ``request_gate.after_429``
+    could have written, or None. That function always records
+    ``last_429_at``, an ``until`` after it, ``strikes >= 1`` and ``pause_s``
+    of at least the shortest pause (``RETRY_AFTER_MIN``) and at least
+    ``until - <the 429>``, and never more than ``RETRY_AFTER_MAX`` (the
+    probe and ramp phases keep those fields). Parseable but defaulted
+    fields (a missing ``strikes`` or ``pause_s`` reads as 0) fail here."""
+    from platforms.request_gate import RETRY_AFTER_MAX, RETRY_AFTER_MIN
+
+    if view.until is None or view.last_429_at is None:
+        return "no pause end or no 429 time"
+    if view.strikes < 1:
+        return "no 429 counted"
+    if not RETRY_AFTER_MIN.total_seconds() <= view.pause_s <= (RETRY_AFTER_MAX + HOLD_SKEW).total_seconds():
+        return "pause length out of range"
+    if view.until <= view.last_429_at:
+        return "pause ends before the 429"
+    if view.hold_started_at is not None and view.hold_started_at > view.last_429_at:
+        return "hold began after its latest 429"
+    if view.last_429_at > at + HOLD_SKEW:
+        return "429 recorded in the future"
+    if (view.until - view.last_429_at).total_seconds() > view.pause_s + 1:
+        return "pause end later than its recorded length"
+    return None
+
+
+def hold_explains(hold, since: datetime | None, interval_minutes: int, at: datetime) -> bool:
+    """Whether ``hold`` explains why a monitor last checked at ``since`` has
+    no newer check at ``at``: the monitor was not yet stale when the pause
+    began (a gap that started before the 429 is not BookMyShow's doing), and
+    the pause is still in force or ended less than the monitor's ordinary
+    limit (:func:`stale_after`) ago. After that, normal alerting applies."""
+    if hold is None or since is None:
+        return False
+    limit = stale_after(interval_minutes)
+    began = hold.hold_started_at or hold.last_429_at
+    if began - since > limit:
+        return False
+    return at - hold.until <= limit
+
+
+def _read_cooldown() -> Any:
+    """The raw shared-pause document (one Firestore GET)."""
+    from monitor import state
+    from monitor.ratelimit import COOLDOWN_DOC
+    from monitor.worker import require_worker_backend
+
+    require_worker_backend(in_actions=True)
+    return state._backend().load_worker_doc_strict(COOLDOWN_DOC)
+
+
 Api = Callable[..., Any]
 
 
@@ -563,8 +652,33 @@ def _account_for_missing(episode: Episode, monitors: list, unknown: set[str],
     return True
 
 
+def _paused_by_bookmyshow(stale: set[str], running: dict, states: dict, worker: str,
+                          cooldown: Callable[[], Any] | None, at: datetime, say: Callable) -> set[str]:
+    """Stale monitors whose missing checks a valid shared BookMyShow pause
+    explains while a worker run is in progress (:func:`hold_explains`). The
+    pause is read only when something is stale and a worker is running: a
+    healthy run costs no extra read, and a pause never hides a dead worker."""
+    if not stale or cooldown is None or worker != "in_progress":
+        return set()
+    hold = provider_hold(cooldown, at, say)
+    if hold is None:
+        return set()
+    paused = set()
+    for monitor_id in stale:
+        monitor, state = running[monitor_id], states.get(monitor_id)
+        since = (state.last_check_at if state else None) or monitor.created_at
+        if hold_explains(hold, since, monitor.interval_minutes, at):
+            paused.add(monitor_id)
+    if paused:
+        when = ("until " if hold.until > at else "which ended at ") + hold.until.isoformat()
+        say(f"::notice::[watchdog] {len(paused)} monitor(s) paused by BookMyShow (HTTP 429, {when}) while a "
+            "worker run is in progress; not an outage. Ticket availability is unknown meanwhile.")
+    return paused
+
+
 def _check(read: Callable, api: Api, send: Callable, at: datetime, say: Callable,
-           sleep: Callable[[float], None] = time.sleep, census: Callable[[], dict] | None = None) -> bool:
+           sleep: Callable[[float], None] = time.sleep, census: Callable[[], dict] | None = None,
+           cooldown: Callable[[], Any] | None = None) -> bool:
     store = IssueStore(api)
     episode = _apply_commands(store, store.load(), say)
     worker = _worker_status(api)
@@ -592,8 +706,10 @@ def _check(read: Callable, api: Api, send: Callable, at: datetime, say: Callable
         return _deliver(store, episode, "outage", send, _outage_text(episode, _store_detail(exc)), say)
 
     running, stale, provider_failures = _observe(monitors, states, unknown, at)
+    paused = _paused_by_bookmyshow(stale, running, states, worker, cooldown, at, say)
+    stale -= paused
     say(f"[watchdog] running={len(running)} stale={len(stale)} failed_checks={provider_failures} "
-        f"unreadable={len(unknown)} worker={worker}")
+        f"unreadable={len(unknown)} worker={worker}" + (f" paused_by_bookmyshow={len(paused)}" if paused else ""))
     if unknown:
         # Counted, never named: the IDs stay out of this public log.
         say(f"::warning::[watchdog] {len(unknown)} ACTIVE monitor record(s) could not be read; "
@@ -646,10 +762,12 @@ def _handle_active(store: IssueStore, episode: Episode, updated: Episode, progre
 
 def run(*, read: Callable, api: Api, send: Callable | None = None,
         at: datetime | None = None, say: Callable[[str], None] = print,
-        sleep: Callable[[float], None] = time.sleep, census: Callable[[], dict] | None = None) -> bool:
-    """Return whether this invocation completed without a notification or state fault."""
+        sleep: Callable[[float], None] = time.sleep, census: Callable[[], dict] | None = None,
+        cooldown: Callable[[], Any] | None = None) -> bool:
+    """Return whether this invocation completed without a notification or state fault.
+    ``cooldown`` reads the shared BookMyShow pause (see :func:`_paused_by_bookmyshow`)."""
     try:
-        return _check(read, api, send or _send, at or now_ist(), say, sleep, census)
+        return _check(read, api, send or _send, at or now_ist(), say, sleep, census, cooldown)
     except Exception as exc:
         status = exc.code if isinstance(exc, urllib.error.HTTPError) else ""
         detail = f": {exc}" if isinstance(exc, StateUnavailable) else ""
@@ -744,7 +862,8 @@ def main() -> int:
         print("::error::[watchdog] GitHub credentials or repository not configured")
         return 1
     at = now_ist()
-    return 0 if run(read=lambda: _read_store(at), api=github(token, repo), at=at, census=_census) else 1
+    return 0 if run(read=lambda: _read_store(at), api=github(token, repo), at=at, census=_census,
+                    cooldown=_read_cooldown) else 1
 
 
 if __name__ == "__main__":

@@ -173,6 +173,10 @@ def firestore_worker(monkeypatch):
             """Transactional reads of the shared HTTP 429 pause document."""
             return tally["tx_reads"].count(GATE_DOC)
 
+        @staticmethod
+        def transaction_reads() -> int:
+            return len(tally["tx_reads"])
+
     yield Worker
     state_mod.set_scope_provider(None)
 
@@ -322,11 +326,13 @@ def test_monitors_are_read_every_tick_and_state_only_when_something_can_be_due(f
     assert len(w.queries("monitor_state")) == 1
     assert [r.state_read_skipped for r in loop.reports] == [False, True]
     assert [len(r.checked) for r in loop.reports] == [1, 0]
-    # One GET across both ticks: the first tick's check, re-read before its
-    # result was accepted. The second checks nothing and reads no document
-    # at all — not even the shared HTTP 429 pause, which only a tick that
-    # reads BookMyShow consults.
-    assert w.gets() == 1 and w.get_paths()[0].startswith("/monitors/")
+    # The first tick verifies the monitor in the transaction that saves
+    # its check, alongside the separate shared cooldown permit transaction.
+    # The second checks nothing and reads no individual documents at all —
+    # not even the shared HTTP 429 pause, which only a tick that reads
+    # BookMyShow consults.
+    assert w.gets() == 0
+    assert w.transaction_reads() == 2
 
 
 def test_the_state_hint_never_outlives_its_segment(firestore_worker):
@@ -360,8 +366,9 @@ def test_a_due_monitor_is_checked_on_time_across_skipped_ticks(firestore_worker)
     assert w.docs["monitor_state"][active.id]["check_count"] == 2
     skipped = [r.state_read_skipped for r in loop.reports]
     assert skipped[0] is False and skipped[-1] is True
-    assert sum(1 for r in loop.reports if not r.state_read_skipped) == len(w.queries("monitor_state"))
-    assert all(r.state_read_skipped is False for r in loop.reports if r.checked)
+    assert len(w.queries("monitor_state")) == 1
+    assert any(r.state_read_skipped for r in loop.reports if r.checked)
+    assert any(p.startswith("/monitor_state/") for p in w.get_paths())
 
 
 def test_a_monitor_never_checked_is_read_and_checked_even_when_the_hint_says_nothing(firestore_worker):
@@ -376,8 +383,9 @@ def test_a_monitor_never_checked_is_read_and_checked_even_when_the_hint_says_not
     w.reset()
     tick2 = checker.run_once(at=w.now + timedelta(seconds=30), mirror=False,
                              notifier=lambda m, c: None, known_state=tick1.state)
-    assert tick2.state_read_skipped is False
-    assert len(w.queries("monitor_state")) == 1
+    assert tick2.state_read_skipped is True
+    assert len(w.queries("monitor_state")) == 0
+    assert f"/monitor_state/{second.id}" in w.get_paths()
     # Second is due; First was checked 30 seconds ago and is not checked
     # early just because it shares the listing (each keeps its own interval).
     assert tick2.checked == [second.id]
@@ -441,6 +449,30 @@ def test_a_monitor_the_app_stops_is_gone_from_the_next_tick(firestore_worker, mo
     assert ticks[1].checked == []
     assert loop.stopped_reason == "nothing running"
     assert loop.handed_over is False
+
+
+@pytest.mark.parametrize("edit", ["stop", "delete"])
+def test_quiet_observation_checks_monitor_in_state_transaction(firestore_worker, monkeypatch, edit):
+    w = firestore_worker
+    monitor = w.seed(_monitor("Changed during fetch", until=w.now + timedelta(days=2)), checked=False)
+    fetch = checker.fetch_listing
+
+    def fetch_then_edit(*args, **kwargs):
+        listing = fetch(*args, **kwargs)
+        if edit == "stop":
+            w.app_stops(monitor.id)
+        else:
+            del w.docs["monitors"][monitor.id]
+        return listing
+
+    monkeypatch.setattr(checker, "fetch_listing", fetch_then_edit)
+    report = checker.run_once(at=w.now, notifier=lambda *_: pytest.fail("unexpected notification"))
+
+    assert report.checked == []
+    assert report.withheld == {monitor.id: "not_running" if edit == "stop" else "missing"}
+    assert monitor.id not in report.state
+    assert monitor.id not in w.docs.get("monitor_state", {})
+    assert w.transaction_reads() >= 2  # gate and guarded monitor validation
 
 
 def test_a_monitor_the_app_creates_is_checked_on_the_next_tick(firestore_worker, monkeypatch):

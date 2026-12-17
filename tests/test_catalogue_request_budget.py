@@ -48,6 +48,9 @@ class Counted:
         self.movies = list(movies)
         self.refuse_after = refuse_after
         self.reads: list[str] = []
+        # Built before the sync: producing the adapter's text sends a request
+        # through the shared gate, which would count as this sync's own.
+        self.limited = rate_limited_text()
 
     def list_movies(self, slug):
         return list(self.movies)
@@ -55,7 +58,7 @@ class Counted:
     def fetch(self, film, dates=None):
         if self.refuse_after is not None and len(self.reads) >= self.refuse_after:
             self.reads.append(film.title)
-            raise PlatformError(rate_limited_text())
+            raise PlatformError(self.limited)
         self.reads.append(film.title)
         return Snapshot(film, [Venue(f"V-{film.title}", f"Theatre of {film.title}")], [],
                         fetched_at=catalogue.now_ist())          # no further dates: one request a film

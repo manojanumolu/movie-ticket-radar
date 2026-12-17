@@ -49,6 +49,25 @@ def test_the_activity_list_reads_only_recent_history(cloud):  # noqa: F811
     assert len(cloud.docs["history"]) == 320                    # nothing deleted
 
 
+def test_history_query_is_limited_to_newest_fifty(cloud, monkeypatch):  # noqa: F811
+    seed(cloud, 1, 100)
+    cloud.as_user(UID)
+    state_mod.invalidate_cache()
+    seen = []
+    real = fs.FirestoreClient.query
+
+    def recording(self, collection, **kwargs):
+        if collection == "history":
+            seen.append(kwargs)
+        return real(self, collection, **kwargs)
+
+    monkeypatch.setattr(fs.FirestoreClient, "query", recording)
+    history = state_mod.load_history()
+    assert len(history) == 50
+    assert seen[-1]["limit"] == 50
+    assert seen[-1]["newest_first"] is True
+
+
 def test_the_query_asks_firestore_for_the_id_range(monkeypatch):
     sent = []
 
@@ -83,7 +102,7 @@ def test_a_refused_range_falls_back_to_the_whole_history(cloud, monkeypatch):  #
     cloud.as_user(UID)
     real = fs.FirestoreClient.query
 
-    def needs_index(self, collection, *, equals=None, limit=0, id_from=""):
+    def needs_index(self, collection, *, equals=None, limit=0, id_from="", newest_first=False):
         if id_from:
             raise fs.FirestoreError("The query requires an index.", 400, "FAILED_PRECONDITION")
         return real(self, collection, equals=equals, limit=limit)
