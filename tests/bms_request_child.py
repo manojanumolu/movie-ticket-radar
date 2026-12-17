@@ -71,7 +71,10 @@ def main() -> None:
     import platforms.bookmyshow as bms
     import requests
 
-    bms.build_session = lambda *a, **k: BookMyShow()
+    fake = BookMyShow()
+    bms.build_session = lambda *a, **k: fake
+    import platforms
+    platforms._PROVIDERS["bookmyshow"] = bms.BookMyShowProvider(session=fake)
     requests.get = BookMyShow().get
     requests.Session = lambda *a, **k: BookMyShow()
     try:  # the diagnostics' impersonating stack, when installed: never the network

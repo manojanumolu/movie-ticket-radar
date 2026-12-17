@@ -198,8 +198,9 @@ class SharedGate:
                     # it, and takes no probe or slot (see before_request).
                     view = self._read()
                 else:
-                    view = self._transact(lambda cur: Cooldown(**{**cur.__dict__, "permit_at": now,
-                                                                  "permit_owner": self.owner}))
+                    view = self._transact(lambda cur: None if hold_of(cur, now, self.owner)
+                                          else Cooldown(**{**cur.__dict__, "permit_at": now,
+                                                           "permit_owner": self.owner}))
             except GateUnverified as exc:
                 refusal = self._unverified(now, exc)
                 return refusal.until, refusal.reason
@@ -340,6 +341,8 @@ def current_hold(at: datetime) -> tuple[datetime, str] | None:
     read): used to *skip* work early, never to authorise a request."""
     gate = rg.request_gate()
     if isinstance(gate, SharedGate):
+        if gate.last_view is None and not gate._pending:
+            return None
         return gate.hold(at)
     hold = getattr(gate, "hold", None)
     return hold(at) if callable(hold) else None

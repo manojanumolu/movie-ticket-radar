@@ -2325,6 +2325,7 @@ def test_t6_the_workflow_step_as_written_passes_the_dispatch_safely(monkeypatch,
     ``python`` shim that hands the arguments to run_monitor.main."""
     import json
     import os
+    import shutil
     import subprocess
     from pathlib import Path
 
@@ -2336,7 +2337,7 @@ def test_t6_the_workflow_step_as_written_passes_the_dispatch_safely(monkeypatch,
     assert workflow[True]["workflow_dispatch"]["inputs"]["force"]["default"] is True
     shim = tmp_path / "bin"
     shim.mkdir()
-    (shim / "python").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {tmp_path}/argv\n", encoding="utf-8")
+    (shim / "python").write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > argv\n", encoding="utf-8")
     (shim / "python").chmod(0o755)
     event = tmp_path / "event.json"
     event.write_text(json.dumps({"inputs": {"monitor_id": value, "force": "true", "dry_run": "false"}}),
@@ -2345,7 +2346,16 @@ def test_t6_the_workflow_step_as_written_passes_the_dispatch_safely(monkeypatch,
            "GITHUB_EVENT_PATH": str(event), "DISPATCHED": "true", "INPUT_FORCE": "true",
            "INPUT_DRY_RUN": "false"}
     env.update({k: str(v) for k, v in (step.get("env") or {}).items() if "${{" not in str(v)})
-    subprocess.run(["bash", "-e", "-c", step["run"]], env=env, check=True, cwd=tmp_path)
+    bash = shutil.which("bash")
+    if bash is None:
+        git = shutil.which("git")
+        if git:
+            candidate = Path(git).resolve().parent.parent / "bin" / "bash.exe"
+            if candidate.is_file():
+                bash = str(candidate)
+    if bash is None:
+        pytest.skip("bash is not available on this Windows host")
+    subprocess.run([bash, "-e", "-c", step["run"]], env=env, check=True, cwd=tmp_path)
     argv = (tmp_path / "argv").read_text(encoding="utf-8").splitlines()
     assert argv[0] == "run_monitor.py"
     assert "--force" in argv and "--monitor-from-event" in argv          # the step forces …

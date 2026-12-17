@@ -896,6 +896,16 @@ HISTORY_WINDOW = timedelta(days=14)
 _owner_of: dict[str, str] = {}
 
 
+def _retry_transaction(exc: "fs.FirestoreError") -> bool:
+    """Whether a failed worker transaction is begun again: a conflict or a
+    transient failure — but never ``RESOURCE_EXHAUSTED``. A spent daily
+    quota does not come back within the seconds of backoff, and every retry
+    is more billed reads; the caller sees the error at once (the worker loop
+    then waits, :func:`monitor.worker.run_loop`; the BookMyShow gate fails
+    closed)."""
+    return (exc.conflict or exc.transient) and exc.reason != "RESOURCE_EXHAUSTED"
+
+
 class _FirestoreStore:
     """``uid`` set: the signed-in person's store — queries are filtered on
     their UID *and* every document that comes back is re-checked, so even a
@@ -1369,7 +1379,7 @@ class _FirestoreStore:
                     self.client.rollback(tx)
             except fs.FirestoreError as exc:
                 self.client.rollback(tx)
-                if attempt < self.STATE_SAVE_ATTEMPTS and (exc.conflict or exc.transient):
+                if attempt < self.STATE_SAVE_ATTEMPTS and _retry_transaction(exc):
                     fs._sleep(fs.backoff_delay(attempt))
                     continue
                 raise
@@ -1409,7 +1419,7 @@ class _FirestoreStore:
                         self.client.rollback(tx)
                 except fs.FirestoreError as exc:
                     self.client.rollback(tx)
-                    if attempt < self.STATE_SAVE_ATTEMPTS and (exc.conflict or exc.transient):
+                    if attempt < self.STATE_SAVE_ATTEMPTS and _retry_transaction(exc):
                         fs._sleep(fs.backoff_delay(attempt))
                         continue
                     raise
@@ -1473,7 +1483,7 @@ class _FirestoreStore:
                 return new
             except fs.FirestoreError as exc:
                 self.client.rollback(tx)
-                if attempt < self.WORKER_DOC_ATTEMPTS and (exc.conflict or exc.transient):
+                if attempt < self.WORKER_DOC_ATTEMPTS and _retry_transaction(exc):
                     fs._sleep(fs.backoff_delay(attempt))
                     continue
                 raise
@@ -1522,7 +1532,8 @@ class _FirestoreStore:
         return out
 
     # -- history ----------------------------------------------------------
-    def _history_docs(self, owner: str | None, *, since: timedelta | None = None) -> list[dict[str, Any]]:
+    def _history_docs(self, owner: str | None, *, since: timedelta | None = None,
+                      limit: int = 0) -> list[dict[str, Any]]:
         """The owner's history, newest first. With ``since``, only entries
         whose id (it starts with the entry's own timestamp, ``append_history``)
         is that recent: every document a query returns is a billed read, and
@@ -1533,24 +1544,31 @@ class _FirestoreStore:
         if since is not None:
             id_from = (now_ist() - since).strftime("%Y%m%dT%H%M%S")
         try:
-            rows = self.client.query(HISTORY, equals=equals, id_from=id_from)
+            rows = self.client.query(HISTORY, equals=equals, id_from=id_from,
+                                     limit=limit, newest_first=bool(limit))
         except fs.FirestoreError as exc:
             if not id_from or exc.reason != "FAILED_PRECONDITION":
                 raise
-            # Firestore asked for an index this range should not need: read
-            # as before rather than show nothing.
-            print("[state] history range needs an index; reading the whole history", flush=True)
-            rows = self.client.query(HISTORY, equals=equals)
+            # A descending query can require an index that the range alone
+            # does not. Keep the time bound if possible before falling back.
+            try:
+                rows = self.client.query(HISTORY, equals=equals, id_from=id_from)
+            except fs.FirestoreError as range_exc:
+                if range_exc.reason != "FAILED_PRECONDITION":
+                    raise
+                print("[state] history range needs an index; reading the whole history", flush=True)
+                rows = self.client.query(HISTORY, equals=equals)
         docs = [d for d in rows.values() if self._owned(d)]
         docs.sort(key=lambda d: str(d.get("at", "")), reverse=True)
         return docs
 
     def load_history(self) -> list[dict[str, Any]]:
-        return self._history_docs(self.uid, since=HISTORY_WINDOW)[:HISTORY_LIMIT]
+        return self._history_docs(self.uid, since=HISTORY_WINDOW, limit=HISTORY_LIMIT)[:HISTORY_LIMIT]
 
     def recent_history_for(self, monitor: Monitor) -> list[dict[str, Any]]:
         # record_history de-duplicates within one hour: two is plenty.
-        return self._history_docs(self.uid or monitor.owner_uid or None, since=timedelta(hours=2))[:8]
+        return self._history_docs(self.uid or monitor.owner_uid or None,
+                                  since=timedelta(hours=2), limit=8)[:8]
 
     def append_history(self, monitor: Monitor, item: dict[str, Any], *, mirror: bool = True) -> None:
         owner = self.uid or monitor.owner_uid

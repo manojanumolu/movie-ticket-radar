@@ -101,7 +101,7 @@ def test_a_real_store_write_waits_for_another_process_and_lands(tmp_path, monkey
     from monitor.models import Monitor, MovieRef, TheatreTarget
 
     data = tmp_path / "data"
-    data.mkdir()
+    data.mkdir(exist_ok=True)
     monkeypatch.setattr(state_mod, "MONITORS_FILE", data / "monitors.json")
     monkeypatch.setattr(state_mod, "STATE_FILE", data / "state.json")
     monkeypatch.setattr(state_mod, "_backend", lambda: state_mod._JsonStore())

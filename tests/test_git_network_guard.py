@@ -18,7 +18,13 @@ REFUSED = "transport 'https' not allowed"
 
 
 def git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    return subprocess.run(
+        ["git", "-c", "safe.bareRepository=all", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
 
 
 def real_url() -> str:

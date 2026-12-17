@@ -156,13 +156,19 @@ def test_a_429_then_200_cannot_hide_the_rate_limit(provider_factory, listing_url
 HUGE = ["9" * 400, "99999999999999999999", str(10 ** 18), "999999999999", str(2 ** 63), "9" * 70]
 
 
+def test_one_day_retry_after_is_honored(clock):
+    pause, reason = rg.pause_for(1, 86400)
+    assert pause == timedelta(days=1)
+    assert "86400" in reason
+
+
 @pytest.mark.parametrize("header", HUGE)
 def test_1_a_huge_retry_after_is_clamped_and_the_pause_is_recorded(header, provider_factory, listing_url, clock):
     provider = provider_factory([Limited(header), build_payload([])])
     with pytest.raises(PlatformRateLimited) as exc:              # not OverflowError
         provider.resolve(listing_url)
     assert not exc.value.refused
-    assert stored().until == clock.at + rg.RETRY_AFTER_MAX       # capped at 30 minutes
+    assert stored().until == clock.at + rg.RETRY_AFTER_MAX
     clock.advance(minutes=29)
     with pytest.raises(PlatformRateLimited) as held:
         provider.resolve(listing_url)
@@ -224,7 +230,7 @@ def test_3b_a_past_or_absurd_http_date_is_safe(provider_factory, listing_url, cl
 def test_3c_backoff_is_unchanged_and_retry_after_takes_both_formats():
     assert [rg.pause_for(n, None)[0] for n in (1, 2, 3, 4, 5)] == [
         timedelta(minutes=m) for m in (2, 4, 8, 15, 15)]
-    assert rg.pause_for(1, 5)[0] == rg.RETRY_AFTER_MIN and rg.pause_for(1, 7200)[0] == rg.RETRY_AFTER_MAX
+    assert rg.pause_for(1, 5)[0] == rg.RETRY_AFTER_MIN and rg.pause_for(1, 7200)[0] == timedelta(hours=2)
     now = datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc)
     assert rg.parse_retry_after("120") == 120.0
     assert rg.parse_retry_after("Mon, 14 Dec 2026 10:03:00 GMT", now=now) == 180.0

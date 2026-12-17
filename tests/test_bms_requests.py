@@ -45,7 +45,14 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 
 # ── the repository, as origin and the worker's checkout ────────────────────
 def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, check=True, text=True, capture_output=True).stdout
+    return subprocess.run(
+        ["git", "-c", "safe.bareRepository=all", *args],
+        cwd=cwd,
+        check=True,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+    ).stdout
 
 
 @pytest.fixture(scope="session")
@@ -139,7 +146,7 @@ class World:
         stop = self.tmp / "stop"
         stop.write_text(mode, encoding="utf-8")
         clock = Clock(now or datetime.now(timezone.utc))
-        return br.Runner(workspace=self.workspace, worktree=self.tmp / "worktree", stop_file=stop,
+        return br.Runner(workspace=self.workspace, worktree=self.tmp / "bms-requests", stop_file=stop,
                          started=clock(), clock=clock, sleep=lambda _s: None, execute=self.execute)
 
     def serve(self, *, scheduled: bool = True, **kw) -> tuple[int, br.Runner]:
@@ -150,17 +157,29 @@ class World:
         return runner.serve(), runner
 
     def on_main(self, path: str) -> str | None:
-        out = subprocess.run(["git", "show", f"main:{path}"], cwd=self.origin, capture_output=True, text=True)
+        out = subprocess.run(
+            ["git", "-c", "safe.bareRepository=all", "show", f"main:{path}"],
+            cwd=self.origin,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
         return out.stdout if out.returncode == 0 else None
 
     def requests_on_main(self) -> list[str]:
-        out = subprocess.run(["git", "ls-tree", "--name-only", "main", f"{br.REQUESTS_DIR}/"], cwd=self.origin,
-                             capture_output=True, text=True).stdout
+        out = subprocess.run(
+            ["git", "-c", "safe.bareRepository=all", "ls-tree", "--name-only", "main", f"{br.REQUESTS_DIR}/"],
+            cwd=self.origin,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        ).stdout
         return [Path(p).stem for p in out.split()]
 
 
 @pytest.fixture
-def world(tmp_path, template) -> World:
+def world(tmp_path, template, monkeypatch) -> World:
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     return World(tmp_path, template)
 
 
@@ -366,7 +385,7 @@ def test_10c_the_requester_imports_no_bookmyshow_code():
     tree = ast.parse((ROOT / "tools" / "bms_requests.py").read_text(encoding="utf-8"))
     imported = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | {
         a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    assert imported <= {"__future__", "argparse", "base64", "json", "shutil", "os", "re", "subprocess", "sys", "time",
+    assert imported <= {"__future__", "argparse", "base64", "json", "shutil", "stat", "os", "re", "subprocess", "sys", "time",
                         "dataclasses", "datetime", "pathlib", "typing", "catalogue_due"}, imported
 
 
@@ -409,6 +428,93 @@ def test_11c_requests_are_served_from_main_only(monkeypatch, capsys):
     assert br.main(["request", "resolve"]) == 2
     assert br.main(["serve", "--worktree", "/nonexistent", "--stop-file", "/nonexistent"]) == 2
     assert "main only" in capsys.readouterr().out
+
+
+def test_11ca_runner_only_accepts_its_dedicated_temp_worktree(monkeypatch, tmp_path):
+    runner_temp = tmp_path / "runner"
+    runner_temp.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    expected = runner_temp / "bms-requests"
+    assert br._runner_worktree(expected) == expected
+
+    for outside in (runner_temp, tmp_path / "outside", expected / ".." / "outside",
+                    Path(expected.anchor), Path.home(), br.ROOT):
+        with pytest.raises(br.RequestError, match="RUNNER_TEMP/bms-requests"):
+            br._runner_worktree(outside)
+
+
+def test_runner_refuses_existing_clone_and_unsafe_temp_root(monkeypatch, tmp_path):
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    path = tmp_path / "bms-requests"
+    path.mkdir()
+    marker = path / ".git"
+    marker.write_text("keep", encoding="utf-8")
+    runner = br.Runner(workspace=tmp_path / "checkout", worktree=path, stop_file=tmp_path / "stop")
+    with pytest.raises(br.RequestError, match="already exists"):
+        runner._claim_worktree()
+    runner._clean_worktree()
+    assert marker.read_text(encoding="utf-8") == "keep"
+
+    for root in (Path(tmp_path.anchor), Path.home(), br.ROOT):
+        monkeypatch.setenv("RUNNER_TEMP", str(root))
+        with pytest.raises(br.RequestError, match="temporary directory|overlaps"):
+            br._runner_worktree(root / "bms-requests")
+
+
+def test_runner_cleans_only_its_own_clone(monkeypatch, tmp_path):
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    path = tmp_path / "bms-requests"
+    runner = br.Runner(workspace=tmp_path / "checkout", worktree=path, stop_file=tmp_path / "stop")
+    runner._claim_worktree()
+    displaced = tmp_path / "displaced"
+    path.rename(displaced)
+    path.mkdir()
+    marker = path / "keep"
+    marker.touch()
+    with pytest.raises(br.RequestError, match="replaced"):
+        runner._clean_worktree()
+    assert marker.is_file()
+    marker.unlink()
+    path.rmdir()
+    displaced.rename(path)
+    (path / "created-by-runner").touch()
+    runner._clean_worktree()
+    assert not path.exists()
+
+
+def test_runner_refuses_linked_root_and_never_traverses_nested_links(monkeypatch, tmp_path):
+    import os
+
+    temp = tmp_path / "runner"
+    temp.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "keep"
+    marker.touch()
+
+    def link(path, target):
+        if os.name == "nt":
+            result = subprocess.run(["cmd", "/c", "mklink", "/J", str(path), str(target)],
+                                    capture_output=True)
+            assert result.returncode == 0, result.stderr
+        else:
+            path.symlink_to(target, target_is_directory=True)
+
+    path = temp / "bms-requests"
+    monkeypatch.setenv("RUNNER_TEMP", str(temp))
+    link(path, outside)
+    with pytest.raises(br.RequestError, match="without links"):
+        br._runner_worktree(path)
+    monkeypatch.setenv("RUNNER_TEMP", str(path))
+    with pytest.raises(br.RequestError, match="without links"):
+        br._runner_worktree(path / "bms-requests")
+    monkeypatch.setenv("RUNNER_TEMP", str(temp))
+    path.rmdir() if os.name == "nt" else path.unlink()
+    runner = br.Runner(workspace=tmp_path / "checkout", worktree=path, stop_file=tmp_path / "stop")
+    runner._claim_worktree()
+    link(path / "nested-link", outside)
+    runner._clean_worktree()
+    assert not path.exists() and marker.is_file()
 
 
 def test_11d_an_entry_point_in_a_credential_free_actions_job_sends_nothing(world, monkeypatch):
@@ -485,4 +591,4 @@ def test_12e_the_runner_never_touches_the_workers_checkout(world):
     world.request("catalogue", city="hyderabad", no_detail=True)
     world.serve()
     assert _git(world.workspace, "status", "--porcelain") == before
-    assert not (world.tmp / "worktree").exists()                         # the worktree is removed
+    assert not (world.tmp / "bms-requests").exists()                     # the worktree is removed

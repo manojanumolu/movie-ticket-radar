@@ -24,6 +24,7 @@ import sys
 import textwrap
 import threading
 import time
+import types
 from datetime import timedelta
 from pathlib import Path
 
@@ -192,6 +193,13 @@ def test_windows_backend_is_selected_on_win32(monkeypatch):
     monkeypatch.setitem(sys.modules, "msvcrt", fake)
     try_lock, unlock = filelock._select_backend("win32")
     assert try_lock.__qualname__.startswith("_windows_backend")
+    fake_fcntl = types.SimpleNamespace(
+        flock=lambda *args, **kwargs: None,
+        LOCK_EX=1,
+        LOCK_NB=2,
+        LOCK_UN=8,
+    )
+    monkeypatch.setitem(sys.modules, "fcntl", fake_fcntl)
     assert filelock._select_backend("linux")[0].__qualname__.startswith("_posix_backend")
 
 
