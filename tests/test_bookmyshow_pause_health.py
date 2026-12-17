@@ -575,3 +575,22 @@ def test_a_dead_worker_outage_costs_a_bounded_number_of_reads(firestore_worker, 
               f"minutes={(clock.now - w.now).total_seconds() / 60:.1f} dispatches={len(runs)}")
     assert outcome.verdict == "outage" and outcome.recoveries == sup.MAX_RECOVERIES
     assert _reads(w) == 220 and w.writes() == 0      # 22 snapshots over ten minutes
+
+
+@pytest.mark.parametrize("how", ["stopped", "expired", "inactive"])
+def test_an_outage_issue_with_no_running_monitor_is_closed_without_a_recovery_email(how):
+    world = HeldWorld()
+    world.issues.append({"number": 7, "title": sup.OUTAGE_TITLE, "body": "outage", "state": "open",
+                         "user": {"login": sup.ISSUE_BOT}})
+    real = _monitor("Gone", until=world.now + timedelta(days=1), interval=5)
+    if how == "stopped":
+        real.stop(world.now - timedelta(minutes=5))
+    elif how == "expired":
+        real.expire(world.now - timedelta(minutes=5))
+    else:
+        real.monitor_until = world.now - timedelta(minutes=5)
+    world.monitors, world.states = [real], {}
+    assert world.supervise(after_run_id=None).verdict == "idle"
+    assert world.titles() == [] and world.mail == []
+    closing = world.comments[-1][1]
+    assert "does not mean checks resumed" in closing and "checking BookMyShow again" not in closing

@@ -420,8 +420,22 @@ def _resolve(api: Api, notify, recipients: list[str], checked: datetime | None, 
     existing = issues.get(OUTAGE_TITLE)
     if existing is None:
         return
-    when = f"{fmt_datetime(checked)} IST" if checked else "now"
-    text = f"Monitoring is checking BookMyShow again: a check was recorded at {when}."
+    if checked is None:
+        if not idle:
+            say(f"[supervisor] outage issue #{existing.get('number')} kept open: no check recorded yet")
+            return
+        # No monitor is running (stopped, expired or past its end): nothing
+        # resumed, so nothing may say so. Closed with that fact, no email.
+        text = ("No monitor is running any more (stopped or expired), so this outage notice is closed. "
+                "It does not mean checks resumed.")
+        try:
+            api(f"/issues/{existing['number']}/comments", method="POST", data={"body": text})
+            api(f"/issues/{existing['number']}", method="PATCH", data={"state": "closed"})
+            say(f"[supervisor] closed outage issue #{existing['number']}: no monitor running")
+        except Exception as exc:  # noqa: BLE001
+            say(f"::warning::[supervisor] could not close outage issue ({_detail(exc)})")
+        return
+    text = f"Monitoring is checking BookMyShow again: a check was recorded at {fmt_datetime(checked)} IST."
     try:
         api(f"/issues/{existing['number']}/comments", method="POST", data={"body": text})
         api(f"/issues/{existing['number']}", method="PATCH", data={"state": "closed"})
