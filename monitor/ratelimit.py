@@ -48,11 +48,15 @@ every request and every tick.
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
+import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Callable
 
 from config import readonly
@@ -87,6 +91,41 @@ COOLDOWN_DOC = "bookmyshow_cooldown"
 UNVERIFIED_RETRY = timedelta(seconds=60)
 #: Rounds of "wait for my slot / someone else took it" before giving up.
 DECIDE_ROUNDS = 6
+#: ``TICKETRADAR_GATE_SPOOL`` (or, in GitHub Actions, a file in RUNNER_TEMP):
+#: where a 429 this process could not write to the shared document waits,
+#: so every other process on the same runner — the worker and the requested
+#: work beside it — holds too, and publishes it as soon as the store takes
+#: writes. A process elsewhere cannot see it; see the module docstring.
+SPOOL_ENV = "TICKETRADAR_GATE_SPOOL"
+
+
+def _spool_path() -> Path | None:
+    explicit = os.environ.get(SPOOL_ENV)
+    if explicit:
+        return Path(explicit)
+    runner = os.environ.get("RUNNER_TEMP")
+    return Path(runner) / "ticketradar-gate-spool.json" if runner else None
+
+
+def _spool_read(path: Path) -> list[dict]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        # Unreadable: unsafe to read as "nothing pending". One entry that
+        # holds every process until the store takes it.
+        return [{"id": "unreadable-spool", "at": datetime.now().astimezone().isoformat(),
+                 "retry_after": None, "where": "unreadable spool"}]
+    return [e for e in raw if isinstance(e, dict) and isinstance(e.get("id"), str)] if isinstance(raw, list) else []
+
+
+def _spool_write(path: Path, entries: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".gate-spool-")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(entries, handle)
+    os.replace(tmp, path)
 
 
 class GateUnverified(Exception):
@@ -105,9 +144,21 @@ class SharedGate:
         self.virtual_sleep = virtual_sleep
         self._skew = timedelta(0)
         self._lock = threading.RLock()
-        #: 429s this process met that are not in the shared document yet.
-        #: While any is pending, this process sends nothing.
+        #: 429s this process (or, through the spool, another process on this
+        #: runner) met that are not in the shared document yet. While any is
+        #: pending, this process sends nothing.
         self._pending: list[tuple[datetime, float | None, str]] = []
+        #: Spool ids of the pending entries above (None: this process's own,
+        #: not spooled).
+        self._pending_ids: list[str | None] = []
+        #: A hold that ends within this long is waited for at the request
+        #: that met it, then decided again (the catalogue sync sets it; the
+        #: worker keeps 0: a held tick simply ends). Only ever waits.
+        self.hold_wait = timedelta(0)
+        #: Requests this gate authorised, and BookMyShow answers 200 it was
+        #: told of: what was actually sent and answered, for accounting.
+        self.sent = 0
+        self.ok = 0
         #: The last state read or written: for *holding* only (it never
         #: authorises a request — every authorisation reads the store).
         self.last_view: Cooldown | None = None
@@ -162,14 +213,67 @@ class SharedGate:
         self.last_view = view
         return view
 
+    def _merge_spool(self) -> None:
+        """Take in 429s other processes on this runner could not publish."""
+        path = _spool_path()
+        if path is None:
+            return
+        known = {i for i in self._pending_ids if i}
+        for entry in _spool_read(path):
+            if entry["id"] in known:
+                continue
+            try:
+                at = datetime.fromisoformat(str(entry.get("at")))
+                if at.tzinfo is None:
+                    raise ValueError
+            except ValueError:
+                at = self.now()
+            retry = entry.get("retry_after")
+            retry = float(retry) if isinstance(retry, (int, float)) and not isinstance(retry, bool) else None
+            self._pending.append((at, retry, str(entry.get("where") or "")[:80]))
+            self._pending_ids.append(entry["id"])
+
+    def _spool(self, at: datetime, retry_after: float | None, where: str) -> str | None:
+        """Record an unpublished 429 for the other processes on this runner."""
+        path = _spool_path()
+        if path is None:
+            return None
+        from config import filelock
+
+        entry = {"id": uuid.uuid4().hex, "at": at.isoformat(), "retry_after": retry_after, "where": where[:80]}
+        try:
+            with filelock.locked(path):
+                _spool_write(path, [*_spool_read(path), entry])
+        except Exception as exc:  # noqa: BLE001 - this process still holds; reported
+            print(f"::error::a BookMyShow HTTP 429 could not be written to the shared cooldown or to this "
+                  f"runner's spool ({type(exc).__name__}); only this process holds", flush=True)
+            return None
+        return entry["id"]
+
+    def _unspool(self, spool_id: str | None) -> None:
+        path = _spool_path()
+        if not spool_id or path is None:
+            return
+        from config import filelock
+
+        try:
+            with filelock.locked(path):
+                _spool_write(path, [e for e in _spool_read(path) if e.get("id") != spool_id])
+        except Exception:  # noqa: BLE001 - published already; a stale entry only republishes (idempotent pause)
+            pass
+
     def _flush(self) -> None:
         """Write every pending 429 to the shared document, or raise."""
+        self._merge_spool()
+        while len(self._pending_ids) < len(self._pending):
+            self._pending_ids.append(None)
         if self._pending and readonly.active():
             raise GateUnverified("a dry run may not write the shared cooldown")
         while self._pending:
             at, retry_after, where = self._pending[0]
             self._transact(lambda cur: after_429(cur, at, retry_after, where))
             self._pending.pop(0)
+            self._unspool(self._pending_ids.pop(0))
             print("[ratelimit] an earlier HTTP 429 is now in the shared cooldown", flush=True)
 
     def _refuse(self, now: datetime, until: datetime | None, reason: str) -> PlatformRateLimited:
@@ -236,8 +340,15 @@ class SharedGate:
                     raise self._unverified(now, exc) from None
                 decision = decide(view, now, self.owner)
                 if decision.action == "allow":
+                    self.sent += 1
                     return
                 if decision.action == "hold":
+                    if (decision.until is not None and self.hold_wait
+                            and timedelta(0) < decision.until - now <= self.hold_wait):
+                        print(f"[ratelimit] held for {(decision.until - now).total_seconds():.0f}s "
+                              f"({decision.reason}); waiting at this request", flush=True)
+                        self._wait((decision.until - now).total_seconds())
+                        continue
                     raise self._refuse(now, decision.until, decision.reason)
                 if decision.action == "wait":
                     self._wait(max(0.0, (decision.until - now).total_seconds()))
@@ -253,6 +364,7 @@ class SharedGate:
                 except GateUnverified as exc:
                     raise self._unverified(now, exc) from None
                 if granted(stored, decision):
+                    self.sent += 1
                     if decision.reason == "recovery probe":
                         print(f"[ratelimit] recovery probe by {self.owner}: one BookMyShow request "
                               f"after the pause ({stored.reason})", flush=True)
@@ -284,11 +396,19 @@ class SharedGate:
         with self._lock:
             # Block this process first: nothing leaves it until this 429 is shared.
             self._pending.append((at, retry_after, where))
+            self._pending_ids.append(None)
             try:
                 self._flush()
             except GateUnverified as exc:
+                # Not shared: spool it so every process on this runner holds
+                # too (and publishes it), not only this one.
+                index = len(self._pending) - 1
+                if self._pending_ids[index] is None:
+                    self._pending_ids[index] = self._spool(at, retry_after, where)
                 print(f"::warning::BookMyShow answered HTTP 429 but the shared cooldown could not be "
-                      f"written ({exc}); this process sends nothing until it is", flush=True)
+                      f"written ({exc}); this process sends nothing until it is"
+                      + ("; every process on this runner holds too" if self._pending_ids[index] else ""),
+                      flush=True)
                 return
             view = self.last_view
             print(f"::warning::BookMyShow answered HTTP 429 ({where or 'a read'}): no BookMyShow request "
@@ -300,6 +420,7 @@ class SharedGate:
         if platform != rg.PLATFORM:
             return
         with self._lock:
+            self.ok += 1
             view = self.last_view
             now = self.now()
             # Only this process's own probe answer changes anything: no

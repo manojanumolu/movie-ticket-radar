@@ -35,6 +35,9 @@ def isolated_marker_state(tmp_path, monkeypatch):
     """config.store's local-write markers live in a per-user state folder;
     each test gets its own, never the real one (child processes inherit it)."""
     monkeypatch.setenv("TICKETRADAR_STATE_DIR", str(tmp_path / "marker-state"))
+    # The shared gate's job-local spool of unpublished 429s: per test, never
+    # the runner's real RUNNER_TEMP (child processes inherit it).
+    monkeypatch.setenv("TICKETRADAR_GATE_SPOOL", str(tmp_path / "gate-spool.json"))
 
 
 @pytest.fixture(autouse=True)

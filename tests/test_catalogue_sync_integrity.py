@@ -112,12 +112,13 @@ def test_the_spacing_after_recovery_is_waited_for_not_learned_as_a_refusal(make_
     assert sent == 6                                                        # every film read once
     assert result["status"] is SyncStatus.OK and result["detailed"] == 6 and result["failed"] == 0
     assert "held" not in result and "throttled" not in result
-    assert any(55 <= s <= 62 for s in p.slept)                              # waited for the slot
+    out = capsys.readouterr().out
+    assert "waiting at this request" in out                                 # the gate waited for the slot
     rec = record()
     assert not rec.get("rate_limited_at") and rec.get("request_ceiling") is None
     assert rec["request_budget"] == catalogue.BUDGET_START                   # not cut to BUDGET_MIN
     assert all(not entry(m).get("detail_failed_at") for m in movies)
-    assert "outcome: OK" in capsys.readouterr().out
+    assert "outcome: OK" in out and "sent 6, answered 6" in out
 
 
 def test_without_the_fix_that_hold_would_have_been_a_refusal():

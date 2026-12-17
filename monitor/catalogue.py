@@ -720,6 +720,9 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     #: catalogue's own cooldown learn nothing from it (``held_by_gate``).
     held: BaseException | None = None
     pending: list[dict[str, Any]] = []
+    #: Films whose read the gate held after some of its requests were answered.
+    interrupted = 0
+    counts = _RequestCounts(budgeted)
     #: This sync's reads, kept for the Showtime Explorer's snapshot (below).
     read: list[Snapshot] = []
     city_read = getattr(provider, "city_snapshots", None)
@@ -777,27 +780,30 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
             # Refused as the run's first film, it rotates back as before.
             run_limit = budgeted and index > 0
             holds: list = []
+            film_sent = counts.sent()
             try:
-                try:
-                    snapshot = read_detail(provider, movie, stop_on_rate_limit=True, holds=holds)
-                except PlatformError as exc:
-                    wait = _short_hold(exc)
-                    if wait is None:
-                        raise
-                    say(f"  {movie.title or movie.event_code}: held by the shared BookMyShow gate for "
-                        f"{wait:.0f}s ({exc}); waiting once, then retrying")
-                    provider_sleep(provider, wait)
-                    holds = []
-                    snapshot = read_detail(provider, movie, stop_on_rate_limit=True, holds=holds)
+                # A short hold is waited for by the gate itself, at the very
+                # request that met it (``gate.hold_wait``): nothing already
+                # answered is asked again.
+                snapshot = read_detail(provider, movie, stop_on_rate_limit=True, holds=holds)
             except PlatformError as exc:
                 if held_by_gate(exc):
                     held = exc
                     deferred = len(pending) - index
-                    used -= cost             # nothing of this film was sent
-                    say(f"  {movie.title or movie.event_code}: {exc} — nothing sent; kept in the queue")
+                    sent_here = counts.sent() - film_sent
+                    if sent_here:
+                        # The adapter ends a read the gate holds mid-film
+                        # without returning what was already answered.
+                        interrupted += 1
+                        say(f"  {movie.title or movie.event_code}: {exc} — held mid-film after {sent_here} "
+                            "request(s) were answered; the adapter returns no partial read, so nothing of it "
+                            "is stored and the stored detail is kept")
+                    else:
+                        used -= cost         # nothing of this film was sent
+                        say(f"  {movie.title or movie.event_code}: {exc} — nothing sent; kept in the queue")
                     break
                 if rate_limited(exc) and run_limit:
-                    throttled, accepted = True, used - cost
+                    throttled, accepted = True, counts.accepted(used - cost)
                     deferred = len(pending) - index
                     say(f"  {movie.title or movie.event_code}: {exc} — kept first in the queue")
                     break
@@ -805,7 +811,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 _mark_failed(movie.id, attempted, mirror=False)
                 say(f"  {movie.title or movie.event_code}: {exc}")
                 if rate_limited(exc):
-                    throttled, accepted = True, used - cost
+                    throttled, accepted = True, counts.accepted(used - cost)
                     deferred = len(pending) - index - 1
                     break
                 continue
@@ -831,7 +837,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 f"{len(snapshot.showtimes)} showtime(s)"
             )
             if refused:
-                throttled, accepted = True, used - cost
+                throttled, accepted = True, counts.accepted(used - cost)
                 deferred = len(pending) - index - 1
                 break
             if holds:
@@ -851,6 +857,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     if detail and platform == "bookmyshow":
         record_explorer_snapshot(region_slug, read, entries, mirror=mirror, say=say)
 
+    counts.close()
     incomplete = failed + partial + deferred
     finished = now_ist()
     overdue = 0
@@ -892,6 +899,8 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
             "request_ceiling": ceiling,
             "ceiling_clean_runs": clean_runs,
             "requests_planned": used,
+            "requests_sent": counts.sent(),
+            "requests_answered": counts.answered(),
             "details_refreshed": detailed + partial,
             "details_waiting": waiting + deferred,
             "details_overdue": overdue,
@@ -900,7 +909,8 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         say(f"budget: {used} of {budget} request(s) planned; next sync's budget {extra['request_budget']}"
             + (f"; cooldown until {to_iso(finished + RATE_LIMIT_COOLDOWN)[:16]}" if throttled else ""))
     say(f"outcome: {status.value} — listed {len(entries)}, planned {len(pending) if detail else 0}, "
-        f"planned requests {used}, complete {detailed}, partial {partial}, failed {failed}, "
+        f"planned requests {used}, sent {counts.sent()}, answered {counts.answered()}, "
+        f"complete {detailed}, partial {partial}, failed {failed}, interrupted {interrupted}, "
         f"deferred {deferred + waiting}, overdue {overdue}"
         + (", rate limited by BookMyShow" if throttled else "")
         + (", held by the shared gate" if held is not None and not throttled else ""))
@@ -993,22 +1003,37 @@ def held_by_gate(error: BaseException) -> bool:
     return isinstance(error, PlatformRateLimited) and bool(getattr(error, "refused", False))
 
 
-def _short_hold(error: BaseException) -> float | None:
-    """Seconds to wait for a gate hold that ends within ``HELD_WAIT_MAX``,
-    or None (not a gate hold, no known end, or a longer one)."""
-    if not held_by_gate(error):
-        return None
-    until = getattr(error, "until", None)
-    at = getattr(error, "at", None) or now_ist()
-    if not isinstance(until, datetime) or not isinstance(at, datetime):
-        return None
-    try:
-        seconds = (until - at).total_seconds()
-    except TypeError:
-        return None
-    if 0 < seconds <= HELD_WAIT_MAX.total_seconds():
-        return seconds + 1.0
-    return None
+class _RequestCounts:
+    """What this sync actually sent and had answered, from the process's
+    shared gate (``SharedGate.sent`` / ``.ok``). While it runs, a budgeted
+    sync lets the gate wait out holds of up to ``HELD_WAIT_MAX`` at the
+    request that met them. Without a shared gate (tests with a fake provider,
+    an unbudgeted run) the planned counts stand in."""
+
+    def __init__(self, budgeted: bool):
+        from monitor import ratelimit
+
+        self.gate = ratelimit.installed()
+        self._sent0 = self.gate.sent if self.gate is not None else 0
+        self._ok0 = self.gate.ok if self.gate is not None else 0
+        self._wait0 = self.gate.hold_wait if self.gate is not None else None
+        if self.gate is not None and budgeted:
+            self.gate.hold_wait = max(self.gate.hold_wait, HELD_WAIT_MAX)
+
+    def sent(self) -> int:
+        return self.gate.sent - self._sent0 if self.gate is not None else 0
+
+    def answered(self) -> int:
+        return self.gate.ok - self._ok0 if self.gate is not None else 0
+
+    def accepted(self, planned: int) -> int:
+        """What BookMyShow answered before a refusal: the actual count when
+        the gate saw the requests, else the planned stand-in."""
+        return self.answered() if self.gate is not None and self.sent() else planned
+
+    def close(self) -> None:
+        if self.gate is not None and self._wait0 is not None:
+            self.gate.hold_wait = self._wait0
 
 
 def snapshot_rate_limited(snapshot: Snapshot) -> bool:
