@@ -108,6 +108,9 @@ RATE_LIMIT_GATE = ["platforms/base.py", "platforms/bookmyshow.py", "platforms/ht
                    ".github/workflows/resolve-movie.yml"]
 #: A monitor the store refuses to save is reported as not saved (14 Dec 2026).
 MONITOR_SAVE_ERRORS = ["ui/save_errors.py"]
+#: The Home rail's live panel wakes every minute and reads only monitors due a
+#: check (ui/live_poll.py; app.py is listed above). Display only.
+LIVE_PANEL_POLLING = ["ui/live_poll.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -119,7 +122,7 @@ def test_production_runtime_files_match_the_baseline():
                              + ALLU_FAILURE_ALERTS + MONITOR_WATCHDOG
                              + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR + HISTORICAL_ALERTS
                              + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD + TWO_MINUTE_INTERVAL
-                             + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS), changed
+                             + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():

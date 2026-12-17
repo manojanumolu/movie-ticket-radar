@@ -46,11 +46,12 @@ class Tracker:
     reads: int = 0                                                # documents read (diagnostics, tests)
 
 
-def tracker(session: Any) -> Tracker:
-    found = session.get(TRACKER_KEY)
+def tracker(session_state: Any) -> Tracker:
+    """This browser session's tracker (``st.session_state``), created once."""
+    found = session_state.get(TRACKER_KEY)
     if not isinstance(found, Tracker):
         found = Tracker()
-        session[TRACKER_KEY] = found
+        session_state[TRACKER_KEY] = found
     return found
 
 

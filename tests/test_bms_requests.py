@@ -637,8 +637,11 @@ def test_an_incomplete_sync_keeps_its_output_its_request_and_its_slot(world):
     code, _ = world.serve(now=start + timedelta(minutes=70))
     assert code == 0 and req.id not in world.requests_on_main()     # finished: consumed
     catalogue = json.loads(world.on_main(br.CATALOGUE_FILE))
-    assert catalogue["sync"]["hyderabad"]["outcome"] == "complete"
-    assert _due(world, start + timedelta(minutes=75))[0] is False    # the slot is synced
+    record = catalogue["sync"]["hyderabad"]
+    assert record["outcome"] == "complete"
+    # Judged in the same six-hour slot as the completed run (the record's
+    # own time: this test runs at whatever wall-clock time it is).
+    assert _due(world, datetime.fromisoformat(record["at"]) + timedelta(seconds=1))[0] is False
 
 
 def test_a_catalogue_request_that_never_finishes_is_given_up_and_reported(world):
