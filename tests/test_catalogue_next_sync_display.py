@@ -22,7 +22,20 @@ sys.path.insert(0, str(ROOT / "tools"))
 import catalogue_due as due  # noqa: E402
 
 UTC = timezone.utc
+#: The display's logic is tested on the six-hour schedule it was written
+#: against (three opportunities a slot); ``six_hour_rule`` gives the due rule
+#: those slots. The workflow's current two-hour schedule is pinned below.
 CRONS = ((17, (1, 7, 13, 19)), (47, (2, 8, 14, 20)), (37, (4, 10, 16, 22)))
+TWO_HOUR = ((17, tuple(range(1, 24, 2))), (17, tuple(range(0, 24, 2))))
+
+
+@pytest.fixture(autouse=True)
+def six_hour_rule(request, monkeypatch):
+    if any(k in request.node.name for k in ("two_hour", "merged_workflow", "agrees_with_the_due_rule")):
+        return
+    rule = s.due_rule()
+    monkeypatch.setattr(rule, "SLOT_HOURS", (1, 7, 13, 19))
+    monkeypatch.setattr(rule, "MIN_GAP", timedelta(hours=1))
 
 
 def at(text: str) -> datetime:
@@ -39,8 +52,17 @@ def text(info, now) -> str:
 
 # ── the schedule is the workflow's ─────────────────────────────────────────
 def test_the_crons_are_read_from_the_merged_workflow():
-    assert s.workflow_crons() == CRONS
-    assert s.due_rule().SLOT_HOURS == (1, 7, 13, 19)
+    assert s.workflow_crons() == TWO_HOUR
+    assert s.due_rule().SLOT_HOURS == tuple(range(1, 24, 2))
+
+
+def test_the_two_hour_schedule_shows_the_next_slot_and_its_recovery():
+    now = at("2026-12-04T08:00:00+00:00")
+    info = s.next_sync(rec("2026-12-04T07:20:00+00:00"), now, TWO_HOUR)      # the 07 slot synced
+    assert info.at == at("2026-12-04T09:17:00+00:00") and info.recovery is False
+    assert info.recovery_next == (at("2026-12-04T10:17:00+00:00"),)
+    missed = s.next_sync(rec("2026-12-04T05:20:00+00:00"), at("2026-12-04T07:30:00+00:00"), TWO_HOUR)
+    assert missed.at == at("2026-12-04T08:17:00+00:00") and missed.recovery is True
 
 
 def test_an_unreadable_schedule_says_so_instead_of_guessing():

@@ -33,7 +33,7 @@ import catalogue_due as due  # noqa: E402
 from monitor import worker  # noqa: E402
 
 UTC = timezone.utc
-SLOTS = (1, 7, 13, 19)
+SLOTS = tuple(range(1, 24, 2))      # twelve two-hour slots
 
 
 def load(name):
@@ -63,8 +63,8 @@ def test_a_manual_dispatch_is_always_due(tmp_path):
     (timedelta(minutes=1), False),                  # 13:04: this slot (13:00) already synced
     (timedelta(minutes=5), False),                  # 13:00:00 exactly: inside the slot
     (timedelta(minutes=5, seconds=1), False),       # 12:59:59: before the slot, but under MIN_GAP
-    (timedelta(minutes=59, seconds=59), False),
-    (due.MIN_GAP, True),                            # 12:05: before the slot, an hour old
+    (timedelta(minutes=44, seconds=59), False),
+    (due.MIN_GAP, True),                            # 12:20: before the slot, 45 minutes old
     (timedelta(hours=4, minutes=59), True),         # 08:06: the previous slot's late cron run
     (timedelta(hours=6), True), (timedelta(days=3), True)])
 def test_other_events_are_due_only_when_this_slot_has_not_synced(tmp_path, event, age, expected):
@@ -101,7 +101,7 @@ def test_the_script_prints_a_step_output_and_uses_only_the_standard_library(tmp_
 
 
 # ── the workflow ───────────────────────────────────────────────────────────
-CRONS = ["17 1,7,13,19 * * *", "47 2,8,14,20 * * *", "37 4,10,16,22 * * *"]
+CRONS = ["17 1,3,5,7,9,11,13,15,17,19,21,23 * * *", "17 0,2,4,6,8,10,12,14,16,18,20,22 * * *"]
 
 
 def cron_times(day: datetime) -> list[datetime]:
@@ -126,16 +126,18 @@ def test_the_triggers_are_the_schedule_and_dispatch():
     assert wf["permissions"] == {"contents": "write"}
 
 
-def test_every_slot_has_three_opportunities_off_the_hour_inside_it():
+def test_every_slot_has_two_opportunities_off_the_hour_inside_it():
     day = datetime(2026, 12, 5, tzinfo=UTC)
     times = cron_times(day)
-    assert len(times) == 12 and all(t.minute != 0 for t in times)
+    assert len(times) == 24 and all(t.minute != 0 for t in times)
     by_slot = {}
     for t in times:
         by_slot.setdefault(due.slot_start(t), []).append(t - due.slot_start(t))
+    by_slot = {s: o for s, o in by_slot.items() if s.day == day.day}      # 00:17 belongs to yesterday's 23:00 slot
     assert sorted(s.hour for s in by_slot) == list(SLOTS)
-    assert all(offsets == [timedelta(minutes=17), timedelta(hours=1, minutes=47), timedelta(hours=3, minutes=37)]
-               for offsets in by_slot.values()), by_slot
+    # The 23:00 slot's second opportunity is tomorrow's 00:17.
+    assert all(offsets == [timedelta(minutes=17), timedelta(hours=1, minutes=17)][:1 if slot.hour == 23 else 2]
+               for slot, offsets in by_slot.items()), by_slot
     # The hours agree everywhere: the due rule's slots and the worker's.
     assert tuple(sorted(worker.CATALOGUE_HOURS)) == due.SLOT_HOURS == SLOTS
 
@@ -192,7 +194,7 @@ def dispatches(monkeypatch):
 
 
 @pytest.mark.parametrize("hour", range(24))
-def test_a_segment_dispatches_the_catalogue_only_in_its_four_hours(dispatches, hour):
+def test_a_segment_dispatches_the_catalogue_only_in_its_slot_hours(dispatches, hour):
     for minute in (0, 29, 59):
         at = datetime(2026, 12, 3, hour, minute, tzinfo=UTC)
         assert worker.start_catalogue_sync(at) is (hour in SLOTS)
@@ -204,7 +206,7 @@ def test_the_hours_are_utc_whatever_zone_the_clock_gives(dispatches):
     ist = timezone(timedelta(hours=5, minutes=30))
     assert worker.start_catalogue_sync(datetime(2026, 12, 3, 6, 45, tzinfo=ist)) is True    # 01:15 UTC
     assert worker.start_catalogue_sync(datetime(2026, 12, 3, 1, 15, tzinfo=ist)) is True    # 19:45 UTC, 2 Dec
-    assert worker.start_catalogue_sync(datetime(2026, 12, 3, 2, 30, tzinfo=ist)) is False   # 21:00 UTC
+    assert worker.start_catalogue_sync(datetime(2026, 12, 3, 3, 30, tzinfo=ist)) is False   # 22:00 UTC
     assert worker.start_catalogue_sync(datetime(2026, 12, 3, 12, 0, tzinfo=ist)) is False   # 06:30 UTC
 
 
@@ -270,11 +272,11 @@ def test_two_segments_in_one_hour_sync_once(tmp_path):
 
 def test_a_late_cron_run_does_not_sync_a_slot_twice_but_covers_a_slot_nobody_synced(tmp_path):
     f = tmp_path / "catalogue.json"
-    synced = datetime(2026, 12, 3, 13, 12, tzinfo=UTC)
+    synced = datetime(2026, 12, 3, 13, 5, tzinfo=UTC)
     write_sync(f, synced)
-    late = datetime(2026, 12, 3, 16, 40, tzinfo=UTC)          # the 13:17 cron, delivered 3 h late
+    late = datetime(2026, 12, 3, 14, 12, tzinfo=UTC)          # the 13:17 cron, delivered 55 min late
     assert due.is_due(f, "schedule", late)[0] is False
-    write_sync(f, datetime(2026, 12, 3, 7, 5, tzinfo=UTC))     # no segment ran in the 13 slot
+    write_sync(f, datetime(2026, 12, 3, 11, 5, tzinfo=UTC))    # no segment ran in the 13 slot
     assert due.is_due(f, "schedule", late)[0] is True
 
 
@@ -327,9 +329,9 @@ def test_a_chain_with_late_cron_runs_still_syncs_every_slot_once(tmp_path, monke
 
 
 @pytest.mark.parametrize("stamp,start", [
-    ("2026-12-03T01:00:00+00:00", "2026-12-03T01:00:00+00:00"), ("2026-12-03T06:59:59+00:00", "2026-12-03T01:00:00+00:00"),
-    ("2026-12-03T19:30:00+00:00", "2026-12-03T19:00:00+00:00"), ("2026-12-04T00:59:59+00:00", "2026-12-03T19:00:00+00:00"),
-    ("2026-12-04T06:00:00+05:30", "2026-12-04T00:30:00+05:30"),   # an IST clock: 00:30Z → 19:00Z the day before
+    ("2026-12-03T01:00:00+00:00", "2026-12-03T01:00:00+00:00"), ("2026-12-03T06:59:59+00:00", "2026-12-03T05:00:00+00:00"),
+    ("2026-12-03T19:30:00+00:00", "2026-12-03T19:00:00+00:00"), ("2026-12-04T00:59:59+00:00", "2026-12-03T23:00:00+00:00"),
+    ("2026-12-04T06:00:00+05:30", "2026-12-04T04:30:00+05:30"),   # an IST clock: 00:30Z → 23:00Z the day before
 ])
 def test_the_slot_start_is_the_latest_slot_hour_in_utc(stamp, start):
     assert due.slot_start(datetime.fromisoformat(stamp)) == datetime.fromisoformat(start)
@@ -436,31 +438,32 @@ def slots_of(reads):
 
 
 def test_with_no_monitor_at_all_every_slot_syncs_exactly_once(tmp_path):
-    """No worker, no dispatch: the crons alone give four syncs a day, one in
-    each slot, at the slot's first opportunity."""
-    reads = simulate(tmp_path, cron_arrivals(7))
-    assert len(reads) == 28 and len(set(slots_of(reads))) == 28
-    assert {(r.hour, r.minute) for r in reads} == {(1, 17), (7, 17), (13, 17), (19, 17)}
+    """No worker, no dispatch: the crons alone give twelve syncs a day, one
+    in each two-hour slot, at the slot's first opportunity."""
+    reads = simulate(tmp_path, cron_arrivals(7))[1:]          # the first is yesterday's 23:00 slot, at 00:17
+    assert len(reads) == 84 and len(set(slots_of(reads))) == 84
+    assert {(r.hour, r.minute) for r in reads} == {(h, 17) for h in SLOTS}
 
 
 def test_a_missed_first_opportunity_is_covered_by_the_second(tmp_path):
-    reads = simulate(tmp_path, cron_arrivals(3, drop=lambda t: t.minute == 17))
-    assert len(reads) == 12 and {(r.hour % 6, r.minute) for r in reads} == {(2, 47)}
+    reads = simulate(tmp_path, cron_arrivals(3, drop=lambda t: t.hour in SLOTS))
+    assert len(reads) == 36 and {(r.hour % 2, r.minute) for r in reads} == {(0, 17)}
 
 
-def test_a_slot_whose_three_opportunities_are_all_missed_is_skipped_not_doubled(tmp_path):
+def test_a_slot_whose_opportunities_are_all_missed_is_skipped_not_doubled(tmp_path):
     lost = datetime(2026, 12, 5, 7, tzinfo=UTC)
     reads = simulate(tmp_path, cron_arrivals(1, drop=lambda t: due.slot_start(t) == lost))
-    assert slots_of(reads) == [datetime(2026, 12, 5, h, tzinfo=UTC) for h in (1, 13, 19)]
+    assert [s for s in slots_of(reads) if s.day == 5] == [datetime(2026, 12, 5, h, tzinfo=UTC)
+                                                            for h in SLOTS if h != 7]
 
 
 @pytest.mark.parametrize("seed", range(12))
 def test_dropped_and_late_events_never_sync_a_slot_twice_and_never_lose_a_delivered_slot(tmp_path, seed):
     """Half the events dropped and the rest up to 5 h 50 min late (this
     workflow's own history: 14 of 28 a week delivered, median 3.7 h late):
-    no slot syncs twice, no two reads are under an hour apart, and every slot
+    no slot syncs twice, no two reads are under MIN_GAP apart, and every slot
     that received any event in its own window synced — unless the read just
-    before it was still under an hour old (or finished inside it) when the
+    before it was still under MIN_GAP old (or finished inside it) when the
     slot's last event arrived: its data is that fresh."""
     import random
 
@@ -481,7 +484,7 @@ def test_dropped_and_late_events_never_sync_a_slot_twice_and_never_lose_a_delive
 
 def test_two_events_for_the_same_slot_read_bookmyshow_once(tmp_path):
     t = datetime(2026, 12, 5, 13, 17, tzinfo=UTC)
-    assert len(simulate(tmp_path, [(t, "schedule"), (t + timedelta(hours=2), "schedule")])) == 1
+    assert len(simulate(tmp_path, [(t, "schedule"), (t + timedelta(hours=1), "schedule")])) == 1
 
 
 def test_an_event_arriving_while_a_sync_runs_waits_and_then_skips(tmp_path):
@@ -494,14 +497,19 @@ def test_an_event_arriving_while_a_sync_runs_waits_and_then_skips(tmp_path):
 def test_a_run_that_dies_before_committing_is_retried_at_the_next_opportunity(tmp_path):
     first = datetime(2026, 12, 5, 1, 17, tzinfo=UTC)
     reads = simulate(tmp_path, cron_arrivals(1), outcome=lambda at: "CRASH" if at == first else "OK")
-    assert reads[:2] == [first, datetime(2026, 12, 5, 2, 47, tzinfo=UTC)] and len(set(slots_of(reads))) == 4
+    reads = [r for r in reads if r >= first]
+    assert reads[:2] == [first, datetime(2026, 12, 5, 2, 17, tzinfo=UTC)]
+    assert len({s for s in slots_of(reads) if s.day == 5}) == 12
 
 
 def test_a_failed_listing_is_retried_an_hour_later_not_at_once(tmp_path):
     first = datetime(2026, 12, 5, 1, 17, tzinfo=UTC)
     reads = simulate(tmp_path, cron_arrivals(1) + [(first + timedelta(minutes=20), "worker")],
                      outcome=lambda at: "ERROR" if at == first else "OK")
-    assert reads[:2] == [first, datetime(2026, 12, 5, 2, 47, tzinfo=UTC)]     # not the 01:37 dispatch
+    reads = [r for r in reads if r >= first]
+    # Not the 01:37 dispatch (under MIN_GAP after the failed attempt): the
+    # slot's second opportunity.
+    assert reads[:2] == [first, datetime(2026, 12, 5, 2, 17, tzinfo=UTC)]
 
 
 @pytest.mark.parametrize("status", ["ERROR", "BLOCKED"])
@@ -524,7 +532,9 @@ def test_the_monitor_chain_as_well_never_adds_a_read(tmp_path):
             segs.append((t, "worker"))
         t += timedelta(minutes=50, seconds=10)
     reads = simulate(tmp_path, cron_arrivals(3) + segs)
-    assert len(reads) == 12 and len(set(slots_of(reads))) == 12
+    assert len(reads) == len(set(slots_of(reads)))                          # one read per slot
+    assert {s for s in slots_of(reads) if s >= start} == {start + timedelta(days=d, hours=h)
+                                                          for d in range(3) for h in SLOTS}
 
 
 def test_the_catalogue_sync_depends_on_no_monitor_state():

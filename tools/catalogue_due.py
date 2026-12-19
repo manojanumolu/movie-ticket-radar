@@ -25,13 +25,16 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-#: The four slots start at these UTC hours (catalogue-sync.yml's cron and
+#: The twelve two-hour slots start at these UTC hours (catalogue-sync.yml's cron and
 #: monitor/worker.py's CATALOGUE_HOURS).
-SLOT_HOURS = (1, 7, 13, 19)
+SLOT_HOURS = tuple(range(1, 24, 2))      # twelve two-hour slots: 01, 03, … 23 UTC
 
 #: Never two BookMyShow reads back to back: a previous slot's cron run that
-#: GitHub delivered just before this slot already left the data fresh.
-MIN_GAP = timedelta(hours=1)
+#: GitHub delivered just before this slot already left the data fresh. Under
+#: an hour, so a slot's second opportunity (an hour after its first) can
+#: still retry a failed first attempt, and a recovery read at a slot's second
+#: opportunity does not push the next slot off its first.
+MIN_GAP = timedelta(minutes=45)
 
 
 #: Statuses of an attempt that read nothing: it does not complete its slot.
