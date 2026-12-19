@@ -158,7 +158,9 @@ def test_only_test_ci_can_change_on_release():
                        ".github/workflows/monitor-watchdog.yml", ".github/workflows/resolve-movie.yml",
                        ".github/workflows/tests.yml"]
     catalogue = git("show", "HEAD:.github/workflows/catalogue-sync.yml")
-    assert re.findall(r'cron:\s*"([^"]+)"', catalogue) == ["17 1,7,13,19 * * *", "47 2,8,14,20 * * *", "37 4,10,16,22 * * *"]
+    # Twelve two-hour slots a day, two opportunities each (19 Dec 2026: BookMyShow
+    # answers a run about 20 requests, so the catalogue is read in small runs).
+    assert re.findall(r'cron:\s*"([^"]+)"', catalogue) == ["17 1,3,5,7,9,11,13,15,17,19,21,23 * * *", "17 0,2,4,6,8,10,12,14,16,18,20,22 * * *"]
     tests = git("show", "HEAD:.github/workflows/tests.yml")
     lines = tests.splitlines()
     event_block = lines.index("on:")

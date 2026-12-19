@@ -122,7 +122,7 @@ def test_no_second_scheduler_for_the_monitor_and_catalogue_unchanged():
         if "schedule" in (wf["on"] or {}):
             scheduled[path.name] = [c["cron"] for c in wf["on"]["schedule"]]
     assert scheduled == {"bookmyshow-monitor.yml": ["*/5 * * * *"],
-                         "catalogue-sync.yml": ["17 1,7,13,19 * * *", "47 2,8,14,20 * * *", "37 4,10,16,22 * * *"],
+                         "catalogue-sync.yml": ["17 1,3,5,7,9,11,13,15,17,19,21,23 * * *", "17 0,2,4,6,8,10,12,14,16,18,20,22 * * *"],
                          # Read-only: it checks the worker is checking, it checks no monitor.
                          "monitor-watchdog.yml": ["11,41 * * * *"],
                          # Backstop for a worker that died before its last step; it

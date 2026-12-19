@@ -83,11 +83,11 @@ FAILURE_BACKOFF_CAP = 4
 #: to do it.
 HANDOVER_ATTEMPTS = 3
 HANDOVER_BACKOFF = 5.0   # seconds, doubled per attempt
-#: The catalogue sync's four slots (UTC hours: 06:30, 12:30, 18:30 and 00:30
-#: IST, roughly). A segment ending in one of them also starts the catalogue
+#: The catalogue sync's twelve two-hour slots (every odd UTC hour; 06:30,
+#: 08:30, … IST). A segment ending in one of them also starts the catalogue
 #: workflow, after its own handover (:func:`start_catalogue_sync`).
 CATALOGUE_WORKFLOW = "catalogue-sync.yml"
-CATALOGUE_HOURS = frozenset({1, 7, 13, 19})
+CATALOGUE_HOURS = frozenset(range(1, 24, 2))   # tools/catalogue_due.py SLOT_HOURS
 #: The most a segment waits for the catalogue dispatch's answer. The next
 #: segment is already dispatched but queued behind this run (one concurrency
 #: slot), so every second spent here delays it: PyGithub's own timeout and
