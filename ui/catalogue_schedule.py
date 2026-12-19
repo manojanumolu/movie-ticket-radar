@@ -3,7 +3,7 @@
 Nothing here schedules, dispatches or decides anything. It reads the two
 things that do:
 
-* the crons of ``.github/workflows/catalogue-sync.yml`` (each six-hour slot
+* the crons of ``.github/workflows/catalogue-sync.yml`` (each two-hour slot
   has several opportunities: the first is the slot's *scheduled* run, the
   rest are *recovery* opportunities for when GitHub drops or delays it), and
 * the due rule of ``tools/catalogue_due.py``, applied to the catalogue's own
@@ -196,7 +196,7 @@ def lines(info: NextSync | None, now: datetime) -> list[tuple[str, str]]:
     out.append(("ok" if info.last_success else "info",
                 f"Last successful catalogue sync: {clock(info.last_success, now)}" if info.last_success
                 else "Last successful catalogue sync: none recorded yet."))
-    out.append(("info", "Every six hours, on GitHub's scheduler, which can run late or skip a run — "
+    out.append(("info", "Every two hours, on GitHub's scheduler, which can run late or skip a run — "
                         "this is separate from ticket-monitor checks."))
     return out
 

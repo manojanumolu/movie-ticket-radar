@@ -528,7 +528,11 @@ def test_the_segment_survives_a_store_outage_and_hands_over(live, dispatched, st
     loop, _ = _loop(live)
 
     assert loop.failed_ticks == loop.ticks >= 2
-    assert loop.handed_over is True and len(dispatched) == 1
+    # One handover; a segment ending in a catalogue slot hour (every odd UTC
+    # hour) may also start the catalogue workflow.
+    handovers = [d for d in dispatched if d.get("workflow") == "bookmyshow-monitor.yml"]
+    assert loop.handed_over is True and len(handovers) == 1
+    assert all(d.get("workflow") in ("bookmyshow-monitor.yml", "catalogue-sync.yml") for d in dispatched)
     assert loop.stopped_reason == ""           # it ran its time, like any other segment
     assert live.inbox == []
 
