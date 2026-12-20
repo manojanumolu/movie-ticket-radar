@@ -764,12 +764,12 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
             movie = movie_from_entry(entry)
             cost = request_cost(entry)
             if budget is not None and index and used + cost > budget:
-                # The first film always goes, whatever its cost, so an
-                # expensive one at the front cannot block the queue forever.
-                waiting = len(pending) - index
-                say(f"  request budget reached ({used} of {budget} planned): "
-                    f"{waiting} movie(s) wait for the next sync, stored detail kept")
-                break
+                # Does not fit in what is left: it waits, and cheaper films
+                # behind it still use the budget. The first film always goes,
+                # whatever its cost, so an expensive one reaches the front of
+                # the queue and is read in full then — never blocks the rest.
+                waiting += 1
+                continue
             used += cost
             if index:
                 provider_sleep(provider, DETAIL_DELAY)
@@ -846,6 +846,9 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 say(f"  {snapshot.movie.title}: further dates held by the shared BookMyShow gate; "
                     "the pass stops here")
                 break
+        if waiting and budget:
+            say(f"  request budget used ({used} of {budget} planned): {waiting} movie(s) that did not fit "
+                "wait for the next sync, stored detail kept")
         if held is not None:
             say(f"  held by the shared BookMyShow gate ({held}); detail pass stopped, nothing more sent; "
                 f"{deferred} movie refresh(es) wait for the next sync. No BookMyShow refusal was "

@@ -324,3 +324,25 @@ def test_sync_catalogue_exit_code_says_whether_the_sync_finished(monkeypatch, ca
     assert sync_catalogue.main(["--city", "hyderabad"]) == code
     monkeypatch.setenv(sync_catalogue.INCOMPLETE_EXIT_ENV, "77")
     assert sync_catalogue.main(["--city", "hyderabad"]) == (0 if complete else 77)
+
+
+def test_a_film_too_large_for_the_budget_does_not_block_the_rest(make_monitor, monkeypatch, capsys):
+    """20 Dec 2026: a film costing ~21 requests sat second in the queue of a
+    16-request run; each run read the first film, then stopped. Films that
+    do not fit now wait, and smaller ones behind them use the budget; the
+    large film goes when it reaches the front (the first film always goes)."""
+    from tests.test_catalogue_request_budget import Counted, record
+
+    small = films(make_monitor, 8)
+    big = films(make_monitor, 1, siblings=[(f"ET0099{i:04d}", f"Format {i}") for i in range(6)])[0]
+    big = big.__class__(**{**big.__dict__, "event_code": "ET00999999", "title": "Big film"})
+    movies = [small[0], big, *small[1:]]
+    catalogue._record_sync("hyderabad", SyncStatus.OK, "", mirror=False, extra={"request_budget": 16})
+    p = Counted(movies)
+    _patch_provider(monkeypatch, p)
+    result = catalogue.sync_region("hyderabad", budgeted=True)
+    assert catalogue.request_cost(catalogue.entry_from_movie(big)) > 16
+    assert p.reads[0] == small[0].title and "Big film" not in p.reads
+    assert len(p.reads) == 5                                   # 5 x 3 planned = 15 of 16, not just 1 film
+    assert result["planned"] == 15 and result["waiting"] == 4
+    assert "did not fit" in capsys.readouterr().out

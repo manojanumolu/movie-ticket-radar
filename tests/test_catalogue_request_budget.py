@@ -279,8 +279,11 @@ def test_a_provisional_read_is_retried_at_the_next_run_whatever_its_age(make_mon
 
 
 def test_rotation_reaches_every_film_and_reads_none_twice_before_all_are_read(make_monitor, monkeypatch):
-    """41 films, the budget starting small: each film is read once before
-    any is read again, and all are read within a day and a half."""
+    """41 films, the budget starting small: films are first read in queue
+    order — none waits behind a film read again — and all are read within a
+    day and a half. A budget's leftover that no unread film fits may refresh
+    a cheaper film already due (it delays no unread one: those go first
+    next run)."""
     movies = films(make_monitor, 41)
     p = Counted(movies)
     seen: list[str] = []
@@ -288,7 +291,9 @@ def test_rotation_reaches_every_film_and_reads_none_twice_before_all_are_read(ma
         sync(p, monkeypatch)
         seen += p.reads
         advance(monkeypatch, 6)
-    assert len(set(seen[:41])) == 41 and set(seen) == {m.title for m in movies}
+    first_reads = list(dict.fromkeys(seen))
+    assert first_reads == [m.title for m in movies]                    # first read in queue order
+    assert set(seen) == {m.title for m in movies}
 
 
 def test_overdue_details_make_the_run_partial_with_an_honest_message(make_monitor, monkeypatch):
