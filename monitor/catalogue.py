@@ -72,6 +72,9 @@ BUDGET_MAX = 160
 #: ``CEILING_PROBE`` higher only after ``CEILING_HOLD`` clean runs at it,
 #: instead of climbing ``BUDGET_STEP`` a run back into the same refusal.
 CEILING_HOLD = 4
+#: The learned limit is set this far under what BookMyShow answered before
+#: refusing (``next_budget``).
+REFUSAL_MARGIN = 2
 CEILING_PROBE = 2
 
 #: After a refusal, the next scheduled run inside this window reads only the
@@ -251,7 +254,7 @@ def listings_from_entry(entry: dict[str, Any]) -> dict[str, dict[str, tuple[str,
 
 
 def read_detail(provider, movie: MovieRef, *, stop_on_rate_limit: bool = False,
-                holds: list | None = None) -> Snapshot:
+                holds: list | None = None, max_dates: int = DATE_SWEEP) -> Snapshot:
     """The platform's default date, then the next bookable dates it names,
     up to ``DATE_SWEEP`` in all — one snapshot, its shows dated. The extra
     dates are read only when the platform lists them, and only here, on the
@@ -268,7 +271,8 @@ def read_detail(provider, movie: MovieRef, *, stop_on_rate_limit: bool = False,
     if stop_on_rate_limit and snapshot_rate_limited(snapshot):
         return snapshot
     seen = {s.date_code for s in snapshot.showtimes if s.date_code}
-    extra = [d for d in snapshot.bookable_dates if d not in seen][:max(0, DATE_SWEEP - max(1, len(seen)))]
+    extra = [d for d in snapshot.bookable_dates if d not in seen][:max(0, min(DATE_SWEEP, max_dates)
+                                                                          - max(1, len(seen)))]
     if not extra:
         return snapshot
     try:
@@ -541,7 +545,7 @@ def remove_entry(movie_id: str, *, mirror: bool = True) -> None:
 # ──────────────────────────────────────────────────────────────────────────
 # Syncing a city
 # ──────────────────────────────────────────────────────────────────────────
-def request_cost(entry: dict[str, Any]) -> int:
+def request_cost(entry: dict[str, Any], *, max_dates: int = DATE_SWEEP) -> int:
     """How many detail requests reading this film plans: its base event and
     every premium sibling, on each date the read covers — the platform's
     default date plus up to ``DATE_SWEEP - 1`` more it lists. A film never
@@ -552,7 +556,15 @@ def request_cost(entry: dict[str, Any]) -> int:
     dates = DATE_SWEEP
     if is_detailed(entry):
         dates = min(DATE_SWEEP, max(1, len(entry.get("bookable_dates") or ())))
-    return (1 + len(movie.variant_codes)) * dates
+    return (1 + len(movie.variant_codes)) * min(dates, max(1, max_dates))
+
+
+def dates_that_fit(entry: dict[str, Any], room: int) -> int:
+    """How many dates of this film a read can cover within ``room`` planned
+    requests (each date costs its base event and every sibling). 0: not even
+    one date fits."""
+    per_date = 1 + len(movie_from_entry(entry).variant_codes)
+    return min(DATE_SWEEP, room // per_date)
 
 
 def plan_budget(record: dict[str, Any] | None, at: datetime) -> tuple[int, datetime | None]:
@@ -581,7 +593,9 @@ def next_budget(budget: int, used: int, *, throttled: bool, waiting: int,
     raised by ``CEILING_PROBE`` only after ``CEILING_HOLD`` such runs.
     Otherwise unchanged."""
     if throttled:
-        limit = max(BUDGET_MIN, min(BUDGET_MAX, used // 2 if accepted is None else accepted))
+        # Two requests under what BookMyShow answered: on 19 and 20 Dec it
+        # refused at the same count both times, so the exact count is the edge.
+        limit = max(BUDGET_MIN, min(BUDGET_MAX, used // 2 if accepted is None else accepted - REFUSAL_MARGIN))
         return limit, limit, 0
     if not (budget and waiting):
         return max(BUDGET_MIN, min(BUDGET_MAX, budget or BUDGET_START)), ceiling, clean_runs
@@ -763,13 +777,25 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         for index, entry in enumerate(pending):
             movie = movie_from_entry(entry)
             cost = request_cost(entry)
-            if budget is not None and index and used + cost > budget:
-                # The first film always goes, whatever its cost, so an
-                # expensive one at the front cannot block the queue forever.
-                waiting = len(pending) - index
-                say(f"  request budget reached ({used} of {budget} planned): "
-                    f"{waiting} movie(s) wait for the next sync, stored detail kept")
-                break
+            dates = DATE_SWEEP
+            if budget is not None and cost > budget - used:
+                # Never plan past the budget, the first film included: a
+                # film larger than the room left is read for fewer dates,
+                # or waits if not even one date fits. (20 Dec: a 21-request
+                # film read whole as a run's first went past BookMyShow's
+                # limit and brought a day-long pause.)
+                dates = dates_that_fit(entry, budget - used)
+                if dates and index == 0:
+                    cost = request_cost(entry, max_dates=dates)
+                    say(f"  {movie.title or movie.event_code}: larger than the run's budget; reading "
+                        f"{dates} date(s) of it ({cost} request(s))")
+            if budget is not None and used + cost > budget:
+                # Does not fit in what is left: it waits, and cheaper films
+                # behind it still use the budget. At the front of the queue
+                # it is read for as many dates as fit (above), so it never
+                # blocks the rest and never takes a run past its budget.
+                waiting += 1
+                continue
             used += cost
             if index:
                 provider_sleep(provider, DETAIL_DELAY)
@@ -785,7 +811,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 # A short hold is waited for by the gate itself, at the very
                 # request that met it (``gate.hold_wait``): nothing already
                 # answered is asked again.
-                snapshot = read_detail(provider, movie, stop_on_rate_limit=True, holds=holds)
+                snapshot = read_detail(provider, movie, stop_on_rate_limit=True, holds=holds, max_dates=dates)
             except PlatformError as exc:
                 if held_by_gate(exc):
                     held = exc
@@ -846,6 +872,9 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 say(f"  {snapshot.movie.title}: further dates held by the shared BookMyShow gate; "
                     "the pass stops here")
                 break
+        if waiting and budget:
+            say(f"  request budget used ({used} of {budget} planned): {waiting} movie(s) that did not fit "
+                "wait for the next sync, stored detail kept")
         if held is not None:
             say(f"  held by the shared BookMyShow gate ({held}); detail pass stopped, nothing more sent; "
                 f"{deferred} movie refresh(es) wait for the next sync. No BookMyShow refusal was "
