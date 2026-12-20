@@ -346,3 +346,40 @@ def test_a_film_too_large_for_the_budget_does_not_block_the_rest(make_monitor, m
     assert len(p.reads) == 5                                   # 5 x 3 planned = 15 of 16, not just 1 film
     assert result["planned"] == 15 and result["waiting"] == 4
     assert "did not fit" in capsys.readouterr().out
+
+
+def test_a_first_film_larger_than_the_budget_is_read_for_fewer_dates(make_monitor, monkeypatch, capsys):
+    """20 Dec 2026, 17:49 IST: the large film reached the front of the queue
+    and, as a run's first, was read whole — 21 requests, past BookMyShow's
+    limit — and BookMyShow paused every request for a day. A run now never
+    plans past its budget: the film is read for as many dates as fit."""
+    from tests.test_catalogue_request_budget import Counted
+
+    big = films(make_monitor, 1, siblings=[(f"ET0099{i:04d}", f"Format {i}") for i in range(6)])[0]
+    big = big.__class__(**{**big.__dict__, "event_code": "ET00999999", "title": "Big film"})
+    catalogue._record_sync("hyderabad", SyncStatus.OK, "", mirror=False, extra={"request_budget": 16})
+    asked = []
+    p = Counted([big])
+    real = catalogue.read_detail
+    monkeypatch.setattr(catalogue, "read_detail", lambda *a, **k: asked.append(k.get("max_dates")) or real(*a, **k))
+    _patch_provider(monkeypatch, p)
+    result = catalogue.sync_region("hyderabad", budgeted=True)
+    assert asked == [2]                                        # 7 events x 2 dates = 14 <= 16 (whole: 21)
+    assert result["planned"] == 14 and p.reads == ["Big film"]
+    assert "reading 2 date(s) of it (14 request(s))" in capsys.readouterr().out
+
+
+def test_a_film_whose_single_date_exceeds_the_budget_waits_and_sends_nothing(make_monitor, monkeypatch):
+    from tests.test_catalogue_request_budget import Counted
+
+    huge = films(make_monitor, 1, siblings=[(f"ET0098{i:04d}", f"Format {i}") for i in range(20)])[0]
+    catalogue._record_sync("hyderabad", SyncStatus.OK, "", mirror=False, extra={"request_budget": 16})
+    p = Counted([huge])
+    _patch_provider(monkeypatch, p)
+    result = catalogue.sync_region("hyderabad", budgeted=True)
+    assert p.reads == [] and result["planned"] == 0 and result["waiting"] == 1
+
+
+def test_after_a_refusal_the_learned_limit_keeps_a_margin():
+    limit, ceiling, _ = catalogue.next_budget(20, 21, throttled=True, waiting=10, accepted=20)
+    assert limit == ceiling == 20 - catalogue.REFUSAL_MARGIN

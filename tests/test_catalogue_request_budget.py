@@ -178,7 +178,8 @@ def test_a_refusal_stops_the_pass_sets_the_budget_to_what_was_answered_and_start
     # Four films answered (3 planned requests each) before the fifth was
     # refused: BookMyShow's limit this run was 12, and that is now the
     # budget and its ceiling.
-    assert rec["rate_limited_at"] and rec["request_budget"] == rec["request_ceiling"] == 12
+    # (REFUSAL_MARGIN under it: 10).
+    assert rec["rate_limited_at"] and rec["request_budget"] == rec["request_ceiling"] == 12 - catalogue.REFUSAL_MARGIN
     assert "rate-limited" in rec["message"]
 
 
@@ -398,13 +399,13 @@ def test_a_film_refused_as_the_run_s_first_still_rotates_back(make_monitor, monk
 
 def test_after_a_refusal_the_budget_holds_at_what_was_answered_before_probing():
     limit, ceiling, clean = catalogue.next_budget(26, 24, throttled=True, waiting=31, accepted=21)   # run #242
-    assert (limit, ceiling, clean) == (21, 21, 0)
+    assert (limit, ceiling, clean) == (19, 19, 0)                    # 21 answered, REFUSAL_MARGIN under
     budgets = []
     for _ in range(9):
         limit, ceiling, clean = catalogue.next_budget(limit, limit, throttled=False, waiting=20,
                                                       ceiling=ceiling, clean_runs=clean)
         budgets.append(limit)
-    assert budgets == [21, 21, 21, 23, 23, 23, 23, 25, 25]          # +2 only after four clean runs at it
+    assert budgets == [19, 19, 19, 21, 21, 21, 21, 23, 23]          # +2 only after four clean runs at it
     assert catalogue.next_budget(18, 18, throttled=False, waiting=5)[0] == 18 + catalogue.BUDGET_STEP   # never refused
 
 
@@ -412,7 +413,8 @@ def test_the_ceiling_survives_in_the_committed_record(make_monitor, monkeypatch)
     movies = films(make_monitor, 12)
     sync(Counted(movies, refuse_after=3), monkeypatch)
     saved = json.loads(json.dumps(catalogue.load_catalogue()))["sync"]["hyderabad"]
-    assert saved["request_ceiling"] == saved["request_budget"] == 9 and saved["ceiling_clean_runs"] == 0
+    assert saved["request_ceiling"] == saved["request_budget"] == catalogue.BUDGET_MIN    # 9 - margin, floored
+    assert saved["ceiling_clean_runs"] == 0
 
 
 def test_every_stale_film_gets_a_turn_under_a_fixed_per_run_limit(make_monitor, monkeypatch):
