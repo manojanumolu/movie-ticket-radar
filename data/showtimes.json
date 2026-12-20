@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-20T07:24:01.734510+05:30",
+  "updated_at": "2026-12-20T10:32:16.398843+05:30",
   "movies": {
     "bookmyshow:ET00516269": {
       "region": "hyderabad",
@@ -10800,6 +10800,28 @@
           "Playhouse",
           "",
           "15670",
+          0
+        ]
+      ]
+    },
+    "bookmyshow:ET00008132": {
+      "region": "hyderabad",
+      "read_at": "2026-12-20T10:32:16.274926+05:30",
+      "venues": {
+        "SMMR": [
+          "Sandhya 70MM 4K Dolby Atmos",
+          "RTC X Roads"
+        ]
+      },
+      "shows": [
+        [
+          "SMMR",
+          "20261231",
+          "0745",
+          "07:45 AM",
+          "",
+          "",
+          "14014",
           0
         ]
       ]
