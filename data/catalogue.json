@@ -20769,6 +20769,184 @@
     {
       "movie": {
         "platform": "bookmyshow",
+        "event_code": "ET00003004",
+        "title": "Kabhi Khushi Kabhie Gham",
+        "region_code": "HYD",
+        "region_slug": "hyderabad",
+        "city": "Hyderabad",
+        "language": "Hindi",
+        "poster_url": "https://in.bmscdn.com/events/moviecard/kabhi-khushi-kabhi-gham-et00003004-30-08-2016-03-49-06.jpg",
+        "source_url": "https://in.bookmyshow.com/movies/hyderabad/kabhi-khushi-kabhie-gham/buytickets/ET00003004",
+        "variants": []
+      },
+      "venues": [
+        {
+          "code": "ISTN",
+          "name": "INOX",
+          "area": "Sattva Necklace Mall, Kavadiguda",
+          "formats": [],
+          "categories": [
+            {
+              "code": "RY",
+              "name": "Royal",
+              "availability": "AVAILABLE",
+              "price": "249.00",
+              "area_code": "RY",
+              "has_seat_layout": true
+            },
+            {
+              "code": "EX",
+              "name": "Executive",
+              "availability": "AVAILABLE",
+              "price": "105.00",
+              "area_code": "EX",
+              "has_seat_layout": true
+            }
+          ],
+          "screen_categories": {}
+        },
+        {
+          "code": "INMH",
+          "name": "INOX",
+          "area": "Maheshwari Parmeshwari Mall, Kachiguda",
+          "formats": [],
+          "categories": [
+            {
+              "code": "EX",
+              "name": "Executive",
+              "availability": "AVAILABLE",
+              "price": "105.00",
+              "area_code": "EX",
+              "has_seat_layout": true
+            }
+          ],
+          "screen_categories": {}
+        },
+        {
+          "code": "INHY",
+          "name": "INOX GVK One, Banjara Hills",
+          "area": "Hyderabad",
+          "formats": [],
+          "categories": [
+            {
+              "code": "RY",
+              "name": "Royal",
+              "availability": "AVAILABLE",
+              "price": "249.00",
+              "area_code": "RY",
+              "has_seat_layout": true
+            },
+            {
+              "code": "EX",
+              "name": "Executive",
+              "availability": "AVAILABLE",
+              "price": "105.00",
+              "area_code": "EX",
+              "has_seat_layout": true
+            }
+          ],
+          "screen_categories": {}
+        },
+        {
+          "code": "PVFS",
+          "name": "PVR",
+          "area": "Nexus Mall Kukatpally, Hyderabad",
+          "formats": [],
+          "categories": [
+            {
+              "code": "RY",
+              "name": "RECLINER",
+              "availability": "SOLD_OUT",
+              "price": "350.00",
+              "area_code": "RY",
+              "has_seat_layout": true
+            },
+            {
+              "code": "CC",
+              "name": "CLASSIC",
+              "availability": "AVAILABLE",
+              "price": "105.00",
+              "area_code": "CC",
+              "has_seat_layout": true
+            }
+          ],
+          "screen_categories": {}
+        },
+        {
+          "code": "ILKS",
+          "name": "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
+          "area": "",
+          "formats": [],
+          "categories": [
+            {
+              "code": "BR",
+              "name": "RECLINER ROWS",
+              "availability": "SOLD_OUT",
+              "price": "354.00",
+              "area_code": "BR",
+              "has_seat_layout": true
+            },
+            {
+              "code": "CR",
+              "name": "CLASSIC ROWS",
+              "availability": "AVAILABLE",
+              "price": "105.00",
+              "area_code": "CR",
+              "has_seat_layout": true
+            },
+            {
+              "code": "QR",
+              "name": "PRIME ROWS",
+              "availability": "AVAILABLE",
+              "price": "105.00",
+              "area_code": "QR",
+              "has_seat_layout": true
+            }
+          ],
+          "screen_categories": {}
+        }
+      ],
+      "listings": {
+        "20261219": {
+          "PVFS": [],
+          "ILKS": [],
+          "ISTN": [],
+          "INHY": [],
+          "INMH": []
+        },
+        "20261220": {
+          "PVFS": [],
+          "ILKS": [],
+          "ISTN": [],
+          "INHY": [],
+          "INMH": []
+        },
+        "20261221": {
+          "PVFS": [],
+          "ILKS": [],
+          "ISTN": [],
+          "INHY": [],
+          "INMH": []
+        }
+      },
+      "bookable_dates": [
+        "20261219",
+        "20261220",
+        "20261221",
+        "20261222",
+        "20261223"
+      ],
+      "closed_dates": [
+        "20261224",
+        "20261225"
+      ],
+      "showtime_count": 15,
+      "resolved_at": "2026-12-19T07:08:56.127476+05:30",
+      "dimension": "2D"
+    },
+    {
+      "movie": {
+        "platform": "bookmyshow",
         "event_code": "ET00526670",
         "title": "Tholi Prema Katha",
         "region_code": "HYD",
@@ -21095,184 +21273,6 @@
       ],
       "showtime_count": 15,
       "resolved_at": "2026-12-17T07:08:50.608399+05:30",
-      "dimension": "2D"
-    },
-    {
-      "movie": {
-        "platform": "bookmyshow",
-        "event_code": "ET00003004",
-        "title": "Kabhi Khushi Kabhie Gham",
-        "region_code": "HYD",
-        "region_slug": "hyderabad",
-        "city": "Hyderabad",
-        "language": "Hindi",
-        "poster_url": "https://in.bmscdn.com/events/moviecard/kabhi-khushi-kabhi-gham-et00003004-30-08-2016-03-49-06.jpg",
-        "source_url": "https://in.bookmyshow.com/movies/hyderabad/kabhi-khushi-kabhie-gham/buytickets/ET00003004",
-        "variants": []
-      },
-      "venues": [
-        {
-          "code": "ISTN",
-          "name": "INOX",
-          "area": "Sattva Necklace Mall, Kavadiguda",
-          "formats": [],
-          "categories": [
-            {
-              "code": "RY",
-              "name": "Royal",
-              "availability": "AVAILABLE",
-              "price": "249.00",
-              "area_code": "RY",
-              "has_seat_layout": true
-            },
-            {
-              "code": "EX",
-              "name": "Executive",
-              "availability": "AVAILABLE",
-              "price": "105.00",
-              "area_code": "EX",
-              "has_seat_layout": true
-            }
-          ],
-          "screen_categories": {}
-        },
-        {
-          "code": "INMH",
-          "name": "INOX",
-          "area": "Maheshwari Parmeshwari Mall, Kachiguda",
-          "formats": [],
-          "categories": [
-            {
-              "code": "EX",
-              "name": "Executive",
-              "availability": "AVAILABLE",
-              "price": "105.00",
-              "area_code": "EX",
-              "has_seat_layout": true
-            }
-          ],
-          "screen_categories": {}
-        },
-        {
-          "code": "INHY",
-          "name": "INOX GVK One, Banjara Hills",
-          "area": "Hyderabad",
-          "formats": [],
-          "categories": [
-            {
-              "code": "RY",
-              "name": "Royal",
-              "availability": "AVAILABLE",
-              "price": "249.00",
-              "area_code": "RY",
-              "has_seat_layout": true
-            },
-            {
-              "code": "EX",
-              "name": "Executive",
-              "availability": "AVAILABLE",
-              "price": "105.00",
-              "area_code": "EX",
-              "has_seat_layout": true
-            }
-          ],
-          "screen_categories": {}
-        },
-        {
-          "code": "PVFS",
-          "name": "PVR",
-          "area": "Nexus Mall Kukatpally, Hyderabad",
-          "formats": [],
-          "categories": [
-            {
-              "code": "RY",
-              "name": "RECLINER",
-              "availability": "SOLD_OUT",
-              "price": "350.00",
-              "area_code": "RY",
-              "has_seat_layout": true
-            },
-            {
-              "code": "CC",
-              "name": "CLASSIC",
-              "availability": "AVAILABLE",
-              "price": "105.00",
-              "area_code": "CC",
-              "has_seat_layout": true
-            }
-          ],
-          "screen_categories": {}
-        },
-        {
-          "code": "ILKS",
-          "name": "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
-          "area": "",
-          "formats": [],
-          "categories": [
-            {
-              "code": "BR",
-              "name": "RECLINER ROWS",
-              "availability": "SOLD_OUT",
-              "price": "354.00",
-              "area_code": "BR",
-              "has_seat_layout": true
-            },
-            {
-              "code": "CR",
-              "name": "CLASSIC ROWS",
-              "availability": "AVAILABLE",
-              "price": "105.00",
-              "area_code": "CR",
-              "has_seat_layout": true
-            },
-            {
-              "code": "QR",
-              "name": "PRIME ROWS",
-              "availability": "AVAILABLE",
-              "price": "105.00",
-              "area_code": "QR",
-              "has_seat_layout": true
-            }
-          ],
-          "screen_categories": {}
-        }
-      ],
-      "listings": {
-        "20261219": {
-          "PVFS": [],
-          "ILKS": [],
-          "ISTN": [],
-          "INHY": [],
-          "INMH": []
-        },
-        "20261220": {
-          "PVFS": [],
-          "ILKS": [],
-          "ISTN": [],
-          "INHY": [],
-          "INMH": []
-        },
-        "20261221": {
-          "PVFS": [],
-          "ILKS": [],
-          "ISTN": [],
-          "INHY": [],
-          "INMH": []
-        }
-      },
-      "bookable_dates": [
-        "20261219",
-        "20261220",
-        "20261221",
-        "20261222",
-        "20261223"
-      ],
-      "closed_dates": [
-        "20261224",
-        "20261225"
-      ],
-      "showtime_count": 15,
-      "resolved_at": "2026-12-19T07:08:56.127476+05:30",
       "dimension": "2D"
     },
     {
@@ -22092,171 +22092,6 @@
     {
       "movie": {
         "platform": "bookmyshow",
-        "event_code": "ET00521603",
-        "title": "Alias Rukmini",
-        "region_code": "HYD",
-        "region_slug": "hyderabad",
-        "city": "Hyderabad",
-        "language": "Telugu",
-        "poster_url": "https://in.bmscdn.com/events/moviecard/alias-rukmini-et00521603-1792393208.jpg",
-        "source_url": "https://in.bookmyshow.com/movies/hyderabad/alias-rukmini/buytickets/ET00521603",
-        "variants": []
-      },
-      "venues": [
-        {
-          "code": "AMBH",
-          "name": "AMB Cinemas",
-          "area": "Gachibowli",
-          "formats": [
-            "M B LUXE"
-          ],
-          "categories": [
-            {
-              "code": "0010",
-              "name": "SEMI RECLINER",
-              "availability": "AVAILABLE",
-              "price": "350.00",
-              "area_code": "0000000004",
-              "has_seat_layout": true
-            }
-          ],
-          "screen_categories": {
-            "mbluxe|2D": [
-              {
-                "code": "0010",
-                "name": "SEMI RECLINER",
-                "availability": "AVAILABLE",
-                "price": "350.00",
-                "area_code": "0000000004",
-                "has_seat_layout": true
-              }
-            ]
-          }
-        },
-        {
-          "code": "ACEV",
-          "name": "ART CINEMAS",
-          "area": "Vanasthalipuram",
-          "formats": [
-            "4K"
-          ],
-          "categories": [
-            {
-              "code": "0001",
-              "name": "RECLINERS",
-              "availability": "SOLD_OUT",
-              "price": "250.00",
-              "area_code": "0000000002",
-              "has_seat_layout": true
-            },
-            {
-              "code": "0002",
-              "name": "GOLD",
-              "availability": "AVAILABLE",
-              "price": "200.00",
-              "area_code": "0000000003",
-              "has_seat_layout": true
-            }
-          ],
-          "screen_categories": {
-            "4k|2D": [
-              {
-                "code": "0001",
-                "name": "RECLINERS",
-                "availability": "SOLD_OUT",
-                "price": "250.00",
-                "area_code": "0000000002",
-                "has_seat_layout": true
-              },
-              {
-                "code": "0002",
-                "name": "GOLD",
-                "availability": "AVAILABLE",
-                "price": "200.00",
-                "area_code": "0000000003",
-                "has_seat_layout": true
-              }
-            ]
-          }
-        },
-        {
-          "code": "ILKS",
-          "name": "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
-          "area": "",
-          "formats": [],
-          "categories": [
-            {
-              "code": "BR",
-              "name": "RECLINER ROWS",
-              "availability": "AVAILABLE",
-              "price": "354.00",
-              "area_code": "BR",
-              "has_seat_layout": true
-            },
-            {
-              "code": "CR",
-              "name": "CLASSIC ROWS",
-              "availability": "AVAILABLE",
-              "price": "199.00",
-              "area_code": "CR",
-              "has_seat_layout": true
-            },
-            {
-              "code": "QR",
-              "name": "PRIME ROWS",
-              "availability": "AVAILABLE",
-              "price": "199.00",
-              "area_code": "QR",
-              "has_seat_layout": true
-            }
-          ],
-          "screen_categories": {}
-        }
-      ],
-      "listings": {
-        "20261219": {
-          "AMBH": [
-            "M B LUXE"
-          ],
-          "ACEV": [
-            "4K"
-          ],
-          "ILKS": []
-        },
-        "20261220": {
-          "AMBH": [
-            "M B LUXE"
-          ],
-          "ACEV": [
-            "4K"
-          ],
-          "ILKS": []
-        },
-        "20261221": {
-          "AMBH": [
-            "M B LUXE"
-          ],
-          "ILKS": []
-        }
-      },
-      "bookable_dates": [
-        "20261219",
-        "20261220",
-        "20261221",
-        "20261222",
-        "20261223"
-      ],
-      "closed_dates": [
-        "20261224",
-        "20261225"
-      ],
-      "showtime_count": 8,
-      "resolved_at": "2026-12-18T19:23:38.651801+05:30",
-      "dimension": "2D"
-    },
-    {
-      "movie": {
-        "platform": "bookmyshow",
         "event_code": "ET00526650",
         "title": "Mohabbat",
         "region_code": "HYD",
@@ -23010,6 +22845,393 @@
     {
       "movie": {
         "platform": "bookmyshow",
+        "event_code": "ET00521603",
+        "title": "Alias Rukmini",
+        "region_code": "HYD",
+        "region_slug": "hyderabad",
+        "city": "Hyderabad",
+        "language": "Telugu",
+        "poster_url": "https://in.bmscdn.com/events/moviecard/alias-rukmini-et00521603-1792393208.jpg",
+        "source_url": "https://in.bookmyshow.com/movies/hyderabad/alias-rukmini/buytickets/ET00521603",
+        "variants": []
+      },
+      "venues": [
+        {
+          "code": "AMBH",
+          "name": "AMB Cinemas",
+          "area": "Gachibowli",
+          "formats": [
+            "M B LUXE"
+          ],
+          "categories": [
+            {
+              "code": "0010",
+              "name": "SEMI RECLINER",
+              "availability": "AVAILABLE",
+              "price": "350.00",
+              "area_code": "0000000004",
+              "has_seat_layout": true
+            }
+          ],
+          "screen_categories": {
+            "mbluxe|2D": [
+              {
+                "code": "0010",
+                "name": "SEMI RECLINER",
+                "availability": "AVAILABLE",
+                "price": "350.00",
+                "area_code": "0000000004",
+                "has_seat_layout": true
+              }
+            ]
+          }
+        },
+        {
+          "code": "ACEV",
+          "name": "ART CINEMAS",
+          "area": "Vanasthalipuram",
+          "formats": [
+            "4K"
+          ],
+          "categories": [
+            {
+              "code": "0001",
+              "name": "RECLINERS",
+              "availability": "SOLD_OUT",
+              "price": "250.00",
+              "area_code": "0000000002",
+              "has_seat_layout": true
+            },
+            {
+              "code": "0002",
+              "name": "GOLD",
+              "availability": "AVAILABLE",
+              "price": "200.00",
+              "area_code": "0000000003",
+              "has_seat_layout": true
+            }
+          ],
+          "screen_categories": {
+            "4k|2D": [
+              {
+                "code": "0001",
+                "name": "RECLINERS",
+                "availability": "SOLD_OUT",
+                "price": "250.00",
+                "area_code": "0000000002",
+                "has_seat_layout": true
+              },
+              {
+                "code": "0002",
+                "name": "GOLD",
+                "availability": "AVAILABLE",
+                "price": "200.00",
+                "area_code": "0000000003",
+                "has_seat_layout": true
+              }
+            ]
+          }
+        },
+        {
+          "code": "ILKS",
+          "name": "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
+          "area": "",
+          "formats": [],
+          "categories": [
+            {
+              "code": "BR",
+              "name": "RECLINER ROWS",
+              "availability": "AVAILABLE",
+              "price": "354.00",
+              "area_code": "BR",
+              "has_seat_layout": true
+            },
+            {
+              "code": "CR",
+              "name": "CLASSIC ROWS",
+              "availability": "AVAILABLE",
+              "price": "199.00",
+              "area_code": "CR",
+              "has_seat_layout": true
+            },
+            {
+              "code": "QR",
+              "name": "PRIME ROWS",
+              "availability": "AVAILABLE",
+              "price": "199.00",
+              "area_code": "QR",
+              "has_seat_layout": true
+            }
+          ],
+          "screen_categories": {}
+        }
+      ],
+      "listings": {
+        "20261219": {
+          "AMBH": [
+            "M B LUXE"
+          ],
+          "ACEV": [
+            "4K"
+          ],
+          "ILKS": []
+        },
+        "20261220": {
+          "AMBH": [
+            "M B LUXE"
+          ],
+          "ACEV": [
+            "4K"
+          ],
+          "ILKS": []
+        },
+        "20261221": {
+          "AMBH": [
+            "M B LUXE"
+          ],
+          "ILKS": []
+        }
+      },
+      "bookable_dates": [
+        "20261219",
+        "20261220",
+        "20261221",
+        "20261222",
+        "20261223"
+      ],
+      "closed_dates": [
+        "20261224",
+        "20261225"
+      ],
+      "showtime_count": 8,
+      "resolved_at": "2026-12-18T19:23:38.651801+05:30",
+      "dimension": "2D"
+    },
+    {
+      "movie": {
+        "platform": "bookmyshow",
+        "event_code": "ET00519984",
+        "title": "Dada",
+        "region_code": "HYD",
+        "region_slug": "hyderabad",
+        "city": "Hyderabad",
+        "language": "Telugu",
+        "poster_url": "https://in.bmscdn.com/events/moviecard/dada-et00519984-1790747776.jpg",
+        "source_url": "https://in.bookmyshow.com/movies/hyderabad/dada/buytickets/ET00519984",
+        "variants": []
+      },
+      "venues": [
+        {
+          "code": "AMBH",
+          "name": "AMB Cinemas",
+          "area": "Gachibowli",
+          "formats": [
+            "Barco Flagship Dolby Atmos",
+            "HDR By Barco"
+          ],
+          "categories": [
+            {
+              "code": "0001",
+              "name": "PLATINUM",
+              "availability": "SOLD_OUT",
+              "price": "350.00",
+              "area_code": "0000000001",
+              "has_seat_layout": true
+            },
+            {
+              "code": "0002",
+              "name": "GOLD",
+              "availability": "AVAILABLE",
+              "price": "295.00",
+              "area_code": "0000000002",
+              "has_seat_layout": true
+            },
+            {
+              "code": "0003",
+              "name": "LOUNGERS",
+              "availability": "AVAILABLE",
+              "price": "295.00",
+              "area_code": "0000000003",
+              "has_seat_layout": true
+            }
+          ],
+          "screen_categories": {
+            "barcoflagshipdolbyatmos|2D": [
+              {
+                "code": "0001",
+                "name": "PLATINUM",
+                "availability": "SOLD_OUT",
+                "price": "350.00",
+                "area_code": "0000000001",
+                "has_seat_layout": true
+              },
+              {
+                "code": "0002",
+                "name": "GOLD",
+                "availability": "AVAILABLE",
+                "price": "295.00",
+                "area_code": "0000000002",
+                "has_seat_layout": true
+              },
+              {
+                "code": "0003",
+                "name": "LOUNGERS",
+                "availability": "AVAILABLE",
+                "price": "295.00",
+                "area_code": "0000000003",
+                "has_seat_layout": true
+              }
+            ],
+            "hdrbybarco|2D": [
+              {
+                "code": "0001",
+                "name": "PLATINUM",
+                "availability": "SOLD_OUT",
+                "price": "350.00",
+                "area_code": "0000000001",
+                "has_seat_layout": true
+              },
+              {
+                "code": "0002",
+                "name": "GOLD",
+                "availability": "AVAILABLE",
+                "price": "295.00",
+                "area_code": "0000000002",
+                "has_seat_layout": true
+              },
+              {
+                "code": "0003",
+                "name": "LOUNGERS",
+                "availability": "AVAILABLE",
+                "price": "295.00",
+                "area_code": "0000000003",
+                "has_seat_layout": true
+              }
+            ]
+          }
+        },
+        {
+          "code": "SUDA",
+          "name": "Sudarshan 35MM 4k Laser & Dolby Atmos",
+          "area": "RTC X Roads",
+          "formats": [
+            "4K Dolby Atmos"
+          ],
+          "categories": [
+            {
+              "code": "0001",
+              "name": "UPPER BALCONY",
+              "availability": "AVAILABLE",
+              "price": "200.00",
+              "area_code": "0000000002",
+              "has_seat_layout": true
+            },
+            {
+              "code": "0002",
+              "name": "LOWER BALCONY",
+              "availability": "AVAILABLE",
+              "price": "200.00",
+              "area_code": "0000000003",
+              "has_seat_layout": true
+            },
+            {
+              "code": "0003",
+              "name": "FIRST CLASS",
+              "availability": "AVAILABLE",
+              "price": "150.00",
+              "area_code": "0000000004",
+              "has_seat_layout": true
+            },
+            {
+              "code": "0004",
+              "name": "SECOND CLASS",
+              "availability": "AVAILABLE",
+              "price": "100.00",
+              "area_code": "0000000005",
+              "has_seat_layout": true
+            }
+          ],
+          "screen_categories": {
+            "4kdolbyatmos|2D": [
+              {
+                "code": "0001",
+                "name": "UPPER BALCONY",
+                "availability": "AVAILABLE",
+                "price": "200.00",
+                "area_code": "0000000002",
+                "has_seat_layout": true
+              },
+              {
+                "code": "0002",
+                "name": "LOWER BALCONY",
+                "availability": "AVAILABLE",
+                "price": "200.00",
+                "area_code": "0000000003",
+                "has_seat_layout": true
+              },
+              {
+                "code": "0003",
+                "name": "FIRST CLASS",
+                "availability": "AVAILABLE",
+                "price": "150.00",
+                "area_code": "0000000004",
+                "has_seat_layout": true
+              },
+              {
+                "code": "0004",
+                "name": "SECOND CLASS",
+                "availability": "AVAILABLE",
+                "price": "100.00",
+                "area_code": "0000000005",
+                "has_seat_layout": true
+              }
+            ]
+          }
+        }
+      ],
+      "listings": {
+        "20261224": {
+          "AMBH": [
+            "HDR By Barco",
+            "Barco Flagship Dolby Atmos"
+          ],
+          "SUDA": [
+            "4K Dolby Atmos"
+          ]
+        },
+        "20261225": {
+          "AMBH": [
+            "HDR By Barco",
+            "Barco Flagship Dolby Atmos"
+          ],
+          "SUDA": [
+            "4K Dolby Atmos"
+          ]
+        },
+        "20261226": {
+          "SUDA": [
+            "4K Dolby Atmos"
+          ]
+        }
+      },
+      "bookable_dates": [
+        "20261224",
+        "20261225",
+        "20261226",
+        "20261227",
+        "20261228",
+        "20261229",
+        "20261230",
+        "20261231"
+      ],
+      "closed_dates": [],
+      "showtime_count": 22,
+      "resolved_at": "2026-12-20T12:41:02.160691+05:30",
+      "dimension": "2D"
+    },
+    {
+      "movie": {
+        "platform": "bookmyshow",
         "event_code": "ET00009746",
         "title": "Rebel",
         "region_code": "HYD",
@@ -23097,6 +23319,98 @@
       ],
       "showtime_count": 1,
       "resolved_at": "2026-12-20T07:23:51.890925+05:30",
+      "dimension": "2D"
+    },
+    {
+      "movie": {
+        "platform": "bookmyshow",
+        "event_code": "ET00008132",
+        "title": "Panjaa",
+        "region_code": "HYD",
+        "region_slug": "hyderabad",
+        "city": "Hyderabad",
+        "language": "Telugu",
+        "poster_url": "https://in.bmscdn.com/events/moviecard/panjaa-et00008132-01-08-2017-04-15-40.jpg",
+        "source_url": "https://in.bookmyshow.com/movies/hyderabad/panjaa-telugu/buytickets/ET00008132",
+        "variants": []
+      },
+      "venues": [
+        {
+          "code": "SMMR",
+          "name": "Sandhya 70MM 4K Dolby Atmos",
+          "area": "RTC X Roads",
+          "formats": [],
+          "categories": [
+            {
+              "code": "0001",
+              "name": "BOX A",
+              "availability": "AVAILABLE",
+              "price": "175.00",
+              "area_code": "0000000002",
+              "has_seat_layout": true
+            },
+            {
+              "code": "0002",
+              "name": "BOX B",
+              "availability": "AVAILABLE",
+              "price": "175.00",
+              "area_code": "0000000003",
+              "has_seat_layout": true
+            },
+            {
+              "code": "0003",
+              "name": "UPPER BALCONY",
+              "availability": "AVAILABLE",
+              "price": "175.00",
+              "area_code": "0000000004",
+              "has_seat_layout": true
+            },
+            {
+              "code": "0004",
+              "name": "LOWER BALCONY",
+              "availability": "AVAILABLE",
+              "price": "175.00",
+              "area_code": "0000000005",
+              "has_seat_layout": true
+            },
+            {
+              "code": "0005",
+              "name": "First Class",
+              "availability": "AVAILABLE",
+              "price": "105.00",
+              "area_code": "0000000006",
+              "has_seat_layout": true
+            },
+            {
+              "code": "0006",
+              "name": "THIRD CLASS",
+              "availability": "AVAILABLE",
+              "price": "50.00",
+              "area_code": "0000000007",
+              "has_seat_layout": true
+            }
+          ],
+          "screen_categories": {}
+        }
+      ],
+      "listings": {
+        "20261231": {
+          "SMMR": []
+        }
+      },
+      "bookable_dates": [
+        "20261231"
+      ],
+      "closed_dates": [
+        "20270101",
+        "20270102",
+        "20270103",
+        "20270104",
+        "20270105",
+        "20270106"
+      ],
+      "showtime_count": 1,
+      "resolved_at": "2026-12-20T10:32:16.274926+05:30",
       "dimension": "2D"
     },
     {
@@ -23517,6 +23831,85 @@
     {
       "movie": {
         "platform": "bookmyshow",
+        "event_code": "ET00497246",
+        "title": "Verity",
+        "region_code": "HYD",
+        "region_slug": "hyderabad",
+        "city": "Hyderabad",
+        "language": "English",
+        "poster_url": "https://in.bmscdn.com/events/moviecard/verity-et00497246-1786437222.jpg",
+        "source_url": "https://in.bookmyshow.com/movies/hyderabad/verity/buytickets/ET00497246",
+        "variants": []
+      },
+      "venues": [
+        {
+          "code": "PIIC",
+          "name": "PVR Superplex Inorbit",
+          "area": "LUXE, PXL, 4DX: Cyberabad",
+          "formats": [
+            "LUXE"
+          ],
+          "categories": [
+            {
+              "code": "YR",
+              "name": "ROYAL ROWS",
+              "availability": "AVAILABLE",
+              "price": "450.00",
+              "area_code": "YR",
+              "has_seat_layout": true,
+              "price_high": "500.00"
+            }
+          ],
+          "screen_categories": {
+            "luxe|2D": [
+              {
+                "code": "YR",
+                "name": "ROYAL ROWS",
+                "availability": "AVAILABLE",
+                "price": "450.00",
+                "area_code": "YR",
+                "has_seat_layout": true,
+                "price_high": "500.00"
+              }
+            ]
+          }
+        }
+      ],
+      "listings": {
+        "20261218": {
+          "PIIC": [
+            "LUXE"
+          ]
+        },
+        "20261219": {
+          "PIIC": [
+            "LUXE"
+          ]
+        },
+        "20261220": {
+          "PIIC": [
+            "LUXE"
+          ]
+        }
+      },
+      "bookable_dates": [
+        "20261218",
+        "20261219",
+        "20261220",
+        "20261221",
+        "20261222",
+        "20261223"
+      ],
+      "closed_dates": [
+        "20261224"
+      ],
+      "showtime_count": 3,
+      "resolved_at": "2026-12-18T07:14:34.883789+05:30",
+      "dimension": "2D"
+    },
+    {
+      "movie": {
+        "platform": "bookmyshow",
         "event_code": "ET00496180",
         "title": "The Hunger Games: Sunrise on the Reaping",
         "region_code": "HYD",
@@ -23594,65 +23987,52 @@
     {
       "movie": {
         "platform": "bookmyshow",
-        "event_code": "ET00497246",
-        "title": "Verity",
+        "event_code": "ET00452908",
+        "title": "Gunmaaster G9",
         "region_code": "HYD",
         "region_slug": "hyderabad",
         "city": "Hyderabad",
-        "language": "English",
-        "poster_url": "https://in.bmscdn.com/events/moviecard/verity-et00497246-1786437222.jpg",
-        "source_url": "https://in.bookmyshow.com/movies/hyderabad/verity/buytickets/ET00497246",
+        "language": "Hindi",
+        "poster_url": "https://in.bmscdn.com/events/moviecard/gunmaaster-g9-et00452908-1797178400.jpg",
+        "source_url": "https://in.bookmyshow.com/movies/hyderabad/gunmaaster-g9/buytickets/ET00452908",
         "variants": []
       },
       "venues": [
         {
-          "code": "PIIC",
-          "name": "PVR Superplex Inorbit",
-          "area": "LUXE, PXL, 4DX: Cyberabad",
-          "formats": [
-            "LUXE"
-          ],
+          "code": "YAKT",
+          "name": "Yakut Mahal Theater",
+          "area": "Yakutpura",
+          "formats": [],
           "categories": [
             {
-              "code": "YR",
-              "name": "ROYAL ROWS",
+              "code": "T001",
+              "name": "Balcony",
               "availability": "AVAILABLE",
-              "price": "450.00",
-              "area_code": "YR",
-              "has_seat_layout": true,
-              "price_high": "500.00"
+              "price": "100.00",
+              "area_code": "AC00000001",
+              "has_seat_layout": true
+            },
+            {
+              "code": "T002",
+              "name": "Dress Circle",
+              "availability": "AVAILABLE",
+              "price": "70.00",
+              "area_code": "AC00000002",
+              "has_seat_layout": true
             }
           ],
-          "screen_categories": {
-            "luxe|2D": [
-              {
-                "code": "YR",
-                "name": "ROYAL ROWS",
-                "availability": "AVAILABLE",
-                "price": "450.00",
-                "area_code": "YR",
-                "has_seat_layout": true,
-                "price_high": "500.00"
-              }
-            ]
-          }
+          "screen_categories": {}
         }
       ],
       "listings": {
         "20261218": {
-          "PIIC": [
-            "LUXE"
-          ]
+          "YAKT": []
         },
         "20261219": {
-          "PIIC": [
-            "LUXE"
-          ]
+          "YAKT": []
         },
         "20261220": {
-          "PIIC": [
-            "LUXE"
-          ]
+          "YAKT": []
         }
       },
       "bookable_dates": [
@@ -23661,13 +24041,12 @@
         "20261220",
         "20261221",
         "20261222",
-        "20261223"
-      ],
-      "closed_dates": [
+        "20261223",
         "20261224"
       ],
-      "showtime_count": 3,
-      "resolved_at": "2026-12-18T07:14:34.883789+05:30",
+      "closed_dates": [],
+      "showtime_count": 12,
+      "resolved_at": "2026-12-17T20:50:42.338918+05:30",
       "dimension": "2D"
     },
     {
@@ -23767,71 +24146,6 @@
       ],
       "showtime_count": 1,
       "resolved_at": "2026-12-16T19:42:39.443394+05:30",
-      "dimension": "2D"
-    },
-    {
-      "movie": {
-        "platform": "bookmyshow",
-        "event_code": "ET00452908",
-        "title": "Gunmaaster G9",
-        "region_code": "HYD",
-        "region_slug": "hyderabad",
-        "city": "Hyderabad",
-        "language": "Hindi",
-        "poster_url": "https://in.bmscdn.com/events/moviecard/gunmaaster-g9-et00452908-1797178400.jpg",
-        "source_url": "https://in.bookmyshow.com/movies/hyderabad/gunmaaster-g9/buytickets/ET00452908",
-        "variants": []
-      },
-      "venues": [
-        {
-          "code": "YAKT",
-          "name": "Yakut Mahal Theater",
-          "area": "Yakutpura",
-          "formats": [],
-          "categories": [
-            {
-              "code": "T001",
-              "name": "Balcony",
-              "availability": "AVAILABLE",
-              "price": "100.00",
-              "area_code": "AC00000001",
-              "has_seat_layout": true
-            },
-            {
-              "code": "T002",
-              "name": "Dress Circle",
-              "availability": "AVAILABLE",
-              "price": "70.00",
-              "area_code": "AC00000002",
-              "has_seat_layout": true
-            }
-          ],
-          "screen_categories": {}
-        }
-      ],
-      "listings": {
-        "20261218": {
-          "YAKT": []
-        },
-        "20261219": {
-          "YAKT": []
-        },
-        "20261220": {
-          "YAKT": []
-        }
-      },
-      "bookable_dates": [
-        "20261218",
-        "20261219",
-        "20261220",
-        "20261221",
-        "20261222",
-        "20261223",
-        "20261224"
-      ],
-      "closed_dates": [],
-      "showtime_count": 12,
-      "resolved_at": "2026-12-17T20:50:42.338918+05:30",
       "dimension": "2D"
     },
     {
@@ -23996,93 +24310,78 @@
     {
       "movie": {
         "platform": "bookmyshow",
-        "event_code": "ET00008132",
-        "title": "Panjaa",
+        "event_code": "ET00526503",
+        "title": "Yadhbhavam Thadhbhavati",
         "region_code": "HYD",
         "region_slug": "hyderabad",
         "city": "Hyderabad",
         "language": "Telugu",
-        "poster_url": "https://in.bmscdn.com/events/moviecard/panjaa-et00008132-01-08-2017-04-15-40.jpg",
-        "source_url": "https://in.bookmyshow.com/movies/hyderabad/panjaa-telugu/buytickets/ET00008132",
+        "poster_url": "https://in.bmscdn.com/events/moviecard/yadhbhavam-thadhbhavati-et00526503-1796200399.jpg",
+        "source_url": "https://in.bookmyshow.com/movies/hyderabad/yadhbhavam-thadhbhavati/buytickets/ET00526503",
         "variants": []
       },
       "venues": [
         {
-          "code": "SMMR",
-          "name": "Sandhya 70MM 4K Dolby Atmos",
-          "area": "RTC X Roads",
-          "formats": [],
+          "code": "JJPP",
+          "name": "JP Cinemas",
+          "area": "Chandanagar",
+          "formats": [
+            "Dolby 7.1"
+          ],
           "categories": [
             {
-              "code": "0001",
-              "name": "BOX A",
-              "availability": "AVAILABLE",
-              "price": "175.00",
-              "area_code": "0000000002",
-              "has_seat_layout": true
-            },
-            {
-              "code": "0002",
-              "name": "BOX B",
-              "availability": "AVAILABLE",
-              "price": "175.00",
-              "area_code": "0000000003",
-              "has_seat_layout": true
-            },
-            {
               "code": "0003",
-              "name": "UPPER BALCONY",
+              "name": "GOLD",
               "availability": "AVAILABLE",
-              "price": "175.00",
+              "price": "200.00",
               "area_code": "0000000004",
-              "has_seat_layout": true
-            },
-            {
-              "code": "0004",
-              "name": "LOWER BALCONY",
-              "availability": "AVAILABLE",
-              "price": "175.00",
-              "area_code": "0000000005",
-              "has_seat_layout": true
-            },
-            {
-              "code": "0005",
-              "name": "First Class",
-              "availability": "AVAILABLE",
-              "price": "105.00",
-              "area_code": "0000000006",
-              "has_seat_layout": true
-            },
-            {
-              "code": "0006",
-              "name": "THIRD CLASS",
-              "availability": "AVAILABLE",
-              "price": "50.00",
-              "area_code": "0000000007",
               "has_seat_layout": true
             }
           ],
-          "screen_categories": {}
+          "screen_categories": {
+            "dolby71|2D": [
+              {
+                "code": "0003",
+                "name": "GOLD",
+                "availability": "AVAILABLE",
+                "price": "200.00",
+                "area_code": "0000000004",
+                "has_seat_layout": true
+              }
+            ]
+          }
         }
       ],
       "listings": {
-        "20261231": {
-          "SMMR": []
+        "20261221": {
+          "JJPP": [
+            "Dolby 7.1"
+          ]
+        },
+        "20261222": {
+          "JJPP": [
+            "Dolby 7.1"
+          ]
+        },
+        "20261223": {
+          "JJPP": [
+            "Dolby 7.1"
+          ]
         }
       },
       "bookable_dates": [
-        "20261231"
+        "20261221",
+        "20261222",
+        "20261223"
       ],
       "closed_dates": [
-        "20270101",
-        "20270102",
-        "20270103",
-        "20270104",
-        "20270105",
-        "20270106"
+        "20261224",
+        "20261225",
+        "20261226",
+        "20261227"
       ],
-      "showtime_count": 1,
-      "resolved_at": "2026-12-20T10:32:16.274926+05:30",
+      "showtime_count": 3,
+      "resolved_at": "2026-12-20T12:41:09.913535+05:30",
       "dimension": "2D"
     },
     {
@@ -24234,21 +24533,21 @@
       "dimension": "2D"
     }
   ],
-  "updated_at": "2026-12-20T10:32:16.415311+05:30",
+  "updated_at": "2026-12-20T12:41:13.048642+05:30",
   "sync": {
     "hyderabad": {
       "status": "PARTIAL",
       "message": "30 movie(s) have details older than 30 h or none yet; they are refreshed a few per sync to stay within BookMyShow's limits.",
-      "at": "2026-12-20T10:32:16.415286+05:30",
-      "movie_count": 36,
+      "at": "2026-12-20T12:41:13.048610+05:30",
+      "movie_count": 38,
       "request_budget": 16,
       "rate_limited_at": "2026-12-19T07:09:16.063454+05:30",
       "request_ceiling": 16,
-      "ceiling_clean_runs": 2,
-      "requests_planned": 3,
-      "requests_sent": 1,
-      "requests_answered": 1,
-      "details_refreshed": 1,
+      "ceiling_clean_runs": 3,
+      "requests_planned": 6,
+      "requests_sent": 6,
+      "requests_answered": 6,
+      "details_refreshed": 2,
       "details_waiting": 32,
       "details_overdue": 30,
       "outcome": "complete"
