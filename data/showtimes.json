@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-22T00:57:13.699880+05:30",
+  "updated_at": "2026-12-22T04:33:14.609384+05:30",
   "movies": {
     "bookmyshow:ET00516269": {
       "region": "hyderabad",
@@ -109,8 +109,12 @@
     },
     "bookmyshow:ET00451914": {
       "region": "hyderabad",
-      "read_at": "2026-12-17T00:40:55.987960+05:30",
+      "read_at": "2026-12-22T04:32:48.074929+05:30",
       "venues": {
+        "AMBH": [
+          "AMB Cinemas",
+          "Gachibowli"
+        ],
         "CPLK": [
           "CONNPLEX Luxuriance Cinemas",
           "Mpm Mall, Banjara Hil"
@@ -120,7 +124,78 @@
           "Secunderabad"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "AMBH",
+          "20261222",
+          "2215",
+          "10:15 PM",
+          "Vip Screen",
+          "",
+          "124412",
+          1
+        ],
+        [
+          "TVHY",
+          "20261222",
+          "1610",
+          "04:10 PM",
+          "Laser Dolby 7.1",
+          "",
+          "50885",
+          0
+        ],
+        [
+          "CPLK",
+          "20261222",
+          "1255",
+          "12:55 PM",
+          "Recliners",
+          "",
+          "8675",
+          0
+        ],
+        [
+          "CPLK",
+          "20261222",
+          "1600",
+          "04:00 PM",
+          "Dolby 7.1",
+          "",
+          "8691",
+          0
+        ],
+        [
+          "TVHY",
+          "20261223",
+          "1610",
+          "04:10 PM",
+          "Laser Dolby 7.1",
+          "",
+          "50890",
+          0
+        ],
+        [
+          "CPLK",
+          "20261223",
+          "1255",
+          "12:55 PM",
+          "Recliners",
+          "",
+          "8685",
+          0
+        ],
+        [
+          "CPLK",
+          "20261223",
+          "1545",
+          "03:45 PM",
+          "Dolby 7.1",
+          "",
+          "8692",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00507337": {
       "region": "hyderabad",
@@ -5969,14 +6044,35 @@
     },
     "bookmyshow:ET00496180": {
       "region": "hyderabad",
-      "read_at": "2026-12-17T07:09:05.138689+05:30",
+      "read_at": "2026-12-22T04:33:03.897603+05:30",
       "venues": {
         "PIIC": [
           "PVR Superplex Inorbit",
           "LUXE, PXL, 4DX: Cyberabad"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "PIIC",
+          "20261222",
+          "2230",
+          "10:30 PM",
+          "LUXE",
+          "",
+          "37142",
+          0
+        ],
+        [
+          "PIIC",
+          "20261223",
+          "2230",
+          "10:30 PM",
+          "LUXE",
+          "",
+          "37147",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00482388": {
       "region": "hyderabad",
@@ -19915,19 +20011,11 @@
     },
     "bookmyshow:ET00526670": {
       "region": "hyderabad",
-      "read_at": "2026-12-17T07:08:50.608399+05:30",
+      "read_at": "2026-12-22T04:32:53.405573+05:30",
       "venues": {
         "ASHN": [
           "Asian Cinemart",
           "RC Puram"
-        ],
-        "CPHY": [
-          "Asian Cineplanet Multiplex",
-          "Kompally"
-        ],
-        "CVMU": [
-          "Cineverse Multiplex",
-          "Uppal"
         ],
         "JJPP": [
           "JP Cinemas",
@@ -19937,25 +20025,162 @@
           "Lakshmi Kala Mandir",
           "Alwal"
         ],
-        "SNDY": [
-          "Sandhya 35mm 4k Laser & Dolby Atmos",
-          "RTC X Roads"
+        "PNNG": [
+          "PVR",
+          "Next Galleria Mall, Panjagutta"
+        ],
+        "ILKS": [
+          "PVR Lakeshore PXL 4K Laser ATMOS DTS-X Y Junction",
+          ""
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "ILKS",
+          "20261222",
+          "2300",
+          "11:00 PM",
+          "",
+          "",
+          "15809",
+          0
+        ],
+        [
+          "ASHN",
+          "20261222",
+          "1050",
+          "10:50 AM",
+          "4K Dolby 7.1",
+          "",
+          "35187",
+          0
+        ],
+        [
+          "LKMT",
+          "20261222",
+          "1430",
+          "02:30 PM",
+          "",
+          "",
+          "28927",
+          0
+        ],
+        [
+          "LKMT",
+          "20261222",
+          "2130",
+          "09:30 PM",
+          "",
+          "",
+          "28922",
+          0
+        ],
+        [
+          "PNNG",
+          "20261222",
+          "1315",
+          "01:15 PM",
+          "Playhouse",
+          "",
+          "44690",
+          0
+        ],
+        [
+          "JJPP",
+          "20261222",
+          "1050",
+          "10:50 AM",
+          "Dolby 7.1",
+          "",
+          "35255",
+          0
+        ],
+        [
+          "JJPP",
+          "20261222",
+          "1635",
+          "04:35 PM",
+          "Dolby 7.1",
+          "",
+          "35254",
+          0
+        ],
+        [
+          "ILKS",
+          "20261223",
+          "2300",
+          "11:00 PM",
+          "",
+          "",
+          "15810",
+          0
+        ],
+        [
+          "ASHN",
+          "20261223",
+          "1050",
+          "10:50 AM",
+          "4K Dolby 7.1",
+          "",
+          "35211",
+          0
+        ],
+        [
+          "LKMT",
+          "20261223",
+          "1430",
+          "02:30 PM",
+          "",
+          "",
+          "28928",
+          0
+        ],
+        [
+          "LKMT",
+          "20261223",
+          "2130",
+          "09:30 PM",
+          "",
+          "",
+          "28923",
+          0
+        ],
+        [
+          "PNNG",
+          "20261223",
+          "1315",
+          "01:15 PM",
+          "Playhouse",
+          "",
+          "44691",
+          0
+        ],
+        [
+          "JJPP",
+          "20261223",
+          "1050",
+          "10:50 AM",
+          "Dolby 7.1",
+          "",
+          "35257",
+          0
+        ],
+        [
+          "JJPP",
+          "20261223",
+          "1635",
+          "04:35 PM",
+          "Dolby 7.1",
+          "",
+          "35256",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00526656": {
       "region": "hyderabad",
-      "read_at": "2026-12-17T07:08:58.288639+05:30",
+      "read_at": "2026-12-22T04:32:58.708714+05:30",
       "venues": {
-        "ASHN": [
-          "Asian Cinemart",
-          "RC Puram"
-        ],
-        "ACPM": [
-          "Asian Lakshmikala Cinepride",
-          "Moosapet"
-        ],
         "IGMH": [
           "INOX",
           "GSM Mall, Hyderabad"
@@ -19968,17 +20193,9 @@
           "INOX",
           "Odeon 4K, LASER, ATMOS, DTS-X: RTC X Roads"
         ],
-        "JJPP": [
-          "JP Cinemas",
-          "Chandanagar"
-        ],
         "MCSS": [
           "Miraj Cinemas",
           "Shalini Shivani, Kothapet"
-        ],
-        "MRRG": [
-          "Miraj Cinemas",
-          "Raghavendra, Malkajgiri"
         ],
         "MRGT": [
           "Miraj Cinemas",
@@ -19989,27 +20206,140 @@
           "Next Galleria Mall, Panjagutta"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "IGMH",
+          "20261222",
+          "1950",
+          "07:50 PM",
+          "",
+          "",
+          "90826",
+          0
+        ],
+        [
+          "PNNG",
+          "20261222",
+          "1950",
+          "07:50 PM",
+          "",
+          "",
+          "44590",
+          0
+        ],
+        [
+          "MCSS",
+          "20261222",
+          "1700",
+          "05:00 PM",
+          "",
+          "",
+          "74921",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261222",
+          "1605",
+          "04:05 PM",
+          "",
+          "",
+          "36284",
+          0
+        ],
+        [
+          "IOMH",
+          "20261222",
+          "2230",
+          "10:30 PM",
+          "",
+          "",
+          "13521",
+          0
+        ],
+        [
+          "MRGT",
+          "20261222",
+          "1305",
+          "01:05 PM",
+          "",
+          "",
+          "41044",
+          0
+        ],
+        [
+          "IGMH",
+          "20261223",
+          "1950",
+          "07:50 PM",
+          "",
+          "",
+          "90831",
+          0
+        ],
+        [
+          "PNNG",
+          "20261223",
+          "1950",
+          "07:50 PM",
+          "",
+          "",
+          "44595",
+          0
+        ],
+        [
+          "MCSS",
+          "20261223",
+          "1700",
+          "05:00 PM",
+          "",
+          "",
+          "74951",
+          0
+        ],
+        [
+          "AKYJ",
+          "20261223",
+          "1605",
+          "04:05 PM",
+          "",
+          "",
+          "36289",
+          0
+        ],
+        [
+          "IOMH",
+          "20261223",
+          "2230",
+          "10:30 PM",
+          "",
+          "",
+          "13526",
+          0
+        ],
+        [
+          "MRGT",
+          "20261223",
+          "1305",
+          "01:05 PM",
+          "",
+          "",
+          "41064",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00526464": {
       "region": "hyderabad",
-      "read_at": "2026-12-17T12:49:21.408470+05:30",
+      "read_at": "2026-12-22T04:33:09.265818+05:30",
       "venues": {
-        "AMBH": [
-          "AMB Cinemas",
-          "Gachibowli"
-        ],
-        "AACN": [
-          "Aparna Cinemas",
-          "Nallagandla"
-        ],
-        "APNS": [
-          "Aparna Cinemas",
-          "Shamshabad"
-        ],
         "CPCL": [
           "Cinepolis",
           "CCPL Mall Malkajgiri, Hyderabad"
+        ],
+        "CPLK": [
+          "CONNPLEX Luxuriance Cinemas",
+          "Mpm Mall, Banjara Hil"
         ],
         "IGMH": [
           "INOX",
@@ -20022,9 +20352,124 @@
         "PVFS": [
           "PVR",
           "Nexus Mall Kukatpally, Hyderabad"
+        ],
+        "UKCC": [
+          "UK Cineplex",
+          "Nacharam, Hyderabad"
         ]
       },
-      "shows": []
+      "shows": [
+        [
+          "PVFS",
+          "20261222",
+          "1200",
+          "12:00 PM",
+          "",
+          "",
+          "50358",
+          0
+        ],
+        [
+          "IGMH",
+          "20261222",
+          "1325",
+          "01:25 PM",
+          "",
+          "",
+          "90824",
+          0
+        ],
+        [
+          "CPCL",
+          "20261222",
+          "1955",
+          "07:55 PM",
+          "",
+          "",
+          "9286",
+          0
+        ],
+        [
+          "IOMH",
+          "20261222",
+          "1930",
+          "07:30 PM",
+          "",
+          "",
+          "13520",
+          0
+        ],
+        [
+          "UKCC",
+          "20261222",
+          "2010",
+          "08:10 PM",
+          "",
+          "",
+          "34591",
+          0
+        ],
+        [
+          "CPLK",
+          "20261222",
+          "1950",
+          "07:50 PM",
+          "Recliners",
+          "",
+          "8677",
+          0
+        ],
+        [
+          "PVFS",
+          "20261223",
+          "1200",
+          "12:00 PM",
+          "",
+          "",
+          "50363",
+          0
+        ],
+        [
+          "IGMH",
+          "20261223",
+          "1325",
+          "01:25 PM",
+          "",
+          "",
+          "90829",
+          0
+        ],
+        [
+          "CPCL",
+          "20261223",
+          "1955",
+          "07:55 PM",
+          "",
+          "",
+          "9307",
+          0
+        ],
+        [
+          "IOMH",
+          "20261223",
+          "1930",
+          "07:30 PM",
+          "",
+          "",
+          "13525",
+          0
+        ],
+        [
+          "UKCC",
+          "20261223",
+          "2010",
+          "08:10 PM",
+          "",
+          "",
+          "34592",
+          0
+        ]
+      ]
     },
     "bookmyshow:ET00526650": {
       "region": "hyderabad",
@@ -21791,7 +22236,7 @@
     },
     "bookmyshow:ET00312439": {
       "region": "hyderabad",
-      "read_at": "2026-12-20T07:23:46.271455+05:30",
+      "read_at": "2026-12-22T04:33:14.588706+05:30",
       "venues": {
         "BRKH": [
           "Bhramaramba 70MM A/C 4K Dolby",
