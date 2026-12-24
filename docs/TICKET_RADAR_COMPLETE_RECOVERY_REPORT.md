@@ -48,6 +48,7 @@ adapter, or costs money.
 | 23 Dec 14:17 to 24 Dec 14:17 | Every run obeys the pause and requests nothing |
 | 24 Dec 17:19 | First sync after it: 16 requests, 4 of 28 films finished, 16 overdue |
 | 24 Dec 20:12 | Beside a running monitor: 13 requests, 2 of 24 films finished, 21 overdue |
+| 24 Dec 22:11 | 18 requests, all answered; 15 of 28 films overdue. `main`'s catalogue at that moment was read by the new code with no show lost |
 
 ## 4. Confirmed root causes
 
@@ -61,6 +62,8 @@ adapter, or costs money.
 | 6 | The website may not call BookMyShow, but its Explorer tried and reported errors | `DeniedGate`, `explorer/source.py` |
 | 7 | The overdue count was a sentence stored by the last sync | `data/catalogue.json` `sync.message` |
 | 8 | Any earlier answer from the browser counted as confirmation of a new cookie write | Reproduced 1 time in 57 under load, and every time in a unit test [LOCAL] |
+| 9 | A monitor whose one check needs more than 18 requests never finished a check, and used up the whole run each time | 5 events on 4 dates at the base revision: 18 requests sent, no check recorded, no message [LOCAL] |
+| 10 | When not every due read fitted on a runner, monitors were served in stored order, so the same one could be left out every time | Found in review: 8 simulated runners, one monitor read 32 times and the other never [LOCAL] |
 
 ## 5. Unconfirmed contributing factors
 
@@ -121,6 +124,18 @@ The shortfall for Avengers: Doomsday is about 34 requests per segment. The
 monitor is still due every 5 minutes, and the details dialog shows the
 expected pace. The interval is never changed silently.
 
+**Some monitors cannot be checked at all.** A check reads every version of the
+film on every chosen date. The wizard's default is four days, so a film sold
+in five versions needs 20 requests and no run may send more than 18. Such a
+monitor is no longer started (before, it used up everyone's requests and never
+finished). The wizard now warns before it is saved, and the details dialog
+says "Cannot be checked". Choosing fewer dates, or one monitor for each date,
+solves it. An exact Dolby Cinema watch reads only the versions that can carry
+it when that fits.
+
+When the monitors due do not all fit, the one that has waited longest goes
+first.
+
 Not done: letting the catalogue reuse the monitors' reads. The adapter returns
 one merged answer for a film's events, so the parts cannot be told apart
 without changing it, which needs your approval. It would save about one
@@ -152,7 +167,7 @@ monitors are drawn ten at a time.
 ## 15. Sign-in and session
 
 A cookie write or removal is now sent again until the browser's answer names
-that batch. The browser half already named it; only the Python side changed.
+that batch or a later one, and an unconfirmed removal survives a sign-out. The browser half already named it; only the Python side changed.
 
 ## 16. Firestore
 
@@ -206,7 +221,43 @@ and the fix, 13.1.0, is not on PyPI. TicketRadar never calls `ImageMath`.
   `uv pip compile ci/requirements-dev.in --python-version 3.12 --generate-hashes --no-header --upgrade-package pillow -o ci/requirements-dev.lock`
 - filelock (test tools only) 4.2.10 to 4.3.0.
 
-%%TESTS%%
+## 19. Test results [LOCAL]
+
+Python 3.12, code of commit `021b90f`. Suites were split into four processes.
+
+| Suite | Command | Passed | Failed | Skipped |
+|---|---|---|---|---|
+| Main, base revision | `python -m pytest -q --timeout=300` | 3,674 | 0 | 120 |
+| Main, this branch | the same | 3,979 | 0 | 137 |
+| Worker candidate | materialize, then the same | 4,029 | 0 | 140 |
+| Capacity table | section 22 | 12 | 0 | 0 |
+
+The skipped ones are the browser, emulator, Windows and full capacity tests,
+which need their own switch. `worker-image` (Docker) runs only in CI.
+
+Four independent reviews reported nine major findings in the program code; a
+fifth review, of the fixes, reported two more. All eleven were reproduced and
+fixed, each with a regression test. Accepted as they are: a dated ticket email after an
+earlier delivery failure (it says when the tickets were seen), and tickets
+seen by a read that the limit then cut short (needs the adapter).
+
+An existing test that passed or failed by order was fixed: tests no longer
+start signed in as an earlier test's person.
+
+## 20. Browser verification [LOCAL]
+
+`TR_BROWSER_TESTS=1 python -m pytest tests/test_auth_bridge_browser.py tests/test_bridge_origin_browser.py tests/test_transition_browser.py tests/test_layout_browser.py`:
+55 passed, 0 failed, 2 skipped (checks that apply to wide windows only).
+
+Chromium with a synthetic Firebase: sign-in, wrong password, expired and
+invalid cookies, reload, sign-out, the recovery page, and five pages at nine
+widths (320 to 1920 px) without sideways scrolling.
+
+## 21. Emulator verification [EMULATOR]
+
+`npm test` in the materialized candidate's `tests/firestore_rules`: 27 rules,
+3 recovery, 52 discovery, 7 rate limit and 3 monitor-save tests passed, 0
+failed.
 
 ## 22. Before and after
 
@@ -295,12 +346,15 @@ so its time includes clearing the longer page.
    monitor, so it is your decision and was not made here.
 2. The 5-minute interval is not reachable for films with many events
    (section 11).
-3. GitHub's delivery of scheduled runs is outside this project's control.
-4. The website cannot see why a check is held, because the cooldown record is
+3. A monitor may need more requests for one check than a run may send
+   (section 11). It is named as such; splitting one check over several runs
+   would need a larger change.
+4. GitHub's delivery of scheduled runs is outside this project's control.
+5. The website cannot see why a check is held, because the cooldown record is
    private to the worker.
-5. Email: a message Gmail accepted while the confirmation was lost may be
+6. Email: a message Gmail accepted while the confirmation was lost may be
    repeated or reported as uncertain. Exactly-once is not promised.
-6. Pillow in the app (section 18).
+7. Pillow in the app (section 18).
 
 ## 24. Production verification after the merge
 
@@ -316,7 +370,8 @@ so its time includes clearing the longer page.
    never-read.
 7. Search a film; find ALLU Cinemas, Kokapet; open the Explorer with only
    Dolby Cinema ticked. A day not read says so; it does not say 0.
-8. Create one short monitor. Its first check appears, one email arrives when
+8. My Monitors, details of each running monitor: none says "Cannot be
+   checked". Then create one short monitor. Its first check appears, one email arrives when
    it matches, no second one for the same showtimes. Stop it; History shows it.
 9. Firebase console, Usage: under 50,000 reads and 20,000 writes a day.
 10. Supervisor and watchdog runs are green the next day, and the catalogue has
