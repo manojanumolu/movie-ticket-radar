@@ -110,6 +110,9 @@ def isolated_data(tmp_path, monkeypatch):
     # accounts into the real data/settings.json.
     monkeypatch.setattr(state_mod, "SETTINGS_FILE", data / "settings.json")
 
+    # Nor may a test start with what an earlier one left in memory.
+    state_mod.invalidate_cache()
+
     # Never mirror to GitHub from a test.
     monkeypatch.setattr(store, "push_to_github", lambda *a, **k: False)
     # The suite's signed-in sessions keep their data in these throwaway files

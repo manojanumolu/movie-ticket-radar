@@ -55,7 +55,7 @@ adapter, or costs money.
 |---|---|---|
 | 1 | One refusal pauses everything for a day | Run 51353658944 and the five runs after it [HISTORY] |
 | 2 | The unit was a whole film: Dune: Part Three took most of a run of 13 | Run 51658525675 [HISTORY] |
-| 3 | A film was marked fresh when only some of its dates were | 1 to 14 films wrongly fresh on average on the old code [LOCAL] |
+| 3 | A film was marked fresh when only some of its dates were | Up to 5.6 films wrongly fresh on average on the old code [LOCAL] |
 | 4 | Monitors' requests were reserved per monitor from the start of the segment, not from what they would send | `monitor/allowance.py` at the base revision |
 | 5 | GitHub delivers a fraction of scheduled events | 5 to 10 worker runs a day, 21 to 24 Dec [HISTORY] |
 | 6 | The website may not call BookMyShow, but its Explorer tried and reported errors | `DeniedGate`, `explorer/source.py` |
@@ -90,7 +90,7 @@ accounts and monitors in Firestore; the Streamlit app reads both.
 
 ## 8 and 9. Catalogue scheduling, incremental data and retention
 
-See [catalogue-sync.md](catalogue-sync.md): the four tiers, the fifth-request
+See [catalogue-sync.md](catalogue-sync.md): the five tiers, the fifth-request
 rule that prevents starvation, the removal rules, and the file format both
 releases can read and write.
 
@@ -102,7 +102,9 @@ Every film has something useful before any film has everything.
 Unchanged and still in force: the shared pause, `Retry-After`, one probe after
 it, paced recovery, and 18 requests per runner in 50 minutes. Added: the sync
 subtracts requests other tools sent on the runner, stops after three failures
-in a row, and backs off a failing part from 2 to 24 hours.
+in a row, and backs off a failing part from 2 to 24 hours. A monitor's read
+that needs more requests than the runner has left is not begun, so no answer
+is thrown away half-way.
 
 ## 11. Monitoring requests
 
@@ -152,7 +154,33 @@ monitors are drawn ten at a time.
 A cookie write or removal is now sent again until the browser's answer names
 that batch. The browser half already named it; only the Python side changed.
 
-%%FIRESTORE%%
+## 16. Firestore
+
+No Firestore operation was added or changed: `config/firestore.py`,
+`monitor/state.py` and `firestore.rules` are identical to the base revision.
+
+Counted on the repository's fake Firestore [LOCAL]:
+
+| Operation | Reads | Writes |
+|---|---|---|
+| Home or History, 5 monitors | 61 | 0 |
+| The same page again within 5 seconds | 0 | 0 |
+| Create a monitor (5 owned) | 5 | 1 |
+| Stop, with its history line | 10 | 2 |
+| Extend | 1 | 1 |
+| Worker run, nothing running | 3 (106 with 35 finished monitors) | 0 |
+| 50-minute segment, one 5-minute monitor | 141 (245 with 35 finished) | 20 |
+| Segment, five monitors (2, 5, 5, 10, 10) | 531 | 85 |
+| Cooldown check, per BookMyShow request | 1 | 0 |
+
+| A day | Reads (free: 50,000) | Writes (free: 20,000) |
+|---|---|---|
+| No monitor running, 35 finished | about 1,000 | about 7 |
+| One 5-minute monitor all day, one hour of dashboard | about 17,000 | about 650 |
+
+[PROJECTED] The catalogue's changes add at most about 12 reads per sync.
+Finished monitors are the largest multiplier: about 3 reads each per worker
+run. Deleting old ones lowers it.
 
 ## 17. Workflows
 
@@ -185,27 +213,45 @@ and the fix, 13.1.0, is not on PyPI. TicketRadar never calls `ImageMath`.
 ### Catalogue, seven virtual days [LOCAL]
 
 The same synthetic BookMyShow, run times, random seed and 18-request ledger
-for both revisions. "Observed" uses the worker start times GitHub delivered
-from 17 to 24 Dec (50 syncs). Averages are over days 3 to 7.
+for both revisions. "Observed" uses the 49 usable worker starts GitHub
+delivered from 17 to 24 Dec. Averages are over days 3 to 7. A film "lacks its
+nearest date" when that date was never read or was read over 30 hours ago.
+Reproduce with:
 
-| Scenario | Every film has theatres after | Nearest date missing or over 30 h (films, average) | Films wrongly shown as fresh (average) | All three dates covered |
-|---|---|---|---|---|
-| 28 films, observed runs | 29.5 h → 5.6 h | 3.2 → 0.7 | 3.2 → 0 | 80% → 82% |
-| 28 films, all 12 slots | 14.3 h → 2.3 h | 1.8 → 0.3 | 1.8 → 0 | 90% → 92% |
-| 12 slots, one 5-minute monitor | 36.3 h → 6.3 h | 3.8 → 2.2 | 3.8 → 0 | 71% → 74% |
-| 12 slots, monitors use everything | never → never | 28 → 28 | 0 → 0 | 0% → 0% |
-| 60 films, 12 slots | 36.3 h → 6.3 h | 7.6 → 5.8 | 7.6 → 0 | 70% → 71% |
-| 100 films, 12 slots | 60.3 h → 10.3 h | 42.2 → 39.2 | 14.2 → 0 | 44% → 47% |
-| 12 films with 6 events each, observed | 40.8 h → 3.0 h | 1.8 → 1.3 | 1.3 → 0 | 70% → 71% |
-| 28 single-event films, observed | 18.8 h → 5.6 h | 2.3 → 0 | 2.3 → 0 | 85% → 91% |
-| One request in ten fails | 29.5 h → 5.6 h | 3.3 → 0.8 | 3.3 → 0 | 77% → 79% |
-| BookMyShow refuses after 12 | 50.9 h → 34.1 h | 13.1 → 9.7 | 3.5 → 0 | 40% → 40% |
+`CATALOGUE_CAPACITY=1 PYTHONHASHSEED=1 python -m pytest -q -s tests/test_catalogue_capacity.py`
 
-What it does not improve: the capacity itself. Just after midnight, when every
-film's nearest date changes, more films can be briefly unread than before (37
-of 60 against 19 at the worst moment). At 100 films, a full pass is 591
-requests and 12 slots can send 216 a day, so it takes 2.7 days: 30-hour
-coverage is impossible there. The shortfall is about 257 requests a day.
+| Scenario | Every film has theatres after | Films lacking their nearest date, average | At the worst moment | Films wrongly shown as fresh, average | Event dates fresh | Requests |
+|---|---|---|---|---|---|---|
+| 28 films, observed runs | 29.5 h → 5.6 h | 1.5 → 0.1 | 7 → 1 | 1.1 → 0 | 75% → 79% | 824 → 845 |
+| 28 films, all 12 slots | 14.3 h → 2.3 h | 0.7 → 0 | 5 → 0 | 0.7 → 0 | 82% → 87% | 1399 → 1299 |
+| 12 slots, one 5-minute monitor | 36.3 h → 6.3 h | 2 → 0.7 | 9 → 5 | 1.8 → 0 | 60% → 68% | 613 → 672 |
+| 12 slots, monitors use everything | never → never | 28 → 28 | 28 → 28 | 0 → 0 | 0% → 0% | 0 → 0 |
+| 12 films with 6 events each | 40.8 h → 3.0 h | 1.8 → 0.7 | 4 → 7 | 0.8 → 0 | 63% → 64% | 792 → 882 |
+| 28 single-event films | 18.8 h → 5.6 h | 0.3 → 0 | 4 → 0 | 0.3 → 0 | 83% → 86% | 665 → 649 |
+| one request in ten fails | 34.1 h → 5.6 h | 2.9 → 0.2 | 12 → 3 | 1.6 → 0 | 70% → 76% | 859 → 872 |
+| BookMyShow refuses after 12 | 50.9 h → 34.1 h | 13.7 → 8.5 | 23 → 19 | 1.1 → 0 | 35% → 39% | 261 → 316 |
+| 60 films, 12 slots | 36.3 h → 6.3 h | 16.4 → 2.1 | 34 → 15 | 4.0 → 0 | 51% → 64% | 1420 → 1512 |
+| 100 films, 12 slots | 60.3 h → 10.3 h | 48.1 → 40.2 | 71 → 82 | 5.6 → 0 | 35% → 29% | 1382 → 1512 |
+| 12 slots, every date opens at midnight | 14.3 h → 2.3 h | 0 → 0 | 0 → 0 | 0 → 0 | 77% → 80% | 1443 → 1372 |
+| 60 films, every date opens at midnight | 36.3 h → 6.3 h | 2.7 → 0.3 | 7 → 8 | 0.6 → 0 | 58% → 56% | 1450 → 1512 |
+
+What it does not improve:
+
+- The capacity itself. At 100 films a full pass is about 560 requests and 12
+  slots can send 216 a day. 30-hour coverage would need about 450 a day; the
+  shortfall is about 235. There the new release covers fewer event dates than
+  the old one (29% against 35%), because it spends its requests on nearest
+  dates and on knowing every film.
+- Even at today's size, about one event date in five is older than 30 hours at
+  any moment with the runs GitHub really delivers. Those are further dates,
+  and the pages say so.
+- With every date opening at midnight, the average is better but the worst
+  moment is about the same (8 films of 60 against 7).
+- When monitors use the whole allowance, neither release reads any detail.
+- The result depends on when dates open, which BookMyShow does not publish.
+  An earlier measurement with one fixed opening hour overstated the old
+  release's errors and hid a weakness of the new one at midnight; both were
+  corrected before this table.
 
 ### Requests [HISTORY] and [PROJECTED]
 
@@ -214,7 +260,7 @@ coverage is impossible there. The shortfall is about 257 requests a day.
 | Ceiling: 12 slots of 18 | 216 |
 | About 7 delivered runs of 18 | about 126 |
 | 12 slots beside one 5-minute, one-event monitor | 96 |
-| One full pass of today's 28 films | 92 to 103 |
+| One full pass of today's committed catalogue | 92 |
 
 ### Browser [LOCAL]
 
