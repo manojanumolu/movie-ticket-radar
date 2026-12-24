@@ -24,7 +24,8 @@ from datetime import timedelta
 import pytest
 
 import tests.conftest as suite
-from monitor import catalogue
+from explorer import snapshot as explorer_snapshot
+from monitor import catalogue, refresh
 from monitor.catalogue import SyncStatus
 from monitor.models import Snapshot, Venue
 from platforms.base import PlatformError
@@ -66,6 +67,14 @@ class Counted:
 
 def record():
     return catalogue._sync_record("hyderabad")
+
+
+def record_of(movie):
+    return explorer_snapshot.load()["movies"][movie.id]
+
+
+def part(movie, date, event=""):
+    return record_of(movie)["parts"][f"{event or movie.event_code}|{date}"]
 
 
 def sync(provider, monkeypatch, **kw):
@@ -121,12 +130,12 @@ def test_production_shaped_city_costs_141_requests_a_full_pass(make_monitor):
 
 
 # ── the budget ─────────────────────────────────────────────────────────────
-def test_the_first_budgeted_run_plans_no_more_than_the_starting_budget(make_monitor, monkeypatch):
+def test_the_first_budgeted_run_sends_no_more_than_the_starting_budget(make_monitor, monkeypatch):
     movies = films(make_monitor, 40)
     p = Counted(movies)
     result = sync(p, monkeypatch)
-    # Never detailed, each is costed at the full three-date sweep.
-    assert len(p.reads) == catalogue.BUDGET_START // 3 and result["planned"] == catalogue.BUDGET_START
+    # One request a film: the budget reaches that many films, not a third of them.
+    assert len(p.reads) == result["planned"] == catalogue.BUDGET_START
     assert result["waiting"] == 40 - len(p.reads)
     assert record()["request_budget"] == min(catalogue.BUDGET_START + catalogue.BUDGET_STEP, catalogue.BUDGET_MAX)
 
@@ -173,13 +182,12 @@ def test_a_refusal_stops_the_pass_sets_the_budget_to_what_was_answered_and_start
     p = Counted(movies, refuse_after=4)
     result = sync(p, monkeypatch)
     assert p.reads == [m.title for m in movies[:5]]                   # four answered, the fifth refused, stop
+    assert all(entry(m)["venues"] for m in movies[:4])               # and the four are stored
     assert result["throttled"] is True and result["status"] is SyncStatus.PARTIAL
     rec = record()
-    # Four films answered (3 planned requests each) before the fifth was
-    # refused: BookMyShow's limit this run was 12, and that is now the
-    # budget and its ceiling.
-    # (REFUSAL_MARGIN under it: 10).
-    assert rec["rate_limited_at"] and rec["request_budget"] == rec["request_ceiling"] == 12 - catalogue.REFUSAL_MARGIN
+    # Four requests answered before the fifth was refused: that is what the
+    # run learns (raised to the floor), never a planned cost.
+    assert rec["rate_limited_at"] and rec["request_budget"] == rec["request_ceiling"] == catalogue.BUDGET_MIN
     assert "rate-limited" in rec["message"]
 
 
@@ -203,7 +211,7 @@ def test_after_the_cooldown_the_next_slot_resumes_where_the_last_one_stopped(mak
     advance(monkeypatch, 6)                                          # the next slot
     p = Counted(movies)
     result = sync(p, monkeypatch)
-    assert p.reads == [movies[2].title, movies[3].title]           # the refused film first, then the queue
+    assert p.reads == [m.title for m in movies[2:]]                # the refused film first, then the queue
     assert "throttled" not in result
     assert record()["request_budget"] == catalogue.BUDGET_MIN       # held at the ceiling the refusal showed
 
@@ -267,16 +275,24 @@ def test_a_complete_film_is_not_re_read_until_it_is_twelve_hours_old(make_monito
     assert sorted(p.reads) == sorted(m.title for m in movies)
 
 
-def test_a_provisional_read_is_retried_at_the_next_run_whatever_its_age(make_monitor, monkeypatch):
-    [a, b] = films(make_monitor, 2)
-    p = RealDetail([a, b], [ok(D1, (D1, D2)), R429, R429, R429])    # a's extra date refused → provisional
+def test_a_date_the_refusal_left_out_is_read_at_the_next_run(make_monitor, monkeypatch):
+    [a] = films(make_monitor, 1)
+    p = RealDetail([a], [ok(D1, (D1, D2)), R429])                   # its second date refused
     _patch_provider(monkeypatch, p)
     catalogue.sync_region("hyderabad", budgeted=True)
-    assert entry(a)["detail_incomplete"] is True
+    assert entry(a)["venues"] and entry(a)["pending_dates"] == [D2]  # the first date stands on its own
+    assert "detail_incomplete" not in entry(a)
     advance(monkeypatch, 1)                                          # inside the cooldown: nothing read
     assert catalogue.plan_budget(record(), catalogue.now_ist())[0] == 0
-    advance(monkeypatch, 5)                                          # the next slot: it is queued again
-    assert catalogue._needs_refresh(entry(a), catalogue.now_ist())
+    p = RealDetail([a], [])
+    _patch_provider(monkeypatch, p)
+    catalogue.sync_region("hyderabad", budgeted=True)
+    assert p.requested() == []
+    advance(monkeypatch, 3)                                          # the next slot: only what is missing
+    p = RealDetail([a], [ok(D2, (D2,))])
+    _patch_provider(monkeypatch, p)
+    catalogue.sync_region("hyderabad", budgeted=True)
+    assert p.requested() == [(a.event_code, D2)] and "pending_dates" not in entry(a)
 
 
 def test_rotation_reaches_every_film_and_reads_none_twice_before_all_are_read(make_monitor, monkeypatch):
@@ -303,8 +319,8 @@ def test_overdue_details_make_the_run_partial_with_an_honest_message(make_monito
     monkeypatch.setattr(catalogue, "BUDGET_MIN", 3)
     monkeypatch.setattr(catalogue, "BUDGET_STEP", 0)
     result = sync(Counted(movies), monkeypatch)
-    assert result["status"] is SyncStatus.PARTIAL and result["overdue"] == 29
-    assert "29 movie(s) have details older than 30 h or none yet" in record()["message"]
+    assert result["status"] is SyncStatus.PARTIAL and result["overdue"] == 27
+    assert "27 movie(s) have details older than 30 h or none yet" in record()["message"]
 
 
 # ── PR #16's protections hold on the budgeted path ─────────────────────────
@@ -319,7 +335,9 @@ def test_a_budgeted_429_never_replaces_good_detail(make_monitor, monkeypatch):
     assert result["throttled"] is True
     after = entry(a)
     assert after["resolved_at"] == good["resolved_at"] and after["venues"] == good["venues"]
-    assert after["detail_failed_at"]
+    # Its own stored date is over; the theatres last known stay until the
+    # nearest date is read, and the row says it is not complete.
+    assert after["detail_incomplete"] is True
 
 
 def test_the_unbudgeted_sync_is_unchanged(make_monitor, monkeypatch):
@@ -347,7 +365,9 @@ def test_the_scheduled_command_runs_the_budgeted_sync(monkeypatch):
 def test_the_pace_between_films_is_slower_than_the_old_one():
     assert catalogue.DETAIL_DELAY >= 4.0 > 1.2
     assert catalogue.RATE_LIMIT_COOLDOWN < timedelta(hours=6)        # the next slot always resumes
-    assert catalogue.SYNC_REFRESH_AGE >= catalogue.DETAIL_TTL
+    assert refresh.EXPIRES == catalogue.DETAIL_OVERDUE == explorer_snapshot.MAX_AGE
+    for again, by in (refresh.NEAR, refresh.LATER, refresh.IDLE):    # asked for well before it expires
+        assert catalogue.DETAIL_TTL <= again < by < refresh.EXPIRES
     assert suite.SUITE_NOW                                           # the suite's clock drives every age here
 
 
@@ -363,26 +383,33 @@ def test_a_film_refused_after_others_answered_keeps_its_place_and_goes_first(mak
     sync(Counted(movies, refuse_after=3), monkeypatch)
     refused = movies[3]
     assert not entry(refused).get("detail_failed_at") and entry(refused).get("resolved_at") is None
+    assert all(entry(m)["resolved_at"] for m in movies[:3])
     advance(monkeypatch, 6)
     p = Counted(movies)
     sync(p, monkeypatch)
     assert p.reads[0] == refused.title
 
 
-def test_a_partial_read_cut_short_by_the_run_limit_keeps_good_detail_and_its_place(make_monitor, monkeypatch):
+def test_a_read_cut_short_by_the_run_limit_keeps_what_was_answered(make_monitor, monkeypatch):
     [a, b] = films(make_monitor, 2)
-    _patch_provider(monkeypatch, RealDetail([a, b], [ok(), ok()]))
-    catalogue.sync_region("hyderabad")                              # both complete
-    good = entry(b)
+    days = (D2, D3)
+    _patch_provider(monkeypatch, RealDetail([a, b], [ok(D2, days), ok(D2, days), ok(D3, days), ok(D3, days)]))
+    catalogue.sync_region("hyderabad", budgeted=True)               # both complete, both dates
+    good = record_of(b)
     advance(monkeypatch, 13)
-    # a answers; b's default date answers, its second date is refused.
-    _patch_provider(monkeypatch, RealDetail([a, b], [ok(), ok(D1, (D1, D2)), R429, R429, R429]))
+    # The nearest date of each is due; a's answers, b's is refused.
+    p = RealDetail([a, b], [ok(D2, days), R429])
+    _patch_provider(monkeypatch, p)
     result = catalogue.sync_region("hyderabad", budgeted=True)
-    assert result["throttled"] is True
-    after = entry(b)
-    assert after["resolved_at"] == good["resolved_at"] and after["venues"] == good["venues"]   # nothing replaced
-    assert "detail_failed_at" not in after                          # and it keeps its place
-    assert catalogue._pending_order(after) < catalogue._pending_order(entry(a))
+    assert result["throttled"] is True and p.requested() == [(a.event_code, D2), (b.event_code, D2)]
+    assert record_of(b) == good                                      # nothing replaced, no failure noted
+    assert part(a, D2)["read_at"] > part(b, D2)["read_at"]
+    assert part(a, D3)["read_at"] == part(b, D3)["read_at"]         # reading one date never freshens another
+    advance(monkeypatch, 3)
+    p = RealDetail([a, b], [ok(D2, days)])
+    _patch_provider(monkeypatch, p)
+    catalogue.sync_region("hyderabad", budgeted=True)
+    assert p.requested()[0] == (b.event_code, D2)                    # it kept its place
 
 
 def test_a_film_refused_as_the_run_s_first_still_rotates_back(make_monitor, monkeypatch):
@@ -438,22 +465,22 @@ def test_every_stale_film_gets_a_turn_under_a_fixed_per_run_limit(make_monitor, 
     assert len(set(first)) == 12, first
 
 
-def test_a_never_read_film_whose_first_read_the_run_limit_cut_short_goes_first_next_time(make_monitor,
-                                                                                         monkeypatch):
+def test_a_new_film_s_answered_date_is_kept_when_its_next_date_is_refused(make_monitor, monkeypatch):
     """Run #242's Bokshi: never detailed, its default date answered, its
-    second date refused after five other films had answered. The partial
-    read is kept (flagged provisional) and the film goes first next sync."""
+    second date refused. The answer is stored, complete for its date, and
+    the next run asks for the missing date only."""
     films_ = films(make_monitor, 3)
     a, bokshi, c = films_
-    _patch_provider(monkeypatch, RealDetail(films_, [ok(), ok(D1, (D1, D2)), R429, R429, R429]))
+    _patch_provider(monkeypatch, RealDetail(films_, [ok(), ok(D1, (D1, D2)), ok(), R429]))
     result = catalogue.sync_region("hyderabad", budgeted=True)
-    assert result["throttled"] is True
+    assert result["throttled"] is True and result["deferred"] == 1
     kept = entry(bokshi)
-    assert kept["detail_incomplete"] is True and kept["venues"] and not kept.get("detail_failed_at")
-    advance(monkeypatch, 6)
-    pending = sorted((e for e in catalogue.list_entries("hyderabad")
-                      if catalogue._needs_refresh(e, catalogue.now_ist())), key=catalogue._pending_order)
-    assert catalogue.movie_from_entry(pending[0]).id == bokshi.id
+    assert kept["venues"] and not kept.get("detail_failed_at") and kept["pending_dates"] == [D2]
+    advance(monkeypatch, 3)
+    p = RealDetail(films_, [ok(D2, (D2,)), ok(D2, (D2,)), ok(D2, (D2,))])
+    _patch_provider(monkeypatch, p)
+    catalogue.sync_region("hyderabad", budgeted=True)
+    assert p.requested()[0] == (bokshi.event_code, D2)
 
 
 # ── 12 syncs on the production catalogue, BookMyShow refusing at #242's boundary ──
@@ -482,11 +509,13 @@ class LimitedBookMyShow:
         from platforms.bookmyshow import BookMyShowProvider
 
         self.movies, self.dates, self.sent, self.limit = movies, dates_by_code, 0, limit
+        self.asked: list[str] = []
         self.real = BookMyShowProvider(session=self, sleeper=lambda _s: None)
         self._sleep = lambda _s: None
 
     def get(self, url, headers=None, params=None, timeout=None):
         self.sent += 1
+        self.asked.append(params["eventCode"])
         if self.sent > self.limit:
             return R429
         dates = self.dates[params["eventCode"]]
@@ -503,11 +532,11 @@ def test_twelve_syncs_on_the_production_catalogue_reach_every_film_fairly(make_m
     """The real sync_region and the real adapter, 12 six-hour syncs from the
     committed production state, BookMyShow answering 20 requests a run.
 
-    What it shows (printed with -s): never-read films are read first and
-    gone by run 3; every film is read within 10 runs and none more than twice
-    in 12; at most one refusal after the ceiling is learnt. A full pass of
-    ~141 requests at ~17 a run takes 8–10 runs, so the oldest detail settles
-    around 54–60 h, not 48 h: that is BookMyShow's limit, not the queue."""
+    What it shows (printed with -s): every never-read film has theatres after
+    the first sync that reads; every film's nearest date is read within six
+    runs; no film waits while another is read again and again. A full pass of
+    ~141 requests at 18 a run still takes about eight runs: that is
+    BookMyShow's limit, not the queue."""
     base = make_monitor().movie
     days = ["20261205", "20261206", "20261207"]
     movies, dates_by_code = [], {}
@@ -517,22 +546,24 @@ def test_twelve_syncs_on_the_production_catalogue_reach_every_film_fairly(make_m
         movies.append(film)
         for code in (film.event_code, *film.variant_codes):
             dates_by_code[code] = tuple(days[:d])
-    # The production state: every film detailed once, then aged and flagged
-    # as the committed file has it.
+    # The production state: every film detailed once by whole-film reads, then
+    # aged and flagged as the committed files have it.
     _patch_provider(monkeypatch, LimitedBookMyShow(movies, dates_by_code, limit=10 ** 6))
     catalogue.sync_region("hyderabad")
-    data = catalogue.load_catalogue()
+    data, saved = catalogue.load_catalogue(), explorer_snapshot.load()
     now = catalogue.now_ist()
     by_id = {catalogue.movie_from_entry(e).id: e for e in data["movies"]}
     for film, (_s, _d, age, flags) in zip(movies, PRODUCTION_6811451):
-        e = by_id[film.id]
+        e, rec = by_id[film.id], saved["movies"][film.id]
         if age is None:
             for key in ("resolved_at", "venues", "listings", "bookable_dates", "showtime_count"):
                 e.pop(key, None)
+            del saved["movies"][film.id]
             continue
-        e["resolved_at"] = catalogue.to_iso(now - timedelta(hours=age))
+        e["resolved_at"] = rec["read_at"] = catalogue.to_iso(now - timedelta(hours=age))
         if "i" in flags:
             e["detail_incomplete"] = True
+            rec["missing_dates"] = [""]
         if "s" in flags:
             e["detail_stale"] = True
         if "f" in flags:
@@ -540,9 +571,12 @@ def test_twelve_syncs_on_the_production_catalogue_reach_every_film_fairly(make_m
     data["sync"] = {"hyderabad": {"status": "PARTIAL", "at": catalogue.to_iso(now - timedelta(hours=6)),
                                   "request_budget": 12, "rate_limited_at": catalogue.to_iso(now - timedelta(hours=6))}}
     catalogue.save_catalogue(data, mirror=False)
+    explorer_snapshot.save(saved, at=now)
+    theatres_before = {m.id: len(entry(m).get("venues") or ()) for m in movies}
 
-    reads = {m.id: 0 for m in movies}
-    rows, first_full_round = [], None
+    asked = {m.id: 0 for m in movies}
+    owner = {code: m.id for m in movies for code in (m.event_code, *m.variant_codes)}
+    rows, near_done = [], None
     for run in range(1, 13):
         advance(monkeypatch, 6)
         # Each sync is its own workflow run: a new process on the one shared
@@ -550,33 +584,31 @@ def test_twelve_syncs_on_the_production_catalogue_reach_every_film_fairly(make_m
         from monitor import ratelimit
         ratelimit.reset_memory()
         ratelimit.install().virtual_sleep = True
-        before = {m.id: (entry(m) or {}).get("resolved_at") for m in movies}
         p = LimitedBookMyShow(movies, dates_by_code)
         _patch_provider(monkeypatch, p)
         result = catalogue.sync_region("hyderabad", budgeted=True)
         now = catalogue.now_ist()
-        refreshed = [m for m in movies if (entry(m) or {}).get("resolved_at") != before[m.id]]
-        for m in refreshed:
-            reads[m.id] += 1
-        ages = [(now - catalogue.parse_iso(entry(m)["resolved_at"])).total_seconds() / 3600
-                if (entry(m) or {}).get("resolved_at") else None for m in movies]
-        never = sum(a is None for a in ages)
-        oldest = max(a for a in ages if a is not None)
-        if first_full_round is None and all(reads.values()):
-            first_full_round = run
+        for code in p.asked:
+            asked[owner[code]] += 1
+        known = [refresh.coverage(record_of(m), m, now) for m in movies]
         rows.append((run, result["budget"], result["planned"], min(p.sent, RUN_LIMIT), bool(result.get("throttled")),
-                     len(refreshed), never, round(oldest), sum(a is not None and a > 30 for a in ages)))
+                     sum(k["never"] for k in known), sum(k["overdue"] for k in known),
+                     sum(k["unread"] for k in known), sum(k["expired"] for k in known)))
+        if near_done is None and not rows[-1][6]:
+            near_done = run
+        # Nothing already known is lost on the way.
+        assert all(len(entry(m).get("venues") or ()) >= theatres_before[m.id] for m in movies)
     with capsys.disabled():
-        print("\nrun budget planned answered 429 refreshed never-read oldest-h over-30h")
+        print("\nrun budget planned answered 429 never-read overdue-films unread-parts expired-parts")
         for r in rows:
             print(" ".join(str(x) for x in r))
-        print("reads per film:", sorted(reads.values()), "every film read by run", first_full_round)
+        print("requests per film:", [asked[m.id] for m in movies], "nearest dates all fresh by run", near_done)
 
     assert all(r[3] <= RUN_LIMIT for r in rows)
-    assert rows[-1][6] == 0                                          # no film left never read
-    assert all(reads.values()) and first_full_round is not None      # every film had a turn
-    assert max(reads.values()) - min(reads.values()) <= 2            # no film monopolises the queue
-    assert sum(r[4] for r in rows[4:]) <= 2                          # the held budget rarely meets the limit again
+    assert not any(r[4] for r in rows)                               # the cap is never met
+    assert next(r for r in rows if r[2])[5] == 0                     # the first sync that reads leaves none unread
+    assert near_done is not None and near_done <= 7
+    assert all(asked.values())                                       # every film had a turn
 
 
 def test_no_run_ever_plans_past_the_hard_cap():

@@ -65,7 +65,6 @@ def test_a_sync_during_a_pause_costs_one_read_and_sends_nothing(gate, make_monit
     w.docs.setdefault("worker_runtime", {})[COOLDOWN_DOC] = rg.Cooldown(
         until=clock.at + timedelta(days=1), strikes=1, open=True, last_429_at=clock.at,
         pause_s=86400.0).to_dict()
-    monkeypatch.setattr(catalogue, "_needs_refresh", lambda e, at: True)
     result, p, r, wr = run(w, clock, films(make_monitor, 18), [], monkeypatch)
     with capsys.disabled():
         print(f"CATALOGUE_CAPACITY held requests=0 reads={r} writes={wr}")

@@ -31,6 +31,8 @@ from datetime import timedelta
 import pytest
 import requests
 
+from config.timezone import now_ist, parse_iso, to_iso
+from explorer import snapshot as explorer_snapshot
 from monitor import catalogue, ratelimit
 from monitor import state as state_mod
 from monitor.catalogue import SyncStatus
@@ -40,7 +42,14 @@ from platforms.base import PlatformError, PlatformRateLimited
 from tests.conftest import FakeResponse, build_payload
 from tests.test_bookmyshow_rate_limit_gate import Clock, seed, stored
 from tests.test_catalogue import _patch_provider
-from tests.test_catalogue_rate_limit import D1, D2, R429, entry, films, rate_limited_text, shows
+from tests.test_catalogue_rate_limit import D1, D2, D3, R429, advance, entry, films, rate_limited_text, shows
+
+D4 = "20260928"
+
+
+@pytest.fixture
+def clock_hours(monkeypatch):
+    return lambda hours: advance(monkeypatch, hours)
 
 
 def ok(dates=(D1,)):
@@ -94,6 +103,16 @@ def prolonged_pause_just_ended(clock):
                      reason="HTTP 429 (primary-dynamic); Retry-After 86400s"))
 
 
+def make_due(movies, hours=13):
+    """Age everything stored for these films, so each is due a read again."""
+    data = explorer_snapshot.load()
+    for m in movies:
+        for info in data["movies"][m.id]["parts"].values():
+            info["read_at"] = to_iso(parse_iso(info["read_at"]) - timedelta(hours=hours))
+    explorer_snapshot.save(data, at=now_ist())
+    catalogue.sync_region("hyderabad", budgeted=True, detail_limit=0)      # the rows follow the record
+
+
 def sync(provider, monkeypatch):
     _patch_provider(monkeypatch, provider)
     return catalogue.sync_region("hyderabad", budgeted=True)
@@ -135,7 +154,8 @@ def test_without_the_fix_that_hold_would_have_been_a_refusal():
 def test_a_long_pause_at_the_first_film_sends_nothing_and_changes_no_budget(make_monitor, monkeypatch,
                                                                             gate_clock):
     movies = films(make_monitor, 4)
-    sync(GatedDetail(movies, [ok()] * 4, gate_clock), monkeypatch)          # all four detailed
+    tomorrow = FakeResponse(200, build_payload(shows(D2), bookable_dates=(D2,)))
+    sync(GatedDetail(movies, [tomorrow] * 4, gate_clock), monkeypatch)      # all four detailed
     before = {m.id: entry(m) for m in movies}
     rec = record()
     catalogue._record_sync("hyderabad", SyncStatus.OK, "", movie_count=4, mirror=False,
@@ -143,7 +163,8 @@ def test_a_long_pause_at_the_first_film_sends_nothing_and_changes_no_budget(make
                                   "request_budget": 16, "request_ceiling": 16})
     seed(rg.Cooldown(until=gate_clock.at + timedelta(days=1), strikes=1, open=True,
                      last_429_at=gate_clock.at, pause_s=86400.0, reason="HTTP 429; Retry-After 86400s"))
-    monkeypatch.setattr(catalogue, "_needs_refresh", lambda e, at: True)     # every film due
+    make_due(movies)                                                        # every film due
+    before = {m.id: entry(m) for m in movies}
     p = GatedDetail(movies, [], gate_clock)
     result = sync(p, monkeypatch)
     assert p.session.calls == []                                            # nothing sent
@@ -201,9 +222,12 @@ def test_a_hold_on_the_further_dates_keeps_the_default_date_and_stops(make_monit
     movies = films(make_monitor, 3)
     p = Scripted(movies, extra_hold={"Film 0"})
     result = sync(p, monkeypatch)
-    assert [t for t, _ in p.reads] == ["Film 0", "Film 0"]                 # default, then the held extra
-    assert result.get("held") and result["deferred"] == 2 and result["partial"] == 1
-    assert entry(movies[0])["venues"] and not entry(movies[0]).get("detail_failed_at")
+    # Every film's first date, then the held further one: the pass stops there.
+    assert [t for t, _ in p.reads] == ["Film 0", "Film 1", "Film 2", "Film 0"]
+    assert result.get("held") and result["deferred"] == 1 and result["detailed"] == 3
+    assert result["status"] is SyncStatus.PARTIAL
+    assert all(entry(m)["venues"] and not entry(m).get("detail_failed_at") for m in movies)
+    assert entry(movies[0])["pending_dates"] == [D2]
     assert not record().get("rate_limited_at")
 
 
@@ -268,7 +292,8 @@ def test_an_empty_listing_keeps_every_stored_film(make_monitor, monkeypatch):
 def test_a_malformed_or_failed_detail_read_never_replaces_good_detail(make_monitor, monkeypatch, gate_clock,
                                                                       answer):
     movies, before = _seed_detail(make_monitor, monkeypatch, n=1)
-    monkeypatch.setattr(catalogue, "_needs_refresh", lambda e, at: True)
+    make_due(movies)
+    before = {m.id: entry(m) for m in movies}
     p = GatedDetail(movies, [answer] * 3, gate_clock)
     result = sync(p, monkeypatch)
     assert result["status"] is SyncStatus.PARTIAL and result["detailed"] == 0
@@ -326,58 +351,66 @@ def test_sync_catalogue_exit_code_says_whether_the_sync_finished(monkeypatch, ca
     assert sync_catalogue.main(["--city", "hyderabad"]) == (0 if complete else 77)
 
 
-def test_a_film_too_large_for_the_budget_does_not_block_the_rest(make_monitor, monkeypatch, capsys):
+def big_film(make_monitor, n=6):
+    big = films(make_monitor, 1, siblings=[(f"ET0099{i:04d}", f"Format {i}") for i in range(n)])[0]
+    return big.__class__(**{**big.__dict__, "event_code": "ET00999999", "title": "Big film"})
+
+
+def test_a_film_with_many_events_does_not_block_the_rest(make_monitor, monkeypatch):
     """20 Dec 2026: a film costing ~21 requests sat second in the queue of a
-    16-request run; each run read the first film, then stopped. Films that
-    do not fit now wait, and smaller ones behind them use the budget; the
-    large film goes when it reaches the front (the first film always goes)."""
-    from tests.test_catalogue_request_budget import Counted, record
+    16-request run; each run read the first film, then stopped. Now every
+    film gets its first read, the large one included, and its other events
+    share what is left."""
+    from tests.test_catalogue_request_budget import Counted
 
     small = films(make_monitor, 8)
-    big = films(make_monitor, 1, siblings=[(f"ET0099{i:04d}", f"Format {i}") for i in range(6)])[0]
-    big = big.__class__(**{**big.__dict__, "event_code": "ET00999999", "title": "Big film"})
+    big = big_film(make_monitor)
     movies = [small[0], big, *small[1:]]
     catalogue._record_sync("hyderabad", SyncStatus.OK, "", mirror=False, extra={"request_budget": 16})
     p = Counted(movies)
     _patch_provider(monkeypatch, p)
     result = catalogue.sync_region("hyderabad", budgeted=True)
-    assert catalogue.request_cost(catalogue.entry_from_movie(big)) > 16
-    assert p.reads[0] == small[0].title and "Big film" not in p.reads
-    assert len(p.reads) == 5                                   # 5 x 3 planned = 15 of 16, not just 1 film
-    assert result["planned"] == 15 and result["waiting"] == 4
-    assert "did not fit" in capsys.readouterr().out
+    assert p.reads[:9] == [m.title for m in movies]            # one read each, in listing order
+    assert p.reads[9:] == ["Big film"] * 6                     # then the events it still misses
+    assert result["planned"] == 15 <= 16 and result["waiting"] == 0
 
 
-def test_a_first_film_larger_than_the_budget_is_read_for_fewer_dates(make_monitor, monkeypatch, capsys):
+def test_a_film_larger_than_the_budget_is_read_across_runs(make_monitor, monkeypatch, clock_hours):
     """20 Dec 2026, 17:49 IST: the large film reached the front of the queue
-    and, as a run's first, was read whole — 21 requests, past BookMyShow's
-    limit — and BookMyShow paused every request for a day. A run now never
-    plans past its budget: the film is read for as many dates as fit."""
-    from tests.test_catalogue_request_budget import Counted
-
-    big = films(make_monitor, 1, siblings=[(f"ET0099{i:04d}", f"Format {i}") for i in range(6)])[0]
-    big = big.__class__(**{**big.__dict__, "event_code": "ET00999999", "title": "Big film"})
+    and was read whole — 21 requests, past BookMyShow's limit — and
+    BookMyShow paused every request for a day. A run never sends more than
+    its budget, and the next one carries on where it stopped."""
+    big = big_film(make_monitor)
+    days = (D2, D3, D4)
+    codes = (big.event_code, *big.variant_codes)
     catalogue._record_sync("hyderabad", SyncStatus.OK, "", mirror=False, extra={"request_budget": 16})
-    asked = []
-    p = Counted([big])
-    real = catalogue.read_detail
-    monkeypatch.setattr(catalogue, "read_detail", lambda *a, **k: asked.append(k.get("max_dates")) or real(*a, **k))
-    _patch_provider(monkeypatch, p)
-    result = catalogue.sync_region("hyderabad", budgeted=True)
-    assert asked == [2]                                        # 7 events x 2 dates = 14 <= 16 (whole: 21)
-    assert result["planned"] == 14 and p.reads == ["Big film"]
-    assert "reading 2 date(s) of it (14 request(s))" in capsys.readouterr().out
+
+    class World(Scripted):
+        def fetch(self, film, dates=None):
+            self.reads.append((film.event_code, (dates or [D2])[0]))
+            return Snapshot(film, [Venue("V1", "One")], [], bookable_dates=list(days),
+                            fetched_at=catalogue.now_ist())
+
+    p = World([big])
+    sync(p, monkeypatch)
+    assert len(p.reads) == 16 and [d for _, d in p.reads[:9]].count(D2) == 7   # its nearest date first
+    first = list(p.reads)
+    clock_hours(2)
+    p = World([big])
+    sync(p, monkeypatch)
+    assert sorted(first + p.reads) == sorted((c, d) for c in codes for d in days)   # 21: nothing twice
 
 
-def test_a_film_whose_single_date_exceeds_the_budget_waits_and_sends_nothing(make_monitor, monkeypatch):
+def test_a_film_with_more_events_than_the_budget_still_makes_progress(make_monitor, monkeypatch):
     from tests.test_catalogue_request_budget import Counted
 
-    huge = films(make_monitor, 1, siblings=[(f"ET0098{i:04d}", f"Format {i}") for i in range(20)])[0]
+    huge = big_film(make_monitor, 20)
     catalogue._record_sync("hyderabad", SyncStatus.OK, "", mirror=False, extra={"request_budget": 16})
     p = Counted([huge])
     _patch_provider(monkeypatch, p)
     result = catalogue.sync_region("hyderabad", budgeted=True)
-    assert p.reads == [] and result["planned"] == 0 and result["waiting"] == 1
+    assert len(p.reads) == result["planned"] == 16 and result["waiting"] == 1
+    assert entry(huge)["venues"] and entry(huge)["detail_incomplete"] is True   # shown, and said to be partial
 
 
 def test_after_a_refusal_the_learned_limit_keeps_a_margin():

@@ -97,6 +97,12 @@ def record(region_slug: str, snapshots: Iterable[Snapshot], *, listed_ids: set[s
     return len(kept)
 
 
+def save(data: dict[str, Any], *, at: datetime, mirror: bool = False) -> None:
+    """Write the file from records ``monitor.refresh`` maintains."""
+    payload = {"version": VERSION, "updated_at": to_iso(at), "movies": data["movies"]}
+    store.write_json(path(), payload, mirror=mirror, message="chore: update showtimes snapshot")
+
+
 def movie_record(movie_id: str, *, at: datetime | None = None,
                  data: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """A film's snapshot, or None when there is none fresh enough to offer."""
@@ -109,4 +115,5 @@ def movie_record(movie_id: str, *, at: datetime | None = None,
     return rec
 
 
-__all__ = ["FILE_NAME", "MAX_AGE", "VERSION", "load", "movie_record", "path", "record", "record_of"]
+__all__ = ["FILE_NAME", "MAX_AGE", "VERSION", "load", "movie_record", "path", "record", "record_of",
+           "save"]

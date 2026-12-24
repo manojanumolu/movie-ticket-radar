@@ -211,8 +211,9 @@ def test_discovery_is_the_only_code_that_rewrites_a_stored_monitors_film():
                 variant_rebuilds.append(rel)
     assert movie_writes == ["monitor/discovery.py"]
     # The provider builds families from BookMyShow (deduplicated, validated) and
-    # siblings with none; the checker's union is for a fetch and never saved.
-    assert sorted(set(variant_rebuilds)) == ["monitor/checker.py", "monitor/discovery.py",
+    # siblings with none; the checker's union is for a fetch and never saved, and
+    # so is the catalogue's one-event request (``refresh.request_for``).
+    assert sorted(set(variant_rebuilds)) == ["monitor/checker.py", "monitor/discovery.py", "monitor/refresh.py",
                                              "platforms/bookmyshow.py"]
 
 

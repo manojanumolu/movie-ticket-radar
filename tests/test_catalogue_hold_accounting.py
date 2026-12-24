@@ -8,9 +8,9 @@ adapter over queued responses and the real gate over the test's own store:
 
 * a short hold is waited for by the gate at the exact request that met it —
   the base answer is kept and nothing is asked twice;
-* a long hold after part of a film was answered is reported as such, with
-  its actual request count, stored detail kept, no film failed, and no
-  budget, ceiling or cooldown learned from it;
+* a long hold after part of a film was answered keeps that part (each
+  request is stored as it is answered), reports the actual request count,
+  fails no film, and teaches the budget, ceiling and cooldown nothing;
 * the learned limit after a genuine 429 counts requests BookMyShow actually
   answered, not the planned cost of the films read.
 """
@@ -105,28 +105,21 @@ def ramp_spacing(clock):
 
 
 # ── a long hold mid-film ───────────────────────────────────────────────────
-def test_a_long_hold_on_a_sibling_after_the_base_answered(make_monitor, monkeypatch, clock, capsys):
+def test_a_long_hold_after_part_of_a_film_was_answered_keeps_that_part(make_monitor, monkeypatch, clock, capsys):
     a, b = films(make_monitor, 2, siblings=SIBLING)
-    session = Session([ok(), ok(), ok()], after={})
-    p = Provider([a, b], session, clock)
-    sync(p, monkeypatch)                                        # a, b read: base + sibling each
-    before = entry(a)
-    monkeypatch.setattr(catalogue, "_needs_refresh", lambda e, at: True)
-    session2 = Session([ok()], after={1: lambda: long_pause(clock)})
-    p2 = Provider([a, b], session2, clock)
-    capsys.readouterr()
-    result = sync(p2, monkeypatch)
+    p = Provider([a, b], Session([ok(), ok(), ok(), ok()], after={3: lambda: long_pause(clock)}), clock)
+    result = sync(p, monkeypatch)
     out = capsys.readouterr().out
-    assert p2.requested() == [(a.event_code, "")]               # base only: never repeated, sibling held
-    assert result.get("held") and result["status"] is SyncStatus.PARTIAL and result["deferred"] == 2
-    assert "held mid-film after 1 request(s) were answered" in out
-    assert "nothing sent" not in out
-    assert "sent 1, answered 1" in out and "interrupted 1" in out
-    after = entry(a)
-    assert after["venues"] == before["venues"] and after["resolved_at"] == before["resolved_at"]
-    assert not after.get("detail_failed_at")
+    # Both main events, then a's sibling; b's sibling met the hold.
+    assert p.requested() == [(a.event_code, ""), (b.event_code, ""), (SIBLING[0][0], "")]
+    assert result.get("held") and result["status"] is SyncStatus.PARTIAL and result["deferred"] == 1
+    assert "nothing sent; everything already answered is stored" in out
+    assert "sent 3, answered 3" in out and "interrupted 1" in out
+    assert "detail_incomplete" not in entry(a)
+    kept = entry(b)
+    assert kept["venues"] and kept["detail_incomplete"] is True and not kept.get("detail_failed_at")
     rec = record()
-    assert rec["requests_sent"] == 1 and rec["requests_answered"] == 1
+    assert rec["requests_sent"] == rec["requests_answered"] == rec["requests_planned"] == 3
     assert not rec.get("rate_limited_at") and rec.get("request_ceiling") is None
     assert rec["request_budget"] == catalogue.BUDGET_START
 
@@ -148,7 +141,7 @@ def test_a_short_hold_on_a_sibling_is_waited_for_and_nothing_is_repeated(make_mo
     p = Provider([a, b], Session([ok()] * 4, after={1: lambda: ramp_spacing(clock)}), clock)
     result = sync(p, monkeypatch)
     out = capsys.readouterr().out
-    assert p.requested() == [(a.event_code, ""), (SIBLING[0][0], ""), (b.event_code, ""), (SIBLING[0][0], "")]
+    assert p.requested() == [(a.event_code, ""), (b.event_code, ""), (SIBLING[0][0], ""), (SIBLING[0][0], "")]
     assert result["status"] is SyncStatus.OK and result["detailed"] == 2 and "held" not in result
     assert "waiting at this request" in out and "sent 4, answered 4" in out
 
