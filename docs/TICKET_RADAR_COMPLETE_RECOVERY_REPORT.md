@@ -218,7 +218,7 @@ delivered from 17 to 24 Dec. Averages are over days 3 to 7. A film "lacks its
 nearest date" when that date was never read or was read over 30 hours ago.
 Reproduce with:
 
-`CATALOGUE_CAPACITY=1 PYTHONHASHSEED=1 python -m pytest -q -s tests/test_catalogue_capacity.py`
+`CATALOGUE_CAPACITY=1 PYTHONHASHSEED=1 python -m pytest -q -s tests/test_catalogue_capacity_table.py`
 
 | Scenario | Every film has theatres after | Films lacking their nearest date, average | At the worst moment | Films wrongly shown as fresh, average | Event dates fresh | Requests |
 |---|---|---|---|---|---|---|

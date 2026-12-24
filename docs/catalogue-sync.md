@@ -46,7 +46,7 @@ film with 7 events and 3 dates (21 requests) did not fit in a run of 18.
 
 ## Order
 
-| Tier | What | 
+| Tier | What |
 |---|---|
 | 1 | A film nothing is known about: one request, its nearest date |
 | 2 | Nearest dates that are missing or too old to show |
