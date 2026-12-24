@@ -100,17 +100,19 @@ def segment_need(monitors: Sequence[Monitor], state: Mapping, at: datetime, end:
     total = 0
     for group in group_for_fetch(monitors, resolve=resolve):
         last = {m.id: getattr(state.get(m.id), "last_check_at", None) for m in group.monitors}
-        moments = sorted({t for m in group.monitors for t in _due_times(m, last[m.id], at, end)})
+        due: dict[datetime, list[str]] = {}
+        for m in group.monitors:
+            for moment in _due_times(m, last[m.id], at, end):
+                due.setdefault(moment, []).append(m.id)
         full = group.key.request_count
         small = (fetch_identity(_without_exclusive(group.movie), group.date_codes).request_count
                  if _may_narrow(group, state) else full)
-        known = [t for t in last.values() if t is not None]
-        # The group's oldest check decides whether the next one is narrowed.
-        before = min(known) if len(known) == len(last) else None
-        for moment in moments:
-            same_hour = before is not None and _hour(before.astimezone(moment.tzinfo)) == _hour(moment)
-            total += small if same_hour else full
-            before = moment
+        for moment in sorted(due):
+            # As ``narrowed`` decides it: by each monitor due then.
+            whole = any(last[i] is None or _hour(last[i].astimezone(moment.tzinfo)) != _hour(moment)
+                        for i in due[moment])
+            total += full if whole else small
+            last.update(dict.fromkeys(due[moment], moment))
     return total
 
 

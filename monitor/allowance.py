@@ -147,7 +147,12 @@ def reserve(needed: int | Callable[[datetime], int], now: datetime) -> None:
     def change(led: dict) -> bool:
         if callable(needed):
             since = led.setdefault("monitors_since", now.isoformat())
-            total = led["spent"].get(MONITOR, 0) + needed(datetime.fromisoformat(since) + WINDOW)
+            try:
+                total = led["spent"].get(MONITOR, 0) + needed(datetime.fromisoformat(since) + WINDOW)
+            except Exception as exc:  # noqa: BLE001 - an unknown need is not a need of nothing
+                print(f"::warning::the monitors' requests could not be counted ({type(exc).__name__}); "
+                      "the whole allowance is kept for them", flush=True)
+                total = max(CAP, led.get("needed") or 0)
         else:
             total = needed
         if led.get("needed") == total:
@@ -176,6 +181,17 @@ def room_for_sync(now: datetime, *, sleeper: Callable[[float], None] = time.slee
             return _room(led, SYNC)
         sleeper(5.0)
         waited += 5.0
+
+
+def left(now: datetime) -> int | None:
+    """Showtime requests a monitor's read may still send here (None: no
+    ledger). A read that needs more is not begun: the gate would refuse its
+    last requests, and what the first ones answered would be thrown away."""
+    try:
+        led = _update(now, lambda _led: False)
+    except Exception:  # noqa: BLE001 - spend() would hold every request
+        return 0
+    return None if led is None else _room(led, MONITOR)
 
 
 def pace(now: datetime) -> tuple[datetime, str] | None:

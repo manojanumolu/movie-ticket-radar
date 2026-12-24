@@ -193,3 +193,73 @@ def test_a_theatre_seen_under_another_screen_is_not_said_to_be_unlisted(watch, a
     again = checker.outcome_for(m, checker.Listing(snapshot=Snapshot(m.movie, [], [])), at=at)
     checker._keep_theatre_seen(again, seen(m, at, Availability.THEATRE_NOT_AVAILABLE))
     assert again.results[0].availability is Availability.THEATRE_NOT_AVAILABLE
+
+
+# ── never short, never wasted ─────────────────────────────────────────────
+def test_two_watches_due_at_different_minutes_are_never_undercounted(watch, at):
+    """Each makes its own whole read of the hour (``narrowed`` decides per
+    read), so the need says so too."""
+    from monitor.sharing import select_for_fetch
+
+    for start, apart, interval in itertools.product(range(0, 60, 5), (1, 3, 4), (5, 10)):
+        now = at.replace(minute=0) + timedelta(minutes=start)
+        both = [watch(x, interval=interval, variants=FAMILY) for x in "ab"]
+        state = {"a": seen(both[0], now - timedelta(minutes=interval)),
+                 "b": seen(both[1], now - timedelta(minutes=apart))}
+        stated, sent, moment = need(both, state, now), 0, now
+        while moment < now + END:
+            due = [m.id for m in both if state[m.id].last_check_at + timedelta(minutes=interval) <= moment]
+            for group in select_for_fetch(both, due):
+                group = reads.narrowed(group, state, moment)
+                sent += group.key.request_count
+                state.update({m.id: seen(m, moment) for m in group.monitors})
+            moment += timedelta(seconds=30)
+        assert stated >= sent, (start, apart, interval)
+
+
+def test_a_need_that_cannot_be_counted_keeps_everything_for_the_monitors(at, ledger):  # noqa: F811
+    def broken(_end):
+        raise RuntimeError("synthetic")
+
+    allowance.reserve(broken, at)
+    assert allowance.room_for_sync(at, sleeper=lambda _s: None) == 0
+    assert allowance.spend(allowance.MONITOR, at) == ""
+
+
+@pytest.mark.parametrize("spent, asked", [(13, 5), (14, 0), (17, 0)])
+def test_a_read_that_does_not_fit_is_not_begun(watch, monkeypatch, at, ledger, spent, asked):  # noqa: F811
+    """Begun with too little left, its last requests were refused and what
+    the first ones had answered — tickets included — was thrown away."""
+    from monitor.state import load_state, upsert_monitor
+
+    monitor = watch(variants=FAMILY[:4])                        # five requests
+    upsert_monitor(monitor, mirror=False)
+    for _ in range(spent):
+        allowance.spend(allowance.OTHER, at)
+    calls = []
+
+    def fetch(movie, dates=None, **_):
+        calls.extend([movie.event_code, *movie.variant_codes])
+        return checker.Listing(None, "synthetic failure")
+
+    monkeypatch.setattr(checker, "fetch_listing", fetch)
+    report = checker.run_once(at=at, mirror=False)
+    assert len(calls) == asked
+    if not asked:
+        assert report.failed == [] and any("still due" in s for s in report.skipped)
+        assert load_state().get(monitor.id) is None or load_state()[monitor.id].last_check_at is None
+
+
+def test_a_fault_in_the_narrowing_reads_every_event(watch, at, monkeypatch):
+    group = group_for_fetch([watch(variants=FAMILY)])[0]
+    monkeypatch.setattr(reads, "narrowed", lambda *_: 1 / 0)
+    assert checker._narrowed(group, {}, at) is group
+
+
+@pytest.mark.parametrize("before", [Availability.SOLD_OUT, Availability.NOT_BOOKABLE, Availability.SHOW_NOT_AVAILABLE])
+def test_a_listed_theatre_is_never_unlisted_by_a_read_that_left_events_out(watch, at, before):
+    monitor = watch(variants=FAMILY)
+    outcome = checker.CheckOutcome(monitor.id, at, ok=True, results=[
+        checker.TargetResult(DOLBY.key, DOLBY.venue_name, DOLBY.fmt, Availability.THEATRE_NOT_AVAILABLE)])
+    checker._keep_theatre_seen(outcome, seen(monitor, at, before))
+    assert outcome.results[0].availability is Availability.SHOW_NOT_AVAILABLE

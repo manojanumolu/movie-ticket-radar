@@ -1,0 +1,288 @@
+# TicketRadar recovery report, 24 December 2026
+
+Base revision `d93c6c88`. Branch `claude/ticketradar-complete-reliability-recovery`.
+
+Every number below carries one of these labels:
+
+- **[LOCAL]** measured locally, with synthetic data
+- **[EMULATOR]** measured with the Firebase emulators
+- **[HISTORY]** read from this repository's Actions logs and git history
+- **[PROJECTED]** calculated from the numbers above
+- **[POST-MERGE]** can only be verified in production
+
+## 1. Executive summary
+
+The catalogue went stale for three reasons at once: BookMyShow refused the
+runner for 24 hours after its 21st request in one run, a refresh could store
+nothing smaller than a whole film, and GitHub started only about 7 of the 12
+planned runs a day. The website then described old or missing data as if it
+were known.
+
+The catalogue is now read, stored and aged one event and one date at a time.
+Monitors reserve only the requests they send. The Showtime Explorer says what
+was read and when, and never shows a 0 for something nobody read. A sign-in
+cookie that could be lost in a quick second page run is now confirmed by the
+browser. Nothing here raises the 18-request ceiling, changes the BookMyShow
+adapter, or costs money.
+
+## 2. Original symptoms
+
+- Most films' theatres and times were missing or old; the page said 16 films
+  were overdue when 23 were.
+- The Explorer showed "0 shows" beside a read error, and its live reads always
+  failed.
+- A one-theatre monitor said "Still watching your other theatres". A monitor
+  counted down to a check after its own end.
+- Known theatres with unread formats were labelled "Coming soon".
+- A return to the login page after closing the details dialog.
+- "Try again" browser tests that failed now and then; a red dependency audit.
+
+## 3. Timeline [HISTORY]
+
+| When (UTC) | What |
+|---|---|
+| 27 Nov | BookMyShow starts refusing the runner after 20 to 30 requests |
+| 14 to 23 Dec | The refusal comes with `Retry-After: 86400` |
+| 23 Dec 11:31 | Sync sends 19 requests, 19 answered, 9 of 15 films finished |
+| 23 Dec 14:17 | Sync sends 21: 20 answered, the 21st refused for 24 hours |
+| 23 Dec 14:17 to 24 Dec 14:17 | Every run obeys the pause and requests nothing |
+| 24 Dec 17:19 | First sync after it: 16 requests, 4 of 28 films finished, 16 overdue |
+| 24 Dec 20:12 | Beside a running monitor: 13 requests, 2 of 24 films finished, 21 overdue |
+
+## 4. Confirmed root causes
+
+| # | Cause | Evidence |
+|---|---|---|
+| 1 | One refusal pauses everything for a day | Run 51353658944 and the five runs after it [HISTORY] |
+| 2 | The unit was a whole film: Dune: Part Three took most of a run of 13 | Run 51658525675 [HISTORY] |
+| 3 | A film was marked fresh when only some of its dates were | 1 to 14 films wrongly fresh on average on the old code [LOCAL] |
+| 4 | Monitors' requests were reserved per monitor from the start of the segment, not from what they would send | `monitor/allowance.py` at the base revision |
+| 5 | GitHub delivers a fraction of scheduled events | 5 to 10 worker runs a day, 21 to 24 Dec [HISTORY] |
+| 6 | The website may not call BookMyShow, but its Explorer tried and reported errors | `DeniedGate`, `explorer/source.py` |
+| 7 | The overdue count was a sentence stored by the last sync | `data/catalogue.json` `sync.message` |
+| 8 | Any earlier answer from the browser counted as confirmation of a new cookie write | Reproduced 1 time in 57 under load, and every time in a unit test [LOCAL] |
+
+## 5. Unconfirmed contributing factors
+
+- **Return to login after closing the details.** Closing the dialog 12 times
+  in three ways at two widths never left the app [LOCAL]. Cause 8 can lose the
+  session cookie and would show the login page at the next reload, which fits,
+  but nothing ties it to the reported case.
+- **Redeploys.** Catalogue commits (2 to 6 a day) reach Streamlit Cloud as
+  pushes. Whether a push ends open sessions cannot be seen from here, and no
+  log shows it [POST-MERGE]. The data was not moved out of the repository for
+  an unproven cause.
+- BookMyShow's limit is not published. 20 answered requests is an observation.
+
+## 6 and 7. Architecture, before and after
+
+The parts and their owners are the same: a GitHub worker reads BookMyShow
+through one shared gate, commits public data to the repository, and keeps
+accounts and monitors in Firestore; the Streamlit app reads both.
+
+| | Before | After |
+|---|---|---|
+| Catalogue unit | film | event and date (`monitor/refresh.py`) |
+| Monitor reservation | each monitor on its own | shared reads, real due times, end times, recomputed each tick (`monitor/reads.py`) |
+| Explorer without permission | tries, fails, falls back | reads saved data only |
+| Catalogue status | stored sentence | counted when the page is drawn (`ui/catalogue_health.py`) |
+| Worker packages | the app's, with Streamlit and Pillow | only what it imports |
+
+## 8 and 9. Catalogue scheduling, incremental data and retention
+
+See [catalogue-sync.md](catalogue-sync.md): the four tiers, the fifth-request
+rule that prevents starvation, the removal rules, and the file format both
+releases can read and write.
+
+First date of many films against three dates of few: the first was chosen.
+Every film has something useful before any film has everything.
+
+## 10. Rate limits
+
+Unchanged and still in force: the shared pause, `Retry-After`, one probe after
+it, paced recovery, and 18 requests per runner in 50 minutes. Added: the sync
+subtracts requests other tools sent on the runner, stops after three failures
+in a row, and backs off a failing part from 2 to 24 hours.
+
+## 11. Monitoring requests
+
+| Watch | Requests per check | Per 50-minute segment | Real pace |
+|---|---|---|---|
+| One event, every 5 minutes | 1 | 10 | exactly 5 minutes |
+| One event, every 2 minutes | 1 | 25 | about 3 minutes |
+| Dune: Part Three, Dolby, every 5 | 4 before, 2 after | 40 before, about 22 after | about 11 before, 6 after |
+| Avengers: Doomsday, Dolby, every 5 | 7 before, 5 after | 70 before, about 52 after | about 19 before, 14 after |
+
+[PROJECTED] from the measured request counts per check and the cap of 18.
+**The exact 5-minute interval cannot be met for a film with that many events.**
+The shortfall for Avengers: Doomsday is about 34 requests per segment. The
+monitor is still due every 5 minutes, and the details dialog shows the
+expected pace. The interval is never changed silently.
+
+Not done: letting the catalogue reuse the monitors' reads. The adapter returns
+one merged answer for a film's events, so the parts cannot be told apart
+without changing it, which needs your approval. It would save about one
+request per slot.
+
+## 12. Exact theatre and format
+
+An exact Dolby Cinema watch alerts only on Dolby Cinema at that theatre; Atmos
+or another screen at ALLU does not count. Skipping events that sell only other
+screens was checked against all 136 committed revisions of
+`data/showtimes.json`: no 4DX, EPIQ or HDR By Barco event ever carried another
+screen's show [HISTORY]. As protection against an exception, the whole family
+is still read at least once an hour, so a mislabelled show would be found
+within the hour instead of within minutes.
+
+Seat categories: the wording was audited and makes no claim about rows or
+adjacent seats. No change.
+
+## 13. Showtime Explorer
+
+See [showtime-explorer.md](showtime-explorer.md), "Saved-only mode".
+
+## 14. Interface and performance
+
+Each defect from section 2 is fixed and has a regression test in
+`tests/test_honest_status.py` or `tests/test_explorer_saved_only.py`. Finished
+monitors are drawn ten at a time.
+
+## 15. Sign-in and session
+
+A cookie write or removal is now sent again until the browser's answer names
+that batch. The browser half already named it; only the Python side changed.
+
+%%FIRESTORE%%
+
+## 17. Workflows
+
+- `tests.yml` only: a separate job audits the app's packages. No production
+  workflow, schedule or permission changed.
+- The Node 20 deprecation notices are warnings; GitHub already runs those
+  actions on Node 24. The pinned revisions were left alone because the
+  production workflows cannot be exercised before a merge.
+- A catch-up rule for missed slots was measured on the delivery times of 11
+  to 24 Dec: 0 to 2 more syncs a day. Not added.
+
+## 18. Dependencies
+
+Pillow 13.0.0 is affected by CVE-2026-137940 (a crash in `ImageMath` division)
+and the fix, 13.1.0, is not on PyPI. TicketRadar never calls `ImageMath`.
+
+- **Worker:** Streamlit and everything it brought are gone from its lock (26
+  packages). No remaining version changed. `pip-audit`: no known
+  vulnerabilities.
+- **App:** Streamlit needs Pillow, so the advisory stays open there. The job
+  `app-dependency-audit` **fails until 13.1.0 is released**. Nothing is
+  ignored. Then run:
+  `uv pip compile ci/requirements-dev.in --python-version 3.12 --generate-hashes --no-header --upgrade-package pillow -o ci/requirements-dev.lock`
+- filelock (test tools only) 4.2.10 to 4.3.0.
+
+%%TESTS%%
+
+## 22. Before and after
+
+### Catalogue, seven virtual days [LOCAL]
+
+The same synthetic BookMyShow, run times, random seed and 18-request ledger
+for both revisions. "Observed" uses the worker start times GitHub delivered
+from 17 to 24 Dec (50 syncs). Averages are over days 3 to 7.
+
+| Scenario | Every film has theatres after | Nearest date missing or over 30 h (films, average) | Films wrongly shown as fresh (average) | All three dates covered |
+|---|---|---|---|---|
+| 28 films, observed runs | 29.5 h → 5.6 h | 3.2 → 0.7 | 3.2 → 0 | 80% → 82% |
+| 28 films, all 12 slots | 14.3 h → 2.3 h | 1.8 → 0.3 | 1.8 → 0 | 90% → 92% |
+| 12 slots, one 5-minute monitor | 36.3 h → 6.3 h | 3.8 → 2.2 | 3.8 → 0 | 71% → 74% |
+| 12 slots, monitors use everything | never → never | 28 → 28 | 0 → 0 | 0% → 0% |
+| 60 films, 12 slots | 36.3 h → 6.3 h | 7.6 → 5.8 | 7.6 → 0 | 70% → 71% |
+| 100 films, 12 slots | 60.3 h → 10.3 h | 42.2 → 39.2 | 14.2 → 0 | 44% → 47% |
+| 12 films with 6 events each, observed | 40.8 h → 3.0 h | 1.8 → 1.3 | 1.3 → 0 | 70% → 71% |
+| 28 single-event films, observed | 18.8 h → 5.6 h | 2.3 → 0 | 2.3 → 0 | 85% → 91% |
+| One request in ten fails | 29.5 h → 5.6 h | 3.3 → 0.8 | 3.3 → 0 | 77% → 79% |
+| BookMyShow refuses after 12 | 50.9 h → 34.1 h | 13.1 → 9.7 | 3.5 → 0 | 40% → 40% |
+
+What it does not improve: the capacity itself. Just after midnight, when every
+film's nearest date changes, more films can be briefly unread than before (37
+of 60 against 19 at the worst moment). At 100 films, a full pass is 591
+requests and 12 slots can send 216 a day, so it takes 2.7 days: 30-hour
+coverage is impossible there. The shortfall is about 257 requests a day.
+
+### Requests [HISTORY] and [PROJECTED]
+
+| | Requests a day |
+|---|---|
+| Ceiling: 12 slots of 18 | 216 |
+| About 7 delivered runs of 18 | about 126 |
+| 12 slots beside one 5-minute, one-event monitor | 96 |
+| One full pass of today's 28 films | 92 to 103 |
+
+### Browser [LOCAL]
+
+1280 px, 4 repetitions, median, both revisions at the same time on one
+machine. Not production latency.
+
+| Action | Before | After | Page elements |
+|---|---|---|---|
+| My Monitors, 35 finished | 830 ms | 649 ms | 4,321 → 1,606 |
+| My Monitors, 100 finished | 1,834 ms | 769 ms | 11,406 → 1,606 |
+| My Monitors, 35 finished, 224 films | 1,016 ms | 715 ms | 4,321 → 1,606 |
+| History, 500 entries, 100 finished | 1,147 ms | 570 ms | 1,078 (same) |
+| Home, sign-in, Settings, Explorer | | no difference beyond noise | same |
+
+History itself was not changed: it follows My Monitors in the measured walk,
+so its time includes clearing the longer page.
+
+### Failure and recovery [LOCAL]
+
+| Event | Before | After |
+|---|---|---|
+| Refusal in the middle of a film | the film's earlier answers could be discarded | each answer is kept |
+| 24-hour pause | nothing requested | nothing requested; ages shown truthfully |
+| First run after it | whole films, 4 finished | one nearest date for each of up to 18 films |
+| Damaged record | | that film is read again, the others are untouched |
+
+## 23. Remaining limitations
+
+1. If the running monitors need the whole allowance, the catalogue details
+   stop refreshing for as long as they run. One 5-minute Avengers: Doomsday
+   watch is enough. Reserving a few requests for the catalogue would slow the
+   monitor, so it is your decision and was not made here.
+2. The 5-minute interval is not reachable for films with many events
+   (section 11).
+3. GitHub's delivery of scheduled runs is outside this project's control.
+4. The website cannot see why a check is held, because the cooldown record is
+   private to the worker.
+5. Email: a message Gmail accepted while the confirmation was lost may be
+   repeated or reported as uncertain. Exactly-once is not promised.
+6. Pillow in the app (section 18).
+
+## 24. Production verification after the merge
+
+1. Actions: the merge commit's Tests run. Only `app-dependency-audit` may be
+   red, and only for Pillow.
+2. Open the app: it starts, and the foot of the page shows the version.
+3. Sign in, reload twice: still signed in. Sign out, reload: signed out.
+4. My Monitors and History: everything from before is there.
+5. The next catalogue run's log, line "outcome": sent is at most 18 and equals
+   answered. No HTTP 429.
+6. Settings as administrator, "Catalogue diagnostics": age, never-read and
+   expired counts fall from run to run. After two or three runs no film is
+   never-read.
+7. Search a film; find ALLU Cinemas, Kokapet; open the Explorer with only
+   Dolby Cinema ticked. A day not read says so; it does not say 0.
+8. Create one short monitor. Its first check appears, one email arrives when
+   it matches, no second one for the same showtimes. Stop it; History shows it.
+9. Firebase console, Usage: under 50,000 reads and 20,000 writes a day.
+10. Supervisor and watchdog runs are green the next day, and the catalogue has
+    gone round once.
+11. After any future refusal: no requests until the pause ends, then the
+    never-read and expired films come first.
+
+## 25. Rollback
+
+Revert the merge commit on `main` with a pull request. No data needs
+restoring: the previous release reads and writes the new files, ignoring what
+it does not know (`test_the_previous_release_can_still_read_and_write_the_file`).
+Firestore documents, rules, monitors and history are not changed by this work.
+Do not revert the `data/` commits made since. The worker picks the reverted
+code up with its next run.

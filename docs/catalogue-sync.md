@@ -29,62 +29,64 @@ Run #239 (3 Dec) shows the pattern exactly:
 Before PR #16, a refused run kept asking for 5–6 more minutes and got a 429
 every time.
 
-## Requests per film
+## One event, one date, one request
 
-`request_cost` is exactly what the adapter sends for one film, for a read
-with no refusals:
+BookMyShow answers one request for one *event* (a film's own event, or a
+premium sibling such as "4DX 3D") on one *date*, for every theatre in the
+city. That pair, a *part*, is what the sync plans, stores and ages
+(`monitor/refresh.py`). Until 24 Dec 2026 the unit was a whole film, so a
+film with 7 events and 3 dates (21 requests) did not fit in a run of 18.
 
-```text
-(1 + premium siblings) × dates read
-```
+- **Stored at once.** Each answer replaces that event's shows on that date
+  and nothing else. A refusal, a crash or a timeout loses no earlier answer.
+- **Aged on its own.** Reading tomorrow never makes today look fresh. A part
+  is shown and counted as fresh for 30 hours after its own read.
+- **Window.** The first three dates on sale of each event.
 
-"Dates read" is the default date plus up to two more on sale, three at most.
-On run #239's 41 films that comes to 141 requests for a full pass. The old
-sync made that pass four times a day: 564 requests a day, plus retries.
+## Order
 
-The adapter (`platforms/bookmyshow.py`, unchanged) retries a 429 or 5xx up to
-3 times with 2 s and 4 s exponential backoff plus jitter. It keeps 1 s
-between a film's own requests. It does not read `Retry-After`.
+| Tier | What | 
+|---|---|
+| 1 | A film nothing is known about: one request, its nearest date |
+| 2 | Nearest dates that are missing or too old to show |
+| 3 | Nearest dates due a refresh (after 12 h) and further dates never read |
+| 4 | Everything else (after 18 h; an event with no dates on sale, 24 h) |
+
+Inside a tier the earliest deadline goes first, and a deadline does not move
+while its part waits. Every fifth request goes to the further date that has
+waited longest, so no tier can keep another out. A part that fails waits 2 h,
+doubled for each failure in a row, up to 24 h.
 
 ## The budget
 
 | Setting | Value | Meaning |
 |---|---|---|
-| `BUDGET_START` | 18 | Requests a run may plan, the first time. Below the 21 that #239 had answered. |
-| `BUDGET_STEP` | +8 | Added after a run that had more to read and was not refused. |
-| `BUDGET_MIN` / `BUDGET_MAX` | 8 / 160 | Bounds. |
-| On a 429 | half of what the run had planned | Additive increase, multiplicative decrease. |
-| `RATE_LIMIT_COOLDOWN` | 2 h | After a 429, a run in this window reads only the listing (1 request). |
-| `DETAIL_DELAY` | 4 s (was 1.2 s) | Gap between two films. |
-| `SYNC_REFRESH_AGE` | 12 h | A complete film is re-read only once it is this old, so about twice a day, not four times. |
-| `DETAIL_OVERDUE` | 30 h | The Explorer's `MAX_AGE`. Any overdue film makes the run PARTIAL. |
+| `BUDGET_START` | 18 | Requests a run may plan, the first time. |
+| `BUDGET_MAX` | 18 (`allowance.CAP`) | The safety ceiling, shared with the monitors on the runner. |
+| `BUDGET_MIN` | 8 | The smallest plan after refusals. |
+| On a 429 | the ceiling drops below what was answered | Learnt from the refusal, and tried again upwards only after clean runs. |
+| `RATE_LIMIT_COOLDOWN` | 2 h | On top of the shared pause, which follows `Retry-After`. |
 
-The budget and the time of the last refusal (`request_budget`,
-`rate_limited_at`) live in the city's record in `data/catalogue.json`. The
-workflow commits that file, so the next run reads them back on a fresh
-runner. A run whose listing fails keeps both values.
+The adapter (`platforms/`) is unchanged: the sync asks it for one event at a
+time.
 
-## Order
+## What is removed, and when
 
-1. New films, films whose premium siblings changed, and provisional
-   (incomplete) reads go first.
-2. Then the film touched longest ago.
-3. A film that keeps failing, recorded with `detail_failed_at`, moves behind
-   the others.
+- A date that has passed, or that its event no longer lists as on sale.
+- A premium event BookMyShow's listing has left out for 6 hours, or answers
+  "no such event" for. One odd listing removes nothing.
+- A film missing from the listing for 24 hours. If it comes back sooner, its
+  record comes back without a request.
 
-The first film in the queue is always read, whatever its cost, so an
-expensive film can't block the queue.
+A failed, refused or partial read never removes anything.
 
-## What is never lost
+## The files, before and after
 
-These are PR #16's protections, unchanged:
-
-- A film the budget, a cooldown or a refusal leaves unread keeps its stored
-  detail and its `resolved_at`.
-- An incomplete read never replaces a complete record the Showtime Explorer
-  still offers.
-- `detail_failed_at`, `detail_stale` and `detail_incomplete` mean what they
-  meant before.
+`data/showtimes.json` gains two keys per film, `parts` and `events`, and a
+ninth value (the event code) on each show. The previous release reads the
+first eight values and a `read_at` that is the *oldest* part's, so it never
+takes old data for new, and it can write the file too. Older files are taken
+in as they are, with their own ages. `data/catalogue.json` keeps its shape.
 
 ## What it reports
 
@@ -92,6 +94,7 @@ The city's sync record gains these fields:
 
 - `request_budget` (the next run's budget)
 - `requests_planned`
+- `requests_reserved` (kept for the running monitors on this runner)
 - `details_refreshed`
 - `details_waiting`
 - `details_overdue`
@@ -112,11 +115,17 @@ BookMyShow's limit is not published and changed without notice on 27 Nov.
 The budget is a measured, cautious guess that adjusts to what BookMyShow
 accepts. It doesn't guarantee that BookMyShow won't refuse.
 
-If BookMyShow keeps the limit near 20 requests per run, the sync plans
-about 60–80 requests a day. At about 3.4 requests a film, that refreshes
-roughly 20 films a day out of about 40. Some films' Explorer snapshots will
-then pass 30 h, and those films disappear from the Explorer until their turn
-comes. The PARTIAL message says so.
+GitHub does not deliver every scheduled run. With no monitor running, the
+worker started about 7 times a day from 18 to 24 Dec 2026, not 12, so the
+real capacity is about 125 requests a day against a full pass of 92 to 146.
+Nearest dates are kept fresh first; some later dates pass 30 hours and are
+then labelled as not read, never shown as current. A catch-up rule that would
+also use a slot's second delivery was measured on those run times: at most
+one more sync a day, so it was not added.
+
+When the running monitors need the runner's whole allowance, the sync reads
+only the city listing. That is by design (monitors come first), and the pages
+then show the details' true age.
 
 This change adds no IP, account or identity rotation and no concurrency
 to get round the limit. Reads stay sequential, on one runner, at a slower
@@ -134,6 +143,12 @@ ledger for both, capped at 18:
   intervals leave, and refreshes the city listing even when that is nothing.
 - Monitors that fit keep their exact interval: one request per check fits at
   5 and 10 minutes.
+- What the monitors need is counted from when each is really due: a read two
+  monitors share is one request, a monitor stops at its end time, and the
+  count is made again on every tick (`monitor/reads.py`).
+- A watch for exactly Dolby Cinema leaves out the events that sell only
+  another screen (4DX, EPIQ, HDR By Barco), except on the first check of each
+  clock hour and whenever the last answer was missing, failed or on sale.
 - Monitors that need more are spread over the 50-minute segment. A 2-minute
   watch at one request per check runs about every 3 minutes.
 - A segment is never cut short to reach a new runner, and the shared pause

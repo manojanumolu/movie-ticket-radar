@@ -591,6 +591,20 @@ def outcome_for(monitor: Monitor, listing: Listing, *, at: datetime | None = Non
     return CheckOutcome(monitor.id, at, ok=True, results=results, partial=bool(missing))
 
 
+def _narrowed(group, state: dict[str, MonitorState], at: datetime):
+    """``reads.narrowed``, which only saves requests: if it cannot decide,
+    the whole family is read as before."""
+    try:
+        return reads.narrowed(group, state, at)
+    except Exception as exc:  # noqa: BLE001 - never worth a check
+        print(f"::warning::{group.key.label}: reading every event ({type(exc).__name__})", flush=True)
+        return group
+
+
+#: "Listed", whatever could be bought there.
+_LISTED = frozenset({Availability.SHOW_NOT_AVAILABLE, Availability.SOLD_OUT, Availability.NOT_BOOKABLE})
+
+
 def _keep_theatre_seen(outcome: CheckOutcome, ms: MonitorState) -> None:
     """After a read that left out other screens' events (``reads.narrowed``),
     "this theatre isn't listed" cannot be said of one the last whole read
@@ -598,7 +612,7 @@ def _keep_theatre_seen(outcome: CheckOutcome, ms: MonitorState) -> None:
     for result in outcome.results:
         before = ms.targets.get(result.target_key)
         if (result.availability is Availability.THEATRE_NOT_AVAILABLE and before is not None
-                and before.availability is Availability.SHOW_NOT_AVAILABLE):
+                and before.availability in _LISTED):
             result.availability = Availability.SHOW_NOT_AVAILABLE
             result.detail = f"Theatre is listed, but not in {result.fmt} yet."
 
@@ -1246,7 +1260,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     # independently against the fresh response from this tick.
     groups = select_for_fetch(running, (m.id for m in due), resolve=with_current_variants)
     if not force and not monitor_id:
-        groups = [reads.narrowed(g, state, at) for g in groups]
+        groups = [_narrowed(g, state, at) for g in groups]
     groups, report.budget_deferred = _within_budget(groups, state)
     checked_ids = {m.id for g in groups for m in g.monitors}
     deferred_ids = {m.id for g in report.budget_deferred for m in g.monitors}
@@ -1281,6 +1295,17 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                 report.skipped.append(f"{short_id(monitor.id)} (BookMyShow held until "
                                       f"{fmt_time(pause)}: {pause_reason}; still due)")
             continue
+        room = allowance.left(at) if group.movie.platform == "bookmyshow" else None
+        if room is not None and room < group.key.request_count <= allowance.CAP:
+            # Too little of this runner's allowance is left for the whole
+            # read. It waits for the next runner, due as before; a smaller
+            # read this tick may still fit.
+            why = f"needs {group.key.request_count} requests, {room} left on this runner"
+            print(f"[checker] {group.key.label}: {why}", flush=True)
+            report.rate_limited_until = report.rate_limited_until or at + allowance.RECHECK
+            for monitor in group.monitors:
+                report.skipped.append(f"{short_id(monitor.id)} ({why}; still due)")
+            continue
         if reads_per_venue(group.movie.platform):
             listing = fetch_listing(group.movie, group.date_codes, venue_codes=group.venue_codes)
         else:
@@ -1304,7 +1329,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             report.rate_limited_until = pause
         report.fetches += 1
         report.budgeted_requests += group.key.request_count
-        _warn_if_listing_vanished(group, listing, state)
+        if not group.narrowed:
+            _warn_if_listing_vanished(group, listing, state)
 
         read = read_codes(group.movie)
         for monitor in group.monitors:
