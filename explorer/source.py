@@ -84,6 +84,19 @@ BLOCK_PAUSE = 300.0
 MAX_CACHE = 300
 
 LIVE, CACHED, SNAPSHOT, FAILED = "live", "cached", "snapshot", "failed"
+#: Saved-only mode: nothing usable is stored for this film and date — which
+#: is not a failure, and not an empty listing (``MovieDay.state`` says why).
+UNSAVED = "unsaved"
+
+
+def can_read_live() -> bool:
+    """May this process ask BookMyShow at all? Only through the shared
+    rate-limit gate: a process without it (the public app) would have every
+    request refused before it is sent, so it reads what the scheduled sync
+    saved and never tries."""
+    from platforms.request_gate import DeniedGate, request_gate
+
+    return not isinstance(request_gate(), DeniedGate)
 
 
 class BudgetExhausted(PlatformError):
@@ -157,6 +170,8 @@ class MovieDay:
     error: str = ""                # why the live read failed (origin SNAPSHOT/FAILED)
     missing: list[str] = field(default_factory=list)   # partial: which events were not read
     skipped: bool = False          # not attempted (over the per-query cap)
+    #: Saved data only: what is known for the date (``explorer.snapshot.day_state``).
+    state: str = ""
 
 
 @dataclass
@@ -434,29 +449,37 @@ class _LazySnapshot:
     def __call__(self) -> dict:
         with self._lock:
             if self._data is None:
-                self._data = snap_store.load()
+                self._data = snap_store.shared()
             return self._data
 
 
 def _snapshot_day(w: Wanted, date_code: str, error: str, data: dict | Callable[[], dict] | None) -> MovieDay:
     if callable(data):
         data = data()
+    if data is None:
+        data = snap_store.shared()
+    raw = (data.get("movies") or {}).get(w.movie_id)
+    day = snap_store.day_state(raw, date_code)
     rec = snap_store.movie_record(w.movie_id, data=data)
     if rec is None:
-        return MovieDay(w.movie_id, date_code, [], FAILED, None, error=error)
+        return MovieDay(w.movie_id, date_code, [], FAILED if error else UNSAVED, day.read_at, error=error,
+                        state=day.state)
+    if not error and day.state in (snap_store.UNREAD, snap_store.EXPIRED):
+        return MovieDay(w.movie_id, date_code, [], UNSAVED, day.read_at, state=day.state)
     shows = shows_from_snapshot(rec, w.movie, w.movie_id, title=w.title, poster=w.poster,
                                 base_format=w.base_format)
     missing_dates = rec.get("missing_dates", [])
     incomplete = isinstance(missing_dates, list) and ("" in missing_dates or date_code in missing_dates)
-    return MovieDay(w.movie_id, date_code, shows, SNAPSHOT, parse_iso(rec.get("read_at")), error=error,
+    return MovieDay(w.movie_id, date_code, shows, SNAPSHOT, day.read_at or parse_iso(rec.get("read_at")),
+                    error=error, state=day.state,
                     missing=["The catalogue sync could not read all listings"] if incomplete else [])
 
 
 def read_one(w: Wanted, date_code: str, *, force: bool = False, live: bool = True,
              snapshot_data: dict | Callable[[], dict] | None = None, rd: LiveReader | None = None) -> MovieDay:
-    rd = rd or reader()
     if not live:
         return _snapshot_day(w, date_code, "", snapshot_data)
+    rd = rd or reader()
     try:
         entry, from_cache = rd.read(w.movie, date_code, force=force)
     except PlatformError as exc:
@@ -472,13 +495,21 @@ def read_one(w: Wanted, date_code: str, *, force: bool = False, live: bool = Tru
     return MovieDay(w.movie_id, date_code, shows, origin, entry.read_at, missing=missing)
 
 
-def read_many(wanted: list[Wanted], date_code: str, *, force: bool = False, live: bool = True,
+def read_many(wanted: list[Wanted], date_code: str, *, force: bool = False, live: bool | None = None,
               max_events: int = MAX_EVENTS, rd: LiveReader | None = None) -> list[MovieDay]:
     """Read several films for one date, at most ``IN_FLIGHT`` at a time and at
     most ``max_events`` events in all. Films over the cap are not read live:
-    their snapshot is offered when there is one, and they are marked skipped."""
-    rd = rd or reader()
+    their snapshot is offered when there is one, and they are marked skipped.
+
+    ``live`` None: live when this process may read BookMyShow
+    (:func:`can_read_live`). Not live: the saved file only — no reader, no
+    provider session, no thread, no request."""
     data = _LazySnapshot()
+    if live is None:
+        live = can_read_live()
+    if not live:
+        return [read_one(w, date_code, live=False, snapshot_data=data) for w in wanted]
+    rd = rd or reader()
     budgeted: list[Wanted] = []
     over: list[Wanted] = []
     used = 0
@@ -488,12 +519,12 @@ def read_many(wanted: list[Wanted], date_code: str, *, force: bool = False, live
             used += w.events
         else:
             over.append(w)
-    if len(budgeted) <= 1 or not live:
-        days = [read_one(w, date_code, force=force, live=live, snapshot_data=data, rd=rd) for w in budgeted]
+    if len(budgeted) <= 1:
+        days = [read_one(w, date_code, force=force, snapshot_data=data, rd=rd) for w in budgeted]
     else:
         with ThreadPoolExecutor(max_workers=IN_FLIGHT, thread_name_prefix="tr-explorer") as pool:
             days = list(pool.map(
-                lambda w: read_one(w, date_code, force=force, live=live, snapshot_data=data, rd=rd), budgeted))
+                lambda w: read_one(w, date_code, force=force, snapshot_data=data, rd=rd), budgeted))
     for w in over:
         day = _snapshot_day(w, date_code, "", data)
         day.skipped = True
@@ -504,6 +535,6 @@ def read_many(wanted: list[Wanted], date_code: str, *, force: bool = False, live
 __all__ = [
     "BLOCK_PAUSE", "BUDGET", "BudgetExhausted", "CACHED", "CACHE_TTL", "COOLDOWN", "FAILED", "FRESH_FOR",
     "GatedSession", "IN_FLIGHT", "LIVE", "LiveReader", "MAX_EVENTS", "MovieDay", "SNAPSHOT", "TokenBucket",
-    "Wanted", "install", "public_reason", "read_many", "read_one", "reader", "safe_poster", "shows_from_day",
+    "UNSAVED", "Wanted", "can_read_live", "install", "public_reason", "read_many", "read_one", "reader", "safe_poster", "shows_from_day",
     "shows_from_snapshot",
 ]

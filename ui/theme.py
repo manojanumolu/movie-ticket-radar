@@ -1465,6 +1465,9 @@ a.tr-chip:hover { background:rgba(62,213,152,.12); }
 
 .tr-cta-help { display:flex; gap:9px; align-items:flex-start; font-size:12.5px; line-height:1.5; color:var(--tr-text-3); padding-top:12px; }
 .tr-cta-help svg { margin-top:2px; }
+.tr-diag > div { display:flex; justify-content:space-between; gap:16px; padding:8px 0; border-bottom:1px solid var(--tr-border); font-size:12.5px; line-height:1.45; }
+.tr-diag > div:last-child { border-bottom:0; }
+.tr-diag span { color:var(--tr-text-3); } .tr-diag b { color:var(--tr-text); font-weight:600; text-align:right; overflow-wrap:anywhere; }
 
 /* ── Showtime Explorer ───────────────────────────────────────────────
    Built from the pieces above, not beside them: the mode tiles are the

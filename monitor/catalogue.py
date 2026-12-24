@@ -642,6 +642,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     #: This runner's allowance is shared with the monitors it is checking,
     #: which come first: plan only what they leave.
     room = allowance.room_for_sync(started) if budget and platform == "bookmyshow" else None
+    reserved = allowance.CAP - room if room is not None else None
     limited = room is not None and room < budget
     if limited:
         say(f"request budget {budget} reduced to {room}: this runner's allowance is shared with the "
@@ -892,6 +893,8 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
             "requests_planned": used,
             "requests_sent": counts.sent(),
             "requests_answered": counts.answered(),
+            # What this runner kept for its monitors; None where it has no ledger.
+            "requests_reserved": reserved,
             "details_refreshed": detailed + partial,
             "details_waiting": waiting + deferred,
             "details_overdue": overdue,

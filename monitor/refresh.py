@@ -499,10 +499,10 @@ def catalogue_entry(entry: dict[str, Any], rec: dict[str, Any], movie: MovieRef,
     out["showtime_count"] = len(rec["shows"])
     out["resolved_at"] = rec["read_at"] or entry.get("resolved_at")
     out.pop("detail_stale", None)
-    # Incomplete: an event nothing is known about, or a date shown with some
-    # of its events unread. A further date not read at all is only pending.
+    # Incomplete: an event nothing is known about, the nearest date, or a date
+    # shown with some of its events unread. A further date not read at all is only pending.
     shown = set(out["listings"])
-    partly = "" in holes or bool(holes & shown)
+    partly = bool(holes & {"", near, *shown})
     for name, value in (("detail_incomplete", partly), ("pending_dates", sorted(holes - {""} - shown))):
         if value:
             out[name] = value

@@ -395,7 +395,7 @@ def location_tile(name: str, sub: str, selected: bool, enabled: bool = True) -> 
 
 
 def theatre_row(name: str, area: str, formats: list[str], selected: bool, abbr: str,
-                featured: bool = False, coming: bool = False) -> None:
+                featured: bool = False, coming: bool = False, unsure: bool = False) -> None:
     """The design's checkbox row: box · abbreviation tile · name / area · formats.
 
     Long names ("Sai Ranga70MM 4KLaser Dolby7.1 AirCooled") wrap; format
@@ -410,7 +410,7 @@ def theatre_row(name: str, area: str, formats: list[str], selected: bool, abbr: 
     if not formats:
         chips = '<span class="tr-badge muted">formats not published yet</span>'
     if coming:
-        chips = '<span class="tr-badge soon">Coming soon</span>' + chips
+        chips = f'<span class="tr-badge soon">{UNCONFIRMED if unsure else "Coming soon"}</span>' + chips
     star = '<span class="tr-star" title="Featured theatre">★</span>' if featured else ""
     html(
         f"""<div class="tr-throw{' selected' if selected else ''}{' coming' if coming else ''}">
@@ -425,14 +425,20 @@ def theatre_row(name: str, area: str, formats: list[str], selected: bool, abbr: 
     )
 
 
-def featured_tile(name: str, area: str, venue, selected: bool, *, released: bool) -> None:
+#: A theatre the film was not seen at, while part of the film's listing is unread.
+UNCONFIRMED = "Not confirmed yet"
+
+
+def featured_tile(name: str, area: str, venue, selected: bool, *, released: bool, unsure: bool = False) -> None:
     """A premium quick-pick, in one of three states.
 
     *Released* — the movie is listed here now: green badge, its formats.
     *Coming soon* — ``venue`` is the theatre as the catalogue knows it from
     other films, but it hasn't listed this movie yet: grey badge, the formats
     it is known to run, and still selectable — picking it watches the theatre
-    until BookMyShow releases tickets there.
+    until BookMyShow releases tickets there. ``unsure``: part of this
+    movie's listing has not been read, so the theatre may already have it —
+    the tile says that instead of "coming soon".
     *Unknown* — ``venue`` is None: the catalogue has never seen the theatre,
     so there is nothing to watch; the tile says so and cannot be picked.
     """
@@ -456,10 +462,12 @@ def featured_tile(name: str, area: str, venue, selected: bool, *, released: bool
                if formats else "formats not published yet")
         note = ""
     else:
-        badge = '<span class="tr-badge soon">Coming soon</span>'
+        badge = f'<span class="tr-badge soon">{UNCONFIRMED if unsure else "Coming soon"}</span>'
         sub = ("Premium screens: " + " · ".join(formats[:2]) + (f" +{len(formats) - 2}" if len(formats) > 2 else "")
                if formats else "Every format, as the theatre lists it")
-        note = '<div class="w">We\'ll watch this theatre until BookMyShow releases tickets.</div>'
+        note = ('<div class="w">Not all of this movie\'s listing has been read, so it may already be on sale here. '
+                'Watching works either way.</div>' if unsure else
+                '<div class="w">We\'ll watch this theatre until BookMyShow releases tickets.</div>')
     html(
         f"""<div class="tr-feat{' selected' if selected else ''}{'' if released else ' soon'}">{check}
           <div class="k">{badge}</div>
@@ -473,19 +481,30 @@ def featured_tile(name: str, area: str, venue, selected: bool, *, released: bool
 
 def format_panel_head(name: str, area: str, badge: str = "", coming: bool = False,
                       expected: tuple[str, ...] | list[str] = (), when: str = "",
-                      premium: tuple[str, ...] | list[str] = ()) -> None:
+                      premium: tuple[str, ...] | list[str] = (), unsure: bool = False,
+                      unknown: bool = False) -> None:
     """Two different facts, said apart. ``premium`` names the theatre's
     verified premium screens (its capability) for a theatre that has not
     listed the movie — offered to wait for. ``expected`` names the premium
     screens a listed theatre has that this movie is *not* listed in here —
     said, never offered. ``when`` is the dates the movie is listed here, or
-    the date it is not, in words."""
-    badges = ('<span class="tr-badge soon">Coming soon</span>' if coming else "") + (
+    the date it is not, in words. ``unknown``: the movie is known to be here
+    but its formats are not; ``unsure``: part of the movie's listing is
+    unread, so "not listed" cannot be said."""
+    badges = (f'<span class="tr-badge soon">{UNCONFIRMED if unsure else "Coming soon"}</span>' if coming else "") + (
+        '<span class="tr-badge soon">Formats not read yet</span>' if unknown else "") + (
         f'<span class="tr-badge">{e(badge)}</span>' if badge else "")
     badge_html = f'<div class="b">{badges}</div>' if badges else ""
     lines = []
-    if coming:
-        lines.append(f"Not listed for this movie{(' on ' + when) if when else ''} yet — "
+    if unknown:
+        lines.append("This movie is listed here, but its formats haven't been read yet — "
+                     + ("pick a screen to watch, or watch every format." if premium else "watching every format."))
+        if premium:
+            lines.append(f"Premium screens here: {' · '.join(premium)}.")
+    elif coming:
+        lines.append((f"Not confirmed for this movie{(' on ' + when) if when else ''}: part of its listing hasn't "
+                      "been read — " if unsure else
+                      f"Not listed for this movie{(' on ' + when) if when else ''} yet — ")
                      + ("pick a premium screen to wait for, or watch every format until it opens here."
                         if premium else "watching every format until it opens here."))
         if premium:
@@ -796,6 +815,8 @@ def next_check_text(monitor: Monitor, state: MonitorState, at: datetime) -> tupl
         return "any moment now", "amber"
     if checks_overdue(monitor, state, at):
         return "overdue", "amber"
+    if max(next_at, at) >= monitor.monitor_until:
+        return "none — it ends first", "soft"
     remaining = (next_at - at).total_seconds()
     if remaining > 0:
         return fmt_countdown(remaining), "mono"
@@ -812,6 +833,21 @@ def thumb(poster_url: str, small: bool = False) -> str:
         else FILM_GLYPH.format(size=13)
     )
     return f'<div class="tr-thumb{" sm" if small else ""}">{inner}</div>'
+
+
+def still_watching(monitor: Monitor, state: MonitorState) -> str:
+    """What a monitor that found tickets goes on doing, named only from what
+    it watches: other theatres when it has some without tickets yet, other
+    formats when only those are left, else new showtimes at the same place."""
+    live = {k for k, ts in state.targets.items() if ts.availability is Availability.AVAILABLE}
+    here = {t.venue_code for t in monitor.targets if t.key in live}
+    waiting = [t for t in monitor.targets if t.key not in live]
+    theatres = {t.venue_code for t in waiting} - here
+    if theatres:
+        return f"Still watching your other theatre{'s' if len(theatres) != 1 else ''}"
+    if waiting:
+        return f"Still watching your other format{'s' if len(waiting) != 1 else ''}"
+    return "Still checking for new showtimes"
 
 
 def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> str:
@@ -850,7 +886,7 @@ def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> 
     if phase.key == "available":
         return ('<div class="tr-note ok"><span class="tr-dot ok live"></span>'
                 '<div><div class="t">Tickets found</div>'
-                f'<div class="s">Still watching your other theatres · {e(checks)}</div></div></div>')
+                f'<div class="s">{e(still_watching(monitor, state))} · {e(checks)}</div></div></div>')
     if phase.key == "sold_out":
         return ('<div class="tr-note warn"><span class="tr-spin amber"></span>'
                 '<div><div class="t">Sold out — watching for a reopen</div>'

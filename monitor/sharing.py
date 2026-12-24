@@ -200,6 +200,8 @@ class SharedFetch:
     #: against this read anyway (``select_for_fetch``), so that from the
     #: next interval on they are due together with the rest.
     riders: list[str] = field(default_factory=list)
+    #: Events of other screens were left out of this read (``monitor.reads``).
+    narrowed: bool = False
 
     @property
     def subscribers(self) -> tuple[str, ...]:

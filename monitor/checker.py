@@ -46,6 +46,7 @@ from monitor.discovery import DiscoveryReport, discover_siblings, pin_stored_ide
 from monitor import allowance
 from monitor import failure_alerts
 from monitor import ratelimit
+from monitor import reads
 from monitor.models import (
     Availability,
     CheckOutcome,
@@ -588,6 +589,18 @@ def outcome_for(monitor: Monitor, listing: Listing, *, at: datetime | None = Non
         return CheckOutcome(monitor.id, at, ok=False, error=describe_failures(missing),
                             blocked=all(f.blocked for f in missing), partial=True)
     return CheckOutcome(monitor.id, at, ok=True, results=results, partial=bool(missing))
+
+
+def _keep_theatre_seen(outcome: CheckOutcome, ms: MonitorState) -> None:
+    """After a read that left out other screens' events (``reads.narrowed``),
+    "this theatre isn't listed" cannot be said of one the last whole read
+    found under them: it stays "listed, not in this format"."""
+    for result in outcome.results:
+        before = ms.targets.get(result.target_key)
+        if (result.availability is Availability.THEATRE_NOT_AVAILABLE and before is not None
+                and before.availability is Availability.SHOW_NOT_AVAILABLE):
+            result.availability = Availability.SHOW_NOT_AVAILABLE
+            result.detail = f"Theatre is listed, but not in {result.fmt} yet."
 
 
 def check_monitor(monitor: Monitor, *, at: datetime | None = None) -> CheckOutcome:
@@ -1184,8 +1197,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     if not dry_run:
         # What these monitors need of the runner's shared request allowance;
         # the catalogue sync beside this segment may use only the rest.
-        allowance.reserve(allowance.needed_for(
-            watched, lambda m: policy.request_cost(m, with_current_variants(m.movie).variant_codes)), at)
+        allowance.reserve(lambda end: reads.segment_need(
+            watched, state, at, end, resolve=with_current_variants), at)
     if any(m.movie.platform == "bookmyshow" for m in due):
         gate = ratelimit.install(clock=lambda: _decision_time(at))
         # The tick's permit: a write to the shared cooldown (a store that
@@ -1232,6 +1245,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     # A listing read serves only monitors that are due now. Each is evaluated
     # independently against the fresh response from this tick.
     groups = select_for_fetch(running, (m.id for m in due), resolve=with_current_variants)
+    if not force and not monitor_id:
+        groups = [reads.narrowed(g, state, at) for g in groups]
     groups, report.budget_deferred = _within_budget(groups, state)
     checked_ids = {m.id for g in groups for m in g.monitors}
     deferred_ids = {m.id for g in report.budget_deferred for m in g.monitors}
@@ -1300,7 +1315,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             try:
                 if _check_one(monitor, listing, state, report, at=at, mirror=mirror,
                               notifier=notifier, carry=carry, dry_run=dry_run, read=read,
-                              defer_validation=defer_validation):
+                              defer_validation=defer_validation, whole=not group.narrowed):
                     dirty = True
             except Exception as exc:  # noqa: BLE001 - isolate, report, move on
                 dirty = True
@@ -1332,7 +1347,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
 def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState],
                report: RunReport, *, at: datetime, mirror: bool, notifier,
                carry: dict[str, MonitorState] | None, dry_run: bool = False,
-               read: frozenset[str] = frozenset(), defer_validation: bool = False) -> bool:
+               read: frozenset[str] = frozenset(), defer_validation: bool = False,
+               whole: bool = True) -> bool:
     """Evaluate one monitor against a listing already read, alert on what
     changed and record it. Returns True when its state record changed.
 
@@ -1344,6 +1360,8 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
     ms = state[monitor.id]
     alerting_failures = not dry_run and failure_alerts.watched(monitor)
     outcome = outcome_for(monitor, listing, at=at)
+    if not whole:
+        _keep_theatre_seen(outcome, ms)
     # The app may have changed the watch or removed an event during the read.
     # Validate before history, delivery or fallback work. A successful check
     # with only a state update can use the same transaction that saves it.

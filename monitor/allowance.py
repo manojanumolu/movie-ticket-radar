@@ -12,7 +12,8 @@ share.
   (``monitor.ratelimit``) spends one per request and holds the rest: nothing
   is sent, monitors stay due, and no refusal is provoked.
 * **Monitors first.** The worker records what its running monitors need for
-  a segment (:func:`reserve`); the sync may use only what that leaves.
+  the segment (:func:`reserve`, counted by ``monitor.reads``); the sync may
+  use only what that leaves.
 * **Pace.** When monitors need more than the cap, their checks are spread
   over the segment (:func:`pace`) instead of being spent early and followed
   by a long gap. Monitors that fit keep their exact interval.
@@ -26,7 +27,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import os
 import threading
 import time
@@ -110,7 +110,8 @@ def _update(now: datetime, change: Callable[[dict], bool]) -> dict | None:
 def _room(led: dict, role: str) -> int:
     room = CAP - sum(led["spent"].values())
     if role == SYNC:
-        room = min(room, CAP - (led.get("needed") or 0) - led["spent"].get(SYNC, 0))
+        others = sum(n for who, n in led["spent"].items() if who != MONITOR)
+        room = min(room, CAP - (led.get("needed") or 0) - others)
     return max(0, room)
 
 
@@ -138,12 +139,20 @@ def spend(role: str, now: datetime) -> str:
     return f"this runner's allowance of {CAP} showtime requests is used"
 
 
-def reserve(needed: int, now: datetime) -> None:
-    """The worker's running monitors need ``needed`` requests a segment."""
+def reserve(needed: int | Callable[[datetime], int], now: datetime) -> None:
+    """What the running monitors need of this runner, in requests: a number,
+    or a function of the segment's end giving what they *still* need — what
+    they have already sent is added. Said again on every tick, so requests
+    kept for a monitor that stops, ends or waits are released."""
     def change(led: dict) -> bool:
-        if led.get("needed") == needed:
+        if callable(needed):
+            since = led.setdefault("monitors_since", now.isoformat())
+            total = led["spent"].get(MONITOR, 0) + needed(datetime.fromisoformat(since) + WINDOW)
+        else:
+            total = needed
+        if led.get("needed") == total:
             return False
-        led["needed"] = needed
+        led["needed"] = total
         return True
 
     try:
@@ -187,9 +196,3 @@ def pace(now: datetime) -> tuple[datetime, str] | None:
     if now >= ready:
         return None
     return ready, f"checks are spread out to stay within {CAP} showtime requests per run"
-
-
-def needed_for(monitors, cost: Callable[[object], int]) -> int:
-    """Requests these monitors' own intervals ask for in one segment."""
-    minutes = WINDOW.total_seconds() / 60
-    return sum(math.ceil(minutes / m.interval_minutes) * cost(m) for m in monitors)
