@@ -771,10 +771,12 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
         titles = sorted({m.movie.title for m in watched})
         print(f"[discover] {slug}: re-listing the city for {len(watched)} monitor(s) on "
               f"{len(titles)} movie(s) — {why}; {age}")
+        from monitor import allowance
         from platforms.base import PlatformRateLimited
 
         try:
-            listed = provider_for(platform).list_movies(slug)
+            with allowance.uncounted():
+                listed = provider_for(platform).list_movies(slug)
         except PlatformRateLimited as exc:
             if exc.refused:
                 # Held by the gate before anything was sent: not an attempt.

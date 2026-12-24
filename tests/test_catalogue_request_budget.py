@@ -580,7 +580,7 @@ def test_twelve_syncs_on_the_production_catalogue_reach_every_film_fairly(make_m
 
 
 def test_no_run_ever_plans_past_the_hard_cap():
-    """23 Dec 2026: four clean runs probed the learned limit 18 → 20 → 22,
+    """23 Dec 2026: clean runs had probed the learned limit up to 22,
     BookMyShow refused the 21st detail request and paused for 24 hours. The
     cap holds whatever the learning, the ceiling or a stored record says."""
     assert catalogue.BUDGET_MAX == 18
