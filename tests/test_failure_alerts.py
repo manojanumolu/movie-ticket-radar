@@ -209,11 +209,29 @@ def test_an_408_on_one_premium_event_still_reads_the_others_and_counts_as_one_fa
     tick(at)
     bms.tick_counts()
     bms.refusing.status, bms.refusing.codes = 408, {"ET00526320"}
-    report = tick(at + timedelta(minutes=5))
+    # The next clock hour's first check, which reads the whole family; the
+    # checks inside an hour leave the 4DX event out (monitor/reads.py).
+    report = tick(at + timedelta(hours=1))
     _, requested = bms.tick_counts()
     assert {DOOMSDAY, "ET00526306", "ET00526287", "ET00526396"} <= set(requested)   # the rest were read
     assert report.failed == [allu.id] and outbox == []               # one failure: no email yet
     assert state_of(allu).targets[ALLU_DOLBY.key].availability is Availability.SHOW_NOT_AVAILABLE
+
+
+def test_a_4dx_event_that_refuses_cannot_fail_a_dolby_check_that_does_not_need_it(bms, outbox, at):
+    """Inside the hour an exact Dolby Cinema check leaves other screens'
+    events out, so their refusal is no failed check; an event that can carry
+    the format still is one."""
+    allu = watch(at)
+    upsert_monitor(allu, mirror=False)
+    tick(at)
+    bms.tick_counts()
+    bms.refusing.status, bms.refusing.codes = 408, {"ET00526320"}
+    report = tick(at + timedelta(minutes=5))
+    _, requested = bms.tick_counts()
+    assert set(requested) == {DOOMSDAY, "ET00526306", "ET00526287"} and report.failed == []
+    bms.refusing.codes = {"ET00526306"}
+    assert tick(at + timedelta(minutes=10)).failed == [allu.id]
 
 
 def test_tickets_seen_in_the_events_that_answered_still_alert_despite_a_failed_event(bms, outbox, at):

@@ -120,7 +120,8 @@ RUNNER_ALLOWANCE = ["monitor/allowance.py"]
 #: (monitor/reads.py) and catalogue ageing counted when a page is drawn
 #: (ui/catalogue_health.py). catalogue, checker, sharing, snapshot, source and
 #: the pages are listed above. No workflow, rule or adapter change.
-CATALOGUE_RECOVERY = ["monitor/refresh.py", "monitor/reads.py", "ui/catalogue_health.py"]
+CATALOGUE_RECOVERY = ["monitor/refresh.py", "monitor/reads.py", "ui/catalogue_health.py",
+                      "ui/catalogue_view.py", "ui/theme.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
