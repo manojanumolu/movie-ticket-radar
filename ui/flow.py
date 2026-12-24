@@ -38,7 +38,8 @@ from config import seat_sections
 from config.locations import LOCATIONS, enabled_locations, get_location
 from config.theatre_capabilities import format_aliases, premium_formats
 from platforms import DEFAULT_PLATFORM, enabled_platforms, platform_name
-from config.timezone import IST, now_ist
+from config.timezone import IST, now_ist, parse_iso
+from explorer.snapshot import MAX_AGE
 from monitor import policy
 from monitor.models import (ANY_FORMAT, Venue, date_codes_between, dedupe, describe_date_codes, is_infinity_vision,
                             is_marvel_title, normalise_format, short_date)
@@ -527,12 +528,14 @@ def _theatre_label(venue: Venue, city: str, listed: bool, unsure: bool = False) 
 
 
 def part_unread(entry: dict | None, dates: list[str]) -> bool:
-    """Is part of this film's listing unread — anywhere the catalogue
-    covers, or on the chosen dates? Then a theatre not seen for it may be
-    selling it all the same, and the pages must not say otherwise."""
+    """Is part of this film's listing unread, or read too long ago to go by —
+    anywhere the catalogue covers, or on the chosen dates? Then a theatre
+    not seen for it may be selling it all the same, and the pages must not
+    say otherwise."""
     entry = entry or {}
     pending = set(entry.get("pending_dates") or ())
-    return bool(entry.get("detail_incomplete") or not entry.get("resolved_at")
+    read_at = parse_iso(entry.get("resolved_at"))
+    return bool(entry.get("detail_incomplete") or read_at is None or now_ist() - read_at > MAX_AGE
                 or (pending & set(dates) if dates else pending))
 
 
@@ -566,7 +569,7 @@ def step_theatres() -> list[Venue]:
                   icon=":material/done_all:", on_click=_select_all, args=(venues,),
                   help="Select every theatre showing this movie (again to clear)")
     if incomplete:
-        st.warning("This movie's theatre details are incomplete: part of its listing hasn't been read yet, so some "
+        st.warning("This movie's theatre details are incomplete: part of its listing hasn't been read lately, so some "
                    "theatres or formats may be missing. "
                    "You can still pick a theatre: the monitor reads BookMyShow itself.")
     if not venues and not directory:
@@ -625,7 +628,7 @@ def step_theatres() -> list[Venue]:
     show_all = st.session_state.get("show_all_theatres", False) or len(venues) <= VIEW_ALL_THRESHOLD
     if not venues:
         C.rule("All theatres · 0")
-        st.caption((f"The theatres for **{movie.title}** haven't been read yet" if incomplete else
+        st.caption((f"The theatres for **{movie.title}** haven't been read lately" if incomplete else
                     f"No theatre has listed **{movie.title}** yet") + " — pick the ones you want "
                    "watched, above, and we'll tell you the moment tickets open.")
     elif not show_all:

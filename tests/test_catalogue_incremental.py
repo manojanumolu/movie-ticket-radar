@@ -223,8 +223,27 @@ def test_a_sibling_event_that_no_longer_exists_holds_no_shows(make_monitor, monk
     advance(monkeypatch, 13)
     del w.events[SIB[0][0]]                                         # HTTP 404 from now on
     result = sync(w, monkeypatch)
-    assert result["failed"] == 0 and not [r for r in rows(a) if r[8] == SIB[0][0]]
+    # One 404 costs that date its shows, and nothing else: it is asked again.
+    assert result["failed"] == 0
+    assert {r[1] for r in rows(a) if r[8] == SIB[0][0]} == {D2, D3}
+    assert explorer_snapshot.day_state(record(a), D1, at=now_ist()).state == explorer_snapshot.PARTIAL
+    advance(monkeypatch, 3)
+    sync(w, monkeypatch)
+    assert not [r for r in rows(a) if r[8] == SIB[0][0]]
     assert "4DX" not in json.dumps(entry(a)["listings"])
+
+
+def test_one_404_between_good_answers_removes_no_other_date(make_monitor, monkeypatch):
+    a, w = three_events(make_monitor)
+    sync(w, monkeypatch)
+    before = len(rows(a))
+    advance(monkeypatch, 13)
+    w.override = {(SIB[0][0], D1): FakeResponse(404)}
+    sync(w, monkeypatch)
+    w.override = {}
+    advance(monkeypatch, 3)
+    sync(w, monkeypatch)
+    assert len(rows(a)) == before and "not_found" not in record(a)["events"][SIB[0][0]]
 
 
 def test_the_film_s_own_event_missing_is_a_failure_and_removes_nothing(make_monitor, monkeypatch):
@@ -509,3 +528,150 @@ def test_random_histories_never_invent_lose_or_duplicate_a_show(make_monitor, mo
             from monitor import ratelimit
             ratelimit.reset_memory()
             advance(monkeypatch, rng.choice([2, 3, 7]))
+
+
+# ── damaged, renamed, gone, midnight (independent review) ─────────────────
+ROW = ["AMB", D1, "1900", "", "", "", "s", 0]
+DAMAGED = [
+    {"parts": {}, "events": {"E": None}}, {"parts": {}, "events": {"E": []}},
+    {"parts": {"x|20260926": {"read_at": 5}}, "events": {}}, {"parts": {}, "events": {"E": {"dates": [20260926]}}},
+    {"parts": {}, "events": {"E": {"dates": 5}}}, {"parts": {}, "events": {}, "venues": []},
+    {"parts": {}, "events": {}, "shows": [[["l"], *ROW[1:], "E"]]}, {"parts": {}, "events": {}, "shows": 5},
+    {"parts": {}, "events": {}, "venues": {"AMB": ["one"]}, "shows": [[*ROW, "E"]]},
+    {"parts": {"E|20260926": {"idle": 5}}, "events": {}}, {"parts": {"E|20260926": {"idle": [["a"]]}}, "events": {}},
+    {"parts": {"E|": {"fails": "x", "failed_at": "2026-09-25T10:00:00+05:30"}}, "events": {}},
+    {"read_at": "2026-09-25T10:00:00+05:30", "shows": [[["A"], *ROW[1:]]]},
+    {"read_at": "2026-09-25T10:00:00+05:30", "shows": 5}, {"parts": {}, "events": {}, "delisted_at": 5},
+]
+
+
+def two_films(make_monitor):
+    a, b = film(make_monitor, 0), film(make_monitor, 1)
+    return a, World([a, b], {m.event_code: {D1: [show("AMB", D1)]} for m in (a, b)})
+
+
+@pytest.mark.parametrize("bad", DAMAGED, ids=range(len(DAMAGED)))
+def test_a_damaged_record_is_read_again_and_stops_nothing(make_monitor, monkeypatch, bad):
+    a, w = two_films(make_monitor)
+    sync(w, monkeypatch)
+    data = explorer_snapshot.load()
+    data["movies"][a.id] = json.loads(json.dumps(bad).replace('"E', f'"{a.event_code}'))
+    explorer_snapshot.save(data, at=now_ist())
+    advance(monkeypatch, 13)
+    assert sync(w, monkeypatch)["ok"] and rows(a, D1) and len(w.calls) == 2
+
+
+@pytest.mark.parametrize("name,value", [
+    ("venues", None), ("venues", 5), ("listings", 5), ("listings", {D1: {"A": 5}}), ("venues", [{"code": ["x"]}]),
+    ("bookable_dates", 5), ("detail_failed_at", 5)])
+def test_a_damaged_catalogue_row_stops_nothing(make_monitor, monkeypatch, name, value):
+    from config.store import load_catalogue, save_catalogue
+
+    a, w = two_films(make_monitor)
+    sync(w, monkeypatch)
+    stored = load_catalogue()
+    stored["movies"][0][name] = value
+    save_catalogue(stored, mirror=False)
+    explorer_snapshot.path().unlink()
+    advance(monkeypatch, 13)
+    assert sync(w, monkeypatch)["ok"] and rows(a, D1) and len(w.calls) == 2
+    assert entry(a)["listings"][D1]
+
+
+def test_an_event_the_older_record_never_read_is_not_adopted_as_read(make_monitor, monkeypatch):
+    a, w = legacy(make_monitor, monkeypatch, siblings=SIB[:1], hours=2)
+    b = replace(a, variants=SIB)                                    # a premium event was added since
+    w.movies = [b]
+    sync(w, monkeypatch)
+    assert {code for code, _ in w.calls} == {SIB[1][0]}
+
+
+def test_a_late_show_does_not_mark_the_next_day_read(make_monitor, monkeypatch):
+    a = film(make_monitor)
+    w = World([a], {a.event_code: {d: [show("AMB", d)] for d in (D1, D2, D3, D4)}})
+    w.events[a.event_code][D3].append(show("AMB", D4, "0015"))      # listed in D3's answer
+    _patch_provider(monkeypatch, w)
+    catalogue.sync_region("hyderabad")
+    sync(w, monkeypatch)
+    assert rows(a, D4) and not (record(a)["parts"].get(f"{a.event_code}|{D4}") or {}).get("read_at")
+
+
+def test_a_film_that_goes_off_sale_keeps_no_shows(make_monitor, monkeypatch):
+    a = film(make_monitor)
+    w = World([a], {a.event_code: {d: [show("AMB", d)] for d in (D1, D2, D3)}})
+    sync(w, monkeypatch)
+    w.events[a.event_code] = {}
+    advance(monkeypatch, 13)
+    sync(w, monkeypatch)
+    advance(monkeypatch, 7)
+    sync(w, monkeypatch)
+    assert rows(a) == [] and entry(a)["listings"] == {} and entry(a)["bookable_dates"] == []
+
+
+def test_an_answer_for_yesterday_does_not_mark_today_read(make_monitor, monkeypatch):
+    a = film(make_monitor)
+    w = World([a], {a.event_code: {TODAY: [show("LATE", TODAY, "2350")], D1: [show("AMB", D1)]}})
+    monkeypatch.setattr(suite, "SUITE_NOW", suite.SUITE_NOW.replace(hour=23, minute=59, second=59))
+    real = w.fetch
+
+    def across_midnight(movie, dates=None):
+        answer = real(movie, dates)
+        if len(w.calls) == 1:
+            monkeypatch.setattr(suite, "SUITE_NOW", suite.SUITE_NOW + timedelta(seconds=2))
+        return answer
+
+    w.fetch = across_midnight
+    sync(w, monkeypatch)
+    assert w.calls == [(a.event_code, ""), (a.event_code, D1)] and rows(a, D1)
+
+
+def test_further_dates_get_their_turn_when_a_run_may_send_only_a_few(make_monitor, monkeypatch):
+    """The turn goes on from run to run: counted per run, a run of three
+    never reached a further date."""
+    movies = [film(make_monitor, i) for i in range(12)]
+    w = World(movies, {m.event_code: {d: [show("AMB", d)] for d in (D1, D2, D3)} for m in movies})
+    budget(18)
+    sync(w, monkeypatch)                                            # every film's nearest date, few others
+    advance(monkeypatch, 31)                                        # and all of them are too old again
+    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 3)
+    asked = []
+    for _ in range(4):
+        sync(w, monkeypatch)
+        assert len(w.calls) == 3
+        asked += w.calls
+        advance(monkeypatch, 2)
+    near = now_ist().strftime("%Y%m%d")
+    assert 2 <= sum(day > near for _, day in asked) <= 4
+
+
+def test_the_previous_release_is_told_which_dates_were_not_read(make_monitor, monkeypatch):
+    a, w = three_events(make_monitor)
+    budget(8)
+    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 1)
+    sync(w, monkeypatch)
+    assert D2 in record(a)["missing_dates"]
+    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 18)
+    sync(w, monkeypatch)
+    assert "missing_dates" not in record(a)
+
+
+def test_a_run_killed_between_the_two_files_reads_the_part_again(make_monitor, monkeypatch):
+    class Killed(BaseException):
+        pass
+
+    a, w = two_films(make_monitor)
+    real, saves = explorer_snapshot.save, []
+
+    def save(data, **kw):
+        saves.append(1)
+        if len(saves) == 2:
+            raise Killed
+        real(data, **kw)
+
+    monkeypatch.setattr(explorer_snapshot, "save", save)
+    with pytest.raises(Killed):
+        sync(w, monkeypatch)
+    assert entry(a)["venues"][0]["categories"]                      # the catalogue has the prices …
+    monkeypatch.setattr(explorer_snapshot, "save", real)
+    sync(w, monkeypatch)
+    assert (a.event_code, "20260925") in w.calls or w.calls[0][0] == a.event_code   # … and the part is asked again

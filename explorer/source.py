@@ -287,7 +287,7 @@ def shows_from_snapshot(rec: dict[str, Any], movie: MovieRef, movie_id: str, *, 
     for row in rec.get("shows", []):
         if not isinstance(row, list) or len(row) < 8:
             continue
-        code, date_code, time_code, label, fmt, event_fmt, session, sold = row[:8]
+        code, date_code, time_code, label, fmt, event_fmt, session = row[:7]
         name, area = (venues.get(code) or [code, ""])[:2]
         if not area:
             name, area = split_venue_name(name)
@@ -300,9 +300,9 @@ def shows_from_snapshot(rec: dict[str, Any], movie: MovieRef, movie_id: str, *, 
             formats=_formats(str(fmt), str(event_fmt), base_format),
             dimension=str(event_fmt) or base_format,
             session_id=str(session), booking_url=_booking_url(provider, movie, str(code), str(date_code), links),
-            sold_out=bool(sold), poster_url=safe_poster(poster),
+            poster_url=safe_poster(poster),
             # The snapshot is up to MAX_AGE old: whatever it holds, it is never
-            # a source of prices.
+            # a source of prices, nor of "Sold out" — seats open again.
             seats=(),
         ))
     return out
@@ -454,6 +454,15 @@ class _LazySnapshot:
 
 
 def _snapshot_day(w: Wanted, date_code: str, error: str, data: dict | Callable[[], dict] | None) -> MovieDay:
+    try:
+        return _saved_day(w, date_code, error, data)
+    except Exception as exc:  # noqa: BLE001 - one damaged record is one unread film, never a broken page
+        print(f"[explorer] saved record of {w.movie_id} unreadable: {type(exc).__name__}", flush=True)
+        return MovieDay(w.movie_id, date_code, [], FAILED if error else UNSAVED, None, error=error,
+                        state=snap_store.UNREAD)
+
+
+def _saved_day(w: Wanted, date_code: str, error: str, data: dict | Callable[[], dict] | None) -> MovieDay:
     if callable(data):
         data = data()
     if data is None:
@@ -469,7 +478,8 @@ def _snapshot_day(w: Wanted, date_code: str, error: str, data: dict | Callable[[
     shows = shows_from_snapshot(rec, w.movie, w.movie_id, title=w.title, poster=w.poster,
                                 base_format=w.base_format)
     missing_dates = rec.get("missing_dates", [])
-    incomplete = isinstance(missing_dates, list) and ("" in missing_dates or date_code in missing_dates)
+    incomplete = day.state == snap_store.PARTIAL or (
+        isinstance(missing_dates, list) and ("" in missing_dates or date_code in missing_dates))
     return MovieDay(w.movie_id, date_code, shows, SNAPSHOT, day.read_at or parse_iso(rec.get("read_at")),
                     error=error, state=day.state,
                     missing=["The catalogue sync could not read all listings"] if incomplete else [])

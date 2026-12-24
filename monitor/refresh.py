@@ -129,15 +129,46 @@ def _identity(row: list) -> tuple:
     return tuple(row[:3]) + (row[6] or row[3],)
 
 
+def _codes(raw: Any) -> list[str]:
+    return [str(d) for d in raw if isinstance(d, (str, int))] if isinstance(raw, (list, tuple)) else []
+
+
+def _sound(rec: dict[str, Any]) -> dict[str, Any]:
+    """The record with only values of the shapes this module writes. What
+    is damaged counts as not read, so it is simply read again."""
+    def stamps(raw: dict, names: tuple[str, ...]) -> dict[str, Any]:
+        return {n: raw[n] for n in names if isinstance(raw.get(n), str) and parse_iso(raw[n])}
+
+    parts, events, venues = {}, {}, rec.get("venues")
+    for key, info in rec["parts"].items():
+        if isinstance(info, dict) and SEP in key:
+            idle, fails = _codes(info.get("idle")), info.get("fails")
+            parts[key] = {**stamps(info, ("read_at", "since", "failed_at")), **({"idle": idle} if idle else {}),
+                          **({"fails": fails} if type(fails) is int else {})}
+    for code, info in rec["events"].items():
+        if isinstance(info, dict):
+            events[code] = {**stamps(info, ("at", "gone_at", "not_found")),
+                            "dates": [d for d in _codes(info.get("dates")) if d.isdigit()],
+                            "closed": [d for d in _codes(info.get("closed")) if d.isdigit()]}
+    return {**rec, "parts": parts, "events": events,
+            "venues": {str(k): [str(v[0]), str(v[1])] for k, v in (venues if isinstance(venues, dict) else {}).items()
+                       if isinstance(v, list) and len(v) >= 2},
+            "shows": [r for r in (rec.get("shows") if isinstance(rec.get("shows"), list) else [])
+                      if isinstance(r, list) and len(r) >= 9 and all(isinstance(x, (str, int)) for x in r[:9])
+                      and str(r[1]).isdigit()]}
+
+
 # ── reading an older record ────────────────────────────────────────────────
 def adopt(rec: Any, movie: MovieRef, entry: dict[str, Any] | None, at: datetime) -> dict[str, Any]:
     """This film's record, ready to plan from. One that already has parts is
     returned as it is. One written before them (whole-film reads) keeps every
     show and its own read time: a row is matched to its event by the format
     label the event had; when two events share a label the row is kept until
-    both have been read again. A date the old read missed stays missing."""
+    both have been read again. A date the old read missed stays missing, and
+    so does one past the few it asked for: a late show can carry it into the
+    next day, which it did not read."""
     if isinstance(rec, dict) and isinstance(rec.get("parts"), dict) and isinstance(rec.get("events"), dict):
-        return {**blank(movie), **rec, "region": movie.region_slug}
+        return {**blank(movie), **_sound(rec), "region": movie.region_slug}
     out = blank(movie)
     read_at = parse_iso(rec.get("read_at")) if isinstance(rec, dict) else None
     if read_at is None:
@@ -155,11 +186,12 @@ def adopt(rec: Any, movie: MovieRef, entry: dict[str, Any] | None, at: datetime)
     anyone = EITHER.join(code for code, _ in events)
     venues = rec.get("venues")
     seen: set[tuple] = set()
-    out["venues"] = {str(k): list(v) for k, v in (venues if isinstance(venues, dict) else {}).items()
-                     if isinstance(v, list)}
+    out["venues"] = {str(k): [str(v[0]), str(v[1])] for k, v in (venues if isinstance(venues, dict) else {}).items()
+                     if isinstance(v, list) and len(v) >= 2}
     dates: set[str] = set()
     for row in rec.get("shows") or []:
-        if not isinstance(row, list) or len(row) < 8 or not str(row[1]).isdigit():
+        if (not isinstance(row, list) or len(row) < 8 or not str(row[1]).isdigit()
+                or not all(isinstance(x, (str, int)) for x in row[:8])):
             continue
         once = (*_identity(row), str(row[5]))
         if once in seen:
@@ -173,11 +205,16 @@ def adopt(rec: Any, movie: MovieRef, entry: dict[str, Any] | None, at: datetime)
     stamp = to_iso(read_at)
     listed = [str(d) for d in (entry or {}).get("bookable_dates") or [] if str(d).isdigit()]
     strip = sorted(set(listed) | (dates - missed))
-    for code, _ in events:
+    asked = [d for d in sorted(set(listed)) if d >= _day(read_at)][:WINDOW_DATES]
+    covered = [d for d in sorted(dates - missed) if not asked or d <= asked[-1]]
+    for code, label in events:
         if "" in missed:
             continue                      # which event or date was missed is not known: read them again
+        if (entry or {}).get("detail_stale") and label and not any(
+                clean_format(str(r[5] or "")) == clean_format(label) for r in out["shows"]):
+            continue                      # the listing changed since: this event may be the new one
         out["events"][code] = {"at": stamp, "dates": strip, "closed": []}
-        for date in sorted(dates - missed):
+        for date in covered:
             out["parts"][f"{code}{SEP}{date}"] = {"read_at": stamp}
         if not strip:
             out["parts"][f"{code}{SEP}"] = {"read_at": stamp}
@@ -264,8 +301,9 @@ def parts_of(rec: dict[str, Any], movie: MovieRef, at: datetime) -> list[tuple[s
     for code, _ in events_of(movie):
         own = [d for d in (rec["events"].get(code) or {}).get("dates") or () if d >= today]
         # A date with stored shows that the event's own list stopped naming
-        # is asked for once more, and the answer settles it.
-        unnamed = {d for d in stored.get(code, ()) if own and d >= today and d not in own}
+        # (or a list that is now empty) is asked for once more, and the
+        # answer settles it.
+        unnamed = {d for d in stored.get(code, ()) if code in rec["events"] and d >= today and d not in own}
         out += [(code, d) for d in sorted({*(d for d in own if d in dates), *unnamed}) or own[:1] or [""]]
     return out
 
@@ -367,7 +405,10 @@ def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
     shows = [s for s in snapshot.showtimes if s.date_code and s.date_code >= today]
     strip = sorted({d for d in snapshot.bookable_dates if d >= today})
     days = sorted({s.date_code for s in shows})
-    answered = date or (days[0] if days else strip[0] if strip else "")
+    # From all its shows: an answer for yesterday, stored just after midnight,
+    # says nothing complete about today.
+    first = min((s.date_code for s in snapshot.showtimes if s.date_code), default="")
+    answered = date or first or (strip[0] if strip else "")
     dates = strip or days
     rec["events"][event] = {"at": stamp, "dates": dates,
                             "closed": sorted({d for d in snapshot.closed_dates if d >= today and d not in dates})}
@@ -405,8 +446,25 @@ def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
     return answered
 
 
+def not_found(rec: dict[str, Any], part: Part, at: datetime) -> bool:
+    """BookMyShow answered 404 for a sibling event on one date. Once, only
+    that date loses its shows and is asked for again; a second 404 with no
+    answer in between (or nothing ever read) means the event is gone. Returns
+    whether it is."""
+    info = rec["events"].get(part.event)
+    if info is None or info.get("not_found"):
+        merge_gone(rec, part.event, at)
+        return True
+    info["not_found"] = to_iso(at)
+    _disown(rec, part.event, part.date or None)
+    rec["parts"][part.key] = {"since": to_iso(at)}
+    failed(rec, part, at)
+    _settle(rec)
+    return False
+
+
 def merge_gone(rec: dict[str, Any], event: str, at: datetime) -> None:
-    """BookMyShow has no such sibling event (HTTP 404): it holds no shows."""
+    """The sibling event is gone: it holds no shows."""
     _disown(rec, event, None)
     for key in [k for k in rec["parts"] if k.startswith(event + SEP)]:
         del rec["parts"][key]
@@ -447,6 +505,13 @@ def catalogue_entry(entry: dict[str, Any], rec: dict[str, Any], movie: MovieRef,
     out = dict(entry)
     failures = [t for t in (parse_iso(p.get("failed_at")) for p in rec["parts"].values()) if t]
     out.pop("detail_failed_at", None)
+    parts = parts_of(rec, movie, at)
+    holes = {date for event, date in parts
+             if not (rec["parts"].get(f"{event}{SEP}{date}") or {}).get("read_at")}
+    # For the previous release, which knows only a film's missing dates.
+    rec.pop("missing_dates", None)
+    if holes:
+        rec["missing_dates"] = sorted(holes)
     if failures:
         out["detail_failed_at"] = to_iso(max(failures))
     if not rec["events"]:
@@ -465,9 +530,6 @@ def catalogue_entry(entry: dict[str, Any], rec: dict[str, Any], movie: MovieRef,
         formats.setdefault(row[0], []).extend(names)
         day = listings.setdefault(str(row[1]), {}).setdefault(row[0], [])
         day.extend(f for f in names if f not in day)
-    parts = parts_of(rec, movie, at)
-    holes = {date for event, date in parts
-             if not (rec["parts"].get(f"{event}{SEP}{date}") or {}).get("read_at")}
     near = (window(rec, movie, at) or [""])[0]
     if not holes:
         rec.pop("inherit", None)

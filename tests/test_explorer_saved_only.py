@@ -205,3 +205,41 @@ def test_dolby_cinema_at_allu_from_saved_showtimes(page_env, denied):
 
 def test_the_suite_clock_is_the_one_used():
     assert now_ist() == suite.SUITE_NOW == datetime(2026, 9, 25, 22, 20, tzinfo=IST)
+
+
+# ── what a saved read may not claim (independent review) ──────────────────
+def test_an_old_list_of_dates_is_no_proof_that_a_date_has_no_shows(denied):
+    rec = save(FILM, {(CODE, TOMORROW): 1, ("ET00900077", TODAY): 200}, dates=(TODAY, TOMORROW))
+    rec["events"]["ET00900077"] = {"at": to_iso(now_ist() - timedelta(hours=200)), "dates": [TODAY], "closed": []}
+    assert snap.day_state(rec, TOMORROW).state == snap.PARTIAL
+    rec["events"]["ET00900077"]["at"] = to_iso(now_ist())
+    assert snap.day_state(rec, TOMORROW).state == snap.COMPLETE
+
+
+def test_a_partly_read_date_always_says_so(denied):
+    save(FILM, {(CODE, TOMORROW): 1}, dates=(TODAY,), unread_events=("ET00900077",))
+    day = read(TOMORROW)[0]
+    assert day.state == snap.PARTIAL and day.missing and not ux._known([day])
+
+
+def test_a_saved_show_is_never_called_sold_out(denied):
+    rec = save(FILM, {(CODE, TOMORROW): 20}, [("AMBH", TOMORROW, "1900", "2D", CODE)])
+    rec["shows"][0][7] = 1
+    data = snap.load()
+    data["movies"][FILM.id] = rec
+    snap.save(data, at=now_ist())
+    shows = read(TOMORROW)[0].shows
+    assert shows and "old out" not in ux.time_rows_markup(shows, "movie", True)
+
+
+@pytest.mark.parametrize("bad", [
+    {"venues": {"AMBH": ["one"]}}, {"venues": {"AMBH": {"n": 1}}}, {"shows": [[["A"], TOMORROW, "1", "", "", "", "", 0, CODE]]},
+    {"shows": 4}, {"parts": {f"{CODE}|{TOMORROW}": {"read_at": 7}}}, {"events": {CODE: {"dates": 5}}}])
+def test_one_damaged_record_never_breaks_the_page(denied, bad):
+    rec = save(FILM, {(CODE, TOMORROW): 1}, [("AMBH", TOMORROW, "1900", "2D", CODE)])
+    data = snap.load()
+    data["movies"][FILM.id] = {**rec, **bad}
+    snap.save(data, at=now_ist())
+    ux.freshness(read(TOMORROW))
+    snap.path().write_bytes(b"\xff\xfe{}")
+    assert read(TOMORROW)[0].state == snap.UNREAD

@@ -157,8 +157,11 @@ def day_state(rec: Any, date_code: str, *, at: datetime | None = None) -> DaySta
             (fresh if at - read_at <= MAX_AGE else old).append(read_at)
         elif not isinstance(info, dict):
             missing += 1                       # nothing is known about this event yet
-        elif info.get("gone_at") is None and date_code in (info.get("dates") or ()):
-            missing += 1
+        elif info.get("gone_at") is None:
+            # Not among the dates it sells — if that list is recent. An old one
+            # says nothing about what has gone on sale since.
+            listed_at = parse_iso(info.get("at"))
+            missing += (date_code in (info.get("dates") or ()) or listed_at is None or at - listed_at > MAX_AGE)
     if fresh:
         return DayState(PARTIAL if missing or old else COMPLETE, min(fresh), missing + len(old))
     if old:

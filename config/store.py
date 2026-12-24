@@ -66,7 +66,7 @@ def read_json(path: Path) -> Any:
             return json.load(fh)
     except FileNotFoundError:
         return _default_for(path)
-    except (json.JSONDecodeError, OSError) as exc:
+    except (ValueError, OSError) as exc:          # not JSON, or not even text
         print(f"[store] {path.name} unreadable ({exc}); using default")
         return _default_for(path)
 

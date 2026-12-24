@@ -193,6 +193,26 @@ def test_a_signal_is_still_a_fresh_render_every_time(bridge):
     assert bridge.browser.args["nonce"] not in (0, one)
 
 
+def test_a_popup_that_stays_open_writes_its_cookie_no_more_than_needed(bridge):
+    """The signal is a new render each time, so an answer always names an
+    earlier one; any answer from the write's own render on confirms it."""
+    session.queue_cookie(session.COOKIE, "refresh-token", 3600)
+    for _ in range(8):
+        session.run_bridge(signal=session.GOOGLE_SIGNAL)
+        bridge.browser.after_run()
+    assert bridge.browser.writes <= 2 and session.BRIDGE_UNACKED_KEY not in bridge.state
+
+
+def test_a_reset_keeps_an_unconfirmed_removal_and_drops_an_unconfirmed_write(bridge, monkeypatch):
+    session.queue_cookie(session.COOKIE, "someone's-token", 3600)
+    session.queue_cookie(session.SESSION_STARTED_COOKIE, "", 0)
+    session.run_bridge()
+    bridge.state[session.RESET_FLAG] = True
+    session.apply_pending_reset()
+    session.run_bridge()
+    assert [(op["name"], op["max_age"]) for op in bridge.browser.args["ops"]] == [(session.SESSION_STARTED_COOKIE, 0)]
+
+
 def test_a_session_reset_forgets_the_nonce():
     assert session.BRIDGE_NONCE_KEY not in session.RESET_KEEPS
 

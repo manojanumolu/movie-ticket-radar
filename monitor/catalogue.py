@@ -445,7 +445,7 @@ def sync_state(region_slug: str = "", platform: str = "bookmyshow") -> dict[str,
 
 #: Sync-record fields the scheduled sync carries from run to run: a run that
 #: does not set them (a failed listing, an unbudgeted sync) keeps them.
-CARRIED = ("request_budget", "rate_limited_at", "request_ceiling", "ceiling_clean_runs")
+CARRIED = ("request_budget", "rate_limited_at", "request_ceiling", "ceiling_clean_runs", "requests_turn")
 
 
 def _sync_record(region_slug: str, platform: str = "bookmyshow") -> dict[str, Any]:
@@ -950,6 +950,26 @@ class _Pass:
         return dict(self.totals)
 
 
+def _sound_row(entry: dict[str, Any]) -> dict[str, Any]:
+    """The catalogue row without detail of a shape this module never writes:
+    damaged detail counts as not known, and is read again."""
+    def names(raw: Any) -> bool:
+        return isinstance(raw, list) and all(isinstance(x, str) for x in raw)
+
+    out = dict(entry)
+    if out.get("venues") is not None:
+        out["venues"] = [v for v in out["venues"] if isinstance(v, dict) and isinstance(v.get("code"), str)
+                         and names(v.get("formats") or [])] if isinstance(out["venues"], list) else []
+    if out.get("listings") is not None:
+        out["listings"] = {day: {code: found for code, found in theatres.items() if names(found)}
+                           for day, theatres in (out["listings"].items() if isinstance(out["listings"], dict) else ())
+                           if isinstance(theatres, dict)}
+    for name in ("bookable_dates", "closed_dates"):
+        if out.get(name) is not None and not names(out[name]):
+            out[name] = []
+    return out
+
+
 def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, budget: int, film_limit: int,
                 counts: _RequestCounts, mirror: bool, platform: str, say: Callable[[str], None]) -> _Pass:
     """The scheduled sync's detail pass: one request at a time, the most
@@ -962,14 +982,22 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
     out = _Pass()
     data = explorer_snapshot.load()
     records = data["movies"]
-    rows = {movie_from_entry(e).id: e for e in entries}
+    rows = {movie_from_entry(e).id: _sound_row(e) for e in entries}
     films = {movie_id: movie_from_entry(e) for movie_id, e in rows.items()}
     order = {movie_id: i for i, movie_id in enumerate(films)}
     begun = now_ist()
     for movie_id, movie in films.items():
-        rec = refresh.adopt(records.get(movie_id), movie, rows[movie_id], begun)
-        rec.pop("delisted_at", None)
-        for code in refresh.tidy(rec, movie, begun):
+        try:
+            rec = refresh.adopt(records.get(movie_id), movie, rows[movie_id], begun)
+            rec.pop("delisted_at", None)
+            removed = refresh.tidy(rec, movie, begun)
+            refresh.due(rec, movie, begun)
+            refresh.catalogue_entry(rows[movie_id], rec, movie, begun)
+        except Exception as exc:  # noqa: BLE001 - one damaged film must not end every sync
+            say(f"::warning::{movie.title or movie_id}: its stored record is damaged ({type(exc).__name__}); "
+                "it will be read again")
+            rec, removed = {**refresh.blank(movie), "inherit": True}, []
+        for code in removed:
             say(f"  {movie.title or movie_id}: event {code} is no longer listed; its shows were removed")
         records[movie_id] = rec
     for movie_id in [m for m, r in records.items() if m not in films]:
@@ -993,14 +1021,16 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
         for movie_id, movie in films.items():
             rows[movie_id] = refresh.catalogue_entry(rows[movie_id], records[movie_id], movie, at,
                                                      fresh.pop(movie_id, ()))
+        # The catalogue first: if the run is killed between the two, the parts
+        # still count as unread and their prices are not lost.
+        _upsert(list(rows.values()), region_slug=region_slug, mirror=mirror, platform=platform)
         try:
             explorer_snapshot.save(data, at=at, mirror=mirror)
-        except Exception as exc:  # noqa: BLE001 - reported; the catalogue below still holds what was read
+        except Exception as exc:  # noqa: BLE001 - reported; the catalogue above holds what was read
             if saved[0]:
                 say(f"::warning::the showtimes record could not be written ({type(exc).__name__}: {exc}); "
                     "what this sync reads will be read again")
             saved[0] = False
-        _upsert(list(rows.values()), region_slug=region_slug, mirror=mirror, platform=platform)
 
     good: set[str] = set()
     bad: set[str] = set()
@@ -1013,6 +1043,8 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
         return sorted(waiting, key=lambda p: (p.tier, p.deadline, order[p.movie_id]))
 
     tried: dict[str, set[str]] = {}
+    turn = _sync_record(region_slug, platform).get("requests_turn")
+    turn = turn if type(turn) is int and turn >= 0 else 0      # goes on from run to run: some send very few
     waiting = queue()
     save()
     say(f"{len(waiting)} request(s) due for {len({p.movie_id for p in waiting})} movie(s); "
@@ -1024,7 +1056,7 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
         allowed = [p for p in waiting if p.movie_id in tried or len(tried) < film_limit]
         if not allowed:
             break
-        part = refresh.choose(allowed, out.used + 1)
+        part = refresh.choose(allowed, turn + out.used + 1)
         movie = films[part.movie_id]
         if last:
             provider_sleep(provider, PART_DELAY if last == part.movie_id else DETAIL_DELAY)
@@ -1049,8 +1081,9 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
             else:
                 out.answered += 1
                 good.add(part.movie_id)
-                refresh.merge_gone(rec, part.event, now_ist())
-                say(f"  {name}: no such event any more (HTTP 404); it holds no shows")
+                gone = refresh.not_found(rec, part, now_ist())
+                say(f"  {name}: no such event (HTTP 404)" + ("; it holds no shows" if gone else
+                                                             "; asked again before it is removed"))
         except Exception as exc:  # noqa: BLE001 - one bad answer must not end the sync
             if held_by_gate(exc):
                 out.used -= 1                          # nothing was sent
@@ -1106,6 +1139,7 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
         "parts_expired": sum(k["expired"] for k in known),
         "films_never_read": sum(bool(k["never"]) for k in known),
         "parts_waiting": len(still_due),
+        "requests_turn": (turn + out.used) % refresh.FURTHER_EVERY,
     }
     if not saved[0]:
         out.failed += 1

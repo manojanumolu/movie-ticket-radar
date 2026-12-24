@@ -154,7 +154,7 @@ def test_unread_listings_are_not_called_coming_soon():
     body = text(page)
     assert C.UNCONFIRMED in body and "may already be on sale here" in body
     assert 'tr-badge soon">Coming soon' not in body
-    assert "haven't been read yet" in " ".join(c.value for c in page.caption)
+    assert "haven't been read lately" in " ".join(c.value for c in page.caption)
     entry.pop("detail_incomplete")
     seed((movie, entry, rec), (other, other_entry, other_rec))
     assert 'tr-badge soon">Coming soon' in text(app(page="Home", step=3, furthest=3, location="hyderabad", movie_id=movie.id))
@@ -171,12 +171,15 @@ def test_a_listed_theatre_with_unread_formats_is_not_called_unlisted():
 
 
 @pytest.mark.parametrize("entry,dates,unread", [
-    (None, [], True), ({"resolved_at": "x"}, [], False), ({"resolved_at": "x", "detail_incomplete": True}, [], True),
+    (None, [], True), ({"resolved_at": "OLD"}, [], True), ({"resolved_at": "x"}, [], False), ({"resolved_at": "x", "detail_incomplete": True}, [], True),
     ({"resolved_at": "x", "pending_dates": ["20260927"]}, ["20260926"], False),
     ({"resolved_at": "x", "pending_dates": ["20260927"]}, ["20260927"], True),
     ({"resolved_at": "x", "pending_dates": ["20260927"]}, [], True),
 ])
 def test_part_unread(entry, dates, unread):
+    if entry:
+        hours = 31 if entry["resolved_at"] == "OLD" else 1       # older than the Explorer offers
+        entry = {**entry, "resolved_at": to_iso(now_ist() - timedelta(hours=hours))}
     assert flow.part_unread(entry, dates) is unread
 
 
