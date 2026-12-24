@@ -38,7 +38,8 @@ city. That pair, a *part*, is what the sync plans, stores and ages
 film with 7 events and 3 dates (21 requests) did not fit in a run of 18.
 
 - **Stored at once.** Each answer replaces that event's shows on that date
-  and nothing else. A refusal, a crash or a timeout loses no earlier answer.
+  and nothing else. A refusal, a crash or a timeout loses no earlier
+  answer; only a runner that disappears before the commit does.
 - **Aged on its own.** Reading tomorrow never makes today look fresh. A part
   is shown and counted as fresh for 30 hours after its own read.
 - **Window.** The first three dates on sale of each event.
@@ -49,12 +50,14 @@ film with 7 events and 3 dates (21 requests) did not fit in a run of 18.
 |---|---|
 | 1 | A film nothing is known about: one request, its nearest date |
 | 2 | Nearest dates that are missing or too old to show |
-| 3 | Nearest dates due a refresh (after 12 h) and further dates never read |
-| 4 | Everything else (after 18 h; an event with no dates on sale, 24 h) |
+| 3 | The date that becomes a film's nearest at midnight, if it would be missing or too old then |
+| 4 | Nearest dates due a refresh (after 12 h) and further dates never read |
+| 5 | Everything else (after 18 h; an event with no dates on sale, 24 h) |
 
 Inside a tier the earliest deadline goes first, and a deadline does not move
 while its part waits. Every fifth request goes to the further date that has
-waited longest, so no tier can keep another out. A part that fails waits 2 h,
+waited longest, so no tier can keep another out; the count goes on from run
+to run, since a run beside monitors may send only a few. A part that fails waits 2 h,
 doubled for each failure in a row, up to 24 h.
 
 ## The budget
@@ -73,12 +76,16 @@ time.
 ## What is removed, and when
 
 - A date that has passed, or that its event no longer lists as on sale.
-- A premium event BookMyShow's listing has left out for 6 hours, or answers
-  "no such event" for. One odd listing removes nothing.
+- A premium event BookMyShow's listing has left out for 6 hours. One odd
+  listing removes nothing.
+- A premium event BookMyShow answers "no such event" (404) for twice in a
+  row. The first time, only the date asked for loses its shows.
 - A film missing from the listing for 24 hours. If it comes back sooner, its
   record comes back without a request.
 
-A failed, refused or partial read never removes anything.
+A failed, refused or partial read never removes anything. A stored record
+that is damaged counts as not read: that film is read again, the others are
+not affected.
 
 ## The files, before and after
 

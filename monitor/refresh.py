@@ -58,13 +58,14 @@ LATER = (timedelta(hours=18), timedelta(hours=26))
 IDLE = (timedelta(hours=24), timedelta(hours=28))
 
 #: The queue (:func:`due`, :func:`choose`): a film nothing is known about; then
-#: nearest dates that are missing or too old to show; then nearest dates due a
-#: refresh and further dates never read; then the rest. Inside a tier the
+#: nearest dates that are missing or too old to show; then the date that becomes
+#: a film's nearest at midnight, if it would be missing or too old by then;
+#: then nearest dates due a refresh and further dates never read; then the rest. Inside a tier the
 #: earliest deadline goes first, and a deadline never moves while its part
 #: waits. A further date becomes its film's nearest in a day or two; until
 #: then every :data:`FURTHER_EVERY`-th request goes to whichever further date
 #: has waited longest, so no tier can keep another out for ever.
-NEW_FILM, NEEDED, DUE, REST = range(4)
+NEW_FILM, NEEDED, NEXT, DUE, REST = range(5)
 FURTHER_EVERY = 5
 
 #: How long after it is first wanted a part never read is due.
@@ -318,7 +319,10 @@ def _over_for_today(rec: dict[str, Any], event: str, at: datetime) -> bool:
 def due(rec: dict[str, Any], movie: MovieRef, at: datetime) -> list[Part]:
     """The parts of this film worth a request now, the most urgent first.
     Notes when each unread part was first wanted (``since``)."""
-    near = (window(rec, movie, at) or [""])[0]
+    dates = window(rec, movie, at) or [""]
+    near = dates[0]
+    upcoming = dates[1] if near == _day(at) and len(dates) > 1 else None
+    midnight = (at + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     tomorrow = _day(at + timedelta(days=1))
     never = not rec["events"]
     out = []
@@ -352,6 +356,8 @@ def due(rec: dict[str, Any], movie: MovieRef, at: datetime) -> list[Part]:
             if at < failed + wait:
                 continue
             deadline = max(deadline, failed + wait)
+        if date == upcoming and (read_at is None or midnight - read_at > EXPIRES):
+            tier = NEXT
         out.append(Part(movie.id, event, date, deadline, tier))
     return sorted(out, key=lambda p: (p.tier, p.deadline))
 
@@ -359,7 +365,7 @@ def due(rec: dict[str, Any], movie: MovieRef, at: datetime) -> list[Part]:
 def choose(waiting: list[Part], nth: int) -> Part:
     """The run's ``nth`` request (from 1), of ``waiting`` in queue order."""
     if nth % FURTHER_EVERY == 0:
-        further = [p for p in waiting if p.tier in (DUE, REST)]
+        further = [p for p in waiting if p.tier in (NEXT, DUE, REST)]
         if further and waiting[0].tier != NEW_FILM:
             return min(further, key=lambda p: p.deadline)
     return waiting[0]

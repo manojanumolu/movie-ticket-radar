@@ -975,8 +975,10 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
     """The scheduled sync's detail pass: one request at a time, the most
     urgent (film, event, date) of the whole city next (``monitor.refresh``),
     until the budget is spent, nothing is due, BookMyShow refuses or the
-    shared gate holds. Every answer is stored before the next request, so a
-    stop at any point — a kill included — loses nothing already answered."""
+    shared gate holds. Every answer is written to disk before the next request,
+    so a refusal, a timeout or a crash of the sync loses nothing already
+    answered; the files are committed when it ends (``tools.bms_requests``),
+    so only a runner that disappears takes its last answers with it."""
     from explorer import snapshot as explorer_snapshot
 
     out = _Pass()

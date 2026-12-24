@@ -638,10 +638,9 @@ def test_further_dates_get_their_turn_when_a_run_may_send_only_a_few(make_monito
     for _ in range(4):
         sync(w, monkeypatch)
         assert len(w.calls) == 3
-        asked += w.calls
+        asked += [day > now_ist().strftime("%Y%m%d") for _, day in w.calls]
         advance(monkeypatch, 2)
-    near = now_ist().strftime("%Y%m%d")
-    assert 2 <= sum(day > near for _, day in asked) <= 4
+    assert 2 <= sum(asked) <= 4
 
 
 def test_the_previous_release_is_told_which_dates_were_not_read(make_monitor, monkeypatch):
@@ -675,3 +674,32 @@ def test_a_run_killed_between_the_two_files_reads_the_part_again(make_monitor, m
     monkeypatch.setattr(explorer_snapshot, "save", real)
     sync(w, monkeypatch)
     assert (a.event_code, "20260925") in w.calls or w.calls[0][0] == a.event_code   # … and the part is asked again
+
+
+def test_tomorrow_is_read_before_it_becomes_the_nearest_date(make_monitor, monkeypatch):
+    """Ahead of routine refreshes: at midnight every film's nearest date
+    changes, and one never read left the film without a current listing."""
+    a, b = film(make_monitor, 0), film(make_monitor, 1)
+    w = World([a, b], {m.event_code: {d: [show("AMB", d, "2350")] for d in (TODAY, D1, D2)} for m in (a, b)})
+    sync(w, monkeypatch)
+    now = now_ist()
+    rec = record(a)
+    rec["parts"].pop(f"{a.event_code}|{D1}")
+    rec["parts"].pop(f"{a.event_code}|{D2}")
+    rec["parts"][f"{a.event_code}|{TODAY}"]["read_at"] = to_iso(now - timedelta(hours=13))
+    waiting = refresh.due(rec, a, now)
+    assert (waiting[0].date, waiting[0].tier) == (D1, refresh.NEXT)
+    assert {(p.date, p.tier) for p in waiting[1:]} == {(D2, refresh.DUE), (TODAY, refresh.DUE)}
+    late = {**rec, "parts": {**rec["parts"], f"{a.event_code}|{D1}": {"read_at": to_iso(now)}}}
+    assert D1 not in [p.date for p in refresh.due(late, a, now)]
+
+
+def test_a_showtimes_file_that_cannot_be_written_is_a_failed_run_with_the_catalogue_kept(make_monitor, monkeypatch):
+    def refused(*_a, **_k):
+        raise OSError("synthetic: disk full")
+
+    a, w = two_films(make_monitor)
+    monkeypatch.setattr(explorer_snapshot, "save", refused)
+    result = sync(w, monkeypatch)
+    assert result["failed"] == 1 and result["status"] is not SyncStatus.OK
+    assert entry(a)["listings"][D1]

@@ -263,3 +263,8 @@ def test_a_listed_theatre_is_never_unlisted_by_a_read_that_left_events_out(watch
         checker.TargetResult(DOLBY.key, DOLBY.venue_name, DOLBY.fmt, Availability.THEATRE_NOT_AVAILABLE)])
     checker._keep_theatre_seen(outcome, seen(monitor, at, before))
     assert outcome.results[0].availability is Availability.SHOW_NOT_AVAILABLE
+
+
+def test_an_unreadable_ledger_begins_no_read(at, ledger):  # noqa: F811
+    ledger.write_text("not json")
+    assert allowance.left(at) == 0

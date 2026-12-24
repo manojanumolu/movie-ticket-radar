@@ -44,7 +44,7 @@ again. In this mode each day of each film is one of:
 | partial | some events were read, some not | the showtimes, and that some may be missing |
 | expired | last read more than 30 hours ago | not shown as current |
 | unread | never read | not known yet, never "0 shows" |
-| not on sale | read, and nothing is on sale that day | nothing on sale |
+| not on sale | every event's own list of dates, read in the last 30 hours, leaves the day out | nothing on sale |
 
 The live path below is unchanged and is used by a process that has the gate.
 
@@ -53,7 +53,7 @@ The live path below is unchanged and is used by a process that has the gate.
 Every result names where it came from: **Live** (read in the last 2 minutes), **Cached**
 (served from the 10-minute cache, with its age), **From the catalogue sync** (not live, with
 its read time), or a failure. A partial read (a premium sibling that failed) says so.
-"Sold out" appears only when every seat category BookMyShow returned says so. A listed show
+"Sold out" appears only on a live read, when every seat category BookMyShow returned says so. A listed show
 is never presented as having seats.
 
 ## Safeguards (`explorer/source.py`)
