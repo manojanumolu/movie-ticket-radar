@@ -41,6 +41,7 @@ from platforms import DEFAULT_PLATFORM, enabled_platforms, platform_name
 from config.timezone import IST, now_ist, parse_iso
 from explorer.snapshot import MAX_AGE
 from monitor import policy
+from monitor.allowance import CAP
 from monitor.models import (ANY_FORMAT, Venue, date_codes_between, dedupe, describe_date_codes, is_infinity_vision,
                             is_marvel_title, normalise_format, short_date)
 from ui import catalogue_health
@@ -1011,10 +1012,15 @@ def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int,
     return interval, until, (email or "").strip(), bool(start_now), show_dates
 
 
-def pace_note(interval: int, minutes: int | None) -> None:
+def pace_note(interval: int, minutes: int | None, too_large: int = 0) -> None:
     """Said before a monitor is saved: it will be checked less often than
-    asked. Never a refusal, and the chosen interval is kept."""
-    if minutes is not None:
+    asked, or (``too_large``: the requests a check needs) not at all. Never a
+    refusal, and the chosen interval is kept."""
+    if too_large:
+        st.error(f"This monitor could not be checked. One check would need {too_large} BookMyShow requests, because "
+                 f"this movie is sold as several separate listings, and one run may send {CAP}. Choose fewer show "
+                 "dates, or one monitor for each date.")
+    elif minutes is not None:
         st.warning(f"Checks will probably run about every {minutes} minutes, not every {interval}. This movie is sold "
                    "as several separate listings, each check has to read them all, and the number of requests "
                    "BookMyShow accepts is limited. Fewer show dates or fewer monitors make checks more frequent.")

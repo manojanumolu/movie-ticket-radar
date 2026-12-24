@@ -958,7 +958,8 @@ def _revalidate(monitor: Monitor, at: datetime, read: frozenset[str] = frozenset
     return _ineligible(fresh, monitor, _decision_time(at), read)
 
 
-def _within_budget(groups: list, state: dict[str, MonitorState]) -> tuple[list, list]:
+def _within_budget(groups: list, state: dict[str, MonitorState],
+                   room: int | None = None) -> tuple[list, list]:
     """The reads this tick can afford, most overdue first, and the rest.
 
     Each read costs ``FetchKey.request_count`` BookMyShow requests. Reads
@@ -989,6 +990,10 @@ def _within_budget(groups: list, state: dict[str, MonitorState]) -> tuple[list, 
     if left:
         print(f"[checker] request budget: {len(taken)} read(s) this tick ({spent} requests); "
               f"{len(left)} wait for the next tick", flush=True)
+    if room is not None and spent > room:
+        # Not all of them fit on this runner: whoever waited longest goes
+        # first, or the same one would be left out on every runner.
+        return taken, left
     # Keep the original order among the reads taken, so a tick with room
     # for everything behaves exactly as it always has.
     order = {id(g): i for i, g in enumerate(groups)}
@@ -1261,7 +1266,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     groups = select_for_fetch(running, (m.id for m in due), resolve=with_current_variants)
     if not force and not monitor_id:
         groups = [_narrowed(g, state, at) for g in groups]
-    groups, report.budget_deferred = _within_budget(groups, state)
+    groups, report.budget_deferred = _within_budget(groups, state, allowance.left(at))
     checked_ids = {m.id for g in groups for m in g.monitors}
     deferred_ids = {m.id for g in report.budget_deferred for m in g.monitors}
     for monitor in running:
@@ -1296,13 +1301,16 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                                       f"{fmt_time(pause)}: {pause_reason}; still due)")
             continue
         room = allowance.left(at) if group.movie.platform == "bookmyshow" else None
-        if room is not None and room < group.key.request_count <= allowance.CAP:
+        if room is not None and room < group.key.request_count:
             # Too little of this runner's allowance is left for the whole
             # read. It waits for the next runner, due as before; a smaller
-            # read this tick may still fit.
+            # read this tick may still fit. (One that needs more than any
+            # runner has can never be made: ``reads.too_large`` says so on
+            # the pages, and it no longer uses up the others' requests.)
             why = f"needs {group.key.request_count} requests, {room} left on this runner"
             print(f"[checker] {group.key.label}: {why}", flush=True)
-            report.rate_limited_until = report.rate_limited_until or at + allowance.RECHECK
+            if group.key.request_count <= allowance.CAP:
+                report.rate_limited_until = report.rate_limited_until or at + allowance.RECHECK
             for monitor in group.monitors:
                 report.skipped.append(f"{short_id(monitor.id)} ({why}; still due)")
             continue

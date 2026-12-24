@@ -198,6 +198,17 @@ def test_the_expected_pace_is_said_only_when_it_is_slower(make_monitor, at):
     assert "Expected pace" not in detail.markup(m, state(at), at=at)
 
 
+def test_a_monitor_no_run_could_ever_check_is_named_as_one(make_monitor, at):
+    many = tuple((f"ET{i}", "3D") for i in range(4))
+    m = make_monitor(interval=5, until=at + timedelta(days=1), targets=[ALLU])
+    m = replace(m, movie=replace(m.movie, variants=many), date_codes=["20260926", "20260927", "20260928"])
+    assert reads.too_large(m) == 0                                                 # 15 of 18
+    m = replace(m, date_codes=[*m.date_codes, "20260929"])
+    assert reads.too_large(m) == 20
+    page = detail.markup(m, state(at), at=at, pace=30, too_large=20)
+    assert "Cannot be checked" in page and "needs 20 BookMyShow requests" in page and "Expected pace" not in page
+
+
 # ── diagnostics ───────────────────────────────────────────────────────────
 def test_a_finished_batch_is_not_a_full_catalogue():
     rows = dict(H.diagnostics({"outcome": "complete", "requests_planned": 12, "requests_sent": 9,

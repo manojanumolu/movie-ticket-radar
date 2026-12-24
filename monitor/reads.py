@@ -25,6 +25,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Callable, Iterable, Mapping, Sequence
 
+from monitor.allowance import CAP
 from monitor.models import Availability, Monitor, MovieRef, normalise_format
 from monitor.sharing import SharedFetch, fetch_identity, group_for_fetch
 
@@ -65,17 +66,39 @@ def _without_exclusive(movie: MovieRef) -> MovieRef:
     return replace(movie, variants=tuple(v for v in movie.variants if not _exclusive(v[1])))
 
 
-def _may_narrow(group: SharedFetch, state: Mapping) -> bool:
+def _could_narrow(group: SharedFetch) -> bool:
     return (group.movie.platform == "bookmyshow" and any(_exclusive(v[1]) for v in group.movie.variants)
-            and all(_exact(m) and _settled(m, state.get(m.id)) for m in group.monitors))
+            and all(_exact(m) for m in group.monitors))
+
+
+def _may_narrow(group: SharedFetch, state: Mapping) -> bool:
+    return _could_narrow(group) and all(_settled(m, state.get(m.id)) for m in group.monitors)
+
+
+def _never_whole(group: SharedFetch) -> bool:
+    """More than any runner may send, but not without those events: then the
+    smaller read is the only one there can be."""
+    return (group.key.request_count > CAP and _could_narrow(group)
+            and fetch_identity(_without_exclusive(group.movie), group.date_codes).request_count <= CAP)
+
+
+def too_large(monitor: Monitor, *, resolve: Callable[[MovieRef], MovieRef] | None = None) -> int:
+    """The requests one check of this monitor takes when that is more than a
+    runner may ever send, so that it can never be checked; else 0."""
+    if monitor.movie.platform != "bookmyshow":
+        return 0
+    group = group_for_fetch([monitor], resolve=resolve)[0]
+    cost = group.key.request_count
+    return cost if cost > CAP and not _never_whole(group) else 0
 
 
 def narrowed(group: SharedFetch, state: Mapping, at: datetime) -> SharedFetch:
     """The group with the events that cannot carry what it waits for left
     out, or the group itself when this check must read the whole family."""
-    if not _may_narrow(group, state):
+    never_whole = _never_whole(group)
+    if not never_whole and not _may_narrow(group, state):
         return group
-    if any(_hour(state[m.id].last_check_at.astimezone(at.tzinfo)) != _hour(at) for m in group.monitors):
+    if not never_whole and any(_hour(state[m.id].last_check_at.astimezone(at.tzinfo)) != _hour(at) for m in group.monitors):
         return group
     movie = _without_exclusive(group.movie)
     return replace(group, movie=movie, key=fetch_identity(movie, group.date_codes), narrowed=True)
@@ -105,6 +128,10 @@ def segment_need(monitors: Sequence[Monitor], state: Mapping, at: datetime, end:
             for moment in _due_times(m, last[m.id], at, end):
                 due.setdefault(moment, []).append(m.id)
         full = group.key.request_count
+        if _never_whole(group):
+            full = fetch_identity(_without_exclusive(group.movie), group.date_codes).request_count
+        elif full > CAP:
+            continue                            # never begun: nothing is kept for it
         small = (fetch_identity(_without_exclusive(group.movie), group.date_codes).request_count
                  if _may_narrow(group, state) else full)
         for moment in sorted(due):
@@ -138,4 +165,4 @@ def expected_minutes(monitor: Monitor, others: Iterable[Monitor], at: datetime, 
     return round(monitor.interval_minutes * need / allowance.CAP)
 
 
-__all__ = ["EXCLUSIVE", "expected_minutes", "narrowed", "segment_need"]
+__all__ = ["EXCLUSIVE", "expected_minutes", "narrowed", "segment_need", "too_large"]

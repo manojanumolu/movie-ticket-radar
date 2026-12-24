@@ -268,3 +268,55 @@ def test_a_listed_theatre_is_never_unlisted_by_a_read_that_left_events_out(watch
 def test_an_unreadable_ledger_begins_no_read(at, ledger):  # noqa: F811
     ledger.write_text("not json")
     assert allowance.left(at) == 0
+
+
+@pytest.mark.parametrize("order", ["ab", "ba"])
+def test_two_watches_that_do_not_fit_together_take_turns(watch, monkeypatch, at, ledger, order):  # noqa: F811
+    """4 and 15 requests, 18 a runner: read in stored order, the second was
+    left out on every runner, for ever."""
+    from monitor.state import upsert_monitor
+
+    both = {"a": watch("aaa", variants=FAMILY[:1], dates=("20260926", "20260927")),
+            "b": watch("bbb", variants=FAMILY[:4], dates=("20260926", "20260927", "20260928"))}
+    both["b"] = replace(both["b"], movie=replace(both["b"].movie, event_code="ET00999999"))
+    for name in order:
+        upsert_monitor(both[name], mirror=False)
+    read, clock = [], [at]
+
+    def fetch(movie, dates=None, **_):
+        for _n in range((1 + len(movie.variants)) * len(dates)):
+            assert allowance.spend(allowance.MONITOR, clock[0]) == ""
+        read.append(movie.event_code)
+        return checker.Listing(None, "synthetic failure")
+
+    monkeypatch.setattr(checker, "fetch_listing", fetch)
+    for runner in range(6):
+        ledger.unlink(missing_ok=True)
+        for tick in range(0, 50, 2):
+            clock[0] = at + timedelta(minutes=55 * runner + tick)
+            checker.run_once(at=clock[0], mirror=False)
+    assert read.count("ET00999999") >= 3 and len(read) - read.count("ET00999999") >= 3
+
+
+def test_a_watch_no_runner_can_read_whole_reads_what_it_can(watch, at):
+    """Seven events on three dates: 21 requests, never possible in one run."""
+    monitor = watch(variants=FAMILY[:6], dates=("20260926", "20260927", "20260928"))
+    group = group_for_fetch([monitor])[0]
+    assert group.key.request_count == 21
+    small = reads.narrowed(group, {}, at)                       # also when never checked before
+    assert small.narrowed and small.key.request_count <= allowance.CAP and reads.too_large(monitor) == 0
+    assert need([monitor], {}, at) == 10 * small.key.request_count
+    other = watch(target=replace(DOLBY, fmt="Laser 4K"), variants=FAMILY[:6], dates=monitor.date_codes)
+    assert reads.narrowed(group_for_fetch([other])[0], {}, at).key.request_count == 21
+    assert reads.too_large(other) == 21 and need([other], {}, at) == 0
+
+
+def test_a_watch_that_can_never_be_read_takes_nothing_from_the_others(watch, monkeypatch, at, ledger):  # noqa: F811
+    from monitor.state import upsert_monitor
+
+    upsert_monitor(watch(target=replace(DOLBY, fmt="Laser 4K"), variants=FAMILY[:6],
+                         dates=("20260926", "20260927", "20260928")), mirror=False)
+    asked = []
+    monkeypatch.setattr(checker, "fetch_listing", lambda *a, **k: asked.append(a))
+    report = checker.run_once(at=at, mirror=False)
+    assert asked == [] and allowance.left(at) == allowance.CAP and any("needs 21 requests" in s for s in report.skipped)

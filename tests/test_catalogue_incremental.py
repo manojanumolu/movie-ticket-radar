@@ -703,3 +703,28 @@ def test_a_showtimes_file_that_cannot_be_written_is_a_failed_run_with_the_catalo
     result = sync(w, monkeypatch)
     assert result["failed"] == 1 and result["status"] is not SyncStatus.OK
     assert entry(a)["listings"][D1]
+
+
+def test_an_answer_with_only_a_past_day_is_not_asked_for_on_every_run(make_monitor, monkeypatch):
+    a = film(make_monitor)
+    w = World([a], {a.event_code: {TODAY: [show("LATE", TODAY, "2350")]}})
+    past = build_payload([show("LATE", "20260924", "2350")], bookable_dates=("20260924",), closed_dates=())
+    w.override = {n: FakeResponse(200, past) for n in range(1, 50)}
+    asked = 0
+    for _ in range(6):
+        sync(w, monkeypatch)
+        asked += len(w.calls)
+        advance(monkeypatch, 2)
+    assert asked == 1 and rows(a) == []
+
+
+def test_an_event_that_stays_gone_costs_one_request_a_day(make_monitor, monkeypatch):
+    a, w = three_events(make_monitor)
+    del w.events[SIB[0][0]]
+    asked = []
+    for _ in range(36):
+        sync(w, monkeypatch)
+        asked += [c for c in w.calls if c[0] == SIB[0][0]]
+        assert not (entry(a).get("detail_incomplete") and now_ist().hour not in (0, 1))
+        advance(monkeypatch, 2)
+    assert len(asked) <= 4

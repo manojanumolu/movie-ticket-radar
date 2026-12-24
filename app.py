@@ -904,14 +904,20 @@ def page_home(monitors, states, history, settings) -> None:
             home.foot()
 
 
-def expected_pace(monitors, interval: int, dates: list[str]) -> int | None:
+def expected_pace(monitors, interval: int, dates: list[str]) -> tuple[int | None, int]:
     """How often the monitor being set up can really be checked beside this
-    account's others, when less often than asked (``reads.expected_minutes``)."""
+    account's others, when less often than asked (``reads.expected_minutes``),
+    and what one check needs when that is more than any run may send
+    (``reads.too_large``)."""
     movie = cv.movie(st.session_state.get("movie_id", ""), st.session_state.get("location", ""))
     if movie is None:
-        return None
-    planned = Monitor(movie=movie, targets=[], interval_minutes=interval, date_codes=list(dates), id="")
-    return reads.expected_minutes(planned, monitors, now_ist(), resolve=cv.current_film)
+        return None, 0
+    formats = st.session_state.get("formats", {})
+    targets = [TheatreTarget(venue_code=code, venue_name=code, area="", fmt=fmt)
+               for code in st.session_state.get("theatres", []) for fmt in formats.get(code) or [ANY_FORMAT]]
+    planned = Monitor(movie=movie, targets=targets, interval_minutes=interval, date_codes=list(dates), id="")
+    return (reads.expected_minutes(planned, monitors, now_ist(), resolve=cv.current_film),
+            reads.too_large(planned, resolve=cv.current_film))
 
 
 def wizard(monitors, *, settings: dict) -> None:
@@ -971,7 +977,7 @@ def wizard(monitors, *, settings: dict) -> None:
                 st.info(state_store.CREATE_MESSAGE)
             elif at_limit:
                 st.warning(state_store.LIMIT_MESSAGE.format(limit=state_store.ACTIVE_MONITOR_LIMIT))
-            flow.pace_note(interval, expected_pace(monitors, interval, dates))
+            flow.pace_note(interval, *expected_pace(monitors, interval, dates))
             cta, helper = st.columns([2.2, 1], gap="medium")
             with cta:
                 if st.button("Start monitoring", type="primary", disabled=at_limit or not may_create,

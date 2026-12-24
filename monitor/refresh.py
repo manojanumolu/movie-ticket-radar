@@ -416,6 +416,8 @@ def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
     first = min((s.date_code for s in snapshot.showtimes if s.date_code), default="")
     answered = date or first or (strip[0] if strip else "")
     dates = strip or days
+    if not date and not dates:
+        answered = ""                                      # nothing from today on: known, not unread
     rec["events"][event] = {"at": stamp, "dates": dates,
                             "closed": sorted({d for d in snapshot.closed_dates if d >= today and d not in dates})}
     rec["parts"].pop(f"{event}{SEP}", None)
@@ -455,10 +457,11 @@ def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
 def not_found(rec: dict[str, Any], part: Part, at: datetime) -> bool:
     """BookMyShow answered 404 for a sibling event on one date. Once, only
     that date loses its shows and is asked for again; a second 404 with no
-    answer in between (or nothing ever read) means the event is gone. Returns
+    answer in between (or nothing to lose) means the event is gone. Returns
     whether it is."""
     info = rec["events"].get(part.event)
-    if info is None or info.get("not_found"):
+    if (info is None or info.get("not_found") or not info.get("dates")
+            and not any(part.event in str(r[8]).split(EITHER) for r in _rows(rec))):
         merge_gone(rec, part.event, at)
         return True
     info["not_found"] = to_iso(at)

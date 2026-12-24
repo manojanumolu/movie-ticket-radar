@@ -213,6 +213,27 @@ def test_a_reset_keeps_an_unconfirmed_removal_and_drops_an_unconfirmed_write(bri
     assert [(op["name"], op["max_age"]) for op in bridge.browser.args["ops"]] == [(session.SESSION_STARTED_COOKIE, 0)]
 
 
+def test_a_removal_queued_in_the_run_that_resets_is_kept_too(bridge):
+    session.queue_cookie(session.OAUTH_STATE_COOKIE, "", 0)
+    bridge.state[session.RESET_FLAG] = True
+    session.apply_pending_reset()
+    session.run_bridge()
+    assert [op["name"] for op in bridge.browser.args["ops"]] == [session.OAUTH_STATE_COOKIE]
+
+
+def test_a_clock_that_steps_back_confirms_nothing_early(bridge, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(session.time, "time", lambda: clock[0])
+    session.queue_cookie(session.COOKIE, "a", 3600)
+    session.run_bridge()
+    bridge.browser.after_run()
+    session.run_bridge()
+    clock[0] = 990.0
+    session.queue_cookie(session.COOKIE, "b", 3600)
+    session.run_bridge()                              # the browser has only answered for "a"
+    assert bridge.state[session.BRIDGE_UNACKED_KEY]
+
+
 def test_a_session_reset_forgets_the_nonce():
     assert session.BRIDGE_NONCE_KEY not in session.RESET_KEEPS
 

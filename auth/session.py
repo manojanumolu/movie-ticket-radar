@@ -200,7 +200,8 @@ def apply_pending_reset(*, keep: frozenset[str] = RESET_KEEPS) -> bool:
         return False
     # A cookie removal the browser has not confirmed still has to happen; a
     # write of the last person's never does.
-    clears = [op for op in st.session_state.get(BRIDGE_UNACKED_KEY) or () if int(op.get("max_age") or 0) <= 0]
+    clears = [op for key in (BRIDGE_UNACKED_KEY, BRIDGE_OPS_KEY) for op in st.session_state.get(key) or ()
+              if int(op.get("max_age") or 0) <= 0]
     for key in list(st.session_state.keys()):
         if key not in keep and key != "page":
             del st.session_state[key]
@@ -555,7 +556,9 @@ def run_bridge(*, signal: str = "") -> dict | None:
         # rather than taken for the last one. Re-sending a batch the frame
         # has not acknowledged keeps its nonce — the frame either never had it
         # (a replacement frame is handed it on mount) or already did it.
-        st.session_state[BRIDGE_NONCE_KEY] = time.time()
+        # Always later than the last, also when the server's clock steps back.
+        last = st.session_state.get(BRIDGE_NONCE_KEY, 0)
+        st.session_state[BRIDGE_NONCE_KEY] = max(time.time(), last + 0.001)
         if fresh:
             st.session_state[BRIDGE_BATCH_KEY] = st.session_state[BRIDGE_NONCE_KEY]
     if ops:
