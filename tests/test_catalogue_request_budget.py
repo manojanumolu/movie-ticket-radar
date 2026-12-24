@@ -128,7 +128,7 @@ def test_the_first_budgeted_run_plans_no_more_than_the_starting_budget(make_moni
     # Never detailed, each is costed at the full three-date sweep.
     assert len(p.reads) == catalogue.BUDGET_START // 3 and result["planned"] == catalogue.BUDGET_START
     assert result["waiting"] == 40 - len(p.reads)
-    assert record()["request_budget"] == catalogue.BUDGET_START + catalogue.BUDGET_STEP
+    assert record()["request_budget"] == min(catalogue.BUDGET_START + catalogue.BUDGET_STEP, catalogue.BUDGET_MAX)
 
 
 def test_films_that_wait_keep_their_stored_detail_untouched(make_monitor, monkeypatch):
@@ -162,7 +162,7 @@ def test_the_budget_grows_while_bookmyshow_answers_and_never_passes_its_cap(make
         sync(p, monkeypatch)
         budgets.append(record()["request_budget"])
         advance(monkeypatch, 6)
-    assert budgets[0] == catalogue.BUDGET_START + catalogue.BUDGET_STEP
+    assert budgets[0] == min(catalogue.BUDGET_START + catalogue.BUDGET_STEP, catalogue.BUDGET_MAX)
     assert max(budgets) <= catalogue.BUDGET_MAX and budgets == sorted(budgets)
 
 
@@ -281,14 +281,14 @@ def test_a_provisional_read_is_retried_at_the_next_run_whatever_its_age(make_mon
 
 def test_rotation_reaches_every_film_and_reads_none_twice_before_all_are_read(make_monitor, monkeypatch):
     """41 films, the budget starting small: films are first read in queue
-    order — none waits behind a film read again — and all are read within a
-    day and a half. A budget's leftover that no unread film fits may refresh
+    order — none waits behind a film read again — and all are read within
+    seven slots (14 h at the two-hour schedule). A budget's leftover that no unread film fits may refresh
     a cheaper film already due (it delays no unread one: those go first
     next run)."""
     movies = films(make_monitor, 41)
     p = Counted(movies)
     seen: list[str] = []
-    for _ in range(6):                                               # six slots, 36 h
+    for _ in range(7):                                               # seven slots
         sync(p, monkeypatch)
         seen += p.reads
         advance(monkeypatch, 6)
@@ -397,7 +397,9 @@ def test_a_film_refused_as_the_run_s_first_still_rotates_back(make_monitor, monk
     assert p.reads[0] == movies[1].title
 
 
-def test_after_a_refusal_the_budget_holds_at_what_was_answered_before_probing():
+def test_after_a_refusal_the_budget_holds_at_what_was_answered_before_probing(monkeypatch):
+    # The learning itself, measured without the hard cap (tested below).
+    monkeypatch.setattr(catalogue, "BUDGET_MAX", 160)
     limit, ceiling, clean = catalogue.next_budget(26, 24, throttled=True, waiting=31, accepted=21)   # run #242
     assert (limit, ceiling, clean) == (19, 19, 0)                    # 21 answered, REFUSAL_MARGIN under
     budgets = []
@@ -575,3 +577,20 @@ def test_twelve_syncs_on_the_production_catalogue_reach_every_film_fairly(make_m
     assert all(reads.values()) and first_full_round is not None      # every film had a turn
     assert max(reads.values()) - min(reads.values()) <= 2            # no film monopolises the queue
     assert sum(r[4] for r in rows[4:]) <= 2                          # the held budget rarely meets the limit again
+
+
+def test_no_run_ever_plans_past_the_hard_cap():
+    """23 Dec 2026: clean runs had probed the learned limit up to 22,
+    BookMyShow refused the 21st detail request and paused for 24 hours. The
+    cap holds whatever the learning, the ceiling or a stored record says."""
+    assert catalogue.BUDGET_MAX == 18
+    limit, ceiling, clean = catalogue.next_budget(26, 24, throttled=True, waiting=31, accepted=21)
+    assert limit <= 18 and ceiling <= 18
+    for _ in range(40):                                              # clean runs that keep probing
+        limit, ceiling, clean = catalogue.next_budget(limit, limit, throttled=False, waiting=20,
+                                                      ceiling=ceiling, clean_runs=clean)
+        assert limit <= 18
+    assert catalogue.next_budget(18, 18, throttled=False, waiting=5)[0] == 18      # never refused
+    at = catalogue.now_ist()
+    stored = {"request_budget": 22, "request_ceiling": 22, "at": (at - timedelta(hours=3)).isoformat()}
+    assert catalogue.plan_budget(stored, at)[0] == 18                 # the 23 Dec record, read back

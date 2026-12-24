@@ -43,6 +43,7 @@ from config import readonly
 from config.timezone import fmt_time, now_ist
 from monitor.changes import Change, apply_outcome, detect_changes, mark_notified
 from monitor.discovery import DiscoveryReport, discover_siblings, pin_stored_identity, watch_identity
+from monitor import allowance
 from monitor import failure_alerts
 from monitor import ratelimit
 from monitor.models import (
@@ -1179,11 +1180,20 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     # on the first tick after it. The shared document is read once, and only
     # when a BookMyShow read is about to happen: an idle tick costs nothing.
     pause, pause_reason = None, ""
+    watched = [m for m in running if m.movie.platform == "bookmyshow"]
+    if not dry_run:
+        # What these monitors need of the runner's shared request allowance;
+        # the catalogue sync beside this segment may use only the rest.
+        allowance.reserve(allowance.needed_for(
+            watched, lambda m: policy.request_cost(m, with_current_variants(m.movie).variant_codes)), at)
     if any(m.movie.platform == "bookmyshow" for m in due):
         gate = ratelimit.install(clock=lambda: _decision_time(at))
         # The tick's permit: a write to the shared cooldown (a store that
         # cannot record a pause is never requested past), then the state.
+        gate.role = allowance.MONITOR
         held = gate.begin(at)
+        if held is None and not force and not monitor_id:
+            held = allowance.pace(at)
         if held is not None:
             pause, pause_reason = held
             report.rate_limited_until = pause

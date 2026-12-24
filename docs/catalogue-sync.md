@@ -121,3 +121,20 @@ comes. The PARTIAL message says so.
 This change adds no IP, account or identity rotation and no concurrency
 to get round the limit. Reads stay sequential, on one runner, at a slower
 pace.
+
+## One allowance per runner
+
+BookMyShow answers about 20 showtime requests from one runner and refuses the
+next with a one-day `Retry-After`, which pauses every monitor. (Worker logs,
+14–23 December 2026. City listings were not part of that count.) The sync and
+the monitoring segment share a runner, so `monitor/allowance.py` keeps one
+ledger for both, capped at 18:
+
+- Monitors come first. The sync uses only what the running monitors' own
+  intervals leave, and refreshes the city listing even when that is nothing.
+- Monitors that fit keep their exact interval: one request per check fits at
+  5 and 10 minutes.
+- Monitors that need more are spread over the 50-minute segment. A 2-minute
+  watch at one request per check runs about every 3 minutes.
+- A segment is never cut short to reach a new runner, and the shared pause
+  and `Retry-After` are obeyed as before.

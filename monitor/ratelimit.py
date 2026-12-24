@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import Callable
 
 from config import readonly
+from monitor import allowance
 from platforms import request_gate as rg
 from platforms.base import PlatformRateLimited
 from platforms.request_gate import (  # noqa: F401 - re-exported: one vocabulary for callers
@@ -155,6 +156,9 @@ class SharedGate:
         #: that met it, then decided again (the catalogue sync sets it; the
         #: worker keeps 0: a held tick simply ends). Only ever waits.
         self.hold_wait = timedelta(0)
+        #: Whose requests these are in this runner's allowance
+        #: (``monitor.allowance``): the worker's checks, the sync, or other.
+        self.role = allowance.OTHER
         #: Requests this gate authorised, and BookMyShow answers 200 it was
         #: told of: what was actually sent and answered, for accounting.
         self.sent = 0
@@ -326,6 +330,13 @@ class SharedGate:
             view = self.last_view
         return hold_of(view, now, self.owner)
 
+    def _spend(self, now: datetime) -> None:
+        """One request from this runner's allowance, or held: BookMyShow
+        would refuse the one after it and pause everyone for a day."""
+        held = allowance.spend(self.role, now)
+        if held:
+            raise self._refuse(now, now + allowance.RECHECK, held)
+
     # -- the RequestGate protocol -------------------------------------------
     def before_request(self, platform: str) -> None:
         if platform != rg.PLATFORM:
@@ -340,6 +351,7 @@ class SharedGate:
                     raise self._unverified(now, exc) from None
                 decision = decide(view, now, self.owner)
                 if decision.action == "allow":
+                    self._spend(now)
                     self.sent += 1
                     return
                 if decision.action == "hold":
@@ -364,6 +376,7 @@ class SharedGate:
                 except GateUnverified as exc:
                     raise self._unverified(now, exc) from None
                 if granted(stored, decision):
+                    self._spend(now)
                     self.sent += 1
                     if decision.reason == "recovery probe":
                         print(f"[ratelimit] recovery probe by {self.owner}: one BookMyShow request "

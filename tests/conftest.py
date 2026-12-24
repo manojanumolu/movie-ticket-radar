@@ -38,6 +38,9 @@ def isolated_marker_state(tmp_path, monkeypatch):
     # The shared gate's job-local spool of unpublished 429s: per test, never
     # the runner's real RUNNER_TEMP (child processes inherit it).
     monkeypatch.setenv("TICKETRADAR_GATE_SPOOL", str(tmp_path / "gate-spool.json"))
+    # The runner's request allowance: off unless a test turns it on, also when
+    # the suite itself runs in Actions.
+    monkeypatch.setenv("TICKETRADAR_ALLOWANCE_LEDGER", "off")
 
 
 @pytest.fixture(autouse=True)

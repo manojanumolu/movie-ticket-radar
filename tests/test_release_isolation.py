@@ -111,6 +111,10 @@ MONITOR_SAVE_ERRORS = ["ui/save_errors.py"]
 #: The Home rail's live panel wakes every minute and reads only monitors due a
 #: check (ui/live_poll.py; app.py is listed above). Display only.
 LIVE_PANEL_POLLING = ["ui/live_poll.py"]
+#: One allowance of BookMyShow showtime requests per runner, shared by its
+#: monitors and the catalogue sync, spent at the gate (monitor/allowance.py;
+#: ratelimit, checker, discovery and catalogue are listed above).
+RUNNER_ALLOWANCE = ["monitor/allowance.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -122,7 +126,8 @@ def test_production_runtime_files_match_the_baseline():
                              + ALLU_FAILURE_ALERTS + MONITOR_WATCHDOG
                              + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR + HISTORICAL_ALERTS
                              + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD + TWO_MINUTE_INTERVAL
-                             + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING), changed
+                             + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING
+                             + RUNNER_ALLOWANCE), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():

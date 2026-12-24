@@ -27,6 +27,7 @@ from typing import Any, Callable
 
 from config.store import load_catalogue, save_catalogue
 from config.timezone import now_ist, parse_iso, to_iso
+from monitor import allowance
 from monitor.models import (
     Availability,
     MovieRef,
@@ -64,7 +65,12 @@ DETAIL_DELAY = 4.0
 BUDGET_START = 18
 BUDGET_STEP = 8
 BUDGET_MIN = 8
-BUDGET_MAX = 160
+#: Hard cap, whatever the learning says: BookMyShow answers about 20
+#: showtime requests per runner and refuses the next for a day (``CAP`` in
+#: ``monitor.allowance``, which the monitors on the same runner share). On
+#: 23 Dec 2026 clean runs had probed the learned limit up to 22 and brought
+#: on a 24-hour pause.
+BUDGET_MAX = allowance.CAP
 
 #: After a refusal the budget is set to what that run had answered — the
 #: limit BookMyShow just showed (runs #239, #242: 21 and 20 detail requests
@@ -653,8 +659,18 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     budget, cooldown_until = (plan_budget(_sync_record(region_slug, platform), started)
                               if budgeted else (None, None))
 
+    #: This runner's allowance is shared with the monitors it is checking,
+    #: which come first: plan only what they leave.
+    room = allowance.room_for_sync(started) if budget and platform == "bookmyshow" else None
+    limited = room is not None and room < budget
+    if limited:
+        say(f"request budget {budget} reduced to {room}: this runner's allowance is shared with the "
+            "running monitors")
+        budget = room
+
     try:
-        movies = provider.list_movies(region_slug)
+        with allowance.uncounted():
+            movies = provider.list_movies(region_slug)
     except PlatformBlocked as exc:
         say(f"blocked: {exc}")
         _record_sync(region_slug, SyncStatus.BLOCKED, str(exc), mirror=mirror, platform=platform)
@@ -766,7 +782,10 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         queued = (lambda e: _needs_refresh(e, started)) if budgeted else (
             lambda e: not is_detailed(e) or is_stale(e))
         pending = sorted((e for e in entries if queued(e)), key=_pending_order)[:detail_limit]
-        if budget == 0:
+        if budget == 0 and limited:
+            waiting = len(pending)
+            pending = []
+        elif budget == 0:
             waiting = len(pending)
             say(f"detail refresh paused until {to_iso(cooldown_until)[:16]} (cooldown after BookMyShow "
                 f"rate-limited a sync); {waiting} movie(s) waiting, stored detail kept")
@@ -893,7 +912,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     if budgeted and detail:
         current = {movie_from_entry(e).id: e for e in list_entries(region_slug, platform)}
         overdue = sum(_overdue(current.get(movie_from_entry(e).id, e), finished) for e in entries)
-    paused = budget == 0 and waiting > 0
+    paused = budget == 0 and waiting > 0 and not limited
     #: Every planned detail read was carried out (a budget's backlog is
     #: planned for later runs and does not make a run incomplete); an
     #: interrupted, refused, failed or partly read pass, or a cooldown run
@@ -922,11 +941,11 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
             clean_runs = int(previous.get("ceiling_clean_runs") or 0)
         except (TypeError, ValueError):
             ceiling, clean_runs = None, 0
-        if budget:
+        if budget and (throttled or not limited):
             following, ceiling, clean_runs = next_budget(
                 budget, used, throttled=throttled, waiting=waiting, accepted=accepted,
                 ceiling=ceiling, clean_runs=clean_runs)
-        else:   # a cooldown run reads nothing: the budget it found stands
+        else:   # a cooldown run, or one the monitors left little room: the budget it found stands
             following = plan_budget({**previous, "rate_limited_at": None}, finished)[0]
         extra = {
             "request_budget": following,
@@ -1053,6 +1072,9 @@ class _RequestCounts:
         self._sent0 = self.gate.sent if self.gate is not None else 0
         self._ok0 = self.gate.ok if self.gate is not None else 0
         self._wait0 = self.gate.hold_wait if self.gate is not None else None
+        self._role0 = self.gate.role if self.gate is not None else None
+        if self.gate is not None:
+            self.gate.role = allowance.SYNC
         if self.gate is not None and budgeted:
             self.gate.hold_wait = max(self.gate.hold_wait, HELD_WAIT_MAX)
 
@@ -1070,6 +1092,7 @@ class _RequestCounts:
     def close(self) -> None:
         if self.gate is not None and self._wait0 is not None:
             self.gate.hold_wait = self._wait0
+            self.gate.role = self._role0
 
 
 def snapshot_rate_limited(snapshot: Snapshot) -> bool:

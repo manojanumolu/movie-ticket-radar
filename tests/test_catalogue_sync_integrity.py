@@ -140,7 +140,7 @@ def test_a_long_pause_at_the_first_film_sends_nothing_and_changes_no_budget(make
     rec = record()
     catalogue._record_sync("hyderabad", SyncStatus.OK, "", movie_count=4, mirror=False,
                            extra={**{k: rec.get(k) for k in catalogue.CARRIED},
-                                  "request_budget": 30, "request_ceiling": 30})
+                                  "request_budget": 16, "request_ceiling": 16})
     seed(rg.Cooldown(until=gate_clock.at + timedelta(days=1), strikes=1, open=True,
                      last_429_at=gate_clock.at, pause_s=86400.0, reason="HTTP 429; Retry-After 86400s"))
     monkeypatch.setattr(catalogue, "_needs_refresh", lambda e, at: True)     # every film due
@@ -149,7 +149,7 @@ def test_a_long_pause_at_the_first_film_sends_nothing_and_changes_no_budget(make
     assert p.session.calls == []                                            # nothing sent
     assert result["status"] is SyncStatus.PARTIAL and result.get("held") and result["deferred"] == 4
     rec = record()
-    assert (rec["request_budget"], rec["request_ceiling"]) == (30, 30)      # unchanged
+    assert (rec["request_budget"], rec["request_ceiling"]) == (16, 16)      # unchanged
     assert not rec.get("rate_limited_at")                                   # no catalogue cooldown
     assert "rate-limit gate held" in rec["message"]
     for m in movies:
