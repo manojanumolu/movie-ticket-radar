@@ -64,7 +64,13 @@ DETAIL_DELAY = 4.0
 BUDGET_START = 18
 BUDGET_STEP = 8
 BUDGET_MIN = 8
-BUDGET_MAX = 160
+#: Hard cap, whatever the learning says. BookMyShow has refused the 21st
+#: detail request of a run three times (runs #239, #242 and the 23 Dec 2026
+#: sync, which had probed its learned limit up to 22 after clean runs and
+#: brought on a 24-hour pause). 18 detail requests plus the city listing stay
+#: two under that; nothing — clean runs, ceiling probes, a stored record —
+#: raises a run above it.
+BUDGET_MAX = 18
 
 #: After a refusal the budget is set to what that run had answered — the
 #: limit BookMyShow just showed (runs #239, #242: 21 and 20 detail requests
