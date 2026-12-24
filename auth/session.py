@@ -454,7 +454,8 @@ def _cookie_jar() -> dict[str, str]:
 BRIDGE_JAR_KEY = "auth_bridge_jar"
 BRIDGE_RUNS_KEY = "auth_bridge_runs"
 BRIDGE_OPS_KEY = "auth_cookie_ops"
-#: Cookie writes handed to a frame that has not answered yet. A frame that
+#: Cookie writes no frame has confirmed yet (its answer names the batch it
+#: carried out, by nonce). They are sent again until one does. A frame that
 #: never loaded never carried them out, so they go to its replacement too —
 #: otherwise a retry would lose the Google ``state`` cookie and that sign-in
 #: would end in a mismatch. Server-side, and not kept across a session reset.
@@ -545,12 +546,17 @@ def run_bridge(*, signal: str = "") -> dict | None:
         # has not acknowledged keeps its nonce — the frame either never had it
         # (a replacement frame is handed it on mount) or already did it.
         st.session_state[BRIDGE_NONCE_KEY] = time.time()
+    if ops:
+        # Before the frame is drawn: a run that is cut short here has still
+        # not lost the writes.
+        st.session_state[BRIDGE_UNACKED_KEY] = ops
+    nonce = st.session_state.get(BRIDGE_NONCE_KEY, 0)
     try:
         value = _bridge_component()(
             ops=ops,
             names=[COOKIE, SESSION_STARTED_COOKIE, OAUTH_STATE_COOKIE],
             signal=signal,
-            nonce=st.session_state.get(BRIDGE_NONCE_KEY, 0),
+            nonce=nonce,
             key=bridge_key(),
             default=None,
         )
@@ -558,15 +564,18 @@ def run_bridge(*, signal: str = "") -> dict | None:
         print(f"[auth] bridge unavailable: {type(exc).__name__}", flush=True)
         value = None
     if isinstance(value, dict):
-        st.session_state.pop(BRIDGE_UNACKED_KEY, None)
+        # The value may be an answer to an earlier render: the frame names the
+        # batch it carried out. A write is done only once it says so — a quick
+        # second run replaces the first one's render, and the write would be
+        # gone with it (a sign-in the browser never remembered, 24 Dec 2026).
+        if value.get("nonce", nonce) == nonce:
+            st.session_state.pop(BRIDGE_UNACKED_KEY, None)
         st.session_state[BRIDGE_JAR_KEY] = value
         if not answered_before:
             _log_bridge_answered()
         return value
     # Anything else — nothing yet, or something that is not the bridge's own
     # shape — is no answer. It never counts as a session, or as "no session".
-    if ops:
-        st.session_state[BRIDGE_UNACKED_KEY] = ops
     return None
 
 
