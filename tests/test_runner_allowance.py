@@ -429,3 +429,40 @@ def test_the_ledger_is_off_outside_a_runner(monkeypatch, at):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     assert allowance.spend("monitor", at) is None and allowance.left(at) is None
     assert allowance.room_for_sync(at) is None and allowance.events(at) is None
+
+
+@pytest.mark.parametrize("read", ["showtimes", "listing"])
+def test_a_redirect_is_not_followed(read):
+    """The HTTP library would follow up to 30 of them, each a request that
+    nobody counted."""
+    from requests.adapters import BaseAdapter
+    from requests.models import Response
+
+    from platforms import http
+    from platforms.base import PlatformError
+    from platforms.bookmyshow import BookMyShowProvider, region_for
+
+    sent = []
+
+    class Moved(BaseAdapter):
+        def send(self, request, **_kwargs):
+            sent.append(request.url)
+            answer = Response()
+            answer.status_code, answer.url, answer.request = 302, request.url, request
+            answer.headers["Location"] = "https://in.bookmyshow.com/elsewhere"
+            return answer
+
+        def close(self):
+            pass
+
+    session = http.build_session()                  # the real one, on a wire that goes nowhere
+    session.mount("https://", Moved())
+    provider = BookMyShowProvider(session=session, sleeper=lambda _s: None)
+    gate = ratelimit.install()
+    with pytest.raises(PlatformError):
+        if read == "listing":
+            provider.list_movies("hyderabad")
+        else:
+            provider._get("ET00000001", "", region_for("hyderabad"))
+    assert len(sent) == gate.sent == (3 if read == "listing" else 1)
+    assert not any("elsewhere" in url for url in sent)

@@ -27,8 +27,17 @@ class HttpSession(Protocol):
             params: dict[str, Any] | None = ..., timeout: int | float = ...) -> Any: ...
 
 
+class _Session(requests.Session):
+    """One call, one request. A redirect is not followed: each step would be
+    a request nobody counted (``monitor.allowance``), perhaps to another
+    site. It is an answer that cannot be used, never "no tickets"."""
+
+    def request(self, method, url, *args, **kwargs):
+        return super().request(method, url, *args, **{**kwargs, "allow_redirects": False})
+
+
 def build_session() -> HttpSession:
-    session = requests.Session()
+    session = _Session()
     session.headers["User-Agent"] = USER_AGENT
     return session
 
