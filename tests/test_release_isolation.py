@@ -115,6 +115,18 @@ LIVE_PANEL_POLLING = ["ui/live_poll.py"]
 #: monitors and the catalogue sync, spent at the gate (monitor/allowance.py;
 #: ratelimit, checker, discovery and catalogue are listed above).
 RUNNER_ALLOWANCE = ["monitor/allowance.py"]
+#: The incremental catalogue (monitor/refresh.py: one event and date at a
+#: time), what the monitors really need of a runner's requests
+#: (monitor/reads.py) and catalogue ageing counted when a page is drawn
+#: (ui/catalogue_health.py). catalogue, checker, sharing, snapshot, source and
+#: the pages are listed above. No workflow, rule or adapter change.
+CATALOGUE_RECOVERY = ["monitor/refresh.py", "monitor/reads.py", "ui/catalogue_health.py",
+                      "ui/catalogue_view.py", "ui/theme.py"]
+
+#: Streamlit and Pillow (CVE-2026-137940, no fixed release on 24 Dec 2026) are
+#: no longer installed on the runner that holds the production credentials
+#: (tests/test_worker_dependencies.py). No other pin changed.
+WORKER_WITHOUT_PAGE_PACKAGES = ["ci/requirements-worker.lock"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -127,7 +139,7 @@ def test_production_runtime_files_match_the_baseline():
                              + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR + HISTORICAL_ALERTS
                              + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD + TWO_MINUTE_INTERVAL
                              + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING
-                             + RUNNER_ALLOWANCE), changed
+                             + RUNNER_ALLOWANCE + CATALOGUE_RECOVERY + WORKER_WITHOUT_PAGE_PACKAGES), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():

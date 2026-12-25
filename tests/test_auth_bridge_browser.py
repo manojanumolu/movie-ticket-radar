@@ -138,7 +138,12 @@ def in_app(tab) -> bool:
 
 
 def on_recovery(tab) -> bool:
-    return tab.get_by_text("We couldn't restore your session").count() > 0
+    """The whole recovery screen: its words *and* its button. They are two
+    elements the browser receives one after the other, so a test that waited
+    for the title alone could look for the button a moment before it was
+    drawn (seen twice on a loaded machine, 24 Dec 2026)."""
+    return (tab.get_by_text("We couldn't restore your session").count() > 0
+            and tab.get_by_role("button", name="Try again").is_visible())
 
 
 def on_beat(tab) -> bool:

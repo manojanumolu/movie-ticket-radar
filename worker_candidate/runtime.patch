@@ -323,7 +323,7 @@ index fc483a0..0595e3e 100644
          if group.shared:
              print(f"[checker] one read for {len(group.monitors)} monitors "
                    f"({len(group.subscribers)} account(s)) — {group.key.label}")
-@@ -1288,6 +1370,16 @@
+@@ -1303,6 +1385,18 @@
              # bookkeeping — is this monitor's problem this tick, and the
              # next monitor is still checked.
              try:
@@ -331,6 +331,8 @@ index fc483a0..0595e3e 100644
 +                    claim = claims.get(monitor.id)
 +                    if claim is not None:
 +                        outcome = outcome_for(monitor, listing, at=at)
++                        if group.narrowed:
++                            _keep_theatre_seen(outcome, state[monitor.id])
 +                        completed = execution.finish(monitor, claim, outcome)
 +                        if completed is not None:
 +                            state[monitor.id], changes = completed
@@ -339,7 +341,7 @@ index fc483a0..0595e3e 100644
 +                    continue
                  if _check_one(monitor, listing, state, report, at=at, mirror=mirror,
                                notifier=notifier, carry=carry, dry_run=dry_run, read=read,
-                               defer_validation=defer_validation):
+                               defer_validation=defer_validation, whole=not group.narrowed):
 @@ -1299,7 +1391,7 @@
                  print(f"::warning::monitor {short_id(monitor.id)} could not be processed this tick "
                        f"({type(exc).__name__}); the others continue", flush=True)

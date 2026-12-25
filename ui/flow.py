@@ -38,10 +38,13 @@ from config import seat_sections
 from config.locations import LOCATIONS, enabled_locations, get_location
 from config.theatre_capabilities import format_aliases, premium_formats
 from platforms import DEFAULT_PLATFORM, enabled_platforms, platform_name
-from config.timezone import IST, now_ist
+from config.timezone import IST, now_ist, parse_iso
+from explorer.snapshot import MAX_AGE
 from monitor import policy
+from monitor.allowance import CAP
 from monitor.models import (ANY_FORMAT, Venue, date_codes_between, dedupe, describe_date_codes, is_infinity_vision,
                             is_marvel_title, normalise_format, short_date)
+from ui import catalogue_health
 from ui import catalogue_view as cv
 from ui import components as C
 
@@ -393,7 +396,7 @@ def step_movie() -> bool:
 
     catalogue = cv.view(location.slug)
     state = catalogue.sync
-    C.catalogue_banner(state["status"].value, state["message"], ago(state["at"]),
+    C.catalogue_banner(*catalogue_health.banner(state, catalogue_health.health(catalogue)), ago(state["at"]),
                        len(catalogue.movies))
 
     if not catalogue.movies:
@@ -514,15 +517,27 @@ def _set_show_all(value: bool) -> None:
     st.session_state["show_all_theatres"] = value
 
 
-def _theatre_label(venue: Venue, city: str, listed: bool) -> str:
+def _theatre_label(venue: Venue, city: str, listed: bool, unsure: bool = False) -> str:
     """What the theatre search shows: name · area · status or premium format."""
     parts = [venue.name, venue.area or city]
     if not listed:
-        parts.append("Coming soon")
+        parts.append(C.UNCONFIRMED if unsure else "Coming soon")
     shown = venue.formats if listed else premium_formats(venue.code)
     if shown:
         parts.append(shown[0])
     return " · ".join(parts)
+
+
+def part_unread(entry: dict | None, dates: list[str]) -> bool:
+    """Is part of this film's listing unread, or read too long ago to go by —
+    anywhere the catalogue covers, or on the chosen dates? Then a theatre
+    not seen for it may be selling it all the same, and the pages must not
+    say otherwise."""
+    entry = entry or {}
+    pending = set(entry.get("pending_dates") or ())
+    read_at = parse_iso(entry.get("resolved_at"))
+    return bool(entry.get("detail_incomplete") or read_at is None or now_ist() - read_at > MAX_AGE
+                or (pending & set(dates) if dates else pending))
 
 
 def step_theatres() -> list[Venue]:
@@ -534,14 +549,12 @@ def step_theatres() -> list[Venue]:
 
     catalogue_view = cv.view(slug)
     entry = catalogue_view.by_id.get(movie.id, {})
-    incomplete = entry.get("detail_incomplete") or (
-        not entry.get("resolved_at") and catalogue_view.sync["status"].value == "PARTIAL"
-    )
 
     # Every theatre the catalogue holds for *this* movie — the whole film,
     # every format, nothing added and nothing left out. When show dates were
     # chosen (a return from the last step), "listed" means listed on them.
     dates = list(st.session_state.get("show_dates", []))
+    incomplete = part_unread(entry, dates)
     venues = cv.venues(movie.id, slug)
     not_on_dates = cv.coming_soon_codes(movie.id, slug, [v.code for v in venues], dates) if dates else set()
     venues = [v for v in venues if v.code not in not_on_dates]
@@ -557,7 +570,9 @@ def step_theatres() -> list[Venue]:
                   icon=":material/done_all:", on_click=_select_all, args=(venues,),
                   help="Select every theatre showing this movie (again to clear)")
     if incomplete:
-        st.warning("The latest theatre details are incomplete. Some theatres or formats may be missing.")
+        st.warning("This movie's theatre details are incomplete: part of its listing hasn't been read lately, so some "
+                   "theatres or formats may be missing. "
+                   "You can still pick a theatre: the monitor reads BookMyShow itself.")
     if not venues and not directory:
         problem = st.session_state.get("detail_problem", "")
         if problem:
@@ -584,7 +599,7 @@ def step_theatres() -> list[Venue]:
     C.html('<div class="tr-field-label">Search theatres</div>')
     st.selectbox(
         "Search theatres", search_codes, index=None,
-        format_func=lambda c: _theatre_label(by_code[c], movie.city, c in listed_codes),
+        format_func=lambda c: _theatre_label(by_code[c], movie.city, c in listed_codes, incomplete),
         key=f"theatre_query_{nonce}", placeholder=f"Search theatres in {movie.city}…",
         label_visibility="collapsed", filter_mode="contains",
         on_change=_pick_from_search, args=(nonce, venues),
@@ -603,7 +618,7 @@ def step_theatres() -> list[Venue]:
                 f"Select {match.venue.name}" if match.released else f"Watch {match.venue.name} for release")
             pick(f"feat_{match.venue.code}", label,
                  lambda m=match, is_sel=is_sel: C.featured_tile(
-                     m.pick.name, m.pick.area, m.venue, is_sel, released=m.released),
+                     m.pick.name, m.pick.area, m.venue, is_sel, released=m.released, unsure=incomplete),
                  on_click=_toggle_theatre, args=(match.venue.code, venues))
 
     # ── the full list: behind "View all" when it is long ─────────────────
@@ -614,7 +629,8 @@ def step_theatres() -> list[Venue]:
     show_all = st.session_state.get("show_all_theatres", False) or len(venues) <= VIEW_ALL_THRESHOLD
     if not venues:
         C.rule("All theatres · 0")
-        st.caption(f"No theatre has listed **{movie.title}** yet — pick the ones you want "
+        st.caption((f"The theatres for **{movie.title}** haven't been read lately" if incomplete else
+                    f"No theatre has listed **{movie.title}** yet") + " — pick the ones you want "
                    "watched, above, and we'll tell you the moment tickets open.")
     elif not show_all:
         with st.container(key="trviewall"):
@@ -647,7 +663,7 @@ def step_theatres() -> list[Venue]:
             with column:
                 pick(f"th_{venue.code}", "Selected ✓",
                      lambda v=venue: C.theatre_row(v.name, v.area, list(premium_formats(v.code)), True, v.abbr,
-                                                   featured=v.code in featured_codes, coming=True),
+                                                   featured=v.code in featured_codes, coming=True, unsure=incomplete),
                      on_click=_toggle_theatre, args=(venue.code, venues))
 
     picked = cv.selected_venues(movie.id, slug, chosen)
@@ -745,7 +761,7 @@ def step_formats(venues: list[Venue], coming: set[str] | None = None,
                  capable: dict[str, tuple[str, ...]] | None = None,
                  dates_by_venue: dict[str, dict[str, tuple[str, ...]]] | None = None,
                  dates: list[str] | None = None,
-                 release: tuple[str, ...] = ()) -> dict[str, list[str]]:
+                 release: tuple[str, ...] = (), unsure: bool = False) -> dict[str, list[str]]:
     """``venues`` carry exactly the formats BookMyShow lists *this movie* in
     at each theatre — on the chosen show dates when there are any, else on
     the dates the catalogue read (see ``catalogue_view.selected_venues``);
@@ -756,7 +772,8 @@ def step_formats(venues: list[Venue], coming: set[str] | None = None,
     BookMyShow sells *this film* in in this city through its own sibling
     events (``catalogue_view.release_watch_formats``), offered at every
     chosen theatre that has not listed them yet — the format-release
-    watch."""
+    watch. ``unsure``: part of the movie's listing is unread
+    (:func:`part_unread`)."""
     coming = coming or set()
     capable = capable or {}
     dates_by_venue = dates_by_venue or {}
@@ -776,7 +793,8 @@ def step_formats(venues: list[Venue], coming: set[str] | None = None,
     for venue in venues:
         premium = list(capable.get(venue.code, ()))
         listed = dedupe(venue.formats)
-        is_coming = venue.code in coming or not listed
+        is_coming = venue.code in coming
+        unknown = not listed and not is_coming          # listed here, formats not read: never "not listed"
 
         def covered(fmt: str) -> bool:
             """Is this premium screen what the movie is listed in here, under
@@ -814,8 +832,9 @@ def step_formats(venues: list[Venue], coming: set[str] | None = None,
             left, right = st.columns([1, 1.6], gap="medium")
             with left:
                 C.format_panel_head(venue.name, venue.area, listed[0] if listed else "",
-                                    coming=is_coming, expected=waiting if not is_coming else [], when=when,
-                                    premium=premium if is_coming else [])
+                                    coming=is_coming, expected=waiting if not (is_coming or unknown) else [], when=when,
+                                    premium=premium if is_coming or unknown else [], unsure=unsure,
+                                    unknown=unknown)
                 if venue.code in DIMENSION_IS_ATTRIBUTE:
                     st.caption("2D and 3D are the screening, not the screen: each screen below is watched "
                                "for its 2D and 3D shows.")
@@ -827,7 +846,8 @@ def step_formats(venues: list[Venue], coming: set[str] | None = None,
                                    "step 2 to watch those shows.")
             with right:
                 if not options:
-                    st.caption("Not listed for this movie here yet, and no premium screen to wait for — "
+                    st.caption("The formats here aren't known yet — watching every format." if unknown or unsure else
+                               "Not listed for this movie here yet, and no premium screen to wait for — "
                                "watching every format until it opens.")
                     formats[venue.code] = [ANY_FORMAT]
                     continue
@@ -992,6 +1012,20 @@ def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int,
     return interval, until, (email or "").strip(), bool(start_now), show_dates
 
 
+def pace_note(interval: int, minutes: int | None, too_large: int = 0) -> None:
+    """Said before a monitor is saved: it will be checked less often than
+    asked, or (``too_large``: the requests a check needs) not at all. Never a
+    refusal, and the chosen interval is kept."""
+    if too_large:
+        st.error(f"This monitor could not be checked. One check would need {too_large} BookMyShow requests, because "
+                 f"this movie is sold as several separate listings, and one run may send {CAP}. Choose fewer show "
+                 "dates, or one monitor for each date.")
+    elif minutes is not None:
+        st.warning(f"Checks will probably run about every {minutes} minutes, not every {interval}. This movie is sold "
+                   "as several separate listings, each check has to read them all, and the number of requests "
+                   "BookMyShow accepts is limited. Fewer show dates or fewer monitors make checks more frequent.")
+
+
 def date_listing_note(show_dates: list[str]) -> None:
     """For the chosen show dates, which chosen theatre/format pairs BookMyShow
     does not list this movie in yet — from the catalogue's per-date
@@ -1004,7 +1038,7 @@ def date_listing_note(show_dates: list[str]) -> None:
     if not (movie_id and codes):
         return
     known = cv.listings(movie_id, slug)
-    if not any(d in known for d in show_dates):
+    if not any(d in known for d in show_dates) or part_unread(cv.entry(movie_id, slug), show_dates):
         return                                   # the catalogue has not read these dates: nothing to say
     listed = cv.listed_formats(movie_id, slug, codes, show_dates)
     names = {v.code: v.name for v in cv.selected_venues(movie_id, slug, codes)}

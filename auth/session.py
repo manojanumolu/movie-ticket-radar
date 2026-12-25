@@ -198,9 +198,15 @@ def apply_pending_reset(*, keep: frozenset[str] = RESET_KEEPS) -> bool:
     """Carry out a requested reset. Returns True when one happened."""
     if not st.session_state.pop(RESET_FLAG, False):
         return False
+    # A cookie removal the browser has not confirmed still has to happen; a
+    # write of the last person's never does.
+    clears = [op for key in (BRIDGE_UNACKED_KEY, BRIDGE_OPS_KEY) for op in st.session_state.get(key) or ()
+              if int(op.get("max_age") or 0) <= 0]
     for key in list(st.session_state.keys()):
         if key not in keep and key != "page":
             del st.session_state[key]
+    if clears:
+        st.session_state[BRIDGE_OPS_KEY] = clears
     # The nav is a widget: it is *set* to its default rather than deleted
     # (allowed here, since it isn't drawn yet), so the next person starts on
     # Home whatever page the last one was on.
@@ -454,10 +460,12 @@ def _cookie_jar() -> dict[str, str]:
 BRIDGE_JAR_KEY = "auth_bridge_jar"
 BRIDGE_RUNS_KEY = "auth_bridge_runs"
 BRIDGE_OPS_KEY = "auth_cookie_ops"
-#: Cookie writes handed to a frame that has not answered yet. A frame that
+#: Cookie writes no frame has confirmed yet (its answer names the batch it
+#: carried out, by nonce). They are sent again until one does. A frame that
 #: never loaded never carried them out, so they go to its replacement too —
 #: otherwise a retry would lose the Google ``state`` cookie and that sign-in
-#: would end in a mismatch. Server-side, and not kept across a session reset.
+#: would end in a mismatch. Server-side; across a session reset
+#: only removals are kept.
 BRIDGE_UNACKED_KEY = "auth_bridge_unacked"
 #: The nonce of the newest batch of cookie writes (or signal) the bridge was
 #: handed. Minted when the batch is queued, not each time it is drawn: a run
@@ -467,6 +475,10 @@ BRIDGE_UNACKED_KEY = "auth_bridge_unacked"
 #: write and report again each time, and every report is a full script run:
 #: three extra runs of the whole app after every sign-in (measured, Phase 6).
 BRIDGE_NONCE_KEY = "auth_bridge_nonce"
+#: The first nonce whose render carried every write still unconfirmed. An
+#: answer to it, or to a later one (a signal is a new render each time),
+#: confirms them all.
+BRIDGE_BATCH_KEY = "auth_bridge_batch"
 #: The watchdog's bookkeeping: which frame is mounted (only ever goes up: it
 #: names the frame), where we are in the schedule, and since when.
 BRIDGE_MOUNT_KEY = "auth_bridge_mount"
@@ -544,13 +556,22 @@ def run_bridge(*, signal: str = "") -> dict | None:
         # rather than taken for the last one. Re-sending a batch the frame
         # has not acknowledged keeps its nonce — the frame either never had it
         # (a replacement frame is handed it on mount) or already did it.
-        st.session_state[BRIDGE_NONCE_KEY] = time.time()
+        # Always later than the last, also when the server's clock steps back.
+        last = st.session_state.get(BRIDGE_NONCE_KEY, 0)
+        st.session_state[BRIDGE_NONCE_KEY] = max(time.time(), last + 0.001)
+        if fresh:
+            st.session_state[BRIDGE_BATCH_KEY] = st.session_state[BRIDGE_NONCE_KEY]
+    if ops:
+        # Before the frame is drawn: a run that is cut short here has still
+        # not lost the writes.
+        st.session_state[BRIDGE_UNACKED_KEY] = ops
+    nonce = st.session_state.get(BRIDGE_NONCE_KEY, 0)
     try:
         value = _bridge_component()(
             ops=ops,
             names=[COOKIE, SESSION_STARTED_COOKIE, OAUTH_STATE_COOKIE],
             signal=signal,
-            nonce=st.session_state.get(BRIDGE_NONCE_KEY, 0),
+            nonce=nonce,
             key=bridge_key(),
             default=None,
         )
@@ -558,15 +579,19 @@ def run_bridge(*, signal: str = "") -> dict | None:
         print(f"[auth] bridge unavailable: {type(exc).__name__}", flush=True)
         value = None
     if isinstance(value, dict):
-        st.session_state.pop(BRIDGE_UNACKED_KEY, None)
+        # The value may be an answer to an earlier render: the frame names the
+        # batch it carried out. A write is done only once it says so — a quick
+        # second run replaces the first one's render, and the write would be
+        # gone with it (a sign-in the browser never remembered, 24 Dec 2026).
+        done = value.get("nonce", nonce)
+        if isinstance(done, (int, float)) and done >= st.session_state.get(BRIDGE_BATCH_KEY, 0):
+            st.session_state.pop(BRIDGE_UNACKED_KEY, None)
         st.session_state[BRIDGE_JAR_KEY] = value
         if not answered_before:
             _log_bridge_answered()
         return value
     # Anything else — nothing yet, or something that is not the bridge's own
     # shape — is no answer. It never counts as a session, or as "no session".
-    if ops:
-        st.session_state[BRIDGE_UNACKED_KEY] = ops
     return None
 
 

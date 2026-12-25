@@ -196,6 +196,13 @@ def venues(movie_id: str, slug: str = "") -> list[Venue]:
     return _build(_signature(), "").venues_by_id.get(movie_id, [])
 
 
+def current_film(film: MovieRef) -> MovieRef:
+    """The film with its sibling events as the catalogue lists them today, or
+    as given when the catalogue no longer has it."""
+    found = _build(_signature(), "").by_id.get(film.id)
+    return catalogue.movie_from_entry(found) if found else film
+
+
 def other_language_listings(movie: MovieRef, venue_code: str, slug: str = "",
                             rows: list[dict[str, Any]] | None = None) -> tuple[str, ...]:
     """The other languages this film is listed in at one theatre.
@@ -499,6 +506,7 @@ __all__ = [
     "MovieCard",
     "card",
     "capabilities",
+    "current_film",
     "coming_soon_codes",
     "seen_formats",
     "listed_dates",

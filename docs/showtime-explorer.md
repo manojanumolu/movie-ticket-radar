@@ -30,12 +30,30 @@ BookMyShow's theatre page has a venue-level source, but its request shape has no
 from a runner, so it is not used. Probing it with `tools/bms_diagnose.py` is the next step
 before relying on it.
 
+## Saved-only mode
+
+The deployed app has no access to the shared rate-limit gate, so its process
+may not ask BookMyShow anything (`DeniedGate`). `explorer.source.can_read_live()`
+sees that, and the page then reads only `data/showtimes.json`: no reader, no
+thread and no attempt. The button says **Reload** and loads the saved file
+again. In this mode each day of each film is one of:
+
+| State | Meaning | What the page says |
+| --- | --- | --- |
+| complete | every event was read for the day in the last 30 hours | the showtimes, with their age |
+| partial | some events were read, some not | the showtimes, and that some may be missing |
+| expired | last read more than 30 hours ago | not shown as current |
+| unread | never read | not known yet, never "0 shows" |
+| not on sale | every event's own list of dates, read in the last 30 hours, leaves the day out | nothing on sale |
+
+The live path below is unchanged and is used by a process that has the gate.
+
 ## Freshness
 
 Every result names where it came from: **Live** (read in the last 2 minutes), **Cached**
 (served from the 10-minute cache, with its age), **From the catalogue sync** (not live, with
 its read time), or a failure. A partial read (a premium sibling that failed) says so.
-"Sold out" appears only when every seat category BookMyShow returned says so. A listed show
+"Sold out" appears only on a live read, when every seat category BookMyShow returned says so. A listed show
 is never presented as having seats.
 
 ## Safeguards (`explorer/source.py`)
@@ -119,6 +137,7 @@ formats**; the popover has Select all and Clear at its top.
 
 - Building a read's shows caches theatre classification (`classify`, a pure function of
   BookMyShow's two strings) and builds each theatre-and-date booking link once per read.
-- The snapshot file is read only when a fallback needs it, once per query.
+- The snapshot file is parsed once per version of the file and shared by every session
+  (public listings only).
 - The page turns off scroll anchoring, so a filter tap that shrinks the results does not move a
   phone's page (and the open format picker) off screen.

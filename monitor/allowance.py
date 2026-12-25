@@ -12,7 +12,10 @@ share.
   (``monitor.ratelimit``) spends one per request and holds the rest: nothing
   is sent, monitors stay due, and no refusal is provoked.
 * **Monitors first.** The worker records what its running monitors need for
-  a segment (:func:`reserve`); the sync may use only what that leaves.
+  the segment (:func:`reserve`, counted by ``monitor.reads``); the sync may
+  use only what that leaves. When they need more than the cap, it may use
+  only what no combination of their whole reads could: three reads of 5
+  leave 3 requests that a fourth cannot be made with.
 * **Pace.** When monitors need more than the cap, their checks are spread
   over the segment (:func:`pace`) instead of being spent early and followed
   by a long gap. Monitors that fit keep their exact interval.
@@ -26,13 +29,12 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import os
 import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable, Iterator, Sequence
 
 #: Showtime requests one runner may send: two under the 20 BookMyShow answers.
 CAP = 18
@@ -84,6 +86,8 @@ def _load(path: Path, now: datetime) -> dict:
         raise ValueError("a spent count is not a count")
     if raw.get("needed") is not None and type(raw["needed"]) is not int:
         raise ValueError("the monitors' need is not a count")
+    if raw.get("kept") is not None and type(raw["kept"]) is not int:
+        raise ValueError("what is kept for the monitors is not a count")
     if datetime.fromisoformat(raw["started"]).tzinfo is None:
         raise ValueError("the start has no time zone")
     return raw
@@ -110,7 +114,9 @@ def _update(now: datetime, change: Callable[[dict], bool]) -> dict | None:
 def _room(led: dict, role: str) -> int:
     room = CAP - sum(led["spent"].values())
     if role == SYNC:
-        room = min(room, CAP - (led.get("needed") or 0) - led["spent"].get(SYNC, 0))
+        others = sum(n for who, n in led["spent"].items() if who != MONITOR)
+        kept = led["needed"] if led.get("kept") is None else led["kept"]
+        room = min(room, CAP - (kept or 0) - others)
     return max(0, room)
 
 
@@ -138,12 +144,43 @@ def spend(role: str, now: datetime) -> str:
     return f"this runner's allowance of {CAP} showtime requests is used"
 
 
-def reserve(needed: int, now: datetime) -> None:
-    """The worker's running monitors need ``needed`` requests a segment."""
+def most(reads: Sequence[Sequence[int]], room: int) -> int:
+    """The most requests any choice of these reads could take of ``room``;
+    each is made whole, in one of its sizes, or not at all."""
+    sums = {0}
+    for sizes in reads:
+        sums |= {s + n for s in sums for n in sizes if s + n <= room}
+    return max(sums)
+
+
+def reserve(needed: int | Callable[[datetime], int | Sequence[Sequence[int]]], now: datetime) -> None:
+    """What the running monitors need of this runner, in requests: a number,
+    or a function of the segment's end giving what they *still* need — what
+    they have already sent is added — as a number or as the sizes of each
+    read (``reads.segment_reads``). Said again on every tick, so requests
+    kept for a monitor that stops, ends or waits are released."""
     def change(led: dict) -> bool:
-        if led.get("needed") == needed:
+        kept = None
+        if callable(needed):
+            since = led.setdefault("monitors_since", now.isoformat())
+            try:
+                sent, room = led["spent"].get(MONITOR, 0), max(0, CAP - sum(led["spent"].values()))
+                still = needed(datetime.fromisoformat(since) + WINDOW)
+                if isinstance(still, int):
+                    total = sent + still
+                else:
+                    total = sent + sum(sizes[0] for sizes in still)
+                    if total - sent > room:
+                        kept = sent + most(still, room)
+            except Exception as exc:  # noqa: BLE001 - an unknown need is not a need of nothing
+                print(f"::warning::the monitors' requests could not be counted ({type(exc).__name__}); "
+                      "the whole allowance is kept for them", flush=True)
+                total = max(CAP, led.get("needed") or 0)
+        else:
+            total = needed
+        if (led.get("needed"), led.get("kept")) == (total, kept):
             return False
-        led["needed"] = needed
+        led["needed"], led["kept"] = total, kept
         return True
 
     try:
@@ -169,6 +206,17 @@ def room_for_sync(now: datetime, *, sleeper: Callable[[float], None] = time.slee
         waited += 5.0
 
 
+def left(now: datetime) -> int | None:
+    """Showtime requests a monitor's read may still send here (None: no
+    ledger). A read that needs more is not begun: the gate would refuse its
+    last requests, and what the first ones answered would be thrown away."""
+    try:
+        led = _update(now, lambda _led: False)
+    except Exception:  # noqa: BLE001 - spend() would hold every request
+        return 0
+    return None if led is None else _room(led, MONITOR)
+
+
 def pace(now: datetime) -> tuple[datetime, str] | None:
     """``(until, reason)`` when a monitor check must wait, else None."""
     try:
@@ -187,9 +235,3 @@ def pace(now: datetime) -> tuple[datetime, str] | None:
     if now >= ready:
         return None
     return ready, f"checks are spread out to stay within {CAP} showtime requests per run"
-
-
-def needed_for(monitors, cost: Callable[[object], int]) -> int:
-    """Requests these monitors' own intervals ask for in one segment."""
-    minutes = WINDOW.total_seconds() / 60
-    return sum(math.ceil(minutes / m.interval_minutes) * cost(m) for m in monitors)

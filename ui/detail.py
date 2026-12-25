@@ -31,12 +31,15 @@ import streamlit as st
 
 from config.seat_sections import VERIFIED_VENUES
 from config.timezone import fmt_datetime, fmt_time, now_ist
+from monitor import reads
+from monitor.allowance import CAP
 from monitor.models import Availability, Monitor
 from monitor.state import MonitorState
 from platforms import is_platform_url, platform_name
 from platforms.bookmyshow import is_bookmyshow_url
 from ui import radar
 from ui import components as C
+from ui import catalogue_view as cv
 from ui import home
 from ui.theme import sheet
 
@@ -170,9 +173,12 @@ def _other_languages(monitor: Monitor, venue_code: str) -> tuple[str, ...]:
         return ()
 
 
-def markup(monitor: Monitor, state: MonitorState, *, at=None) -> str:
+def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None = None,
+           too_large: int = 0) -> str:
     """The whole dialog body as one HTML string, so tests can read it and
-    the page paints it with a single markdown call."""
+    the page paints it with a single markdown call. ``pace``: about how many
+    minutes really pass between checks, when more than the interval.
+    ``too_large``: the requests a check needs when no run may send that many."""
     at = at or now_ist()
     phase = C.phase_for(monitor, state, at=at)
     running = monitor.is_running(at)
@@ -232,8 +238,11 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None) -> str:
           <div class="tr-det-facts">
             {_fact("Status", phase.label.capitalize(), icon="monitor")}
             {_fact("Check interval", f"Every {monitor.interval_minutes} min", icon="clock")}
+            {_fact("Expected pace", f"About every {pace} min — BookMyShow limits requests", "amber", icon="clock") if pace and running and not too_large else ""}
+            {_fact("Cannot be checked", f"One check needs {too_large} BookMyShow requests and a run may send {CAP}. Stop it and watch fewer show dates.", "amber", icon="clock") if too_large and running else ""}
             {_fact("Checks completed", checks, icon="check")}
             {_fact("Last successful check", fmt_time(C.last_successful_check(state, at)), icon="clock")}
+            {_fact("Last attempt", f"{fmt_time(state.last_check_at)} — not successful", "amber", icon="clock") if state.consecutive_errors and state.last_check_at else ""}
             {_fact("Next check", next_value, next_class, icon="radar")}
             {_fact(until_label, until_value, icon="calendar")}
           </div>
@@ -258,10 +267,11 @@ def dialog(monitors: list[Monitor], states: dict[str, MonitorState]) -> None:
         close()
         return
     state = states.get(monitor.id, MonitorState())
+    pace = reads.expected_minutes(monitor, monitors, now_ist(), resolve=cv.current_film)
 
     @st.dialog("Monitor details", width="large", on_dismiss=close)
     def _dialog() -> None:
-        C.html(markup(monitor, state))
+        C.html(markup(monitor, state, pace=pace, too_large=reads.too_large(monitor, resolve=cv.current_film)))
         if st.button("Close", key="close_detail", use_container_width=True):
             close()
             st.rerun()

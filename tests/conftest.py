@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -109,6 +110,11 @@ def isolated_data(tmp_path, monkeypatch):
     # repository, and any test that saved settings for a UID wrote test
     # accounts into the real data/settings.json.
     monkeypatch.setattr(state_mod, "SETTINGS_FILE", data / "settings.json")
+
+    # Outside a script run Streamlit keeps one session for the whole process:
+    # whoever an earlier test signed in there is not this test's person.
+    if "streamlit" in sys.modules:
+        sys.modules["streamlit"].session_state.clear()
 
     # Never mirror to GitHub from a test.
     monkeypatch.setattr(store, "push_to_github", lambda *a, **k: False)

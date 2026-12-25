@@ -16,6 +16,10 @@ Rules this page keeps:
   Refresh action — does, through ``explorer.source`` (cached, single-flight,
   budgeted). Every widget marks its rerun UI-only, so the page also skips
   the account's store reads (``app.load_view``).
+* The public app may not ask BookMyShow at all (``explorer.source.
+  can_read_live``). There the page shows what the scheduled catalogue sync
+  saved — it says so, makes no attempt that would be refused, and its button
+  is "Reload", which picks up newly saved showtimes.
 * Every result says where it came from and when: live, cached, or the
   catalogue sync's snapshot — never "live" for data that is not.
 * A listed show is not a claim that seats are free. The only seat fact shown
@@ -35,6 +39,7 @@ import streamlit as st
 
 from config.timezone import fmt_time, now_ist
 from explorer import catalog, formats as F, prices as P, query as Q, source as S
+from explorer import snapshot as snap_store
 from explorer.classify import MULTIPLEX, SINGLE_SCREEN
 from ui import catalogue_view as cv
 from ui import components as C
@@ -411,19 +416,30 @@ def _clean_single(key: str, labels: list[str]) -> None:
 def _load(mode: str, wanted: list[S.Wanted], date_code: str) -> dict:
     """The read for this film/theatre and date: from this session when it is
     young enough, else through ``explorer.source`` — which serves its own
-    cache first. Filters never come through here."""
+    cache first — or, where BookMyShow may not be read, from the saved
+    file. Results that used the saved file are dropped the moment a newer one
+    arrives. Filters never come through here."""
     force = bool(st.session_state.pop(FORCE, False))
+    live, saved = S.can_read_live(), snap_store.signature()
     key = (mode, tuple(w.movie_id for w in wanted), date_code)
     loaded: dict = st.session_state.setdefault(LOADED, {})
     held = loaded.get(key)
-    if held and not force and (now_ist() - held["at"]).total_seconds() < S.CACHE_TTL:
+    if held and not force and (now_ist() - held["at"]).total_seconds() < S.CACHE_TTL and (
+            held["saved"] == saved or all(d.origin in (S.LIVE, S.CACHED) for d in held["days"])):
+        return held
+    if not live:
+        loaded.pop(key, None)
+        loaded[key] = held = {"days": S.read_many(wanted, date_code, live=False), "at": now_ist(),
+                              "forced": force, "saved": saved}
+        while len(loaded) > 6:
+            loaded.pop(next(iter(loaded)))
         return held
     films = len(wanted)
     label = (f"Reading BookMyShow for {films} film{'s' if films != 1 else ''}…" if mode == "theatre"
              else "Reading BookMyShow showtimes…")
     with st.spinner(label):
         days = S.read_many(wanted, date_code, force=force)
-    result = {"days": days, "at": now_ist(), "forced": force}
+    result = {"days": days, "at": now_ist(), "forced": force, "saved": saved}
     if force:
         failed = [d for d in days if d.error]
         st.session_state[REFRESH_NOTE] = (
@@ -437,12 +453,63 @@ def _load(mode: str, wanted: list[S.Wanted], date_code: str) -> dict:
     return result
 
 
+def saved_only(days: list[S.MovieDay]) -> bool:
+    """Is all of this the saved file's, with no live read even tried?"""
+    return bool(days) and all(d.origin in (S.SNAPSHOT, S.UNSAVED) and not d.error for d in days)
+
+
+def _known(days: list[S.MovieDay]) -> bool:
+    """Is "no shows" an answer here — every film read, whole, for the date?"""
+    return all(d.origin not in (S.FAILED, S.UNSAVED) and not d.missing for d in days)
+
+
+def _films(n: int) -> str:
+    return f"{n} film{'s' if n != 1 else ''}"
+
+
+def _read_when(moment: datetime | None, at: datetime) -> str:
+    if moment is None:
+        return ""
+    day = "" if moment.date() == at.date() else f"{moment.day} {moment.strftime('%b')}, "
+    return f"{day}{fmt_time(moment)} IST"
+
+
+def _saved_freshness(days: list[S.MovieDay], at: datetime) -> tuple[str, str, str]:
+    """The strip where only saved showtimes are shown: when they were read,
+    and which part of the selection they do not cover — not read yet, too old
+    to show, or read in part — each said as what it is."""
+    unread = [d for d in days if d.origin == S.UNSAVED and d.state != snap_store.EXPIRED]
+    old = [d for d in days if d.origin == S.UNSAVED and d.state == snap_store.EXPIRED]
+    shown = [d for d in days if d.origin == S.SNAPSHOT]
+    if not shown:
+        if old and not unread:
+            newest = max((d.read_at for d in old if d.read_at), default=None)
+            return ("warn", "Saved showtimes are out of date",
+                    f"Last read {_read_when(newest, at)}. They are too old to show; the scheduled "
+                    "catalogue sync will read them again.")
+        return ("wait", "Not read yet", "The scheduled catalogue sync hasn't read this date yet. It reads the "
+                "nearest dates first, a few at a time.")
+    oldest = min((d.read_at for d in shown if d.read_at), default=None)
+    parts = []
+    if any(d.missing for d in shown):
+        parts.append("Some shows may be missing: not every format of "
+                     + ("this film" if len(days) == 1 else "every film") + " has been read for this date.")
+    if unread:
+        parts.append(f"{_films(len(unread))} not read yet for this date.")
+    if old:
+        parts.append(f"{_films(len(old))} last read too long ago to show.")
+    detail = " ".join(["Not live. Times can change, so check BookMyShow before you go.", *parts])
+    return ("warn" if parts else "snap"), f"Saved showtimes · read {_read_when(oldest, at)}", detail
+
+
 def freshness(days: list[S.MovieDay], at: datetime | None = None) -> tuple[str, str, str]:
     """(kind, headline, detail) for the strip above the results."""
     at = at or now_ist()
     if not days:
         return "wait", "Nothing read yet", ""
-    failed = [d for d in days if d.origin == S.FAILED]
+    if saved_only(days):
+        return _saved_freshness(days, at)
+    failed = [d for d in days if d.origin in (S.FAILED, S.UNSAVED)]
     snap = [d for d in days if d.origin == S.SNAPSHOT]
     live = [d for d in days if d.origin in (S.LIVE, S.CACHED)]
     if len(failed) == len(days):
@@ -489,8 +556,11 @@ def _fresh_strip(days: list[S.MovieDay], date_code: str, window: tuple[int, int]
                 + (f'<div class="d">{C.e(detail)}</div>' if detail else "") + "</div></div>"
             )
         with right:
-            st.button("Refresh", key="sx_refresh", icon=":material/refresh:", use_container_width=True,
-                      on_click=_refresh, help="Read BookMyShow again for this selection")
+            saved = saved_only(days)
+            st.button("Reload" if saved else "Refresh", key="sx_refresh", icon=":material/refresh:",
+                      use_container_width=True, on_click=_refresh,
+                      help="Show the newest saved showtimes" if saved else
+                      "Read BookMyShow again for this selection")
     note = st.session_state.pop(REFRESH_NOTE, None)
     if note and note[0] != "ok":
         C.status_line(note[0], note[1])
@@ -520,11 +590,13 @@ def _fmt_badges(show: Q.ExplorerShow, *, language: bool = True) -> str:
     return out
 
 
-def price_markup(show: Q.ExplorerShow) -> str:
+def price_markup(show: Q.ExplorerShow, saved: bool = False) -> str:
     """The show's listed price, beside its Book button: "₹150 – ₹450",
     "₹295", "₹150 onwards" or "Price unavailable" — each seat category in
     BookMyShow's own words on hover (``explorer.prices``)."""
     rng = show.price
+    if saved and not rng.known:
+        return '<div class="p none"></div>'      # said once, in the notes, not on every row
     if not rng.known:
         why = ("BookMyShow listed no price for this show in this read" if show.seats else
                "No price in this read — prices come only from a live BookMyShow read")
@@ -563,7 +635,7 @@ def _where(show: Q.ExplorerShow) -> str:
     return show.theatre_where
 
 
-def time_rows_markup(shows: list[Q.ExplorerShow], mode: str) -> str:
+def time_rows_markup(shows: list[Q.ExplorerShow], mode: str, saved: bool = False) -> str:
     parts = ['<div class="tr-sx-list">']
     for hour, items in Q.by_hour(shows):
         parts.append(f'<div class="tr-sx-hour"><span class="tr-eyebrow">{C.e(hour)}</span><span class="line"></span></div>')
@@ -581,7 +653,7 @@ def time_rows_markup(shows: list[Q.ExplorerShow], mode: str) -> str:
                 f'<div class="m"><div class="n">{C.e(primary)}</div>'
                 + (f'<div class="s">{C.e(secondary)}</div>' if secondary else "")
                 + f'<div class="f">{_fmt_badges(s)}</div></div>'
-                f'{price_markup(s)}{_book(s.booking_url)}</div>'
+                f'{price_markup(s, saved)}{_book(s.booking_url)}</div>'
             )
     parts.append("</div>")
     return "".join(parts)
@@ -671,8 +743,12 @@ def _results(mode: str, result: dict, window: tuple[int, int], date_code: str,
             langs = {s.language or Q.NO_LANGUAGE for s in out.shows}
             extra = (f" · {len(venues)} theatre{'s' if len(venues) != 1 else ''}" if mode == "movie" else
                      f" · {len(langs)} language{'s' if len(langs) != 1 else ''}" if film_at is not None else "")
-            C.html(f'<div class="tr-sx-count"><b>{count}</b> showtime{"s" if count != 1 else ""}{C.e(extra)}</div>'
-                   + (price_summary_markup(out.shows, days) if out.shows else ""))
+            if count or _known(days):
+                counted = f'<b>{count}</b> showtime{"s" if count != 1 else ""}{C.e(extra)}'
+            else:                       # nothing found, but not everything was read: never "0"
+                counted = "Showtimes not known"
+            C.html(f'<div class="tr-sx-count">{counted}</div>'
+                   + (price_summary_markup(out.shows, days) if out.shows and not saved_only(days) else ""))
         with toggle:
             view = st.session_state.get("sx_view", "time")
             group_name = "By theatre" if mode == "movie" else "By language" if film_at is not None else "By movie"
@@ -687,6 +763,11 @@ def _results(mode: str, result: dict, window: tuple[int, int], date_code: str,
     _fresh_strip(days, date_code, window)
 
     failed = [d for d in days if d.origin == S.FAILED]
+    saved = saved_only(days)
+    if saved and all(d.origin == S.UNSAVED for d in days):
+        _kind, head, detail = freshness(days)
+        _empty(head, detail, kind="warn")
+        return
     if days and len(failed) == len(days):
         _empty("BookMyShow couldn't be read", f"{failed[0].error or 'No answer'}, and there is no earlier read "
                "for this selection. Nothing is shown rather than a guess — try Refresh in a minute.", kind="bad")
@@ -702,10 +783,15 @@ def _results(mode: str, result: dict, window: tuple[int, int], date_code: str,
                    f"BookMyShow couldn't be read for {len(failed)} of {len(days)} film"
                    f"{'s' if len(days) != 1 else ''} ({failed[0].error}). None of the ones it did read has a "
                    "show matching this selection — try Refresh before relying on that.", kind="warn")
+        elif saved and not _known(days):
+            _empty("No matching show in what has been read", "Part of this selection hasn't been read yet, so "
+                   "there may be shows that aren't listed here. The scheduled catalogue sync keeps adding "
+                   "them; BookMyShow has the full list.", kind="warn")
         elif any(d.missing for d in days):
             _empty("Results may be incomplete",
                    "Some listings could not be read. Try Refresh before relying on these results.", kind="warn")
-        elif not on_date and any(d.origin == S.SNAPSHOT for d in days):
+        elif not on_date and any(d.origin == S.SNAPSHOT and d.state not in (
+                snap_store.COMPLETE, snap_store.NOT_ON_SALE) for d in days):
             _empty("No showtimes in the saved results",
                    "The catalogue snapshot may cover fewer dates than BookMyShow. Refresh to check live.",
                    kind="warn")
@@ -732,7 +818,7 @@ def _results(mode: str, result: dict, window: tuple[int, int], date_code: str,
                   Q.group_by_language(out.shows) if film_at is not None else Q.group_by_movie(out.shows))
         C.html(group_markup(groups, mode))
     else:
-        C.html(time_rows_markup(out.shows[:limit], mode))
+        C.html(time_rows_markup(out.shows[:limit], mode, saved))
         if len(out.shows) > limit:
             st.button(f"Show {min(PAGE_SIZE, len(out.shows) - limit)} more", key="sx_more",
                       on_click=_more, icon=":material/expand_more:")
@@ -741,6 +827,7 @@ def _results(mode: str, result: dict, window: tuple[int, int], date_code: str,
 
 def _notes(out: Q.FilterResult, days: list[S.MovieDay]) -> None:
     notes = []
+    saved = saved_only(days)
     if out.already_started:
         notes.append(f"{out.already_started} earlier show{'s' if out.already_started != 1 else ''} today "
                      "already started and aren't shown.")
@@ -753,14 +840,15 @@ def _notes(out: Q.FilterResult, days: list[S.MovieDay]) -> None:
                      f"({failed[0].error}), so shows may be missing — try Refresh.")
     if any(d.missing for d in days if d.origin != S.SNAPSHOT):
         notes.append("Some premium-format listings could not be read, so their shows may be missing.")
-    if any(d.missing for d in days if d.origin == S.SNAPSHOT):
+    if not saved and any(d.missing for d in days if d.origin == S.SNAPSHOT):
         notes.append("The catalogue read was incomplete. Some shows may be missing.")
     skipped = [d for d in days if d.skipped]
     if skipped:
         notes.append(f"{len(skipped)} more film{'s' if len(skipped) != 1 else ''} weren't read live, to keep "
                      "requests to BookMyShow bounded — pick a language to narrow the list.")
     notes.append("A listed show isn't a promise of seats — BookMyShow confirms availability when you book.")
-    notes.append(P.NOTE + " A show from the catalogue sync, or one BookMyShow listed without prices, says "
+    notes.append("Saved showtimes carry no prices or seat availability; BookMyShow shows both." if saved else
+                 P.NOTE + " A show from the catalogue sync, or one BookMyShow listed without prices, says "
                  "\"Price unavailable\".")
     C.html('<div class="tr-sx-notes">' + "".join(f"<div>{C.e(n)}</div>" for n in notes) + "</div>")
 
@@ -1052,11 +1140,12 @@ def _page_body() -> None:
         return
     if window is None:
         return
-    incomplete_catalogue = mode == "theatre" and (
-        view.sync["status"].value == "PARTIAL" or any(row.get("detail_incomplete") for row in view.entries)
-    )
+    # Films whose theatres are not (all) known yet: one of them may play here.
+    unknown = sum(bool(row.get("detail_incomplete") or not row.get("resolved_at")) for row in view.entries)
+    incomplete_catalogue = mode == "theatre" and unknown > 0
     if incomplete_catalogue:
-        st.warning("The catalogue could not read all theatre details. Some films or showtimes may be missing.")
+        st.warning(f"The theatres of {_films(unknown)} aren't fully read yet, so a film playing here could be "
+                   "missing.")
     if not wanted:
         if incomplete_catalogue:
             return

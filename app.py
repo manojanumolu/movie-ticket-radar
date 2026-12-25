@@ -64,6 +64,7 @@ from config.timezone import fmt_datetime, fmt_time, now_ist  # noqa: E402
 from monitor import catalogue  # noqa: E402
 from monitor import dispatch as dispatcher  # noqa: E402
 from monitor import policy  # noqa: E402
+from monitor import reads  # noqa: E402
 from monitor.models import ANY_FORMAT, Monitor, MonitorStatus, TheatreTarget  # noqa: E402
 from monitor import state as state_store  # noqa: E402
 from monitor.state import (  # noqa: E402
@@ -91,6 +92,7 @@ from ui import detail  # noqa: E402
 from ui import explorer  # noqa: E402
 from ui import home  # noqa: E402
 from ui import catalogue_schedule as schedule  # noqa: E402
+from ui import catalogue_health  # noqa: E402
 from ui import catalogue_view as cv  # noqa: E402
 from ui import components as C  # noqa: E402
 from ui import flow  # noqa: E402
@@ -902,6 +904,22 @@ def page_home(monitors, states, history, settings) -> None:
             home.foot()
 
 
+def expected_pace(monitors, interval: int, dates: list[str]) -> tuple[int | None, int]:
+    """How often the monitor being set up can really be checked beside this
+    account's others, when less often than asked (``reads.expected_minutes``),
+    and what one check needs when that is more than any run may send
+    (``reads.too_large``)."""
+    movie = cv.movie(st.session_state.get("movie_id", ""), st.session_state.get("location", ""))
+    if movie is None:
+        return None, 0
+    formats = st.session_state.get("formats", {})
+    targets = [TheatreTarget(venue_code=code, venue_name=code, area="", fmt=fmt)
+               for code in st.session_state.get("theatres", []) for fmt in formats.get(code) or [ANY_FORMAT]]
+    planned = Monitor(movie=movie, targets=targets, interval_minutes=interval, date_codes=list(dates), id="")
+    return (reads.expected_minutes(planned, monitors, now_ist(), resolve=cv.current_film),
+            reads.too_large(planned, resolve=cv.current_film))
+
+
 def wizard(monitors, *, settings: dict) -> None:
     """The Create Monitor wizard, exactly as before — its steps, rail and
     summary are ``ui.flow``'s."""
@@ -928,7 +946,8 @@ def wizard(monitors, *, settings: dict) -> None:
                               capable=cv.capabilities(slug, codes),  # BookMyShow's table; empty elsewhere
                               dates_by_venue={c: cv.listed_dates(movie_id, slug, c) for c in codes},
                               dates=dates,
-                              release=cv.release_watch_formats(movie_id, slug))
+                              release=cv.release_watch_formats(movie_id, slug),
+                              unsure=flow.part_unread(cv.entry(movie_id, slug), dates))
         else:
             # Alerts go to the address the person signed in with — from
             # Firebase's record, never from anything typed here. The box
@@ -958,6 +977,7 @@ def wizard(monitors, *, settings: dict) -> None:
                 st.info(state_store.CREATE_MESSAGE)
             elif at_limit:
                 st.warning(state_store.LIMIT_MESSAGE.format(limit=state_store.ACTIVE_MONITOR_LIMIT))
+            flow.pace_note(interval, *expected_pace(monitors, interval, dates))
             cta, helper = st.columns([2.2, 1], gap="medium")
             with cta:
                 if st.button("Start monitoring", type="primary", disabled=at_limit or not may_create,
@@ -1193,6 +1213,11 @@ def delete_all_panel(monitors: list[Monitor]) -> None:
                  help="Deletes every monitor on this account, active or finished.")
 
 
+#: Finished monitors drawn at a time (each is a card with its own buttons),
+#: and how many this session has asked to see.
+FINISHED_PAGE, FINISHED_KEY = 10, "m_finished_shown"
+
+
 def page_monitors(monitors, states) -> None:
     C.hero("My Monitors", "Everything you've asked us to watch.",
            "Active alerts first, then the ones that finished.")
@@ -1226,11 +1251,18 @@ def page_monitors(monitors, states) -> None:
 
     if finished:
         C.rule(f"Finished · {len(finished)}")
-        for monitor in finished:
+        shown = min(len(finished), max(FINISHED_PAGE, int(st.session_state.get(FINISHED_KEY) or 0)))
+        for monitor in finished[:shown]:
             state = states.get(monitor.id, MonitorState())
             with st.container(key=f"trcard_mon_{monitor.id}"):
                 C.monitor_card(monitor, state)
                 monitor_actions(monitor, state)
+
+
+        if shown < len(finished):
+            st.button(f"Show {min(FINISHED_PAGE, len(finished) - shown)} more finished", key="m_more_finished",
+                      use_container_width=True, icon=":material/expand_more:",
+                      on_click=st.session_state.__setitem__, args=(FINISHED_KEY, shown + FINISHED_PAGE))
 
 
 def page_history(history, monitors) -> None:
@@ -1289,8 +1321,8 @@ def page_settings(settings) -> None:
         slug = st.session_state.get("location") or "hyderabad"
         view = cv.view(slug)
         state = view.sync
-        C.catalogue_banner(state["status"].value, state["message"],
-                           flow.ago(state["at"]), len(view.movies))
+        known = catalogue_health.health(view)
+        C.catalogue_banner(*catalogue_health.banner(state, known), flow.ago(state["at"]), len(view.movies))
         # When the next automatic sync is expected: read from the workflow's
         # crons and its due rule, display only (ui/catalogue_schedule.py).
         try:
@@ -1318,6 +1350,12 @@ def page_settings(settings) -> None:
         # the administrator's: drawn only for the admin claim, and refused by
         # ``monitor.dispatch`` for anyone else whatever the page sends.
         if auth_session.is_admin():
+            with st.expander("Catalogue diagnostics", icon=":material/monitoring:"):
+                record = (catalogue.load_catalogue().get("sync") or {}).get(slug)
+                C.html('<div class="tr-diag">' + "".join(
+                    f"<div><span>{C.e(k)}</span><b>{C.e(v)}</b></div>"
+                    for k, v in catalogue_health.diagnostics(record if isinstance(record, dict) else {}, known))
+                    + "</div>")
             a, b = st.columns(2, gap="small")
             if a.button("Refresh catalogue", use_container_width=True, key="sync_now", icon=":material/sync:",
                         help="Re-sync the movie/theatre/format catalogue. This is browsing data, "

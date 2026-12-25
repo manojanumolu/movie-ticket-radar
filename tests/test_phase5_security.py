@@ -428,20 +428,23 @@ def test_every_workflow_installs_only_from_a_hashed_lock(path):
 def test_every_locked_package_is_pinned_and_hashed(name):
     blocks = re.split(r"\n(?=[A-Za-z0-9])", LOCKS[name].strip())
     packages = [b for b in blocks if not b.startswith("#")]
-    assert len(packages) > 30
+    # The worker's holds only what the worker imports (test_worker_dependencies.py).
+    assert len(packages) > {"worker": 10, "dev": 30}[name]
     for block in packages:
         assert re.match(r"^[A-Za-z0-9_.\-\[\],]+==[^\s]+ \\", block), block.splitlines()[0]
         assert "--hash=sha256:" in block, block.splitlines()[0]
 
 
-def test_the_lock_satisfies_the_apps_own_requirements():
+@pytest.mark.parametrize("name, source", [("dev", "requirements.txt"), ("worker", "ci/requirements-worker.in")])
+def test_the_lock_satisfies_the_apps_own_requirements(name, source):
     """The worker runs what requirements.txt allows (Streamlit Cloud installs
-    from that file); the lock only fixes the exact versions and hashes."""
+    from that file); the lock only fixes the exact versions and hashes. The
+    worker's own list is requirements.txt without the page's packages."""
     from packaging.requirements import Requirement
 
-    pinned = dict(re.findall(r"^([A-Za-z0-9_.\-]+)==([^\s]+)", LOCKS["worker"], re.MULTILINE))
+    pinned = dict(re.findall(r"^([A-Za-z0-9_.\-]+)==([^\s]+)", LOCKS[name], re.MULTILINE))
     pinned = {k.lower().replace("_", "-"): v for k, v in pinned.items()}
-    for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines():
+    for line in (ROOT / source).read_text(encoding="utf-8").splitlines():
         line = line.split("#")[0].strip()
         if not line:
             continue

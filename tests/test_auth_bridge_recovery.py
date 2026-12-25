@@ -53,6 +53,11 @@ class Frame:
         return self.value
 
     @property
+    def nonce(self) -> float:
+        """The batch the frame was last handed: it names it in its answer."""
+        return self.renders[-1]["nonce"] if self.renders else 0
+
+    @property
     def keys(self) -> list[str]:
         """Each distinct frame, in the order they were mounted."""
         return list(dict.fromkeys(r["key"] for r in self.renders))
@@ -67,7 +72,7 @@ class World:
     def answer(self, *, uid: str = "uid-ravi", **extra) -> None:
         """The browser reports a jar holding this account's session cookie."""
         self.frame.value = {
-            "seen": 2, "nonce": 0, "opener": False, "signals": 0,
+            "seen": 2, "nonce": self.frame.nonce, "opener": False, "signals": 0,
             session.COOKIE: self.fb.refresh_token_for(uid),
             session.SESSION_STARTED_COOKIE: str(time.time() - 3600),
             session.OAUTH_STATE_COOKIE: "",
@@ -75,7 +80,7 @@ class World:
         }
 
     def answer_empty(self) -> None:
-        self.frame.value = {"seen": 0, "nonce": 0, "opener": False, "signals": 0,
+        self.frame.value = {"seen": 0, "nonce": self.frame.nonce, "opener": False, "signals": 0,
                             session.COOKIE: "", session.SESSION_STARTED_COOKIE: "",
                             session.OAUTH_STATE_COOKIE: ""}
 

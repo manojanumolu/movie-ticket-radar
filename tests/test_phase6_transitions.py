@@ -121,6 +121,39 @@ def test_a_batch_the_frame_has_not_answered_is_resent_unchanged(bridge):
     assert bridge.state[session.BRIDGE_UNACKED_KEY] == first["ops"]
 
 
+def test_a_write_is_sent_again_when_the_next_run_replaced_its_render(bridge):
+    """Two runs in quick succession: the browser draws only the second. The
+    first one's writes used to count as done, because the frame had answered
+    *something* before, and were gone — a session cookie the browser never
+    got, so the next reload was the login page."""
+    runs_until_quiet(bridge)                          # the frame has answered: an empty jar
+    session.queue_cookie(session.COOKIE, "refresh-token", 3600)
+    session.run_bridge()                              # hands the write over …
+    session.run_bridge()                              # … and is replaced before the browser sees it
+    assert bridge.browser.args["ops"], "the unconfirmed write is still being sent"
+    assert bridge.browser.after_run() is True
+    assert bridge.browser.jar[session.COOKIE] == "refresh-token" and bridge.browser.writes == 1
+    session.run_bridge()                              # hears that it was done
+    assert session.BRIDGE_UNACKED_KEY not in bridge.state
+    session.run_bridge()
+    assert bridge.browser.args["ops"] == [] and bridge.browser.after_run() is False
+
+
+def test_a_run_cut_short_while_drawing_the_bridge_keeps_the_write(bridge, monkeypatch):
+    class Stopped(BaseException):
+        pass
+
+    def stopped(**_):
+        raise Stopped
+
+    session.queue_cookie(session.COOKIE, "refresh-token", 3600)
+    with monkeypatch.context() as patch, pytest.raises(Stopped):
+        patch.setattr(session, "_bridge_component", lambda: stopped)
+        session.run_bridge()
+    session.run_bridge()
+    assert [op["name"] for op in bridge.browser.args["ops"]] == [session.COOKIE]
+
+
 def test_new_work_is_always_a_new_render(bridge):
     session.queue_cookie(session.COOKIE, "a", 3600)
     session.run_bridge()
@@ -158,6 +191,47 @@ def test_a_signal_is_still_a_fresh_render_every_time(bridge):
     one = bridge.browser.args["nonce"]
     session.run_bridge(signal=session.GOOGLE_SIGNAL)
     assert bridge.browser.args["nonce"] not in (0, one)
+
+
+def test_a_popup_that_stays_open_writes_its_cookie_no_more_than_needed(bridge):
+    """The signal is a new render each time, so an answer always names an
+    earlier one; any answer from the write's own render on confirms it."""
+    session.queue_cookie(session.COOKIE, "refresh-token", 3600)
+    for _ in range(8):
+        session.run_bridge(signal=session.GOOGLE_SIGNAL)
+        bridge.browser.after_run()
+    assert bridge.browser.writes <= 2 and session.BRIDGE_UNACKED_KEY not in bridge.state
+
+
+def test_a_reset_keeps_an_unconfirmed_removal_and_drops_an_unconfirmed_write(bridge, monkeypatch):
+    session.queue_cookie(session.COOKIE, "someone's-token", 3600)
+    session.queue_cookie(session.SESSION_STARTED_COOKIE, "", 0)
+    session.run_bridge()
+    bridge.state[session.RESET_FLAG] = True
+    session.apply_pending_reset()
+    session.run_bridge()
+    assert [(op["name"], op["max_age"]) for op in bridge.browser.args["ops"]] == [(session.SESSION_STARTED_COOKIE, 0)]
+
+
+def test_a_removal_queued_in_the_run_that_resets_is_kept_too(bridge):
+    session.queue_cookie(session.OAUTH_STATE_COOKIE, "", 0)
+    bridge.state[session.RESET_FLAG] = True
+    session.apply_pending_reset()
+    session.run_bridge()
+    assert [op["name"] for op in bridge.browser.args["ops"]] == [session.OAUTH_STATE_COOKIE]
+
+
+def test_a_clock_that_steps_back_confirms_nothing_early(bridge, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(session.time, "time", lambda: clock[0])
+    session.queue_cookie(session.COOKIE, "a", 3600)
+    session.run_bridge()
+    bridge.browser.after_run()
+    session.run_bridge()
+    clock[0] = 990.0
+    session.queue_cookie(session.COOKIE, "b", 3600)
+    session.run_bridge()                              # the browser has only answered for "a"
+    assert bridge.state[session.BRIDGE_UNACKED_KEY]
 
 
 def test_a_session_reset_forgets_the_nonce():

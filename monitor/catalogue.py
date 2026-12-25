@@ -20,14 +20,14 @@ catalogue untouched rather than replacing it with an empty one.
 
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Callable
 
 from config.store import load_catalogue, save_catalogue
 from config.timezone import now_ist, parse_iso, to_iso
-from monitor import allowance
+from monitor import allowance, refresh
 from monitor.models import (
     Availability,
     MovieRef,
@@ -39,7 +39,7 @@ from monitor.models import (
     merge_categories,
 )
 from platforms import get_provider, is_enabled
-from platforms.base import PlatformBlocked, PlatformError
+from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound
 
 #: How many movies a single sync will resolve theatre/format detail for.
 #: Each one is its own request, so this is the difference between a polite
@@ -54,13 +54,18 @@ DETAIL_LIMIT = 60
 #: that pace (run #239: the 22nd), so the scheduled sync now reads fewer
 #: films per run, slower.
 DETAIL_DELAY = 4.0
+#: Gap between two requests for the same film: the adapter's own.
+PART_DELAY = 1.0
+#: After this many unanswered requests in a row (errors, a bot check) the
+#: incremental pass stops: the source is down, not one film.
+FAILURES_IN_A_ROW = 3
 
 #: The scheduled sync's request budget (``plan_budget``): how many detail
-#: requests one run may plan, counted with ``request_cost``. It starts at
+#: requests one run may send (one event on one date each). It starts at
 #: ``BUDGET_START`` — below the 21 requests run #239 had answered when its
 #: 22nd was refused — grows by ``BUDGET_STEP`` after every run that used it in full
-#: without a refusal, and after a refusal drops to half of what that run had
-#: sent, never below ``BUDGET_MIN``. Persisted in the city's sync record, so
+#: without a refusal, and after a refusal drops under what that run had
+#: answered (``REFUSAL_MARGIN``), never below ``BUDGET_MIN``. Persisted in the city's sync record, so
 #: it carries across runs.
 BUDGET_START = 18
 BUDGET_STEP = 8
@@ -95,12 +100,6 @@ RATE_LIMIT_COOLDOWN = timedelta(hours=2)
 #: and a sync that stopped there would read nothing for six hours. A longer
 #: hold stops the pass. Waiting is all it does — the gate still decides.
 HELD_WAIT_MAX = timedelta(seconds=90)
-
-#: The scheduled sync re-reads a film's complete detail only once it is this
-#: old (``DETAIL_TTL`` still decides what the app itself treats as stale), so
-#: each film is read about twice a day instead of four times: what is new,
-#: invalidated or provisional always goes first, then the oldest.
-SYNC_REFRESH_AGE = timedelta(hours=12)
 
 #: A film whose detail is older than this — the Showtime Explorer's own
 #: ``MAX_AGE`` — or that was never detailed, is *overdue*: the run is
@@ -260,7 +259,7 @@ def listings_from_entry(entry: dict[str, Any]) -> dict[str, dict[str, tuple[str,
 
 
 def read_detail(provider, movie: MovieRef, *, stop_on_rate_limit: bool = False,
-                holds: list | None = None, max_dates: int = DATE_SWEEP) -> Snapshot:
+                holds: list | None = None) -> Snapshot:
     """The platform's default date, then the next bookable dates it names,
     up to ``DATE_SWEEP`` in all — one snapshot, its shows dated. The extra
     dates are read only when the platform lists them, and only here, on the
@@ -277,8 +276,7 @@ def read_detail(provider, movie: MovieRef, *, stop_on_rate_limit: bool = False,
     if stop_on_rate_limit and snapshot_rate_limited(snapshot):
         return snapshot
     seen = {s.date_code for s in snapshot.showtimes if s.date_code}
-    extra = [d for d in snapshot.bookable_dates if d not in seen][:max(0, min(DATE_SWEEP, max_dates)
-                                                                          - max(1, len(seen)))]
+    extra = [d for d in snapshot.bookable_dates if d not in seen][:max(0, DATE_SWEEP - max(1, len(seen)))]
     if not extra:
         return snapshot
     try:
@@ -447,7 +445,7 @@ def sync_state(region_slug: str = "", platform: str = "bookmyshow") -> dict[str,
 
 #: Sync-record fields the scheduled sync carries from run to run: a run that
 #: does not set them (a failed listing, an unbudgeted sync) keeps them.
-CARRIED = ("request_budget", "rate_limited_at", "request_ceiling", "ceiling_clean_runs")
+CARRIED = ("request_budget", "rate_limited_at", "request_ceiling", "ceiling_clean_runs", "requests_turn")
 
 
 def _sync_record(region_slug: str, platform: str = "bookmyshow") -> dict[str, Any]:
@@ -551,7 +549,7 @@ def remove_entry(movie_id: str, *, mirror: bool = True) -> None:
 # ──────────────────────────────────────────────────────────────────────────
 # Syncing a city
 # ──────────────────────────────────────────────────────────────────────────
-def request_cost(entry: dict[str, Any], *, max_dates: int = DATE_SWEEP) -> int:
+def request_cost(entry: dict[str, Any]) -> int:
     """How many detail requests reading this film plans: its base event and
     every premium sibling, on each date the read covers — the platform's
     default date plus up to ``DATE_SWEEP - 1`` more it lists. A film never
@@ -562,15 +560,7 @@ def request_cost(entry: dict[str, Any], *, max_dates: int = DATE_SWEEP) -> int:
     dates = DATE_SWEEP
     if is_detailed(entry):
         dates = min(DATE_SWEEP, max(1, len(entry.get("bookable_dates") or ())))
-    return (1 + len(movie.variant_codes)) * min(dates, max(1, max_dates))
-
-
-def dates_that_fit(entry: dict[str, Any], room: int) -> int:
-    """How many dates of this film a read can cover within ``room`` planned
-    requests (each date costs its base event and every sibling). 0: not even
-    one date fits."""
-    per_date = 1 + len(movie_from_entry(entry).variant_codes)
-    return min(DATE_SWEEP, room // per_date)
+    return (1 + len(movie.variant_codes)) * dates
 
 
 def plan_budget(record: dict[str, Any] | None, at: datetime) -> tuple[int, datetime | None]:
@@ -613,16 +603,6 @@ def next_budget(budget: int, used: int, *, throttled: bool, waiting: int,
     return max(BUDGET_MIN, min(BUDGET_MAX, budget + BUDGET_STEP, ceiling)), ceiling, clean_runs
 
 
-def _needs_refresh(entry: dict[str, Any], at: datetime) -> bool:
-    """Is the film queued for the scheduled sync? Never detailed, invalidated
-    or provisional (``is_stale`` says so whatever its age), or complete but
-    ``SYNC_REFRESH_AGE`` old."""
-    if not is_detailed(entry) or entry.get("detail_stale") or entry.get("detail_incomplete"):
-        return True
-    resolved = parse_iso(entry.get("resolved_at"))
-    return resolved is None or at - resolved >= SYNC_REFRESH_AGE
-
-
 def _overdue(entry: dict[str, Any], at: datetime) -> bool:
     resolved = parse_iso(entry.get("resolved_at"))
     return resolved is None or at - resolved > DETAIL_OVERDUE
@@ -638,13 +618,13 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     movies today", because tomorrow the UI would show an empty grid and the
     user would believe it.
 
-    ``budgeted`` (the scheduled sync): the detail pass plans at most the
+    ``budgeted`` (the scheduled sync): the detail pass sends at most the
     city's request budget (``plan_budget``, carried in its sync record) and
-    reads nothing during a cooldown after a refusal; films are queued by
-    ``_needs_refresh`` (new, invalidated or provisional first, then the
-    oldest); what the budget leaves waits for the next run, its stored
-    detail untouched. Without it, the pass is the unbudgeted one (every film
-    past ``DETAIL_TTL``, up to ``detail_limit``).
+    nothing during a cooldown after a refusal. It reads one event on one date
+    at a time, the most urgent first (:func:`_read_parts`), and stores each
+    answer at once; what the budget leaves waits for the next run, its stored
+    shows untouched. Without it, the pass reads whole films, unbudgeted
+    (every film past ``DETAIL_TTL``, up to ``detail_limit``).
     """
     # Flushed, so each line's Actions timestamp is when it happened (the job
     # pipes stdout; buffered, every line carried the run's last timestamp).
@@ -662,6 +642,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     #: This runner's allowance is shared with the monitors it is checking,
     #: which come first: plan only what they leave.
     room = allowance.room_for_sync(started) if budget and platform == "bookmyshow" else None
+    reserved = allowance.CAP - room if room is not None else None
     limited = room is not None and room < budget
     if limited:
         say(f"request budget {budget} reduced to {room}: this runner's allowance is shared with the "
@@ -755,6 +736,8 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     counts = _RequestCounts(budgeted)
     #: This sync's reads, kept for the Showtime Explorer's snapshot (below).
     read: list[Snapshot] = []
+    #: What the incremental pass knows at its end (``_read_parts``).
+    passed: _Pass | None = None
     city_read = getattr(provider, "city_snapshots", None)
     if detail and city_read is not None:
         # A provider that reads per cinema (PVR INOX) answers for every film
@@ -772,6 +755,16 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                     store_snapshot(snapshot, mirror=False)
                     detailed += int(snapshot.complete)
                     partial += int(not snapshot.complete)
+    elif detail and budgeted:
+        if budget == 0 and not limited:
+            say(f"detail refresh paused until {to_iso(cooldown_until)[:16]} (cooldown after BookMyShow "
+                "rate-limited a sync); stored detail kept")
+        passed = _read_parts(provider, region_slug, entries, budget=budget or 0, film_limit=detail_limit,
+                             counts=counts, mirror=mirror, platform=platform, say=say)
+        detailed, partial, failed = passed.refreshed, passed.partial, passed.failed
+        used, waiting, deferred = passed.used, passed.waiting, passed.deferred
+        throttled, held, interrupted = passed.throttled, passed.held, passed.interrupted
+        accepted = counts.accepted(passed.answered) if throttled else None
     elif detail:
         # Never-detailed films first — with them, films whose detail a sibling
         # change invalidated (they used to be emptied and so came first) —
@@ -779,84 +772,32 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         # stale ones by that attempt's time (``_pending_order``), so one that
         # keeps failing rotates behind the rest instead of being first
         # every time.
-        queued = (lambda e: _needs_refresh(e, started)) if budgeted else (
-            lambda e: not is_detailed(e) or is_stale(e))
-        pending = sorted((e for e in entries if queued(e)), key=_pending_order)[:detail_limit]
-        if budget == 0 and limited:
-            waiting = len(pending)
-            pending = []
-        elif budget == 0:
-            waiting = len(pending)
-            say(f"detail refresh paused until {to_iso(cooldown_until)[:16]} (cooldown after BookMyShow "
-                f"rate-limited a sync); {waiting} movie(s) waiting, stored detail kept")
-            pending = []
-        elif budget is not None:
-            say(f"request budget: {budget} detail request(s) for {len(pending)} movie(s) due a refresh")
+        pending = sorted((e for e in entries if not is_detailed(e) or is_stale(e)),
+                         key=_pending_order)[:detail_limit]
         say(f"resolving theatres/formats for {len(pending)} movie(s)")
         for index, entry in enumerate(pending):
             movie = movie_from_entry(entry)
-            cost = request_cost(entry)
-            dates = DATE_SWEEP
-            if budget is not None and cost > budget - used:
-                # Never plan past the budget, the first film included: a
-                # film larger than the room left is read for fewer dates,
-                # or waits if not even one date fits. (20 Dec: a 21-request
-                # film read whole as a run's first went past BookMyShow's
-                # limit and brought a day-long pause.)
-                dates = dates_that_fit(entry, budget - used)
-                if dates and index == 0:
-                    cost = request_cost(entry, max_dates=dates)
-                    say(f"  {movie.title or movie.event_code}: larger than the run's budget; reading "
-                        f"{dates} date(s) of it ({cost} request(s))")
-            if budget is not None and used + cost > budget:
-                # Does not fit in what is left: it waits, and cheaper films
-                # behind it still use the budget. At the front of the queue
-                # it is read for as many dates as fit (above), so it never
-                # blocks the rest and never takes a run past its budget.
-                waiting += 1
-                continue
-            used += cost
+            used += request_cost(entry)
             if index:
                 provider_sleep(provider, DETAIL_DELAY)
             attempted = now_ist()
-            # A refusal after other films answered is the run's limit, not
-            # this film's fault: in the scheduled sync it keeps its place in
-            # the queue (no ``detail_failed_at``) and goes first next time.
-            # Refused as the run's first film, it rotates back as before.
-            run_limit = budgeted and index > 0
             holds: list = []
-            film_sent = counts.sent()
             try:
                 # A short hold is waited for by the gate itself, at the very
                 # request that met it (``gate.hold_wait``): nothing already
                 # answered is asked again.
-                snapshot = read_detail(provider, movie, stop_on_rate_limit=True, holds=holds, max_dates=dates)
+                snapshot = read_detail(provider, movie, stop_on_rate_limit=True, holds=holds)
             except PlatformError as exc:
                 if held_by_gate(exc):
                     held = exc
                     deferred = len(pending) - index
-                    sent_here = counts.sent() - film_sent
-                    if sent_here:
-                        # The adapter ends a read the gate holds mid-film
-                        # without returning what was already answered.
-                        interrupted += 1
-                        say(f"  {movie.title or movie.event_code}: {exc} — held mid-film after {sent_here} "
-                            "request(s) were answered; the adapter returns no partial read, so nothing of it "
-                            "is stored and the stored detail is kept")
-                    else:
-                        used -= cost         # nothing of this film was sent
-                        say(f"  {movie.title or movie.event_code}: {exc} — nothing sent; kept in the queue")
-                    break
-                if rate_limited(exc) and run_limit:
-                    throttled, accepted = True, counts.accepted(used - cost)
-                    deferred = len(pending) - index
-                    say(f"  {movie.title or movie.event_code}: {exc} — kept first in the queue")
+                    say(f"  {movie.title or movie.event_code}: {exc} — kept in the queue")
                     break
                 failed += 1
                 _mark_failed(movie.id, attempted, mirror=False)
                 say(f"  {movie.title or movie.event_code}: {exc}")
                 if rate_limited(exc):
-                    throttled, accepted = True, counts.accepted(used - cost)
+                    throttled = True
                     deferred = len(pending) - index - 1
                     break
                 continue
@@ -867,7 +808,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 continue
             refused = snapshot_rate_limited(snapshot)
             _store_detail(snapshot, attempted,
-                          record_failure=not ((refused and run_limit) or (holds and not refused)))
+                          record_failure=refused or not holds)
             # Every read is kept for the Explorer; whether a partial one may
             # replace the film's record is decided when it is published
             # (``record_explorer_snapshot``), on the Explorer's own record —
@@ -882,7 +823,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 f"{len(snapshot.showtimes)} showtime(s)"
             )
             if refused:
-                throttled, accepted = True, counts.accepted(used - cost)
+                throttled = True
                 deferred = len(pending) - index - 1
                 break
             if holds:
@@ -891,25 +832,23 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
                 say(f"  {snapshot.movie.title}: further dates held by the shared BookMyShow gate; "
                     "the pass stops here")
                 break
-        if waiting and budget:
-            say(f"  request budget used ({used} of {budget} planned): {waiting} movie(s) that did not fit "
-                "wait for the next sync, stored detail kept")
         if held is not None:
             say(f"  held by the shared BookMyShow gate ({held}); detail pass stopped, nothing more sent; "
-                f"{deferred} movie refresh(es) wait for the next sync. No BookMyShow refusal was "
-                "recorded: the request budget is unchanged")
+                f"{deferred} movie refresh(es) wait for the next sync")
         if throttled:
             say(f"  rate limited by BookMyShow (HTTP 429): detail pass stopped; "
                 f"{deferred} movie refresh(es) skipped until the next sync")
 
-    if detail and platform == "bookmyshow":
+    if detail and platform == "bookmyshow" and passed is None:
         record_explorer_snapshot(region_slug, read, entries, mirror=mirror, say=say)
 
     counts.close()
     incomplete = failed + partial + deferred
     finished = now_ist()
     overdue = 0
-    if budgeted and detail:
+    if passed is not None:
+        overdue = passed.overdue
+    elif budgeted and detail:
         current = {movie_from_entry(e).id: e for e in list_entries(region_slug, platform)}
         overdue = sum(_overdue(current.get(movie_from_entry(e).id, e), finished) for e in entries)
     paused = budget == 0 and waiting > 0 and not limited
@@ -954,14 +893,17 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
             "requests_planned": used,
             "requests_sent": counts.sent(),
             "requests_answered": counts.answered(),
+            # What this runner kept for its monitors; None where it has no ledger.
+            "requests_reserved": reserved,
             "details_refreshed": detailed + partial,
             "details_waiting": waiting + deferred,
             "details_overdue": overdue,
+            **(passed.record() if passed is not None else {}),
             "rate_limited_at": to_iso(finished) if throttled else previous.get("rate_limited_at"),
         }
         say(f"budget: {used} of {budget} request(s) planned; next sync's budget {extra['request_budget']}"
             + (f"; cooldown until {to_iso(finished + RATE_LIMIT_COOLDOWN)[:16]}" if throttled else ""))
-    say(f"outcome: {status.value} — listed {len(entries)}, planned {len(pending) if detail else 0}, "
+    say(f"outcome: {status.value} — listed {len(entries)}, planned {passed.films if passed is not None else len(pending)}, "
         f"planned requests {used}, sent {counts.sent()}, answered {counts.answered()}, "
         f"complete {detailed}, partial {partial}, failed {failed}, interrupted {interrupted}, "
         f"deferred {deferred + waiting}, overdue {overdue}"
@@ -983,6 +925,236 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         **({"budget": budget, "planned": used, "waiting": waiting, "overdue": overdue}
            if budget is not None else {}),
     }
+
+
+@dataclass
+class _Pass:
+    """What one incremental detail pass (:func:`_read_parts`) did."""
+
+    used: int = 0            # requests planned and started
+    answered: int = 0        # parts BookMyShow answered
+    films: int = 0           # films with at least one part asked
+    refreshed: int = 0       # films every asked part of which was answered
+    partial: int = 0         # films with some parts answered and some failed
+    failed: int = 0          # films with only failed parts
+    waiting: int = 0         # films with parts due that the budget left
+    deferred: int = 0        # films with parts due left by a refusal or a hold
+    interrupted: int = 0     # of those, films this run had started
+    overdue: int = 0         # films whose nearest date is not known or is too old
+    throttled: bool = False
+    stopped: bool = False    # too many requests in a row were not answered
+    held: BaseException | None = None
+    totals: dict[str, int] = field(default_factory=dict)
+
+    def record(self) -> dict[str, Any]:
+        return dict(self.totals)
+
+
+def _sound_row(entry: dict[str, Any]) -> dict[str, Any]:
+    """The catalogue row without detail of a shape this module never writes:
+    damaged detail counts as not known, and is read again."""
+    def names(raw: Any) -> bool:
+        return isinstance(raw, list) and all(isinstance(x, str) for x in raw)
+
+    out = dict(entry)
+    if out.get("venues") is not None:
+        out["venues"] = [v for v in out["venues"] if isinstance(v, dict) and isinstance(v.get("code"), str)
+                         and names(v.get("formats") or [])] if isinstance(out["venues"], list) else []
+    if out.get("listings") is not None:
+        out["listings"] = {day: {code: found for code, found in theatres.items() if names(found)}
+                           for day, theatres in (out["listings"].items() if isinstance(out["listings"], dict) else ())
+                           if isinstance(theatres, dict)}
+    for name in ("bookable_dates", "closed_dates"):
+        if out.get(name) is not None and not names(out[name]):
+            out[name] = []
+    return out
+
+
+def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, budget: int, film_limit: int,
+                counts: _RequestCounts, mirror: bool, platform: str, say: Callable[[str], None]) -> _Pass:
+    """The scheduled sync's detail pass: one request at a time, the most
+    urgent (film, event, date) of the whole city next (``monitor.refresh``),
+    until the budget is spent, nothing is due, BookMyShow refuses or the
+    shared gate holds. Every answer is written to disk before the next request,
+    so a refusal, a timeout or a crash of the sync loses nothing already
+    answered; the files are committed when it ends (``tools.bms_requests``),
+    so only a runner that disappears takes its last answers with it."""
+    from explorer import snapshot as explorer_snapshot
+
+    out = _Pass()
+    data = explorer_snapshot.load()
+    records = data["movies"]
+    rows = {movie_from_entry(e).id: _sound_row(e) for e in entries}
+    films = {movie_id: movie_from_entry(e) for movie_id, e in rows.items()}
+    order = {movie_id: i for i, movie_id in enumerate(films)}
+    begun = now_ist()
+    for movie_id, movie in films.items():
+        try:
+            rec = refresh.adopt(records.get(movie_id), movie, rows[movie_id], begun)
+            rec.pop("delisted_at", None)
+            removed = refresh.tidy(rec, movie, begun)
+            refresh.due(rec, movie, begun)
+            refresh.catalogue_entry(rows[movie_id], rec, movie, begun)
+        except Exception as exc:  # noqa: BLE001 - one damaged film must not end every sync
+            say(f"::warning::{movie.title or movie_id}: its stored record is damaged ({type(exc).__name__}); "
+                "it will be read again")
+            rec, removed = {**refresh.blank(movie), "inherit": True}, []
+        for code in removed:
+            say(f"  {movie.title or movie_id}: event {code} is no longer listed; its shows were removed")
+        records[movie_id] = rec
+    for movie_id in [m for m, r in records.items() if m not in films]:
+        rec = records[movie_id]
+        if not isinstance(rec, dict):
+            del records[movie_id]
+        elif rec.get("region") == region_slug:
+            # A film the listing leaves out is hidden at once (its catalogue
+            # row is gone); its shows are kept a day in case it comes back.
+            gone = parse_iso(rec.get("delisted_at"))
+            if gone is None:
+                rec["delisted_at"] = to_iso(begun)
+            elif begun - gone >= refresh.FILM_GONE_AFTER:
+                del records[movie_id]
+
+    fresh: dict[str, list[Venue]] = {}
+    saved = [True]
+
+    def save() -> None:
+        at = now_ist()
+        for movie_id, movie in films.items():
+            rows[movie_id] = refresh.catalogue_entry(rows[movie_id], records[movie_id], movie, at,
+                                                     fresh.pop(movie_id, ()))
+        # The catalogue first: if the run is killed between the two, the parts
+        # still count as unread and their prices are not lost.
+        _upsert(list(rows.values()), region_slug=region_slug, mirror=mirror, platform=platform)
+        try:
+            explorer_snapshot.save(data, at=at, mirror=mirror)
+        except Exception as exc:  # noqa: BLE001 - reported; the catalogue above holds what was read
+            if saved[0]:
+                say(f"::warning::the showtimes record could not be written ({type(exc).__name__}: {exc}); "
+                    "what this sync reads will be read again")
+            saved[0] = False
+
+    good: set[str] = set()
+    bad: set[str] = set()
+    last, misses = "", 0
+
+    def queue() -> list[refresh.Part]:
+        at = now_ist()
+        waiting = [p for m, movie in films.items() for p in refresh.due(records[m], movie, at)
+                   if p.key not in tried.get(m, ())]
+        return sorted(waiting, key=lambda p: (p.tier, p.deadline, order[p.movie_id]))
+
+    tried: dict[str, set[str]] = {}
+    turn = _sync_record(region_slug, platform).get("requests_turn")
+    turn = turn if type(turn) is int and turn >= 0 else 0      # goes on from run to run: some send very few
+    waiting = queue()
+    save()
+    say(f"{len(waiting)} request(s) due for {len({p.movie_id for p in waiting})} movie(s); "
+        f"this run may send {budget}")
+    while waiting:
+        # What was really sent counts, a request the adapter retried included.
+        if max(out.used, counts.sent()) >= budget:
+            break
+        allowed = [p for p in waiting if p.movie_id in tried or len(tried) < film_limit]
+        if not allowed:
+            break
+        part = refresh.choose(allowed, turn + out.used + 1)
+        movie = films[part.movie_id]
+        if last:
+            provider_sleep(provider, PART_DELAY if last == part.movie_id else DETAIL_DELAY)
+        last = part.movie_id
+        first = out.used == 0
+        name = f"{movie.title or movie.event_code} · {dict(movie.variants).get(part.event) or 'main event'}" \
+               f" · {part.date or 'first date'}"
+        tried.setdefault(part.movie_id, set()).add(part.key)
+        out.used += 1
+        rec = records[part.movie_id]
+        try:
+            # A short hold is waited for by the gate itself, at the very
+            # request that met it (``gate.hold_wait``).
+            snapshot = provider.fetch(refresh.request_for(movie, part.event), [part.date] if part.date else None)
+            if not snapshot.complete:
+                raise PlatformError(snapshot.failures[0].message)
+        except PlatformNotFound as exc:
+            if part.event == movie.event_code:
+                bad.add(part.movie_id)
+                refresh.failed(rec, part, now_ist())
+                say(f"  {name}: {exc}")
+            else:
+                out.answered += 1
+                good.add(part.movie_id)
+                gone = refresh.not_found(rec, part, now_ist())
+                say(f"  {name}: no such event (HTTP 404)" + ("; it holds no shows" if gone else
+                                                             "; what is stored stays, and its own page is asked next"))
+        except Exception as exc:  # noqa: BLE001 - one bad answer must not end the sync
+            if held_by_gate(exc):
+                out.used -= 1                          # nothing was sent
+                out.held = exc
+                say(f"  {name}: {exc} — nothing sent; everything already answered is stored")
+                break
+            say(f"  {name}: {exc if isinstance(exc, PlatformError) else f'unexpected {type(exc).__name__}'}")
+            if rate_limited(exc):
+                # The run's limit, not this part's fault — unless it was the
+                # run's first request: then it moves behind the others, so
+                # one request that is always refused cannot block the queue.
+                out.throttled = True
+                if first:
+                    refresh.failed(rec, part, now_ist())
+                    save()
+                break
+            bad.add(part.movie_id)
+            refresh.failed(rec, part, now_ist())
+            misses += 1
+            if misses >= FAILURES_IN_A_ROW:
+                say(f"  {misses} requests in a row were not answered: the pass stops here instead of asking "
+                    "for more")
+                out.stopped = True
+                save()
+                break
+        else:
+            misses = 0
+            out.answered += 1
+            good.add(part.movie_id)
+            snapshot = refresh.named(snapshot, dict(movie.variants).get(part.event, ""))
+            answered = refresh.merge(rec, part.event, part.date, snapshot, now_ist())
+            fresh.setdefault(part.movie_id, []).extend(snapshot.venues)
+            if answered is None:
+                bad.add(part.movie_id)
+                say(f"  {name}: the answer " + ("does not cover this date" if part.date else "names no show and no date")
+                    + "; nothing is taken from it as known, and it is asked again later")
+                save()
+                waiting = queue()
+                continue
+            say(f"  {name}: {len(snapshot.venues)} theatre(s), {len(snapshot.showtimes)} showtime(s)"
+                + (f" for {answered}" if answered and not part.date else ""))
+        save()
+        waiting = queue()
+
+    out.films = len(tried)
+    out.refreshed, out.partial, out.failed = len(good - bad), len(good & bad), len(bad - good)
+    at = now_ist()
+    still_due = [p for m, movie in films.items() for p in refresh.due(records[m], movie, at)]
+    left = {p.movie_id for p in still_due}
+    if out.throttled or out.stopped or out.held is not None:
+        out.deferred = len(left)
+        out.interrupted = len(left & good)
+    else:
+        out.waiting = len(left)
+    known = [refresh.coverage(records[m], movie, at) for m, movie in films.items()]
+    out.overdue = sum(bool(k["overdue"]) for k in known)
+    out.totals = {
+        "parts_total": sum(k["parts"] for k in known),
+        "parts_unread": sum(k["unread"] for k in known),
+        "parts_expired": sum(k["expired"] for k in known),
+        "films_never_read": sum(bool(k["never"]) for k in known),
+        "parts_waiting": len(still_due),
+        "requests_turn": (turn + out.used) % refresh.FURTHER_EVERY,
+    }
+    if not saved[0]:
+        out.failed += 1
+    say(f"coverage: {out.totals['parts_total'] - out.totals['parts_unread'] - out.totals['parts_expired']} of "
+        f"{out.totals['parts_total']} film/event/date reads are fresh; {out.totals['parts_waiting']} due")
+    return out
 
 
 def record_explorer_snapshot(region_slug: str, snapshots: list[Snapshot], entries: list[dict[str, Any]],
@@ -1203,7 +1375,6 @@ __all__ = [
     "DETAIL_OVERDUE",
     "DETAIL_TTL",
     "RATE_LIMIT_COOLDOWN",
-    "SYNC_REFRESH_AGE",
     "SyncStatus",
     "ensure_detail",
     "entry_from_movie",
