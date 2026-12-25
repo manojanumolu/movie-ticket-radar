@@ -108,7 +108,7 @@ def test_the_dolby_watch_is_checked_on_every_runner(watch, worker):  # noqa: F81
         before = len(worker.bms.asked)
         for _ in range(10):
             worker(5)
-        assert len(worker.bms.asked) - before == 12                    # one check each, and no more fits
+        assert len(worker.bms.asked) - before == 12 + 3 + 3            # every event once, then the Dolby one
     assert load_state()[good.id].last_success_at and not saved_checks(bad)[0]
 
 
@@ -158,10 +158,10 @@ def test_a_forced_check_that_fits_still_reads_every_event(watch, worker, at):  #
     m = watch("aaa", variants=SEVEN)                                   # one date: 7 requests
     upsert_monitor(m, mirror=False)
     worker()
-    worker(25)                                                         # paced: the film needs more than a run has
-    assert len(worker.bms.asked) == 7 + 4
+    worker(25)                                                         # every event has been read
+    assert len(worker.bms.asked) == 7 + 1                              # then the Dolby event alone
     worker(1, force=True, monitor_id=m.id)
-    assert len(worker.bms.asked) == 7 + 4 + 7
+    assert len(worker.bms.asked) == 7 + 1 + 7
 
 
 @pytest.mark.parametrize("kw", [{}, {"force": True}])

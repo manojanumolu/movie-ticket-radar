@@ -157,11 +157,12 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=4, watches=(), runs="s
 
 
 def test_the_sync_takes_only_what_no_watch_could_use(make_monitor, monkeypatch, tmp_path):
-    """One check of 12 requests fits in a run, and 6 are left over."""
+    """One check of 12 requests fits in a run, and the 6 left over are two
+    checks of the Dolby event on three dates."""
     result = simulate(make_monitor, monkeypatch, tmp_path, days=1,
                       watches=SCENARIOS["oversized beside Dolby, seven events"]["watches"])
-    assert result["refusals"] == 0 and result["checks_per_run"] == [0, 1], result
-    assert result["sync_requests_per_run"] == 6, result
+    assert result["refusals"] == 0 and result["checks_per_run"] == [0, 3], result
+    assert result["sync_requests_per_run"] == 0, result
 
 
 @pytest.mark.skipif(not os.environ.get("MONITOR_SHARE"), reason="the full table: set MONITOR_SHARE=1")

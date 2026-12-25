@@ -112,6 +112,12 @@ is thrown away half-way.
 
 ## 11. Monitoring requests
 
+**Changed since: an exact Dolby Cinema watch now reads the film's Dolby event
+at every check and the other events once per run**, so a single Avengers:
+Doomsday or Dune: Part Three watch fits at 5 minutes. The figures, the limits
+and the new risk are in `DOLBY_FIVE_MINUTE_REPORT.md`; the numbers for those
+films in this section are from before that change.
+
 | Watch | Requests per check | Per 50-minute segment | Real pace |
 |---|---|---|---|
 | One event, every 5 minutes | 1 | 10 | exactly 5 minutes |
@@ -450,10 +456,11 @@ so its time includes clearing the longer page.
 
 1. If the running monitors can use the whole allowance, the catalogue details
    stop refreshing for as long as they run. One 5-minute Avengers: Doomsday
-   watch is enough. The alternatives and their numbers are in section 11; the
+   watch leaves 2 requests a run. The alternatives and their numbers are in section 11; the
    owner chose to keep monitors first.
-2. The 5-minute interval is not reachable for films with many events
-   (section 11).
+2. The 5-minute interval is not reachable for films with many events, except
+   for exact Dolby Cinema watches of one listing on one date
+   (`DOLBY_FIVE_MINUTE_REPORT.md`).
 3. A monitor may need more requests for one check than a run may send
    (section 11). It is named as such; splitting one check over several runs
    would need a larger change.

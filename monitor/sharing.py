@@ -202,6 +202,8 @@ class SharedFetch:
     riders: list[str] = field(default_factory=list)
     #: Events of other screens were left out of this read (``monitor.reads``).
     narrowed: bool = False
+    #: The read this one was cut down from (``monitor.reads.aimed``).
+    whole: "SharedFetch | None" = None
 
     @property
     def subscribers(self) -> tuple[str, ...]:
