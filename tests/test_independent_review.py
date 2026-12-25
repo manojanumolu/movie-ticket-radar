@@ -287,6 +287,20 @@ def test_a_day_never_read_stays_unread(one, at):
     assert refresh.coverage(rec, movie, at)["unread"] >= 1
 
 
+def test_an_answer_without_dates_does_not_renew_the_list_of_dates(one, at):
+    """Else a day the old list left out would be "not on sale" for ever."""
+    movie, rec, main = one
+    rec["events"][OTHER] = {"at": to_iso(at + timedelta(hours=31)), "dates": [], "closed": []}
+    refresh.merge(rec, main, A, answer(at, [("AMB", A, "1900")], dates=(A,)), at)
+    assert saved.day_state(rec, B, at=at).state == saved.NOT_ON_SALE
+    later = at + timedelta(hours=31)
+    for snap in (answer(later, [], ()), answer(later, [("PVR", D3, "1900")], ())):
+        refresh.merge(rec, main, A, snap, later)
+        assert parse_iso(rec["events"][main]["at"]) == at
+        assert saved.day_state(rec, B, at=later).state == saved.UNREAD
+        rec["parts"][f"{main}|{A}"].pop("blank", None)
+
+
 @pytest.mark.parametrize("shows, dates, closed, said, state", [
     ([("AMB", B, "1900")], (A, B), (), "shows", saved.COMPLETE),
     ([], (A, B), (), "empty", saved.COMPLETE),

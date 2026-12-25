@@ -472,17 +472,18 @@ def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
     # says nothing complete about today.
     first = min((s.date_code for s in snapshot.showtimes if s.date_code), default="")
     answered = date or first or (strip[0] if strip else "")
-    dates = strip or days
+    dates, listed = strip or days, stamp
     said = verdict(snapshot, date) if date else SHOWS
     held = rec["parts"].get(f"{event}{SEP}{date}") or {}
     if said == OTHER_DAY or said == NOTHING and not held.get("blank"):
         answered = ""
         before = rec["events"].get(event) or {}
-        if not strip:                                      # no list of dates: the one known stands
+        if not strip:                                      # no list of dates: the one known stands, as old as it is
+            listed = before.get("at")
             dates = sorted({date, *days, *(d for d in before.get("dates") or () if d >= today)})
     if not date and not dates:
         answered = ""                                      # nothing from today on: known, not unread
-    rec["events"][event] = {"at": stamp, "dates": dates,
+    rec["events"][event] = {**({"at": listed} if listed else {}), "dates": dates,
                             "closed": sorted({d for d in snapshot.closed_dates if d >= today and d not in dates})}
     rec["parts"].pop(f"{event}{SEP}", None)
     for old in [k.partition(SEP)[2] for k in rec["parts"] if k.startswith(event + SEP)]:

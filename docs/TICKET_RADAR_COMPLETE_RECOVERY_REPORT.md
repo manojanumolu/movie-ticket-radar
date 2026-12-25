@@ -300,7 +300,7 @@ and fixed in `tests/test_independent_review.py`:
 | A date answered with another day's shows | marked read and empty | stays unread or as old as it was, asked again |
 | 404 for two dates of an event | every date erased | nothing erased; the event's own page decides |
 
-Run against `2225288`, 33 of its 35 tests fail (some only because the function
+Run against `2225288`, 34 of its 36 tests fail (some only because the function
 they call is new) and 2 pass, which check behaviour that had to stay.
 
 Accepted as they are: a dated ticket email after an
