@@ -436,27 +436,34 @@ def verdict(snapshot: Snapshot, date: str) -> str:
     * EMPTY: the date is on its list and it holds no show at all.
     * OTHER_DAY: it holds other days' shows only. The platform fell back to
       another day, which says nothing about this one.
-    * NOTHING: no show and no list of dates: perhaps not a real answer.
+    * NOTHING: no show and no list of dates: not evidence of anything,
+      however often it is repeated.
+
+    A list of closed dates alone is a list too: none is on sale yet.
     """
     if any(s.date_code == date for s in snapshot.showtimes):
         return SHOWS
-    if date not in snapshot.bookable_dates and (snapshot.bookable_dates or date in snapshot.closed_dates):
+    listed = bool(snapshot.bookable_dates or snapshot.closed_dates)
+    if listed and date not in snapshot.bookable_dates:
         return NOT_ON_SALE
     if any(s.date_code for s in snapshot.showtimes):
         return OTHER_DAY
-    return EMPTY if snapshot.bookable_dates else NOTHING
+    return EMPTY if listed else NOTHING
 
 
 def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
-          at: datetime) -> str:
+          at: datetime) -> str | None:
     """Take in one answered request (:func:`named`). Replaces this event's shows on the date
-    that was answered; everything else stays. Returns that date, or "" when
-    the answer does not settle the date asked for (:func:`verdict`).
+    that was answered; everything else stays. Returns that date ("": nothing
+    is on sale), or None when the answer does not settle what was asked
+    (:func:`verdict`).
 
     * Asked for the default date, the answer is for the first date it holds.
     * Asked for a date still on sale and answered with others only, the date
       is not read: what is stored for it stays, as old as it is, and it is
-      asked for again later. So is the first answer that holds nothing at all.
+      asked for again later. So is every answer that holds nothing at all.
+    * An answer without a list of dates says nothing about other dates: the
+      last list stands, as old as it is.
     * Another day's shows are kept, each with the moment it was seen, but
       their day is not marked read — the answer may not be all of it.
     * A date inside the event's own list of dates that the list no longer
@@ -472,28 +479,33 @@ def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
     # says nothing complete about today.
     first = min((s.date_code for s in snapshot.showtimes if s.date_code), default="")
     answered = date or first or (strip[0] if strip else "")
-    dates, listed = strip or days, stamp
-    said = verdict(snapshot, date) if date else SHOWS
-    held = rec["parts"].get(f"{event}{SEP}{date}") or {}
-    if said == OTHER_DAY or said == NOTHING and not held.get("blank"):
-        answered = ""
-        before = rec["events"].get(event) or {}
-        if not strip:                                      # no list of dates: the one known stands, as old as it is
-            listed = before.get("at")
-            dates = sorted({date, *days, *(d for d in before.get("dates") or () if d >= today)})
+    has_list = bool(snapshot.bookable_dates or snapshot.closed_dates)
+    before = rec["events"].get(event) or {}
+    # Theatres named without a show or a date are a first word on a film whose
+    # dates are not known. It says nothing about any date.
+    first_word = bool(snapshot.venues) and not before.get("dates")
+    said = verdict(snapshot, date) if date else SHOWS if has_list or days or first_word else NOTHING
+    settled = said not in (OTHER_DAY, NOTHING)
+    if has_list:
+        dates, closed, listed = strip or days, snapshot.closed_dates, stamp
+    else:
+        dates = sorted({*days, *(d for d in before.get("dates") or () if d >= today)})
+        closed, listed = before.get("closed") or (), before.get("at")
     if not date and not dates:
         answered = ""                                      # nothing from today on: known, not unread
-    rec["events"][event] = {**({"at": listed} if listed else {}), "dates": dates,
-                            "closed": sorted({d for d in snapshot.closed_dates if d >= today and d not in dates})}
-    rec["parts"].pop(f"{event}{SEP}", None)
+    if settled or dates or before:
+        rec["events"][event] = {**({"at": listed} if listed else {}), "dates": dates,
+                                "closed": sorted({d for d in closed if d >= today and d not in dates})}
+    if date or settled or dates:
+        rec["parts"].pop(f"{event}{SEP}", None)
     for old in [k.partition(SEP)[2] for k in rec["parts"] if k.startswith(event + SEP)]:
         if strip and old != answered and strip[0] <= old <= strip[-1] and old not in strip:
             del rec["parts"][f"{event}{SEP}{old}"]
             _disown(rec, event, old)
-    if date and not answered:
-        failed(rec, Part("", event, date, at, DUE), at)
-        if said == NOTHING:
-            rec["parts"][f"{event}{SEP}{date}"]["blank"] = stamp
+    if not settled:
+        if date or not dates:
+            failed(rec, Part("", event, date, at, DUE), at)
+            rec["parts"][f"{event}{SEP}{date}"].pop("blank", None)
     elif said == NOT_ON_SALE:
         rec["parts"].pop(f"{event}{SEP}{date}", None)      # not on sale: no part, no shows
         _disown(rec, event, date)
@@ -505,7 +517,7 @@ def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
     mine: list[list] = []
     seen: set[tuple] = set()
     for show in shows:
-        other = show.date_code != answered
+        other = not settled or show.date_code != answered
         if other and (rec["parts"].get(f"{event}{SEP}{show.date_code}") or {}).get("read_at"):
             continue                                       # that day has its own answer
         row = row_of(show, event) + ([stamp] if other else [])
@@ -522,7 +534,7 @@ def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
     for s in shows:
         rec["venues"].setdefault(s.venue_code, [s.venue_name, ""])
     _settle(rec)
-    return answered
+    return answered if settled else None
 
 
 def not_found(rec: dict[str, Any], part: Part, at: datetime) -> bool:

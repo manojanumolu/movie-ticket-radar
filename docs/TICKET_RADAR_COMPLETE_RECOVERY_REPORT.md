@@ -168,8 +168,9 @@ ones less often.
 **The starvation cannot be scheduled away.** A seven-event watch can use all
 18 requests, so anything the catalogue gets, that watch loses. What was
 wasted is now used: when no combination of the monitors' reads can use the
-rest of the allowance, the sync gets it. **Decision for the owner:** setting
-requests aside for the catalogue on every run, with the seven-event watch:
+rest of the allowance, the sync gets it. The alternative
+that was measured, setting requests aside on every run, with the seven-event
+watch:
 
 | Set aside | Minutes between checks | Films lacking their nearest date | Event dates fresh |
 |---|---|---|---|
@@ -179,8 +180,7 @@ requests aside for the catalogue on every run, with the seven-event watch:
 | 6 | 25 | 3.6 | 53% |
 | 8 | 50 | 1.9 | 62% |
 
-Of these, 6 is the best exchange. It would also make every check of 13 to 18
-requests impossible. It is not enabled, and there is no setting for it yet.
+**Owner's decision, 25 December 2026: monitors first.** Nothing is set aside.
 
 Not done: letting the catalogue reuse the monitors' reads. The adapter returns
 one merged answer for a film's events, so the parts cannot be told apart
@@ -303,8 +303,15 @@ and fixed in `tests/test_independent_review.py`:
 | A date answered with another day's shows | marked read and empty | stays unread or as old as it was, asked again |
 | 404 for two dates of an event | every date erased | nothing erased; the event's own page decides |
 
-Run against `2225288`, 34 of its 36 tests fail (some only because the function
+Run against `2225288`, 34 of the 36 tests written for them fail (some only because the function
 they call is new) and 2 pass, which check behaviour that had to stay.
+
+The same reviewer then found one more on commit `a02bf99`: an answer without
+a list of dates replaced and renewed the event's list (another date became
+"not on sale"), and two blank answers emptied a date and marked it read. Now
+the last list stands with its own age, and a blank answer is never believed,
+however often it comes. The new
+tests cover six cases; five fail on `a02bf99`, all pass now.
 
 Accepted as they are: a dated ticket email after an
 earlier delivery failure (it says when the tickets were seen), and tickets
@@ -412,7 +419,7 @@ so its time includes clearing the longer page.
 1. If the running monitors can use the whole allowance, the catalogue details
    stop refreshing for as long as they run. One 5-minute Avengers: Doomsday
    watch is enough. The alternatives and their numbers are in section 11; the
-   choice is the owner's and was not made here.
+   owner chose to keep monitors first.
 2. The 5-minute interval is not reachable for films with many events
    (section 11).
 3. A monitor may need more requests for one check than a run may send
@@ -425,8 +432,24 @@ so its time includes clearing the longer page.
    repeated or reported as uncertain. Exactly-once is not promised.
 7. Pillow in the app (section 18).
 8. A monitor's own check still takes a 404 for one date of a premium event as
-   "no shows" there. The catalogue no longer does, but for monitors this is
-   decided inside the BookMyShow adapter, which needs separate approval.
+   "no shows" there. **Left for a separate, evidence-based review of the
+   adapter:**
+   - Where: `platforms/bookmyshow.py`, `BookMyShowProvider.fetch`, the
+     `except PlatformNotFound` branch of the sibling loop. It logs "no longer
+     exists (HTTP 404)" and adds no `ReadFailure`, so the read counts as
+     complete.
+   - Effect: if such a 404 is only about that date, a theatre can be recorded
+     as "not listed" or "not in this format" although nothing was learned. A
+     later good read corrects it, but tickets sold only in between are missed.
+     A 404 of the film's own event is already an error, not an answer.
+   - Evidence to collect first, from existing worker logs only: how often that
+     line appears, whether the same event answers on another date in the same
+     read, and whether it answers again later.
+   - Smallest change to consider: record a `ReadFailure` for the date unless
+     the event's own page also answers 404. That costs one more request per
+     404 inside the 18, and an event that is really gone would make checks
+     partial until the listing drops it. Both need weighing against the
+     evidence.
 9. If BookMyShow often answered a date still on sale with another day's
    shows, that date would stay "not read". Whether it does is not known
    [POST-MERGE]: look for "does not cover this date" in the sync's log.

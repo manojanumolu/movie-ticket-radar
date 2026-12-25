@@ -93,7 +93,11 @@ What an answer says about the date it was asked for (`refresh.verdict`):
 | lists the date, has no show at all | read, and empty |
 | has a list of dates without it, or names it closed | not on sale: its shows go |
 | has other days' shows only, and does not say the date is off sale | not read: what is stored stays with its own age, and the date is asked again after 2 h, doubled each time |
-| has no show and no list of dates | the same, and believed the second time in a row |
+| has no show and no list of dates | the same, however often it is repeated |
+
+Closed dates alone are a list too. An answer without any list never changes
+or renews what is known about other dates: the last list stands, with its own
+age.
 
 A show that another date's answer named (after midnight, mostly) is stored
 with the moment it was seen, and is offered for 30 hours from then. No other

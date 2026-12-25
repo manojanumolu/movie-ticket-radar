@@ -269,7 +269,7 @@ def test_another_day_s_answer_does_not_empty_the_day_asked_for(one, at):
     movie, rec, main = one
     refresh.merge(rec, main, B, answer(at, [("AMB", B, "1900")]), at)
     later = at + timedelta(hours=19)
-    assert refresh.merge(rec, main, B, answer(later, [("PVR", A, "1900")]), later) == ""
+    assert refresh.merge(rec, main, B, answer(later, [("PVR", A, "1900")]), later) is None
     part = rec["parts"][f"{main}|{B}"]
     assert parse_iso(part["read_at"]) == at and parse_iso(part["failed_at"]) == later    # as old as it was
     assert offered(movie, rec, later) == ["AMB"] and offered(movie, rec, later, A) == ["PVR"]
@@ -298,7 +298,72 @@ def test_an_answer_without_dates_does_not_renew_the_list_of_dates(one, at):
         refresh.merge(rec, main, A, snap, later)
         assert parse_iso(rec["events"][main]["at"]) == at
         assert saved.day_state(rec, B, at=later).state == saved.UNREAD
-        rec["parts"][f"{main}|{A}"].pop("blank", None)
+
+
+# ── The second review, of a02bf99 ──────────────────────────────────────────
+def test_shows_without_a_list_of_dates_say_nothing_about_other_dates(one, at):
+    movie, rec, main = one
+    rec["events"][OTHER] = {"at": to_iso(at), "dates": [], "closed": []}
+    refresh.merge(rec, main, A, answer(at, [("AMB", A, "1900")], (A, B), (D3,)), at)
+    later = at + timedelta(hours=13)
+    assert refresh.merge(rec, main, A, answer(later, [("NEW", A, "2000")], ()), later) == A
+    assert offered(movie, rec, later, A) == ["NEW"]                    # the day asked for is updated
+    assert parse_iso(rec["parts"][f"{main}|{A}"]["read_at"]) == later
+    assert rec["events"][main] == {"at": to_iso(at), "dates": [A, B], "closed": [D3]}
+    assert saved.day_state(rec, B, at=later).state == saved.UNREAD     # was "not on sale"
+    assert (main, B) in refresh.parts_of(rec, movie, later)
+    # With no list ever seen, no other date is known to be off sale.
+    rec = refresh.blank(movie)
+    refresh.merge(rec, main, A, answer(at, [("AMB", A, "1900")], ()), at)
+    assert rec["events"][main]["dates"] == [A] and "at" not in rec["events"][main]
+    assert saved.day_state(rec, B, at=at).state == saved.UNREAD
+
+
+def test_the_default_date_s_shows_without_a_list_keep_the_other_dates(one, at):
+    movie, rec, main = one
+    refresh.merge(rec, main, "", answer(at, [("AMB", A, "1900")], (A, B)), at)
+    later = at + timedelta(hours=13)
+    assert refresh.merge(rec, main, "", answer(later, [("NEW", A, "2000")], ()), later) == A
+    assert rec["events"][main]["dates"] == [A, B] and rec["events"][main]["at"] == to_iso(at)
+
+
+@pytest.mark.parametrize("asked", [A, ""])
+def test_blank_answers_are_never_believed_however_often(one, at, asked):
+    movie, rec, main = one
+    rec["events"][OTHER] = {"at": to_iso(at), "dates": [], "closed": []}
+    refresh.merge(rec, main, A, answer(at, [("AMB", A, "1900"), ("LATE", B, "0015")], (A, B)), at)
+    shows, event = [list(r) for r in rec["shows"]], dict(rec["events"][main])
+    for n in range(1, 9):
+        later = at + timedelta(hours=3 * n)
+        assert refresh.merge(rec, main, asked, answer(later, [], ()), later) is None
+        assert rec["shows"] == shows and rec["events"][main] == event
+        assert parse_iso(rec["parts"][f"{main}|{A}"]["read_at"]) == at
+    if asked:
+        assert rec["parts"][f"{main}|{A}"]["fails"] == 8               # asked again ever more seldom
+    old = at + timedelta(hours=31)
+    assert offered(movie, rec, old, A) == [] and saved.day_state(rec, A, at=old).state == saved.EXPIRED
+
+
+def test_a_film_that_only_ever_answered_blank_is_unknown(one, at):
+    movie, rec, main = one
+    for n in range(3):
+        assert refresh.merge(rec, main, "", answer(at + timedelta(hours=9 * n), [], ()), at) is None
+    assert rec["events"] == {} and saved.day_state(rec, A, at=at).state == saved.UNREAD
+    assert refresh.coverage(rec, movie, at)["never"] and rec["parts"][f"{main}|"]["fails"] == 3
+    assert refresh.merge(rec, main, "", answer(at, [], (), (B,)), at) == ""      # closed dates: known, none on sale
+    assert saved.day_state(rec, B, at=at).state != saved.COMPLETE and not refresh.coverage(rec, movie, at)["never"]
+
+
+def test_a_blank_answer_still_shows_the_event_exists(make_monitor, at):
+    """200 between two 404s of the event's own page: not two in a row."""
+    movie = film(make_monitor, 0, SIB[:1])
+    rec, code = refresh.blank(movie), SIB[0][0]
+    refresh.merge(rec, code, D1, answer(at, [("PVR", D1, "2100")], (D1,)), at)
+    page = refresh.Part(movie.id, code, "", at, refresh.DUE)
+    assert refresh.not_found(rec, page, at) is False
+    refresh.merge(rec, code, "", answer(at, [], ()), at)
+    assert refresh.not_found(rec, page, at) is False and len(rec["shows"]) == 1
+    assert refresh.not_found(rec, page, at) is True
 
 
 @pytest.mark.parametrize("shows, dates, closed, said, state", [

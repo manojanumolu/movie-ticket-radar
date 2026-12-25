@@ -595,16 +595,22 @@ def test_a_late_show_does_not_mark_the_next_day_read(make_monitor, monkeypatch):
     assert rows(a, D4) and not (record(a)["parts"].get(f"{a.event_code}|{D4}") or {}).get("read_at")
 
 
-def test_a_film_that_goes_off_sale_keeps_no_shows(make_monitor, monkeypatch):
+def test_blank_answers_never_empty_a_film_a_closed_list_does(make_monitor, monkeypatch):
     a = film(make_monitor)
     w = World([a], {a.event_code: {d: [show("AMB", d)] for d in (D1, D2, D3)}})
     sync(w, monkeypatch)
     w.events[a.event_code] = {}
     advance(monkeypatch, 13)
     sync(w, monkeypatch)
-    # An answer with no show and no date is believed the second time.
-    assert len(rows(a)) == 3
-    for hours in (7, 3):
+    # No show and no list of dates: not believed, however often it comes.
+    assert len(rows(a)) == 3 and entry(a)["bookable_dates"] == [D1, D2, D3]
+    for hours in (2, 2, 2):
+        advance(monkeypatch, hours)
+        sync(w, monkeypatch)
+        assert len(rows(a)) == 3 and entry(a)["bookable_dates"] == [D1, D2, D3]
+    closed = FakeResponse(200, build_payload([], bookable_dates=(), closed_dates=(D1, D2, D3)))
+    w.override = {(a.event_code, d): closed for d in (D1, D2, D3)}
+    for hours in (24, 24):
         advance(monkeypatch, hours)
         sync(w, monkeypatch)
     assert rows(a) == [] and entry(a)["listings"] == {} and entry(a)["bookable_dates"] == []
@@ -723,6 +729,7 @@ def test_an_answer_with_only_a_past_day_is_not_asked_for_on_every_run(make_monit
 def test_an_event_that_stays_gone_costs_one_request_a_day(make_monitor, monkeypatch):
     a, w = three_events(make_monitor)
     del w.events[SIB[0][0]]
+    w.events[SIB[1][0]][D3] = [show("ALUC", D3, "1130", "DOLBY CINEMA")]     # on sale to the end
     asked = []
     for _ in range(36):
         sync(w, monkeypatch)

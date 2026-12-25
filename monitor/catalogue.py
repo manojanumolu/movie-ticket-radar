@@ -1118,9 +1118,10 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
             snapshot = refresh.named(snapshot, dict(movie.variants).get(part.event, ""))
             answered = refresh.merge(rec, part.event, part.date, snapshot, now_ist())
             fresh.setdefault(part.movie_id, []).extend(snapshot.venues)
-            if part.date and not answered:
+            if answered is None:
                 bad.add(part.movie_id)
-                say(f"  {name}: the answer does not cover this date; it stays unread and is asked again later")
+                say(f"  {name}: the answer " + ("does not cover this date" if part.date else "names no show and no date")
+                    + "; nothing is taken from it as known, and it is asked again later")
                 save()
                 waiting = queue()
                 continue
