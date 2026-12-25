@@ -11,7 +11,7 @@ name: Catalogue sync
 
 # When it runs: once in each of twelve two-hour slots a day, starting at
 # every odd UTC hour (01, 03, … 23 UTC; 06:30, 08:30, … IST). BookMyShow
-# answers a runner about 20 detail requests and then refuses for a day
+# answers about 20 detail requests in a row and then refuses for a day
 # (19 Dec 2026: the 21st, Retry-After 86400), so the catalogue is refreshed
 # in twelve small reads a day instead of four, each under that limit. Nothing here depends
 # on the ticket monitors: with no monitor running, or every one expired, the

@@ -14,7 +14,7 @@ from datetime import timedelta
 
 import pytest
 
-from monitor import failure_alerts
+from monitor import allowance, failure_alerts
 from monitor.models import Availability
 from monitor.state import invalidate_cache, load_state, upsert_monitor
 from notifications.email import DeliveryUncertain, NotificationError
@@ -218,10 +218,12 @@ def test_an_408_on_one_premium_event_still_reads_the_others_and_counts_as_one_fa
     assert state_of(allu).targets[ALLU_DOLBY.key].availability is Availability.SHOW_NOT_AVAILABLE
 
 
-def test_a_4dx_event_that_refuses_cannot_fail_a_dolby_check_that_does_not_need_it(bms, outbox, at):
-    """Inside the hour an exact Dolby Cinema check leaves other screens'
-    events out, so their refusal is no failed check; an event that can carry
-    the format still is one."""
+def test_a_4dx_event_that_refuses_cannot_fail_a_dolby_check_that_does_not_need_it(
+        bms, outbox, at, tmp_path, monkeypatch):
+    """Once every event has been read, the next check asks the film's
+    own event alone (this film has none named Dolby Cinema), so another
+    event's refusal is no failed check; that event's own still is one."""
+    monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "ledger.json"))
     allu = watch(at)
     upsert_monitor(allu, mirror=False)
     tick(at)
@@ -229,8 +231,8 @@ def test_a_4dx_event_that_refuses_cannot_fail_a_dolby_check_that_does_not_need_i
     bms.refusing.status, bms.refusing.codes = 408, {"ET00526320"}
     report = tick(at + timedelta(minutes=5))
     _, requested = bms.tick_counts()
-    assert set(requested) == {DOOMSDAY, "ET00526306", "ET00526287"} and report.failed == []
-    bms.refusing.codes = {"ET00526306"}
+    assert set(requested) == {DOOMSDAY} and report.failed == []
+    bms.refusing.codes = {DOOMSDAY}
     assert tick(at + timedelta(minutes=10)).failed == [allu.id]
 
 

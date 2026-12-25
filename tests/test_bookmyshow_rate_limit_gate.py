@@ -40,7 +40,7 @@ from monitor.checker import run_once
 from monitor.models import Availability, MovieRef
 from platforms import request_gate as rg
 from platforms.base import PlatformBlocked, PlatformError, PlatformRateLimited
-from platforms.bookmyshow import NOT_REQUESTED_TEXT, RATE_LIMITED_TEXT, TIMEOUT, BookMyShowProvider
+from platforms.bookmyshow import NOT_REQUESTED_TEXT, RATE_LIMITED_TEXT, REFUSED_PAUSE, TIMEOUT, BookMyShowProvider
 from tests import rate_limit_procs
 from tests.conftest import FakeResponse, FakeSession, build_payload
 from tests.test_expedited_dolby_discovery import (  # noqa: F401 - fixtures used by name
@@ -805,62 +805,6 @@ def test_14b_every_command_line_entry_point_obeys_the_gate(entry, argv, situatio
     assert sent == []
 
 
-def test_14c_the_diagnostics_raw_requests_go_through_the_gate_too(monkeypatch, clock):
-    """``tools/bms_diagnose.py`` compares raw HTTP stacks (no adapter). Its
-    BookMyShow requests are gated: after the first 429, none is sent."""
-    import requests as real_requests
-
-    from tools import bms_diagnose
-
-    sent = []
-
-    class Fake:
-        status_code, text, headers = 429, "", {}
-
-    def fake_get(url, *a, **k):
-        sent.append(url)
-        if "ipify" in url:
-            ok = Fake()
-            ok.status_code = 200
-            return ok
-        return Fake()
-
-    class Session:
-        cookies: dict = {}
-
-        def get(self, url, *a, **k):
-            return fake_get(url)
-
-    monkeypatch.setattr(real_requests, "get", fake_get)
-    monkeypatch.setattr(real_requests, "Session", Session)
-    bms_diagnose.probe_requests("hyderabad")
-    bms = [u for u in sent if "bookmyshow" in u]
-    assert len(bms) == 1                                         # the first 429, then nothing
-    assert stored().until is not None
-
-
-def test_14d_a_transport_retry_asks_the_gate_again(monkeypatch, at):
-    """``ImpersonatingSession`` re-sends after a 401/403 with another
-    browser profile. A pause recorded meanwhile stops the retry."""
-    from platforms import http
-
-    gate = new_process(lambda: at)
-    attempts = []
-
-    class Curl:
-        def get(self, url, headers=None, params=None, timeout=None):
-            attempts.append(url)
-            ratelimit.SharedGate(clock=lambda: at).rate_limited(rg.PLATFORM, at=at, retry_after=300)
-            return FakeResponse(403)
-
-    session = http.ImpersonatingSession(sleeper=lambda _s: None)
-    monkeypatch.setattr(session, "_open", lambda: Curl())
-    monkeypatch.setattr(session, "_rotate", lambda: None)
-    with pytest.raises(PlatformRateLimited) as exc:
-        session.get("https://in.bookmyshow.com/api/x")
-    assert exc.value.refused and len(attempts) == 1 and gate.hold(at, force=True) is not None
-
-
 def test_14e_a_process_that_never_installed_the_gate_is_denied(provider_factory, listing_url):
     ratelimit.reset_memory()
     provider = provider_factory([build_payload([])] * 3)
@@ -903,8 +847,8 @@ def test_15_every_entry_point_sends_nothing_while_the_pause_holds(name, provider
 #: (or are not) BookMyShow's. The scan below fails on any file not listed.
 HTTP_SITES = {
     "platforms/bookmyshow.py": "gated: BookMyShowProvider._send, the adapter's one request site",
-    "platforms/http.py": "gated: ImpersonatingSession.get asks the gate before every retry",
-    "tools/bms_diagnose.py": "gated: ratelimit.require in main; raw sessions wrapped in GatedTransport",
+    "platforms/http.py": "no request: builds the session the adapter sends with",
+    "tools/bms_diagnose.py": "gated: ratelimit.require in main; sends through the adapter",
     # (In GitHub Actions the catalogue, resolve and diagnose workflows hold no
     # production credential, so their gate fails closed: test_15f.)
     "platforms/pvr_inox.py": "not BookMyShow: PVR INOX's own API",
@@ -919,7 +863,6 @@ HTTP_SITES = {
     "tools/refresh_disposable_list.py": "not BookMyShow: a public block list",
     "tools/dependency_fixes.py": "not BookMyShow: PyPI, from the credential-free dependency audit",
     "worker_candidate/overlay/monitor/catalogue_refresh.py": "not BookMyShow: raw.githubusercontent.com",
-    "app.py": "no request: names curl_cffi in a message only",
 }
 _HTTP = ("requests.get", "requests.post", "requests.request", "requests.Session", "urlopen", "httpx",
          "curl_cffi", "_curl.Session", "creq.Session", "session.get(", "socket.create_connection",
@@ -964,18 +907,6 @@ def test_15d_no_file_outside_the_gated_ones_names_bookmyshow_and_sends_http():
         assert not any(p in text for p in _HTTP), f"{f} names a BookMyShow host and can send HTTP"
 
 
-def test_15e_the_diagnostics_raw_sessions_are_all_wrapped():
-    text = (ROOT / "tools/bms_diagnose.py").read_text(encoding="utf-8")
-    for node in ast.walk(ast.parse(text)):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
-            src = ast.get_source_segment(text, node) or ""
-            if "ipify" in src:
-                continue                                         # the control request: not BookMyShow
-            base = ast.get_source_segment(text, node.func.value) or ""
-            assert base != "requests", f"an ungated raw BookMyShow request: {src[:80]}"
-    assert text.count("GatedTransport(") >= 3
-
-
 def test_15f_a_github_actions_job_without_the_worker_store_fails_closed(monkeypatch, at, capsys):
     """The catalogue sync, URL resolution and diagnostics workflows hold no
     production credential (``tests/test_phase7_environments.py``), so in
@@ -1016,7 +947,7 @@ def test_a_successful_read_sends_the_same_requests_and_parses_the_same(provider_
     (call,) = provider.session.calls
     region = region_for("hyderabad")
     assert call["url"] == API_URL
-    assert call["headers"] == provider._headers(*region, "ET00439706")
+    assert call["headers"] == provider._headers(region)
     assert call["params"]["eventCode"] == "ET00439706" and call["params"]["dateCode"] == "20261217"
     direct = provider._snapshot(payload, provider._movie_ref(payload, {"event_code": "ET00439706",
                                 "region_slug": "hyderabad", "date_code": "20261217"}, region,
@@ -1025,11 +956,40 @@ def test_a_successful_read_sends_the_same_requests_and_parses_the_same(provider_
     assert snap.failures == [] and stored().until is None
 
 
-def test_a_403_is_a_bot_check_not_a_rate_limit(provider_factory, listing_url, clock):
-    provider = provider_factory([FakeResponse(403)])
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refusal_is_final_and_stops_every_process(provider_factory, listing_url, clock, status):
+    provider = provider_factory([FakeResponse(status)] + [build_payload([])] * 9)
     with pytest.raises(PlatformBlocked) as exc:
         provider.resolve(listing_url)
-    assert not isinstance(exc.value, PlatformRateLimited) and stored().until is None
+    assert not isinstance(exc.value, PlatformRateLimited)
+    assert stored().until == clock.at + REFUSED_PAUSE and f"HTTP {status}, refused" in stored().reason
+    for call in (lambda p: p.resolve(listing_url), lambda p: p.list_movies("hyderabad"), lambda p: p.fetch(movie())):
+        new_process(clock)
+        with pytest.raises(PlatformRateLimited) as held:
+            call(provider)
+        assert "after a refusal" in held.value.reason and "429" not in held.value.reason
+    assert len(provider.session.calls) == 1
+
+
+def test_a_refused_city_listing_is_not_asked_for_another_way(provider_factory, clock):
+    provider = provider_factory([FakeResponse(403)] + [build_payload([])] * 9)
+    with pytest.raises(PlatformBlocked):
+        provider.list_movies("hyderabad")
+    assert len(provider.session.calls) == 1
+
+
+def test_the_client_says_what_it_is():
+    """No browser's name, headers or TLS handshake, and one try."""
+    from platforms import http
+
+    headers = {k.lower(): v for k, v in BookMyShowProvider(session=object())._headers(
+        ("HYD", "hyderabad", "1", "2", "t")).items()}
+    assert headers["user-agent"] == http.USER_AGENT and "TicketRadar" in http.USER_AGENT
+    assert not any(n in http.USER_AGENT for n in ("Mozilla", "Chrome", "Safari", "@"))
+    assert not {"origin", "referer", "x-app-code"} & set(headers) and not any(h.startswith("sec-") for h in headers)
+    for path in _python_files():
+        text = (ROOT / path).read_text(encoding="utf-8")
+        assert "impersonate=" not in text and "import curl_cffi" not in text and "sec-ch-ua" not in text, path
 
 
 @pytest.mark.parametrize("status, kind, calls", [

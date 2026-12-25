@@ -253,17 +253,20 @@ def test_a_working_store_still_runs_one_pass(monkeypatch, capsys):
 # ── the BookMyShow integration is exactly the production baseline ─────────
 #: The rate-limit remediation (14 Dec 2026) is the one authorised change to
 #: the adapter: the request gate and stopping at the first 429.
-RATE_LIMIT_FILES = ["platforms/base.py", "platforms/bookmyshow.py", "platforms/http.py",
+#: The recovery of 25 Dec 2026 is the second: the client says what it is and
+#: stops at a refusal (``platforms/http.py``), and is off until approved.
+RATE_LIMIT_FILES = ["platforms/access.py", "platforms/base.py", "platforms/bookmyshow.py", "platforms/http.py",
                     "platforms/request_gate.py"]
-#: The only adapter methods it may touch: where a request is sent, and where
-#: a read stops after a 429. Everything that builds a request (URLs,
-#: headers, parameters) or reads an answer (parsing, validation) is pinned.
-RATE_LIMIT_METHODS = {"_raw_get", "_send", "_get", "list_movies", "fetch", "read_day", "_not_requested"}
+#: The only adapter methods they may touch: where a request is sent, its
+#: headers, and where a read stops after a 429 or a refusal. Everything that
+#: reads an answer (parsing, validation) is pinned.
+RATE_LIMIT_METHODS = {"_raw_get", "_send", "_get", "list_movies", "fetch", "read_day", "_not_requested",
+                      "__init__", "transport", "_headers", "_browse_headers", "_listing_quickbook",
+                      "_listing_browse_html", "_listing_explore_api"}
 
 
-def test_the_bookmyshow_adapter_is_byte_identical_to_the_baseline():
-    """This release must not change how BookMyShow is requested — beyond the
-    authorised rate-limit gate, which changes no request and no parse."""
+def test_the_bookmyshow_adapter_parses_exactly_as_the_baseline():
+    """Beyond the authorised changes, nothing about the adapter differs."""
     import ast
 
     root = Path(__file__).resolve().parents[1]
@@ -289,18 +292,9 @@ def test_the_bookmyshow_adapter_is_byte_identical_to_the_baseline():
     after = functions((root / "platforms" / "bookmyshow.py").read_text(encoding="utf-8"))
     differ = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
     assert {name.split(".")[-1] for name in differ} <= RATE_LIMIT_METHODS, sorted(differ)
-    for pinned in ("BookMyShowProvider._headers", "BookMyShowProvider._browse_headers",
-                   "BookMyShowProvider._snapshot", "BookMyShowProvider._parse_shows",
-                   "BookMyShowProvider._listing_quickbook", "region_for", "validate_showtimes_payload"):
+    for pinned in ("BookMyShowProvider._snapshot", "BookMyShowProvider._parse_shows",
+                   "BookMyShowProvider._movies_from_quickbook", "region_for", "validate_showtimes_payload"):
         assert pinned in after and before[pinned] == after[pinned], pinned
-
-    # The transport: only its retry loop asks the gate before each retry;
-    # the profiles, sessions and rotation are as they were.
-    before = functions(subprocess.check_output(["git", "show", f"{base}:platforms/http.py"],
-                                               cwd=root, encoding="utf-8"))
-    after = functions((root / "platforms" / "http.py").read_text(encoding="utf-8"))
-    assert {n for n in before.keys() | after.keys() if before.get(n) != after.get(n)} <= {
-        "ImpersonatingSession.get"}
 
 
 # ── targeted "Check now" ──────────────────────────────────────────────────

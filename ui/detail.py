@@ -36,7 +36,7 @@ from monitor.allowance import CAP
 from monitor.ratelimit import is_rate_limited
 from monitor.models import Availability, Monitor
 from monitor.state import MonitorState
-from platforms import is_platform_url, platform_name
+from platforms import access, is_platform_url, platform_name
 from platforms.bookmyshow import is_bookmyshow_url
 from ui import radar
 from ui import components as C
@@ -75,6 +75,8 @@ def checks_now(monitor: Monitor, state: MonitorState, at, pace: int | None = Non
     """(text, css): what the checks are doing, from the record the page has
     already read. A wait for the request limit is not stored anywhere; it is
     concluded from ``pace`` (``reads.expected_minutes``) and worded so."""
+    if monitor.movie.platform == "bookmyshow" and not access.approved():
+        return "Paused — BookMyShow access is not approved", "amber"
     if state.last_check_at is None:
         return "Waiting for the first check", "amber"
     if state.consecutive_errors and is_rate_limited(state.last_error):
@@ -193,11 +195,12 @@ def _other_languages(monitor: Monitor, venue_code: str) -> tuple[str, ...]:
 
 
 def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None = None,
-           too_large: int = 0) -> str:
+           too_large: int = 0, others: int = 0) -> str:
     """The whole dialog body as one HTML string, so tests can read it and
     the page paints it with a single markdown call. ``pace``: about how many
     minutes really pass between checks, when more than the interval.
-    ``too_large``: the requests a check needs when no run may send that many."""
+    ``too_large``: the requests a check needs when that many may never be sent. ``others``:
+    how often, in minutes, the film's other listings are read."""
     at = at or now_ist()
     phase = C.phase_for(monitor, state, at=at)
     running = monitor.is_running(at)
@@ -259,7 +262,8 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None =
             {_fact("Check interval", f"Every {monitor.interval_minutes} min", icon="clock")}
             {_fact("Checks", *checks_now(monitor, state, at, pace), icon="radar") if running and not too_large else ""}
             {_fact("Expected pace", f"About every {pace} min — BookMyShow limits requests", "amber", icon="clock") if pace and running and not too_large else ""}
-            {_fact("Cannot be checked", f"One check needs {too_large} BookMyShow requests and a run may send {CAP}. Stop it and watch fewer show dates.", "amber", icon="clock") if too_large and running else ""}
+            {_fact("This movie's other listings", f"Read about every {others} min{' or more' if others >= 60 else ''}", icon="clock") if others > monitor.interval_minutes and running and not too_large else ""}
+            {_fact("Cannot be checked", f"One check needs {too_large} BookMyShow requests and at most {CAP} may be sent at once. Stop it and watch fewer show dates.", "amber", icon="clock") if too_large and running else ""}
             {_fact("Checks completed", checks, icon="check")}
             {_fact("Last successful check", fmt_time(C.last_successful_check(state, at)), icon="clock")}
             {_fact("Last attempt", f"{fmt_time(state.last_check_at)} — not successful", "amber", icon="clock") if state.consecutive_errors and state.last_check_at else ""}
@@ -291,7 +295,8 @@ def dialog(monitors: list[Monitor], states: dict[str, MonitorState]) -> None:
 
     @st.dialog("Monitor details", width="large", on_dismiss=close)
     def _dialog() -> None:
-        C.html(markup(monitor, state, pace=pace, too_large=reads.too_large(monitor, resolve=cv.current_film)))
+        C.html(markup(monitor, state, pace=pace, too_large=reads.too_large(monitor, resolve=cv.current_film),
+                      others=reads.refresh_minutes(monitor, monitors, now_ist(), resolve=cv.current_film)))
         if st.button("Close", key="close_detail", use_container_width=True):
             close()
             st.rerun()

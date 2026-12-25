@@ -407,7 +407,7 @@ def test_a_refusal_pauses_live_reads_and_falls_back_honestly():
     assert len(bms.calls) == calls                                 # circuit open: not asked again
     clock.t += S.BLOCK_PAUSE + 1
     S.read_one(w, TOMORROW, rd=rd)
-    assert len(bms.calls) > calls                                  # and it closes again
+    assert len(bms.calls) == calls                                 # the shared pause after a refusal outlasts it
 
 
 def test_rate_limits_and_timeouts_are_failures_not_empty_listings():

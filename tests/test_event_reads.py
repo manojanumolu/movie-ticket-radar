@@ -1,8 +1,8 @@
-"""The Dolby Cinema watch of a film with seven events, every five minutes.
+"""Watches of a film sold as seven events, every five minutes.
 
 ``City`` is a fake BookMyShow that answers each event separately, under the
-real worker loop, checker, planner, gate and adapter; every segment is a new
-runner with its own allowance, started 35 seconds after the last one ended.
+real worker loop, checker, gate and adapter; every segment is a new runner,
+started 35 seconds after the last one ended.
 Intervals and request counts are read off the requests it received. No
 request leaves the test.
 """
@@ -17,7 +17,7 @@ from datetime import timedelta
 import pytest
 
 from monitor import allowance, checker, discovery, ratelimit, reads, worker
-from monitor.models import Availability, Monitor, MovieRef, TheatreTarget
+from monitor.models import ANY_FORMAT, Availability, Monitor, MovieRef, Snapshot, TheatreTarget
 from monitor.sharing import group_for_fetch
 from monitor.state import load_history, load_state, upsert_monitor
 from platforms.bookmyshow import BookMyShowProvider
@@ -29,11 +29,12 @@ NAMES = ((THREE_D, "3D"), (DOLBY, "Dolby Cinema 3D"), (IV3, "Infinity Vision 3D"
          (HDR, "HDR By Barco"), (FOURDX, "Ms - Inf Vsn 4DX 3D"))
 DAY, NEXT = "20260926", "20260927"
 ALLU = TheatreTarget("ALUC", "Allu Cinemas", "Kokapet", "Dolby Cinema")
+AMB = TheatreTarget("AMBH", "AMB Cinemas", "Gachibowli", "HDR By Barco")
 HANDOVER = 35
 
 
 def show(time="0930", *, date=DAY, status="3", fmt="DOLBY CINEMA", venue="ALUC", session=None):
-    return {"venue_code": venue, "venue_name": {"ALUC": "Allu Cinemas"}.get(venue, venue), "area": "Kokapet",
+    return {"venue_code": venue, "venue_name": {"ALUC": "Allu Cinemas", "AMBH": "AMB Cinemas"}.get(venue, venue), "area": "Kokapet",
             "time": f"{time[:2]}:{time[2:]} AM", "time_code": time, "date": date, "fmt": fmt, "status": status,
             "session_id": session or f"{venue}{date}{time}{fmt[:3]}"}
 
@@ -50,8 +51,9 @@ class City:
     def get(self, url, headers=None, params=None, timeout=None):
         code, date = params["eventCode"], params["dateCode"]
         self.runner += 1
-        assert self.runner <= allowance.CAP, "more than one runner's allowance was sent"
         self.asked.append((self.clock(), code, date))
+        for window, limit in allowance.LIMITS:
+            assert sum(t > self.clock() - window for t, *_ in self.asked) <= limit, f"over {limit} in {window}"
         if code in self.answers:
             return self.answers[code]
         if code not in self.shows:
@@ -131,36 +133,38 @@ def answer(name="a"):
 
 
 # ── cadence and requests ──────────────────────────────────────────────────
-def test_the_seven_event_watch_is_checked_every_five_minutes_across_handovers(city):
-    """Three segments, over two and a half hours: 19.5 and 30 minutes apart before."""
-    watch(city)
+@pytest.mark.parametrize("target, own", [(ALLU, DOLBY), (AMB, HDR), (replace(ALLU, fmt="4DX"), FOURDX)])
+def test_the_seven_event_watch_is_checked_every_five_minutes_across_handovers(city, target, own):
+    """Three segments, over two and a half hours, for any screen."""
+    watch(city, target=target)
     run(city, 3)
-    asked = city.minutes(city.start)
-    print("MEAS gaps", gaps(asked), "per runner", city.per_runner)
+    asked = city.minutes(city.start, own)
     assert len(asked) >= 30 and asked[-1] > 140
     assert min(gaps(asked)) >= 4.9 and max(gaps(asked)) <= 5.7           # 5 min; a handover adds under 40 s
-    assert max(city.per_runner) <= 17
-    for code in (MAIN, *(c for c, _ in NAMES if c != DOLBY)):
-        assert max(gaps(city.minutes(city.start, code))) <= 52           # every other event once a runner
+    for code in (MAIN, *(c for c, _ in NAMES if c != own)):
+        assert max(gaps(city.minutes(city.start, code))) <= 15.7         # every other event: the blind spot
 
 
-@pytest.mark.parametrize("interval, checks", [(2, 13), (10, 5)])
+@pytest.mark.parametrize("interval, checks", [(2, 25), (10, 5)])
 def test_two_and_ten_minute_watches_of_the_same_film(city, interval, checks):
     watch(city, interval=interval)
     run(city)
     asked = city.minutes(city.start)
-    print("MEAS", interval, gaps(asked), city.per_runner)
-    assert len(asked) >= checks - 1 and max(gaps(asked)) <= 10 and (interval == 2 or set(gaps(asked)) == {10.0})
+    assert len(asked) >= checks - 1 and set(gaps(asked)) == {float(interval)}
 
 
-def test_a_new_runner_after_a_lost_one_starts_with_every_event(city):
+def test_a_new_runner_knows_what_the_last_one_read_and_sent(city):
+    """A new runner is not a new allowance, and starts where the last one was
+    lost, unless that is too long ago."""
     watch(city)
-    run(city, 1, minutes=17)                                    # the runner is lost here
-    city.clock.advance(minutes=12)
+    run(city, 1, minutes=17)                                    # the runner ends here
     before = len(city.asked)
-    run(city)
-    assert {c for _, c, _ in city.asked[before:before + 7]} == {MAIN, *(c for c, _ in NAMES)}
-    assert city.per_runner[1] == 16 and set(gaps(city.minutes(city.start))[-8:]) == {5.0}
+    run(city, 1, minutes=2)
+    assert len(city.asked) - before <= 1
+    city.clock.advance(minutes=70)
+    before = len(city.asked)
+    run(city, 1, minutes=2)
+    assert {c for _, c, _ in city.asked[before:]} == {MAIN, *(c for c, _ in NAMES)}
 
 
 # ── releases ──────────────────────────────────────────────────────────────
@@ -170,9 +174,8 @@ def test_a_release_is_mailed_at_the_next_check_and_only_once(city, minute):
     city.todo = [(minute, lambda: city.shows[DOLBY].extend([show("0930"), show("1150")]))]
     run(city, 3)
     [(when, _, kind, times)] = city.mails
-    print("MEAS release", minute, "mail", when)
     assert minute <= when <= minute + 5.7 and kind == "TICKETS_LIVE" and len(times) == 2
-    assert max(gaps(city.minutes(city.start))) <= 5.7 and max(city.per_runner) <= 17       # also after it
+    assert max(gaps(city.minutes(city.start))) <= 5.7                                      # also after it
 
 
 def test_a_further_show_is_mailed_once_as_a_new_showtime(city):
@@ -199,7 +202,7 @@ def test_the_mail_links_and_labels_are_those_of_a_whole_read(city):
     city.shows[DOLBY] = [show(fmt=""), show("1150")]            # one card without a screen name
     [group] = group_for_fetch([m])
     record = {reads.film_key(group): {"read": dict.fromkeys([MAIN, *(c for c, _ in NAMES)], city.start.isoformat())}}
-    small = reads.aimed(group, record, city.start)
+    small = reads.choose(group, record, city.start)
     assert small.key.request_count == 1 and small.movie.event_code == DOLBY
     run(city, 0)
     whole = checker.fetch_listing(group.movie, group.date_codes)
@@ -220,8 +223,7 @@ def test_a_dolby_event_created_while_watching_is_read_once_it_is_listed(city):
         city.family, city.shows[DOLBY] = NAMES, [show()]
     city.todo = [(21, created)]
     run(city, 2)
-    print("MEAS new event at 21: mail", city.mails, city.per_runner)
-    assert len(city.mails) == 1 and city.mails[0][0] <= 21 + 20 and max(city.per_runner) <= 18
+    assert len(city.mails) == 1 and city.mails[0][0] <= 21 + 20
 
 
 def test_a_second_dolby_event_is_read_at_once_without_reading_the_rest_again(city):
@@ -232,8 +234,7 @@ def test_a_second_dolby_event_is_read_at_once_without_reading_the_rest_again(cit
         city.family, city.shows[new[0]] = (*NAMES, new), [show("1150")]
     city.todo = [(16, created)]
     run(city, 2)
-    print("MEAS second event at 16: mail", city.mails, city.per_runner, gaps(city.minutes(city.start)))
-    assert len(city.mails) == 1 and city.mails[0][0] <= 16 + 20 and max(city.per_runner) <= allowance.CAP
+    assert len(city.mails) == 1 and city.mails[0][0] <= 16 + 20
 
 
 def test_shows_moved_to_another_event_are_found_and_not_mailed_again(city):
@@ -244,10 +245,9 @@ def test_shows_moved_to_another_event_are_found_and_not_mailed_again(city):
         city.shows[THREE_D], city.shows[DOLBY] = city.shows[DOLBY], []
     city.todo = [(12, moved)]
     run(city, 2)
-    print("MEAS moved", city.per_runner, gaps(city.minutes(city.start)))
     assert len(city.mails) == 1 and answer() is Availability.AVAILABLE
-    first = city.minutes(city.start, THREE_D)
-    assert 12 < first[1] <= 21 and max(city.per_runner) <= allowance.CAP
+    assert min(m for m in city.minutes(city.start, THREE_D) if m > 12) <= 21
+    assert max(gaps([m for m in city.minutes(city.start, THREE_D) if m > 20])) <= 5.7    # followed from then on
 
 
 def test_an_event_replaced_by_a_new_one_is_followed(city):
@@ -259,8 +259,7 @@ def test_an_event_replaced_by_a_new_one_is_followed(city):
         city.shows["ET00700010"] = city.shows.pop(DOLBY)                # HTTP 404 from now on
     city.todo = [(12, replaced)]
     run(city, 3)
-    print("MEAS replaced", city.per_runner, city.minutes(city.start, "ET00700010")[:4], city.mails)
-    assert answer() is Availability.AVAILABLE and max(city.per_runner) <= allowance.CAP
+    assert answer() is Availability.AVAILABLE
     # Between the two events nothing was on sale anywhere: the return is news.
     assert len(city.mails) == 2
 
@@ -271,11 +270,11 @@ def test_one_404_from_the_dolby_event_costs_one_check(city):
     city.todo = [(12, lambda: city.answers.update({DOLBY: FakeResponse(404)})), (17, city.answers.clear),
                  (22, lambda: city.shows[DOLBY].append(show()))]
     run(city, 2)
-    assert set(gaps(city.minutes(city.start))[:9]) == {5.0} and city.per_runner[0] == 16
+    assert set(gaps(city.minutes(city.start))[:9]) == {5.0}
     assert [m[0] for m in city.mails] == [25.0]
 
 
-@pytest.mark.parametrize("answer_", [FakeResponse(404), FakeResponse(503), FakeResponse(403),
+@pytest.mark.parametrize("answer_", [FakeResponse(404), FakeResponse(503), FakeResponse(408),
                                      FakeResponse(200, build_payload([]))])
 def test_tickets_already_mailed_are_not_forgotten_by_a_check_that_saw_less(city, answer_):
     watch(city)
@@ -287,14 +286,15 @@ def test_tickets_already_mailed_are_not_forgotten_by_a_check_that_saw_less(city,
     assert set(known) == {Availability.AVAILABLE} and len(city.mails) == 1
 
 
-def test_a_dolby_show_under_an_unexpected_event_is_found_by_the_next_runner_then_followed(city):
-    """The blind spot: an event known, read and empty is read once a runner."""
-    watch(city)
-    city.todo = [(1, lambda: city.shows[THREE_D].append(show()))]
+@pytest.mark.parametrize("minute", [1, 23, 48, 63])
+@pytest.mark.parametrize("target, fmt", [(ALLU, "DOLBY CINEMA"), (AMB, "HDR BY BARCO")])
+def test_a_show_under_an_unexpected_event_is_found_soon_then_followed(city, minute, target, fmt):
+    """The blind spot: 50 minutes when an event that held nothing was read once a runner."""
+    watch(city, target=target)
+    city.todo = [(minute, lambda: city.shows[FOURDX].append(show(fmt=fmt, venue=target.venue_code)))]
     run(city, 2)
-    print("MEAS unexpected at 1: mail", city.mails, city.per_runner)
-    assert len(city.mails) == 1 and 45 <= city.mails[0][0] <= 51
-    assert len(city.minutes(city.start, THREE_D)) >= 6                  # read with the Dolby event from then on
+    assert len(city.mails) == 1 and city.mails[0][0] <= minute + 15.7
+    assert max(gaps([m for m in city.minutes(city.start, FOURDX) if m >= city.mails[0][0] - .1])) <= 5.7
 
 
 def test_an_answer_that_cannot_be_placed_is_no_answer(city, monkeypatch):
@@ -306,23 +306,22 @@ def test_an_answer_that_cannot_be_placed_is_no_answer(city, monkeypatch):
 
 
 # ── answers that are not answers ──────────────────────────────────────────
-@pytest.mark.parametrize("bad", ["503", "malformed", "not json shape", "403"])
+@pytest.mark.parametrize("bad", ["503", "malformed", "not json shape", "408"])
 def test_a_failed_check_is_unknown_and_never_unavailable(city, bad):
     watch(city)
     city.shows[DOLBY] = [show()]
     city.answers = {}
-    reply = {"503": FakeResponse(503), "403": FakeResponse(403), "malformed": FakeResponse(200, {"data": {"x": 1}}),
+    reply = {"503": FakeResponse(503), "408": FakeResponse(408), "malformed": FakeResponse(200, {"data": {"x": 1}}),
              "not json shape": FakeResponse(200, [])}[bad]
     city.todo = [(12, lambda: city.answers.update({DOLBY: reply})), (18, city.answers.clear)]
     run(city, 2)
     assert len(city.mails) == 1 and answer() is Availability.AVAILABLE
-    assert max(city.per_runner) <= allowance.CAP
     assert any(h.get("kind") == "ERROR" for h in load_history()) or load_state()["a"].success_count < load_state()["a"].check_count
 
 
 def test_an_event_that_did_not_answer_is_asked_again_alone(city):
     watch(city)
-    city.answers = {IV3: FakeResponse(403)}
+    city.answers = {IV3: FakeResponse(408)}
     city.todo = [(7, city.answers.clear)]
     seen = []
     city.todo += [(1, lambda: seen.append((answer(), load_state()["a"].last_error))),
@@ -330,7 +329,28 @@ def test_an_event_that_did_not_answer_is_asked_again_alone(city):
     run(city)
     assert seen[0][0] is Availability.UNKNOWN and seen[0][1]            # not "not available"
     assert seen[1][0] is Availability.SHOW_NOT_AVAILABLE and seen[1][1] == ""
-    assert len(city.minutes(city.start, MAIN)) == 1 and len(city.minutes(city.start, IV3)) == 3
+    assert city.minutes(city.start, IV3)[:2] == [0, 5] and city.minutes(city.start, MAIN)[:2] == [0, 10]
+
+
+def test_an_event_only_looked_at_again_that_fails_is_no_failed_check(city):
+    """It held nothing minutes ago, and the watched screen's event answered."""
+    watch(city)
+    city.todo = [(7, lambda: city.answers.update({IV3: FakeResponse(408)}))]
+    run(city)
+    ms = load_state()["a"]
+    assert ms.success_count == ms.check_count and answer() is Availability.SHOW_NOT_AVAILABLE
+    city.clock.advance(minutes=25)                              # an hour without an answer: unknown again
+    run(city, 1, minutes=6)
+    assert load_state()["a"].consecutive_errors and answer() is Availability.SHOW_NOT_AVAILABLE
+
+
+def test_a_refusal_stops_everything_and_nothing_is_forgotten(city):
+    watch(city)
+    city.shows[DOLBY] = [show()]
+    city.todo = [(12, lambda: city.answers.update({DOLBY: FakeResponse(403)})), (17, city.answers.clear)]
+    run(city, 2)
+    asked = [round((t - city.start).total_seconds() / 60) for t, *_ in city.asked]
+    assert max(asked) == 15 and len(city.mails) == 1 and answer() is Availability.AVAILABLE
 
 
 def test_a_rate_limit_stops_everything_until_its_end(city):
@@ -340,12 +360,11 @@ def test_a_rate_limit_stops_everything_until_its_end(city):
     city.todo = [(12, lambda: city.answers.update({DOLBY: refusal})), (16, city.answers.clear)]
     run(city, 2)
     asked = [round((t - city.start).total_seconds() / 60, 1) for t, _, _ in city.asked]
-    print("MEAS 429", sorted(set(asked)))
     assert not [t for t in asked if 15.1 < t < 40] and city.mails == []
     assert answer() is Availability.SHOW_NOT_AVAILABLE
 
 
-def test_with_little_allowance_left_the_dolby_event_is_read_and_the_rest_is_called_unread(city, monkeypatch):
+def test_with_little_room_the_watched_event_is_read_and_the_rest_is_called_unread(city, monkeypatch):
     watch(city)
     monkeypatch.setenv(allowance.LEDGER_ENV, str(city.tmp / "short.json"))
     ratelimit.reset_memory()
@@ -353,7 +372,7 @@ def test_with_little_allowance_left_the_dolby_event_is_read_and_the_rest_is_call
     for _ in range(15):
         allowance.spend(allowance.OTHER, city.start)
     checker.run_once(at=city.start, mirror=False)
-    assert [c for _, c, _ in city.asked] == [MAIN, THREE_D, DOLBY]
+    assert [c for _, c, _ in city.asked] == [MAIN, DOLBY]       # one request is kept for the check in 5 minutes
     ms = load_state()["a"]
     assert ms.last_success_at is None and "still to be read" in ms.last_error and answer() is Availability.UNKNOWN
     # Tickets are reported however little was read.
@@ -365,73 +384,110 @@ def test_with_little_allowance_left_the_dolby_event_is_read_and_the_rest_is_call
     assert city.asked[-1][1] == DOLBY and len(city.mails) == 1 and answer() is Availability.AVAILABLE
 
 
+def test_events_still_to_be_read_are_not_mailed_as_an_outage(city, monkeypatch):
+    """Two failed checks in a row of the ALLU watch are; these are not failed."""
+    from monitor import failure_alerts
+
+    mails = []
+    monkeypatch.setattr(failure_alerts, "watched", lambda _m: True)
+    monkeypatch.setattr(failure_alerts, "_send", lambda *a: mails.append(a))
+    monkeypatch.setattr(allowance, "extra", lambda *_a, **_k: 0)                   # no room for them, ever
+    watch(city)
+    run(city, 1, minutes=17)
+    assert load_state()["a"].consecutive_errors >= 3 and mails == []
+    city.answers = {DOLBY: FakeResponse(408)}
+    run(city, 1, minutes=12)
+    assert len(mails) == 1
+
+
 # ── several monitors ──────────────────────────────────────────────────────
 def test_monitors_sharing_the_listing_cost_what_one_costs(city):
+    watch(city, "a")
+    run(city, 1)
+    one, city.start = city.per_runner[0], city.clock()
+    city.asked.clear()
     for name in "abcde":
         watch(city, name)
     city.todo = [(22, lambda: city.shows[DOLBY].append(show()))]
-    run(city, 2)
-    assert city.per_runner == [16, 16] and max(gaps(city.minutes(city.start))) <= 5.7
+    city.clock.advance(minutes=70)
+    city.start = city.clock()
+    run(city, 1)
+    assert city.per_runner[1] <= one + 2 and max(gaps(city.minutes(city.start))) <= 5.7
     assert Counter(who for _, who, _, _ in city.mails) == dict.fromkeys("abcde", 1)
 
 
-def test_a_second_monitor_started_later_joins_the_first_ones_reads(city):
-    """Apart they took turns, 8.3 minutes each, for one and the same answer."""
-    watch(city, "a")
-    second = watch(city, "b", save=False)
-    city.todo = [(7, lambda: upsert_monitor(second, mirror=False)), (62, lambda: city.shows[DOLBY].append(show()))]
-    checked = {"a": [], "b": []}
+def checks(city):
+    seen = {}
     real = checker._check_one
 
     def spy(monitor, *args, **kw):
-        checked[monitor.id].append((city.clock() - city.start).total_seconds() / 60)
+        seen.setdefault(monitor.id, []).append((city.clock() - city.start).total_seconds() / 60)
         return real(monitor, *args, **kw)
     city.monkeypatch.setattr(checker, "_check_one", spy)
+    return seen
+
+
+def test_a_second_monitor_started_later_keeps_its_own_five_minutes(city):
+    watch(city, "a")
+    second = watch(city, "b", save=False)
+    city.todo = [(7, lambda: upsert_monitor(second, mirror=False)), (62, lambda: city.shows[DOLBY].append(show()))]
+    checked = checks(city)
     run(city, 3)
-    print("MEAS joined", {k: [round(x, 1) for x in v[:6]] for k, v in checked.items()}, city.per_runner)
-    assert checked["b"][0] <= 8.5 and checked["a"][3:] == checked["b"][1:]
+    assert checked["b"][0] <= 8.5
     assert max(gaps(checked["a"])) <= 5.7 and max(gaps(checked["b"])) <= 5.7
-    assert sorted(who for _, who, _, _ in city.mails) == ["a", "b"] and max(city.per_runner) <= allowance.CAP
+    assert sorted(who for _, who, _, _ in city.mails) == ["a", "b"]
 
 
-def test_the_catalogue_sync_takes_the_rest_and_the_interval_holds(city):
+def test_the_catalogue_sync_takes_only_what_the_monitors_leave(city):
     watch(city)
     taken = []
 
     def sync():
         while not allowance.spend(allowance.SYNC, city.clock()):
-            taken.append(1)
+            taken.append(round((city.clock() - city.start).total_seconds() / 60))
+            city.asked.append((city.clock(), "sync", ""))
     city.todo = [(t, sync) for t in (1, 20, 40)]
     run(city)
-    assert len(taken) == 2 and city.per_runner == [16]                  # 18 in all
-    assert set(gaps(city.minutes(city.start))) == {5.0}
+    assert len(taken) >= 12 and set(gaps(city.minutes(city.start))) == {5.0}
 
 
-def test_two_dates_are_checked_as_often_as_the_allowance_lets_them(city):
+def test_several_films_and_dates_keep_their_intervals(city):
+    """Two seven-event films (or dates) and a single-event one, together."""
     watch(city, "a")
-    watch(city, "b", dates=(NEXT,))
-    run(city, 3)
-    for date in (DAY, NEXT):
-        print("MEAS two dates", date, city.minutes(city.start, date=date), city.per_runner)
-        assert max(gaps(city.minutes(city.start, date=date))) <= 17.2                   # 38.9 before
-    assert max(city.per_runner) <= allowance.CAP
-
-
-def test_beside_a_single_event_monitor(city):
-    watch(city, "a")
+    watch(city, "b", target=AMB, dates=(NEXT,))
     city.shows["ET00800000"] = []
-    watch(city, "b", names=(), event="ET00800000")
+    watch(city, "c", names=(), event="ET00800000", interval=10)
+    checked = checks(city)
     run(city, 3)
-    print("MEAS beside single", city.minutes(city.start), city.minutes(city.start, "ET00800000"), city.per_runner)
-    for code in (DOLBY, "ET00800000"):
-        assert max(gaps(city.minutes(city.start, code))) <= 8.7
-    assert max(city.per_runner) <= allowance.CAP
+    assert max(gaps(checked["a"])) <= 5.7 and max(gaps(checked["b"])) <= 5.7 and max(gaps(checked["c"])) <= 10.7
 
 
-def test_a_watch_for_another_screen_still_reads_every_event(city):
-    watch(city, target=replace(ALLU, fmt="IMAX"))
+def test_more_monitors_than_there_is_room_for_take_turns(city):
+    """Ten films every five minutes need 60 requests in thirty minutes, and 36
+    may be sent. Each waits its turn, the longest waiting first; none is
+    dropped, and the page said so beforehand."""
+    many = []
+    for i in range(10):
+        event = f"ET0080000{i}"
+        city.shows[event] = []
+        many.append(watch(city, f"m{i}", names=(), event=event))
+    said = reads.expected_minutes(many[0], many[1:], city.start)
+    checked = checks(city)
+    run(city, 3)
+    slowest = {k: max(gaps(v)) for k, v in checked.items()}
+    counts = [len(v) for v in checked.values()]
+    mean = 150 / (sum(counts) / 10)
+    assert len(checked) == 10 and max(counts) - min(counts) <= 2
+    assert said == 8 and mean <= said + 1.5 and max(slowest.values()) <= 21
+
+
+def test_an_any_format_watch_follows_every_event_that_lists_its_theatre(city):
+    watch(city, target=replace(ALLU, fmt=ANY_FORMAT))
+    city.shows[THREE_D] = [show("1300", fmt="LASER", status="0")]
     run(city)
-    assert Counter(c for _, c, _ in city.asked)[FOURDX] == Counter(c for _, c, _ in city.asked)[DOLBY] == 2
+    for code in (MAIN, THREE_D):                                # both list ALLU
+        assert set(gaps(city.minutes(city.start, code))) == {5.0}
+    assert max(gaps(city.minutes(city.start, FOURDX))) <= 15
 
 
 # ── creating, editing, stopping, resuming ─────────────────────────────────
@@ -452,49 +508,60 @@ def test_editing_stopping_and_resuming(city):
     resumed = (city.clock() - city.start).total_seconds() / 60
     city.todo = [(resumed + 12, lambda: saved(date_codes=[NEXT]))]
     run(city)
-    print("MEAS edit", resumed, [(round((t - city.start).total_seconds() / 60, 1), c, d) for t, c, d in city.asked[before:]], city.mails)
     assert [who for _, who, _, _ in city.mails] == ["a"] and city.mails[0][0] <= resumed + 17.1
-    assert load_state()["a"].check_count > count and max(city.per_runner) <= allowance.CAP
+    assert load_state()["a"].check_count > count
 
 
 # ── the plan and the record ───────────────────────────────────────────────
-def test_the_plan_states_what_the_segment_sends(city):
-    watch(city)
-    stated = []
-    city.todo = [(t, lambda: stated.append(json.loads(next(iter(sorted(city.tmp.glob("allow*")))).read_text())["needed"]))
-                 for t in (1, 14, 33, 48)]
-    run(city)
-    assert stated == [16] * 4 and city.per_runner == [16]
+def test_what_is_kept_for_a_stopped_watch_is_released(city, monkeypatch):
+    monkeypatch.setenv(allowance.LEDGER_ENV, str(city.tmp / "kept.json"))
+    ratelimit.reset_memory()
+    ratelimit.install(clock=city.clock).virtual_sleep = True
+    m = watch(city, names=())
+    checker.run_once(at=city.start, mirror=False)
+    busy = allowance.room_for_sync(city.start)                  # the rest of the family was read too
+    m.stop(city.start)
+    upsert_monitor(m, mirror=False)
+    checker.run_once(at=city.start + timedelta(seconds=30), mirror=False)
+    assert (busy, allowance.room_for_sync(city.start + timedelta(seconds=30))) == (9, 11)
 
 
 def test_the_page_promises_what_is_kept(city):
     one = watch(city, save=False)
     other = watch(city, "b", dates=(NEXT,), save=False)
-    assert reads.expected_minutes(one, [], city.start) is None
-    assert reads.expected_minutes(one, [replace(one, id="c")], city.start) is None
-    assert reads.expected_minutes(one, [other], city.start) == 17                   # as measured above
-    single = watch(city, "d", names=(), event="ET00800000", save=False)
-    assert reads.expected_minutes(one, [single], city.start) == 8
+    assert reads.expected_minutes(one, [other], city.start) is None                  # as measured above
+    assert reads.refresh_minutes(one, [], city.start) == 10
+    assert reads.refresh_minutes(one, [other], city.start) == 20
 
 
-def test_nothing_is_aimed_without_a_dolby_event_a_ledger_or_an_exact_watch(city):
+def test_which_events_every_check_reads(city):
     group = lambda **kw: group_for_fetch([watch(city, save=False, **kw)])[0]        # noqa: E731
-    assert reads.aimed(group(), None, city.start) is None
-    assert reads.aimed(group(names=NAMES[:1]), {}, city.start) is None
-    assert reads.aimed(group(target=replace(ALLU, fmt="Dolby Atmos")), {}, city.start) is None
-    assert reads.aimed(group(), {}, city.start).key.request_count == 7
+    assert reads.home(group(), {}) == [DOLBY] and reads.home(group(target=AMB), {}) == [HDR]
+    assert reads.home(group(names=NAMES[:1]), {}) == [MAIN]                          # no such event yet
+    assert reads.home(group(target=replace(ALLU, fmt=ANY_FORMAT)), {}) == [MAIN]
+    assert reads.home(group(), {"gone": [DOLBY]}) == [MAIN]
+    held = {"held": {IV2: [["ALUC", "Allu Cinemas", "DOLBY CINEMA"]], IV3: [["AMBH", "AMB Cinemas", "DOLBY CINEMA"]]}}
+    assert reads.home(group(), held) == [DOLBY, IV2]                                 # the watched theatre's only
+    assert reads.choose(group(), None, city.start).key.request_count == 7            # nothing known: all of it
 
 
 def test_what_was_read_is_relied_on_for_an_hour_at_most(city):
     [group] = group_for_fetch([watch(city, save=False)])
     old = {reads.film_key(group): {"read": dict.fromkeys(dict(NAMES) | {MAIN: ""}, city.start.isoformat())}}
-    assert reads.aimed(group, old, city.start + timedelta(minutes=59)).key.request_count == 1
-    assert reads.aimed(group, old, city.start + timedelta(minutes=60)).key.request_count == 7
+    at = lambda m: city.start + timedelta(minutes=m)                                # noqa: E731
+    assert reads.choose(group, old, at(9)).key.request_count == 1
+    assert reads.choose(group, old, at(10)).key.request_count == 7
+    none = lambda _kept: 0                                                          # noqa: E731
+    small = reads.choose(group, old, at(59), extra=none)
+    snapshot = Snapshot(movie=small.movie, venues=[], showtimes=[])
+    assert reads.learn(small, snapshot, old, at(59))[0].failures == []
+    unread = reads.learn(small, snapshot, old, at(60))[0].failures
+    assert len(unread) == 6 and {f.message for f in unread} == {reads.UNREAD}
 
 
 @pytest.mark.parametrize("damage", [[], {"x": 1}])
 def test_a_damaged_record_holds_every_request(city, monkeypatch, damage):
     path = city.tmp / "damaged.json"
     monkeypatch.setenv(allowance.LEDGER_ENV, str(path))
-    path.write_text(json.dumps({"started": city.start.isoformat(), "spent": {}, "needed": None, "events": damage}))
-    assert "could not be read" in allowance.spend(allowance.MONITOR, city.start)
+    path.write_text(json.dumps({"sent": [], "ahead": None, "events": damage}))
+    assert "could not be read" in allowance.spend(allowance.MONITOR, city.start)[1]

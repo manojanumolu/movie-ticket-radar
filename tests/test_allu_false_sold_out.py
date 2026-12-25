@@ -257,7 +257,7 @@ def test_unknown_then_available_is_one_email_and_error_in_between_is_none(make_m
     m = monitor(make_monitor, categories=[GOLD_2])
     upsert_monitor(m, mirror=False)
     sent = []
-    _run(provider_factory([FakeResponse(403)] * 4), monkeypatch, later(0), sent)
+    _run(provider_factory([FakeResponse(408)] * 4), monkeypatch, later(0), sent)
     assert sent == []
     _run(provider_factory([payload([allu("11:00 AM", "1100", {"5": "3"})])]), monkeypatch, later(10), sent)
     assert len(sent) == 1

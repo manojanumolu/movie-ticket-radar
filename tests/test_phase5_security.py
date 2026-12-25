@@ -431,7 +431,7 @@ def test_every_locked_package_is_pinned_and_hashed(name):
     # The worker's holds only what the worker imports (test_worker_dependencies.py).
     assert len(packages) > {"worker": 10, "dev": 30}[name]
     for block in packages:
-        assert re.match(r"^[A-Za-z0-9_.\-\[\],]+==[^\s]+ \\", block), block.splitlines()[0]
+        assert re.match(r"^[A-Za-z0-9_.\-\[\],]+==[^\s]+( ; [^\\]+)? \\", block), block.splitlines()[0]
         assert "--hash=sha256:" in block, block.splitlines()[0]
 
 

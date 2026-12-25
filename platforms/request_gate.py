@@ -28,9 +28,7 @@ City / sibling discovery (worker)              ``_send`` via ``_raw_get``    sha
 ``checker.fetch_listing`` / ``check_monitor``  ``_send``                    shared in the worker
 Catalogue sync, probes (``sync_catalogue.py``)  ``_send``                    shared (``require`` in main) (*)
 URL resolution (``resolve_movie.py``)          ``_send``                    shared (``require`` in main) (*)
-Diagnostics (``tools/bms_diagnose.py``)        ``_send`` and                shared (``require`` in main) (*)
-                                               :class:`GatedTransport`
-Transport retries on a bot check               ``ImpersonatingSession.get``  shared — every attempt
+Diagnostics (``tools/bms_diagnose.py``)        ``_send``                    shared (``require`` in main) (*)
 The app's live Explorer (Streamlit)            ``_send``, then               denied: the app may not
                                                ``GatedSession.get``          read worker documents, so
                                                (re-checked after its queue)  it serves the sync snapshot
@@ -267,7 +265,8 @@ def after_429(cur: Cooldown, at: datetime, retry_after: float | None, where: str
     return Cooldown(until=until, strikes=strikes, open=True, last_429_at=last,
                     pause_s=max(pause.total_seconds(), (until - at).total_seconds()),
                     permit_at=cur.permit_at, permit_owner=cur.permit_owner,
-                    reason=f"HTTP 429{f' ({where})' if where else ''}; {why}",
+                    reason=(f"{where}; {why}" if where.startswith("HTTP ") else
+                            f"HTTP 429{f' ({where})' if where else ''}; {why}"),
                     hold_started_at=min(started, at) if started is not None else at)
 
 
@@ -279,10 +278,21 @@ class Decision:
     reason: str = ""
 
 
+def was_refused(cur: Cooldown) -> bool:
+    """Is this the pause after a refusal (HTTP 401 or 403), not after a 429?"""
+    return cur.reason.startswith("HTTP ") and not cur.reason.startswith("HTTP 429")
+
+
+def paused_text(cur: Cooldown) -> str:
+    if was_refused(cur):
+        return f"paused after a refusal ({cur.reason})"
+    return f"paused after HTTP 429 ({cur.reason or 'rate limited'})"
+
+
 def decide(cur: Cooldown, now: datetime, owner: str) -> Decision:
     """May ``owner`` send a request at ``now``?"""
     if cur.until is not None and now < cur.until:
-        return Decision("hold", until=cur.until, reason=f"paused after HTTP 429 ({cur.reason or 'rate limited'})")
+        return Decision("hold", until=cur.until, reason=paused_text(cur))
     if not cur.open:
         return Decision("allow")
     if cur.ramp_until is None:                              # the probe phase
@@ -393,29 +403,6 @@ class DeniedGate:
         return now + RETRY_AFTER_MIN, self.reason
 
 
-class GatedTransport:
-    """Any HTTP session or module with every BookMyShow request put through
-    the process's gate — for tools that must talk to BookMyShow without the
-    adapter (``tools/bms_diagnose.py`` compares raw HTTP stacks)."""
-
-    def __init__(self, inner):
-        self._inner = inner
-
-    def get(self, url, *args, **kwargs):
-        gate = request_gate()
-        gate.before_request(PLATFORM)
-        resp = self._inner.get(url, *args, **kwargs)
-        status = getattr(resp, "status_code", None)
-        if status == 429:
-            report_429(gate, resp, where="diagnostics")
-        if status == 200:
-            gate.answered(PLATFORM)
-        return resp
-
-    def __getattr__(self, name):
-        return getattr(self._inner, name)
-
-
 RATE_LIMITED_TEXT = "BookMyShow rate-limited the request (HTTP 429 (rate limited))."
 
 
@@ -450,9 +437,9 @@ def set_request_gate(gate: RequestGate | None) -> RequestGate:
 
 
 __all__ = [
-    "BASE_COOLDOWN", "Cooldown", "CorruptState", "Decision", "DeniedGate", "GatedTransport", "MAX_BACKOFF",
+    "BASE_COOLDOWN", "Cooldown", "CorruptState", "Decision", "DeniedGate", "MAX_BACKOFF",
     "MAX_SLOT_WAIT", "PLATFORM", "PROBE_LEASE", "PROLONGED", "RAMP", "RAMP_STEP", "RATE_LIMITED_TEXT",
     "RECOVERY_SPACING", "RETRY_AFTER_MAX", "RETRY_AFTER_MIN", "RequestGate", "STRIKE_WINDOW", "after_429",
-    "after_answer", "decide", "granted", "hold_of", "parse_retry_after", "pause_for", "report_429",
-    "request_gate", "set_request_gate",
+    "after_answer", "decide", "granted", "hold_of", "parse_retry_after", "pause_for", "paused_text", "report_429",
+    "request_gate", "set_request_gate", "was_refused",
 ]

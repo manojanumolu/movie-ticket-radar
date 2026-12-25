@@ -470,11 +470,9 @@ def test_16_both_production_watches_keep_their_intervals_and_share_reads(monkeyp
     assert all(r[3] == 1 for r in rows)                                     # one read per tick
     assert [r[0] for r in rows if r[4]] == [0, 10, 20, 30]                  # shared at the boundary
     # One read sweeps base + 4 known (+ Dolby once stored): 5 then 6 requests
-    # — no duplicate provider fetch for the second monitor. At 5 minutes ALLU
-    # is checked alone, has never seen Dolby on sale and leaves the 4DX and HDR
-    # By Barco events out (monitor/reads.py): 4. Once it is on sale the whole
-    # family is read again.
-    assert [r[5] for r in rows] == [5, 4, 6, 6, 6, 6, 6]
+    # — no duplicate provider fetch for the second monitor. (On a runner, with
+    # its request ledger, fewer: tests/test_event_reads.py.)
+    assert [r[5] for r in rows] == [5, 6, 6, 6, 6, 6, 6]
     # Listings: 0 (both unresolved) and 5 (expedited); then ALLU is resolved
     # and only Prasads' quarter-hour rule applies (due at 10, 20, 30; listed
     # at 20 — 15 min after 5).

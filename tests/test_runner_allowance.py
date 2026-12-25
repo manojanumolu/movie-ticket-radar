@@ -1,14 +1,14 @@
-"""One runner's shared allowance of BookMyShow showtime requests
-(``monitor.allowance``).
+"""The shared allowance of BookMyShow showtime requests (``monitor.allowance``).
 
-``LimitedBookMyShow`` answers like the measured one (worker logs, 14–23 Dec
-2026): 20 showtime requests per runner, the next one HTTP 429 with a one-day
-Retry-After; the city listing is not counted. No request leaves the test.
+``LimitedBookMyShow`` answers like the measured one: 20 showtime requests
+close together, the next one HTTP 429 with a one-day Retry-After; the city
+listing is not counted. No request leaves the test.
 """
 from __future__ import annotations
 
 import json
 import multiprocessing
+import random
 from dataclasses import replace
 from datetime import timedelta
 
@@ -16,7 +16,7 @@ import pytest
 
 from monitor import allowance, catalogue, checker, discovery, ratelimit, worker
 from monitor.models import MovieRef, TheatreTarget
-from monitor.state import upsert_monitor
+from monitor.state import upsert_monitor, worker_store
 from platforms.base import PlatformRateLimited
 from platforms.bookmyshow import API_URL, BookMyShowProvider
 from tests.conftest import FakeResponse, build_payload
@@ -25,6 +25,7 @@ from tests.test_catalogue import _patch_provider
 from tests.test_catalogue_rate_limit import films
 
 ANSWERED = 20
+CLOSE = timedelta(minutes=10)
 
 
 @pytest.fixture
@@ -40,7 +41,7 @@ class LimitedBookMyShow:
 
     def get(self, url, headers=None, params=None, timeout=None):
         assert url == API_URL
-        if len(self.asked) >= ANSWERED:
+        if sum(t > self.clock() - CLOSE for t in self.asked) >= ANSWERED:
             self.refused += 1
             refusal = FakeResponse(429)
             refusal.headers = {"Retry-After": "86400"}
@@ -85,47 +86,42 @@ def gaps(minutes):
 
 
 # ── monitors ───────────────────────────────────────────────────────────────
-def test_without_the_allowance_a_two_minute_watch_is_refused_mid_segment(make_monitor, monkeypatch, at):
-    """The defect: what a 2-minute watch did before this change."""
-    bms, asked = segment(make_monitor, monkeypatch, at, interval=2)
-    assert bms.refused == 1 and max(asked) < 42
+FILM = tuple((f"ET0052{i:04d}", f"V{i}") for i in range(12))                      # 13 events
 
 
-def test_a_two_minute_watch_is_never_refused_and_is_spread_over_the_segment(make_monitor, monkeypatch, at, ledger):
-    bms, asked = segment(make_monitor, monkeypatch, at, interval=2)
-    assert bms.refused == 0
-    assert 17 <= len(asked) <= allowance.CAP
-    assert max(gaps(asked)) <= 3.5 and max(asked) >= 45          # no blind stretch
+def test_without_the_allowance_reading_every_event_every_time_is_refused(make_monitor, monkeypatch, at):
+    """What the simplest collection does to a film with many events."""
+    bms, asked = segment(make_monitor, monkeypatch, at, interval=5, variants=FILM)
+    assert bms.refused == 1 and max(asked) <= 10
 
 
-@pytest.mark.parametrize("interval, checks", [(5, 10), (10, 5)])
+def test_with_it_the_same_watch_is_never_refused(make_monitor, monkeypatch, at, ledger):
+    bms, asked = segment(make_monitor, monkeypatch, at, interval=5, variants=FILM)
+    assert bms.refused == 0 and sorted({round(m) for m in asked}) == list(range(0, 50, 5))
+
+
+@pytest.mark.parametrize("interval, checks", [(2, 25), (5, 10), (10, 5)])
 def test_a_watch_that_fits_keeps_its_exact_interval(make_monitor, monkeypatch, at, ledger, interval, checks):
     bms, asked = segment(make_monitor, monkeypatch, at, interval=interval)
     assert bms.refused == 0 and len(asked) == checks
     assert all(abs(g - interval) < 0.1 for g in gaps(asked))
 
 
-def test_a_film_with_many_versions_is_held_not_refused(make_monitor, monkeypatch, at, ledger):
-    siblings = tuple((f"ET0052{i:04d}", f"V{i}") for i in range(3))              # 4 requests a check
-    bms, asked = segment(make_monitor, monkeypatch, at, interval=5, variants=siblings)
-    assert bms.refused == 0 and len(asked) <= allowance.CAP
-
-
 # ── the sync beside them ───────────────────────────────────────────────────
-def test_the_sync_beside_a_two_minute_watch_takes_nothing(make_monitor, monkeypatch, at, ledger):
-    rooms = []
-    bms, asked = segment(make_monitor, monkeypatch, at, interval=2,
-                         beside=lambda c, _b: rooms.append(allowance.room_for_sync(c())))
-    assert set(rooms) == {0} and bms.refused == 0
+@pytest.mark.parametrize("interval, least", [(2, 8), (5, 20)])
+def test_the_sync_takes_only_what_a_watch_leaves(make_monitor, monkeypatch, at, ledger, interval, least):
+    taken = []
 
-
-def test_the_sync_takes_only_what_a_five_minute_watch_leaves(make_monitor, monkeypatch, at, ledger):
     def beside(clock, bms):
         while not allowance.spend(allowance.SYNC, clock()):
             bms.asked.append(clock())
-    bms, asked = segment(make_monitor, monkeypatch, at, interval=5, beside=beside)
-    spent = json.loads(ledger.read_text())["spent"]
-    assert spent == {"monitor": 10, "sync": allowance.CAP - 10} and bms.refused == 0
+            taken.append(clock())
+    checked = []
+    real = checker._check_one
+    monkeypatch.setattr(checker, "_check_one", lambda *a, **k: (checked.append(k["at"]), real(*a, **k))[1])
+    bms, _ = segment(make_monitor, monkeypatch, at, interval=interval, beside=beside)
+    assert bms.refused == 0 and len(taken) >= least
+    assert {b - a for a, b in zip(checked, checked[1:])} == {timedelta(minutes=interval)}
 
 
 def sync_with(monkeypatch, movies):
@@ -142,28 +138,107 @@ def sync_with(monkeypatch, movies):
 
 
 def test_a_sync_with_no_room_refreshes_the_listing_and_counts_as_done(make_monitor, monkeypatch, at, ledger):
-    allowance.reserve(25, at)
+    allowance.expect(lambda _seen: [(at, allowance.CAP)], at)
     result = sync_with(monkeypatch, films(make_monitor, 4))
     assert result["movies"] == 4 and result["complete"] and result["waiting"] == 4
     assert "paused" not in catalogue._sync_record("hyderabad")["message"]
     assert catalogue._sync_record("hyderabad")["request_budget"] == catalogue.BUDGET_START    # learned nothing
 
 
+# ── the arithmetic ─────────────────────────────────────────────────────────
+def test_no_window_is_ever_exceeded_and_what_is_ahead_always_fits(at):
+    """Random histories and plans: after sending all that ``spare`` allows,
+    now and every planned check still fit in every window."""
+    rng = random.Random(3)
+    minute = lambda m: at + timedelta(minutes=m)                    # noqa: E731
+    allowed = 0
+    for _ in range(3000):
+        ahead = [(minute(rng.uniform(0, 29)), rng.randint(1, 4)) for _ in range(rng.randrange(6))]
+        sent = []
+        for m in sorted(rng.uniform(-35, 0) for _ in range(rng.randrange(40))):
+            if allowance.spare(sent, [], minute(m)):
+                sent.append(minute(m))
+        fits = lambda more: all(                                    # noqa: E731
+            sum(t > end - w for t in more if t <= end) + sum(n for t, n in ahead if end - w < t <= end) <= limit
+            for w, limit in allowance.LIMITS for end in (at, *(t for t, _ in ahead)))
+        room = allowance.spare(sent, ahead, at)
+        allowed += room
+        assert not room or fits(sent + [at] * room)
+        assert room == allowance.CAP or not fits(sent + [at] * (room + 1))
+    assert allowed > 3000
+
+
+def test_a_request_counts_at_the_time_of_its_check(ledger, at):
+    late = at + timedelta(seconds=20)
+    with allowance.counted_at(at):
+        for _ in range(allowance.CAP):
+            assert allowance.spend(allowance.MONITOR, late) is None
+        assert allowance.spend(allowance.MONITOR, late) is not None
+    assert allowance.left(at + timedelta(minutes=10)) == allowance.CAP
+    with allowance.counted_at(at):                                  # a check that hangs is not back-dated
+        allowance.spend(allowance.MONITOR, at + timedelta(minutes=12))
+    assert allowance.left(at + timedelta(minutes=12)) == allowance.CAP - 1
+
+
+def test_it_says_when_a_request_is_free(ledger, at):
+    for i in range(allowance.CAP):
+        assert allowance.spend(allowance.MONITOR, at + timedelta(seconds=i)) is None
+    until, why = allowance.spend(allowance.MONITOR, at + timedelta(minutes=1))
+    assert until == at + timedelta(minutes=10) and "request limit" in why
+    assert allowance.free_at(3, at + timedelta(minutes=1)) == at + timedelta(minutes=10, seconds=2)
+    assert allowance.spend(allowance.MONITOR, until) is None
+
+
+# ── from one runner to the next ────────────────────────────────────────────
+def test_a_new_runner_is_not_a_new_allowance(tmp_path, monkeypatch, at, ledger):
+    store = worker_store()
+    for _ in range(allowance.CAP):
+        allowance.spend(allowance.MONITOR, at)                      # the same instant: each still counts
+    allowance.note_events("film", {"read": {}}, at)
+    allowance.hand_on(store, at + timedelta(minutes=1))
+    monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "next.json"))
+    allowance.resume(store, at + timedelta(minutes=2))
+    assert allowance.left(at + timedelta(minutes=2)) == 0 and allowance.events(at) == {"film": {"read": {}}}
+    assert allowance.left(at + timedelta(minutes=11)) == allowance.CAP
+    monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "late.json"))
+    allowance.resume(store, at + timedelta(hours=2))                # too old to mean anything
+    assert allowance.events(at) == {}
+
+
+@pytest.mark.parametrize("doc", [{"at": "x", "ledger": "{}"}, {"at": None}, {"ledger": "[]"}, "broken"])
+def test_a_damaged_or_unreachable_hand_over_starts_afresh(monkeypatch, at, ledger, doc):
+    class Store:
+        def load_worker_doc(self, _name):
+            if doc == "broken":
+                raise OSError("synthetic")
+            return {"at": at.isoformat(), **doc} if doc.get("at", 1) else doc
+
+        def save_worker_doc(self, *_a):
+            raise OSError("synthetic")
+    allowance.resume(Store(), at)
+    assert allowance.left(at) == allowance.CAP
+    allowance.spend(allowance.MONITOR, at)
+    allowance.hand_on(Store(), at)
+
+
 # ── the ledger ─────────────────────────────────────────────────────────────
 def test_the_listing_is_not_counted_and_everything_else_is(ledger, at):
     with allowance.uncounted():
-        assert allowance.spend("monitor", at) == ""
+        assert allowance.spend("monitor", at) is None
     assert not ledger.exists()
-    assert allowance.spend("other", at) == ""
-    assert json.loads(ledger.read_text())["spent"] == {"other": 1}
+    assert allowance.spend("other", at) is None
+    assert [who for _, who in json.loads(ledger.read_text())["sent"]] == ["other"]
 
 
-@pytest.mark.parametrize("damage", ["", "[]", '{"spent": {"monitor": -3}}',
-                                    '{"spent": {"monitor": 1}, "started": "yesterday"}'])
+@pytest.mark.parametrize("damage", ["", "[]", '{"sent": 3, "events": {}}', '{"sent": [["yesterday", "monitor"]], "events": {}}',
+                                    '{"sent": [["2026-09-25T10:00:00", "monitor"]], "events": {}}',
+                                    '{"spent": {"monitor": 1}, "started": "2026-09-25T10:00:00+05:30"}'])
 def test_a_damaged_ledger_holds_every_request(ledger, at, damage):
     ledger.write_text(damage)
-    assert "could not be read" in allowance.spend("monitor", at)
-    assert allowance.pace(at) is not None and allowance.room_for_sync(at) == 0
+    until, why = allowance.spend("monitor", at)
+    assert "could not be read" in why and until > at
+    assert allowance.left(at) == allowance.extra([], at) == allowance.room_for_sync(at) == 0
+    assert allowance.free_at(1, at) > at
 
 
 def test_a_spent_allowance_holds_at_the_gate_and_records_no_429(ledger, at):
@@ -180,7 +255,7 @@ def test_a_spent_allowance_holds_at_the_gate_and_records_no_429(ledger, at):
 def _spend_many(n):
     from datetime import datetime, timezone
 
-    return sum(allowance.spend("monitor", datetime.now(timezone.utc)) == "" for _ in range(n))
+    return sum(allowance.spend("monitor", datetime.now(timezone.utc)) is None for _ in range(n))
 
 
 def test_two_processes_never_overspend(ledger):
@@ -194,12 +269,24 @@ def test_the_sync_waits_for_the_worker_to_state_its_need(ledger, at):
     def sleeper(s):
         slept.append(s)
         if len(slept) == 2:
-            allowance.reserve(25, at)
+            allowance.expect(lambda _seen: [(at, allowance.CAP)], at)
     assert allowance.room_for_sync(at, sleeper=sleeper) == 0 and len(slept) == 2
+
+
+def test_the_sync_waits_until_the_monitors_leave_enough_to_start(ledger, at, monkeypatch):
+    monkeypatch.setattr(allowance, "SYNC_WAIT_S", 720.0)
+    for _ in range(allowance.CAP):
+        allowance.spend(allowance.MONITOR, at)
+    allowance.expect(lambda _seen: [], at)
+    slept = []
+    assert allowance.room_for_sync(at, sleeper=slept.append) == allowance.CAP and sum(slept) == 600
+    allowance.expect(lambda _seen: [(at + timedelta(minutes=m), 6) for m in range(0, 30, 5)], at)     # no room at all
+    slept.clear()
+    assert allowance.room_for_sync(at, sleeper=slept.append) == 0 and sum(slept) == 720
 
 
 def test_the_ledger_is_off_outside_a_runner(monkeypatch, at):
     monkeypatch.delenv(allowance.LEDGER_ENV)
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
-    assert allowance.spend("monitor", at) == "" and allowance.pace(at) is None
-    assert allowance.room_for_sync(at) is None
+    assert allowance.spend("monitor", at) is None and allowance.left(at) is None
+    assert allowance.room_for_sync(at) is None and allowance.events(at) is None

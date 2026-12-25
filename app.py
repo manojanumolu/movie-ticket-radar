@@ -83,7 +83,7 @@ from monitor.state import (  # noqa: E402
 )
 from notifications.email import NotificationError, is_configured, send_account_test_email  # noqa: E402
 from platforms import PLATFORMS, is_enabled  # noqa: E402
-from platforms.http import HAS_CURL_CFFI  # noqa: E402
+from platforms import access  # noqa: E402
 from ui import account  # noqa: E402
 from ui import avatar  # noqa: E402
 from ui import live_poll  # noqa: E402
@@ -897,6 +897,8 @@ def page_home(monitors, states, history, settings) -> None:
             rail(monitors, states, history)
             home.rail_foot()
 
+        if not access.approved():
+            st.warning(access.NOTICE)
         with st.container(key="trwizard"):
             wizard(monitors, settings=settings)
 
@@ -904,20 +906,22 @@ def page_home(monitors, states, history, settings) -> None:
             home.foot()
 
 
-def expected_pace(monitors, interval: int, dates: list[str]) -> tuple[int | None, int]:
+def expected_pace(monitors, interval: int, dates: list[str]) -> tuple[int | None, int, int]:
     """How often the monitor being set up can really be checked beside this
     account's others, when less often than asked (``reads.expected_minutes``),
-    and what one check needs when that is more than any run may send
-    (``reads.too_large``)."""
+    what one check needs when that is more than may ever be sent
+    (``reads.too_large``), and how often the film's other listings are read
+    (``reads.refresh_minutes``)."""
     movie = cv.movie(st.session_state.get("movie_id", ""), st.session_state.get("location", ""))
     if movie is None:
-        return None, 0
+        return None, 0, 0
     formats = st.session_state.get("formats", {})
     targets = [TheatreTarget(venue_code=code, venue_name=code, area="", fmt=fmt)
                for code in st.session_state.get("theatres", []) for fmt in formats.get(code) or [ANY_FORMAT]]
     planned = Monitor(movie=movie, targets=targets, interval_minutes=interval, date_codes=list(dates), id="")
     return (reads.expected_minutes(planned, monitors, now_ist(), resolve=cv.current_film),
-            reads.too_large(planned, resolve=cv.current_film))
+            reads.too_large(planned, resolve=cv.current_film),
+            reads.refresh_minutes(planned, monitors, now_ist(), resolve=cv.current_film))
 
 
 def wizard(monitors, *, settings: dict) -> None:
@@ -1342,10 +1346,6 @@ def page_settings(settings) -> None:
                       "active monitor checks its own targets on its own interval and, if a "
                       "theatre isn't listed yet, discovers new BookMyShow events itself — it "
                       "never waits for this sync. See each monitor's own “Last checked”.")
-        if not HAS_CURL_CFFI:
-            C.status_line("warn", "curl_cffi isn't installed here, so this app can't refresh the "
-                          "catalogue itself — BookMyShow bot-checks plain requests. The "
-                          "background job still can.")
         # Both start a GitHub workflow for every account at once, so they are
         # the administrator's: drawn only for the admin claim, and refused by
         # ``monitor.dispatch`` for anyone else whatever the page sends.

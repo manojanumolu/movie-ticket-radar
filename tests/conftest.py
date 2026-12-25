@@ -42,6 +42,9 @@ def isolated_marker_state(tmp_path, monkeypatch):
     # The runner's request allowance: off unless a test turns it on, also when
     # the suite itself runs in Actions.
     monkeypatch.setenv("TICKETRADAR_ALLOWANCE_LEDGER", "off")
+    from monitor import allowance
+
+    monkeypatch.setattr(allowance, "SYNC_WAIT_S", 0.0)          # never sleep for the monitors' leave
 
 
 @pytest.fixture(autouse=True)
@@ -68,11 +71,15 @@ def fresh_orphan_sweep_clock():
 
 
 @pytest.fixture(autouse=True)
-def fresh_bookmyshow_cooldown():
+def fresh_bookmyshow_cooldown(monkeypatch):
     """Each test starts as a new worker process would: no HTTP 429 pause in
     memory (the shared document lives in the test's own data directory)."""
     from monitor import ratelimit
+    from platforms import access
 
+    # Requests are off in the code itself until the owner approves access
+    # (platforms/access.py; tests/test_bookmyshow_access.py).
+    monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", True)
     # Each test is a fresh process that may talk to BookMyShow: the shared
     # gate over the test's own isolated store, sleeping virtually (its
     # pacing waits advance its clock instead of the test's wall time).
@@ -327,7 +334,7 @@ def no_live_ticketing(monkeypatch, request):
     """No test reaches a ticketing site over the network (audit follow-up).
 
     ``platforms`` builds its providers once, at import, each with a live
-    session (``curl_cffi`` for BookMyShow), and ``get_provider`` hands those
+    session, and ``get_provider`` hands those
     out. A test that called the checker before installing its fake — as
     ``test_a_blocked_check_does_not_report_unavailability`` did — made real
     requests to BookMyShow on every suite run. Here every such session, and

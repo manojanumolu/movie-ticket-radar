@@ -242,8 +242,8 @@ def evaluate_target(monitor: Monitor, target: TheatreTarget, snapshot: Snapshot)
 def describe_failures(failures: list[ReadFailure]) -> str:
     """One sentence for a read that came back in part."""
     if all(f.message == reads.UNREAD for f in failures):
-        return (f"{len({f.event_code for f in failures})} other version(s) of this film are still to be read "
-                "on this run, so this check can't say what is or isn't listed. Not a 'no tickets' answer.")
+        return (f"{len({f.event_code for f in failures})} other version(s) of this film are still to be read, "
+                "so this check can't say what is or isn't listed. Not a 'no tickets' answer.")
     refused = sum(1 for f in failures if f.blocked)
     how = ("refused" if refused == len(failures)
            else "did not answer for" if not refused else "refused or did not answer for")
@@ -614,27 +614,17 @@ def outcome_for(monitor: Monitor, listing: Listing, *, at: datetime | None = Non
     return CheckOutcome(monitor.id, at, ok=True, results=results, partial=bool(missing))
 
 
-def _joining(running: list[Monitor], due: list[Monitor]) -> list[Monitor]:
-    """Monitors that are not due yet but wait for the very same read, at the
-    same interval, as one that is. Apart, two such monitors take turns and use
-    up the runner's requests twice; answered together once, a few minutes
-    early and at no request, they are due together from then on. Asked only
-    while the monitors need more than the runner may send, and only for exact
-    Dolby Cinema watches (``reads.aimed``)."""
-    def read(m: Monitor):
-        return fetch_identity(with_current_variants(m.movie), m.date_codes), m.interval_minutes
+def _choose(group, seen, running: list[Monitor], state: dict[str, MonitorState], at: datetime, everything: bool):
+    """``reads.choose`` with the room there is now. It only saves requests: if
+    it cannot decide, the whole family is read, when that fits."""
+    def extra(kept: int) -> int:
+        ahead = reads.ahead(running, state, at, seen, resolve=with_current_variants, begun=[m.id for m in group.monitors])
+        return allowance.extra([(at, reads.least(group, seen)), *ahead], at, kept=kept)
 
-    ids = {m.id for m in due}
-    reads_due = {read(m) for m in due if m.movie.platform == "bookmyshow" and reads.exact(m)}
-    return [m for m in running if m.id not in ids and m.movie.platform == "bookmyshow" and reads.exact(m)
-            and read(m) in reads_due]
-
-
-def _narrowed(group, state: dict[str, MonitorState], at: datetime, seen=None):
-    """``reads.aimed`` or ``reads.narrowed``, which only save requests: if
-    they cannot decide, the whole family is read as before."""
     try:
-        return reads.aimed(group, seen, at) or reads.narrowed(group, state, at)
+        refresh = reads.refresh_every(running, at, resolve=with_current_variants)
+        waiting = reads.others_waiting(group, running, seen, at, refresh=refresh, resolve=with_current_variants)
+        return reads.choose(group, seen, at, extra=extra, refresh=refresh, waiting=waiting, everything=everything)
     except Exception as exc:  # noqa: BLE001 - never worth a check
         print(f"::warning::{group.key.label}: reading every event ({type(exc).__name__})", flush=True)
         return group
@@ -672,8 +662,8 @@ def _aimed_movie(group) -> MovieRef:
 
 def _keep_theatre_seen(outcome: CheckOutcome, ms: MonitorState, venues: Iterable[str] = (),
                        monitor: Monitor | None = None) -> None:
-    """After a read that left out other screens' events (``reads.narrowed``,
-    ``reads.aimed``), "this theatre isn't listed" cannot be said of one an
+    """After a read that left out other events of the film
+    (``reads.choose``), "this theatre isn't listed" cannot be said of one an
     earlier read found under them (``venues``: on this runner): it stays
     "listed, not in this format"."""
     for result in outcome.results:
@@ -1040,12 +1030,13 @@ def _within_budget(groups: list, state: dict[str, MonitorState],
     now waited longest. One account's expensive monitors therefore delay
     their own checks, not everybody else's.
     """
-    def waited(group) -> float:
+    def waited(group) -> tuple[float, int]:
         seen = [state.get(m.id).last_check_at for m in group.monitors
                 if state.get(m.id) is not None and state.get(m.id).last_check_at is not None]
         if not seen or len(seen) < len(group.monitors):
-            return float("inf")              # a member never checked waits longest
-        return -min(seen).timestamp()
+            return float("inf"), 0           # a member never checked waits longest
+        # As long as each other: whoever has been checked less often goes first.
+        return -min(seen).timestamp(), -min(state[m.id].check_count for m in group.monitors)
 
     ordered = sorted(groups, key=waited, reverse=True)
     taken, left, spent = [], [], 0
@@ -1298,24 +1289,19 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     pause, pause_reason = None, ""
     watched = [m for m in running if m.movie.platform == "bookmyshow"]
     if not dry_run:
-        # What these monitors need of the runner's shared request allowance;
-        # the catalogue sync beside this segment may use only the rest.
-        allowance.reserve(lambda end: reads.segment_reads(
-            watched, state, at, end, resolve=with_current_variants, seen=allowance.events(at)), at)
+        # When these monitors' next checks fall due and what they take of the
+        # shared request allowance; the catalogue sync may use only the rest.
+        allowance.expect(lambda seen: reads.ahead(watched, state, at, seen, resolve=with_current_variants), at)
     if any(m.movie.platform == "bookmyshow" for m in due):
         gate = ratelimit.install(clock=lambda: _decision_time(at))
         # The tick's permit: a write to the shared cooldown (a store that
         # cannot record a pause is never requested past), then the state.
         gate.role = allowance.MONITOR
         held = gate.begin(at)
-        if held is None and not force and not monitor_id:
-            held = allowance.pace(at)
         if held is not None:
             pause, pause_reason = held
             report.rate_limited_until = pause
             print(f"[checker] BookMyShow held until {fmt_time(pause)}: {pause_reason}", flush=True)
-        elif not force and not monitor_id and allowance.short(at):
-            due += _joining(running, due)
 
     # A theatre that is "not listed yet" may be listed under a sibling event
     # BookMyShow created after the monitor was saved. Learn of such events
@@ -1350,15 +1336,11 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     # A listing read serves only monitors that are due now. Each is evaluated
     # independently against the fresh response from this tick.
     groups = select_for_fetch(running, (m.id for m in due), resolve=with_current_variants)
-    groups = reads.plan(groups)
-    if not force and not monitor_id:
-        seen = allowance.events(at)
-        groups = [_narrowed(g, state, at, seen) for g in groups]
     room = allowance.left(at)
-    # A read no runner may make takes no place in this tick's budget; it is
-    # named below, after the ones that can be made.
+    # A read that may never be made takes no place in this tick's budget; it
+    # is named below, after the ones that can be made.
     never = [g for g in groups if room is not None and g.movie.platform == "bookmyshow"
-             and g.key.request_count > allowance.CAP]
+             and reads.least(g, allowance.events(at)) > allowance.CAP]
     groups, report.budget_deferred = _within_budget([g for g in groups if g not in never], state, room)
     groups += never
     checked_ids = {m.id for g in groups for m in g.monitors}
@@ -1375,6 +1357,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     if report.sharing.saved or report.sharing.aligned:
         print(f"[checker] sharing: {report.sharing.summary()}")
 
+    queued = False
     for group in groups:
         if group.shared:
             print(f"[checker] one read for {len(group.monitors)} monitors "
@@ -1394,32 +1377,30 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                 report.skipped.append(f"{short_id(monitor.id)} (BookMyShow held until "
                                       f"{fmt_time(pause)}: {pause_reason}; still due)")
             continue
-        room = allowance.left(at) if group.movie.platform == "bookmyshow" else None
-        if room is not None and room < group.key.request_count:
-            # What fits of it is read now (``reads.aimed``, ``reads.split``);
-            # the rest waits.
-            fits = reads.aimed(group.whole or group, allowance.events(at), at, room)
-            group, *rest = [fits] if fits is not None else reads.split(group, room, state)
-            for monitor in (m for g in rest for m in g.monitors):
-                report.skipped.append(f"{short_id(monitor.id)} (needs {rest[0].key.request_count} requests, "
-                                      f"{room} left on this runner; still due)")
-        if room is not None and room < group.key.request_count:
-            # Too little of this runner's allowance is left for the whole
-            # read. It waits for the next runner, due as before; a smaller
-            # read this tick may still fit. (One that needs more than any
-            # runner has can never be made: ``reads.too_large`` says so on
-            # the pages, and it no longer uses up the others' requests.)
-            why = f"needs {group.key.request_count} requests, {room} left on this runner"
-            print(f"[checker] {group.key.label}: {why}", flush=True)
-            if group.key.request_count <= allowance.CAP:
-                report.rate_limited_until = report.rate_limited_until or at + allowance.RECHECK
-            for monitor in group.monitors:
-                report.skipped.append(f"{short_id(monitor.id)} ({why}; still due)")
-            continue
-        if reads_per_venue(group.movie.platform):
-            listing = fetch_listing(group.movie, group.date_codes, venue_codes=group.venue_codes)
-        else:
-            listing = fetch_listing(_aimed_movie(group), group.date_codes)
+        if group.movie.platform == "bookmyshow":
+            seen = allowance.events(at)
+            room, need = allowance.left(at), reads.least(group, seen)
+            if room is not None and (room < need or queued):
+                # No room for this check yet. It stays due, and those that
+                # have waited less do not overtake it. (One that needs more
+                # than may ever be sent at once can never be made:
+                # ``reads.too_large`` says so on the pages.)
+                possible = need <= allowance.CAP
+                queued = queued or possible
+                why = f"needs {need} requests, room for {room} now"
+                print(f"[checker] {group.key.label}: {why}", flush=True)
+                if possible:
+                    report.rate_limited_until = report.rate_limited_until or max(
+                        allowance.free_at(need, at), at + timedelta(seconds=30))
+                for monitor in group.monitors:
+                    report.skipped.append(f"{short_id(monitor.id)} ({why}; still due)")
+                continue
+            group = _choose(group, seen, running, state, at, force or bool(monitor_id))
+        with allowance.counted_at(at):
+            if reads_per_venue(group.movie.platform):
+                listing = fetch_listing(group.movie, group.date_codes, venue_codes=group.venue_codes)
+            else:
+                listing = fetch_listing(_aimed_movie(group), group.date_codes)
         if group.movie.platform == "bookmyshow" and listing is not None and listing.refused:
             # The gate held the read before anything was sent: not a check.
             # Nothing is recorded for these monitors; they stay due.
@@ -1500,7 +1481,11 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
     SMTP reply can leave acceptance unknown.
     """
     ms = state[monitor.id]
-    alerting_failures = not dry_run and failure_alerts.watched(monitor)
+    # Events left out on purpose, to be read by a later check, are no outage
+    # to email about.
+    unread = [f.message for f in listing.snapshot.failures_for(monitor.date_codes)] if listing.ok else []
+    alerting_failures = (not dry_run and failure_alerts.watched(monitor)
+                         and not (unread and set(unread) == {reads.UNREAD}))
     outcome = outcome_for(monitor, listing, at=at)
     if not whole:
         _keep_theatre_seen(outcome, ms, venues, monitor)

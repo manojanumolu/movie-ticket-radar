@@ -71,8 +71,8 @@ BUDGET_START = 18
 BUDGET_STEP = 8
 BUDGET_MIN = 8
 #: Hard cap, whatever the learning says: BookMyShow answers about 20
-#: showtime requests per runner and refuses the next for a day (``CAP`` in
-#: ``monitor.allowance``, which the monitors on the same runner share). On
+#: showtime requests sent close together and refuses the next for a day
+#: (``monitor.allowance``, which the monitors beside the sync share). On
 #: 23 Dec 2026 clean runs had probed the learned limit up to 22 and brought
 #: on a 24-hour pause.
 BUDGET_MAX = allowance.CAP

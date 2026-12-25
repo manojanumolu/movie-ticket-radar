@@ -857,6 +857,11 @@ def _census() -> dict:
 
 
 def main() -> int:
+    from platforms import access
+
+    if not access.approved():
+        print(f"::notice::[watchdog] {access.PAUSED}; there are no checks to watch over")
+        return 0
     token, repo = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
     if not token or not repo:
         print("::error::[watchdog] GitHub credentials or repository not configured")

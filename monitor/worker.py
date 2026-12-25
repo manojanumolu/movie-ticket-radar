@@ -51,6 +51,7 @@ from typing import Callable
 
 from config.store import MONITOR_WORKFLOW, REPO_ROOT, dispatch_workflow, running_in_actions
 from config.timezone import fmt_datetime, now_ist, parse_iso
+from monitor import allowance
 from monitor.checker import ActiveSnapshot, RunReport, run_once
 from monitor.models import Monitor
 from monitor.state import (
@@ -62,7 +63,9 @@ from monitor.state import (
     load_monitors,
     load_monitors_for_checking,
     load_state,
+    worker_store,
 )
+from platforms import access
 
 DEFAULT_MAX_MINUTES = 50
 DEFAULT_POLL_SECONDS = 30
@@ -1048,10 +1051,18 @@ def run_loop(
     print(f"[worker] segment start {fmt_datetime(started)} IST · up to {max_minutes} min · "
           f"poll {poll_seconds}s · git={'on' if use_git else 'off'} · chain={'on' if chain else 'off'}")
 
+    if not access.approved():
+        # No successor and no catalogue sync: the schedule looks in again.
+        loop.stopped_reason = "BookMyShow access is not approved"
+        print(f"::notice::{access.PAUSED}. Nothing was requested; monitors and history are unchanged.", flush=True)
+        return loop
+
     # Before any work: which store, and what is in it. Raises inside Actions
     # rather than monitoring production against the legacy JSON files.
     loop.backend = preflight(in_actions=in_actions, monitor_id=monitor_id, at=started)[0]
 
+    if not dry_run:
+        allowance.resume(worker_store(), started)
     if use_git:
         git_configure()
 
@@ -1185,6 +1196,8 @@ def run_loop(
     # refusing the worker outright. A cancelled job (KeyboardInterrupt /
     # SystemExit — not ``Exception``) deliberately passes all of this by: a
     # run somebody stopped must not start its own replacement.
+    if not dry_run:
+        allowance.hand_on(worker_store(), clock())      # before the successor starts
     if dry_run:
         # Never a successor from a dry run: the successor would be a real
         # segment, on whatever ref this dry run was dispatched on.

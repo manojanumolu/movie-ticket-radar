@@ -27,6 +27,9 @@ def _use_store(kind: str, where: str) -> None:
         os.environ.pop(name, None)
     from monitor import state as state_mod
 
+    from platforms import access
+
+    access.BOOKMYSHOW_APPROVED = True              # off in the code itself until approved
     state_mod.set_scope_provider(None)
     if kind == "json":
         from pathlib import Path

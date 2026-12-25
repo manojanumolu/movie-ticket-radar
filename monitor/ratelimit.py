@@ -61,7 +61,7 @@ from typing import Callable
 
 from config import readonly
 from monitor import allowance
-from platforms import request_gate as rg
+from platforms import access, request_gate as rg
 from platforms.base import PlatformRateLimited
 from platforms.request_gate import (  # noqa: F401 - re-exported: one vocabulary for callers
     BASE_COOLDOWN,
@@ -292,6 +292,9 @@ class SharedGate:
         return self._refuse(now, now + UNVERIFIED_RETRY, reason)
 
     # -- per tick ----------------------------------------------------------
+    def _switched_off(self, now: datetime) -> tuple[datetime, str] | None:
+        return None if access.approved() else (now + rg.RETRY_AFTER_MAX, access.PAUSED)
+
     def begin(self, now: datetime | None = None) -> tuple[datetime, str] | None:
         """Start a tick that may read BookMyShow: flush any pending 429, and
         prove the shared document can be written (a permit) — a store that
@@ -299,6 +302,8 @@ class SharedGate:
         reason)`` when requests are held, else None."""
         with self._lock:
             now = now or self.now()
+            if self._switched_off(now):
+                return self._switched_off(now)
             try:
                 self._flush()
                 if readonly.active():
@@ -319,6 +324,8 @@ class SharedGate:
         ``force`` it reads the store; without, it uses the last view (safe:
         a hold check never authorises anything)."""
         now = now or self.now()
+        if self._switched_off(now):
+            return self._switched_off(now)
         if self._pending:
             return now + UNVERIFIED_RETRY, "a BookMyShow HTTP 429 is not yet in the shared cooldown"
         if force or self.last_view is None:
@@ -331,11 +338,11 @@ class SharedGate:
         return hold_of(view, now, self.owner)
 
     def _spend(self, now: datetime) -> None:
-        """One request from this runner's allowance, or held: BookMyShow
-        would refuse the one after it and pause everyone for a day."""
+        """One request from the shared allowance, or held: too many close
+        together are refused, and that pauses everyone for a day."""
         held = allowance.spend(self.role, now)
         if held:
-            raise self._refuse(now, now + allowance.RECHECK, held)
+            raise self._refuse(now, *held)
 
     # -- the RequestGate protocol -------------------------------------------
     def before_request(self, platform: str) -> None:
@@ -344,6 +351,8 @@ class SharedGate:
         with self._lock:
             for _ in range(DECIDE_ROUNDS):
                 now = self.now()
+                if self._switched_off(now):
+                    raise self._refuse(now, *self._switched_off(now))
                 try:
                     self._flush()
                     view = self._read()             # immediately before the request
@@ -392,6 +401,8 @@ class SharedGate:
             return
         with self._lock:
             now = self.now()
+            if self._switched_off(now):
+                raise self._refuse(now, *self._switched_off(now))
             if self._pending:
                 raise self._refuse(now, now + UNVERIFIED_RETRY,
                                    "a BookMyShow HTTP 429 is not yet in the shared cooldown")
@@ -400,7 +411,7 @@ class SharedGate:
             except GateUnverified as exc:
                 raise self._unverified(now, exc) from None
             if view.until is not None and now < view.until:
-                raise self._refuse(now, view.until, f"paused after HTTP 429 ({view.reason})")
+                raise self._refuse(now, view.until, rg.paused_text(view))
 
     def rate_limited(self, platform: str, *, at: datetime, retry_after: float | None,
                      where: str = "") -> None:
@@ -424,7 +435,8 @@ class SharedGate:
                       flush=True)
                 return
             view = self.last_view
-            print(f"::warning::BookMyShow answered HTTP 429 ({where or 'a read'}): no BookMyShow request "
+            answered = where if where.startswith("HTTP ") else f"HTTP 429 ({where or 'a read'})"
+            print(f"::warning::BookMyShow answered {answered}: no BookMyShow request "
                   f"until {view.until.isoformat() if view and view.until else '?'} "
                   f"({view.reason if view else ''}). Monitors stay due; nothing is recorded as sold out.",
                   flush=True)
@@ -492,7 +504,7 @@ def require(name: str) -> SharedGate:
     held = gate.begin()
     if held is not None:
         until, reason = held
-        verified = gate.last_view is not None and not gate._pending
+        verified = not access.approved() or (gate.last_view is not None and not gate._pending)
         print(f"::{'notice' if verified else 'error'}::{name}: BookMyShow is not being asked now — {reason} "
               f"(until {until.isoformat()}). Nothing was requested.", flush=True)
         # A pause in force is a normal skip; an unreachable shared state is

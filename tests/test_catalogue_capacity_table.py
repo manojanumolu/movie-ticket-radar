@@ -116,7 +116,7 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days, films_=28, siblings=(
         ratelimit.reset_memory()
         ratelimit.install().virtual_sleep = True
         monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / f"ledger{len(rows)}.json"))
-        allowance.reserve(0 if room is None else allowance.CAP - room, now)
+        allowance.expect(lambda _seen: [] if room is None else [(now, allowance.CAP - room)], now)
         city.this_run, refused = 0, city.refused
         catalogue.sync_region("hyderabad", budgeted=True)
         if city.refused > refused:

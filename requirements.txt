@@ -6,9 +6,6 @@
 # the component sandbox policy). Same-major updates still flow.
 streamlit>=1.42,<2
 requests>=2.32,<3
-# BookMyShow's bot check refuses urllib3's TLS fingerprint outright; curl_cffi
-# replays a real browser's handshake. See platforms/http.py for the evidence.
-curl_cffi>=0.7,<1
 PyGithub>=2.4,<3
 tzdata>=2025.1,<2027
 # Streamlit's module reloader needs a real file watcher; without it a deploy

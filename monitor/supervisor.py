@@ -73,6 +73,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from config.timezone import fmt_datetime, now_ist
+from platforms import request_gate
 
 WORKER_WORKFLOW = "bookmyshow-monitor.yml"
 #: A run in one of these states may still check: never dispatch beside it.
@@ -488,8 +489,10 @@ def _announce_pause(api: Api, notify, recipients: list[str], hold, say) -> None:
     renewed = (f" BookMyShow has held requests since {fmt_datetime(started)} IST; it renewed the pause at "
                f"{fmt_datetime(hold.last_429_at)} IST." if started < hold.last_429_at else "")
     text = "\n".join([
-        f"BookMyShow answered HTTP 429 (rate limited) at {fmt_datetime(hold.last_429_at)} IST and asked "
-        f"TicketRadar to wait until {until}.{renewed}",
+        (f"BookMyShow refused TicketRadar's requests at {fmt_datetime(hold.last_429_at)} IST ({hold.reason}). "
+         f"TicketRadar asks nothing more until {until}.{renewed}") if request_gate.was_refused(hold) else
+        (f"BookMyShow answered HTTP 429 (rate limited) at {fmt_datetime(hold.last_429_at)} IST and asked "
+         f"TicketRadar to wait until {until}.{renewed}"),
         "",
         "The monitoring worker is running and respects that pause, so no monitor is checked until it ends. "
         "Checks resume automatically afterwards.",
@@ -738,6 +741,11 @@ def _operator() -> str:
 
 
 def main() -> int:
+    from platforms import access
+
+    if not access.approved():
+        print(f"::notice::[supervisor] {access.PAUSED}; there are no checks to watch over")
+        return 0
     from monitor.watchdog import _read_cooldown, _read_store
 
     token, repo = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
