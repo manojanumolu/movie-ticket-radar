@@ -174,7 +174,10 @@ ledger for both, capped at 18:
 - What the monitors need is counted from when each is really due: a read two
   monitors share is one request, a monitor stops at its end time, and the
   count is made again on every tick (`monitor/reads.py`).
-- A watch for exactly Dolby Cinema leaves out the events that sell only
+- A watch for exactly Dolby Cinema, of a film with an event BookMyShow names
+  "Dolby Cinema …", reads that event at every check and the others once per
+  runner (`reads.aimed`); see `DOLBY_FIVE_MINUTE_REPORT.md`.
+- Without such an event, a watch for exactly Dolby Cinema leaves out the events that sell only
   another screen (4DX, EPIQ, HDR By Barco), except on the first check of each
   clock hour and whenever the last answer was missing, failed or on sale.
 - When the whole family needs more than a run may send, or more than the

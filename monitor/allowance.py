@@ -18,7 +18,9 @@ share.
   leave 3 requests that a fourth cannot be made with.
 * **Pace.** When monitors need more than the cap, their checks are spread
   over the segment (:func:`pace`) instead of being spent early and followed
-  by a long gap. Monitors that fit keep their exact interval.
+  by a long gap. Monitors that fit keep their exact interval. Requests made
+  once per runner (``reads.aimed``) are set aside first, or the checks after
+  them would wait until the rest of the segment had made up for them.
 
 The ledger never makes a request possible that the shared cooldown holds; it
 only holds more. It lives beside the gate's spool in ``RUNNER_TEMP``, so it
@@ -90,7 +92,15 @@ def _load(path: Path, now: datetime) -> dict:
         raise ValueError("what is kept for the monitors is not a count")
     if datetime.fromisoformat(raw["started"]).tzinfo is None:
         raise ValueError("the start has no time zone")
+    if not all(isinstance(r, dict) for r in _dict(raw.get("events", {})).values()):
+        raise ValueError("the events read are not records")
     return raw
+
+
+def _dict(value) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError("not a record")
+    return value
 
 
 def _update(now: datetime, change: Callable[[dict], bool]) -> dict | None:
@@ -217,6 +227,45 @@ def left(now: datetime) -> int | None:
     return None if led is None else _room(led, MONITOR)
 
 
+def events(now: datetime) -> dict[str, dict] | None:
+    """Which events of each film this runner has read, and what they held
+    (``reads.learn``). None: no ledger, so nothing is known."""
+    try:
+        led = _update(now, lambda _led: False)
+    except Exception:  # noqa: BLE001 - spend() would hold every request
+        return None
+    return None if led is None else led.get("events", {})
+
+
+def note_events(key: str, record: dict, now: datetime) -> None:
+    """Keep one film's record for the later reads of this runner. Lost when
+    it cannot be written: the next check then reads every event again."""
+    def change(led: dict) -> bool:
+        led.setdefault("events", {})[key] = record
+        return True
+
+    try:
+        _update(now, change)
+    except Exception as exc:  # noqa: BLE001 - spend() holds on the same failure
+        print(f"::warning::the events read could not be recorded ({type(exc).__name__})", flush=True)
+
+
+def _over(led: dict) -> tuple[int, int, bool]:
+    """The monitors' requests so far, their share, and: do they need more?"""
+    used = led["spent"].get(MONITOR, 0)
+    share = CAP - (sum(led["spent"].values()) - used)
+    return used, share, (led.get("needed") or 0) > share
+
+
+def short(now: datetime) -> bool:
+    """Do the monitors need more than this runner may send for them?"""
+    try:
+        led = _update(now, lambda _led: False)
+    except Exception:  # noqa: BLE001 - spend() would hold every request
+        return False
+    return led is not None and _over(led)[2]
+
+
 def pace(now: datetime) -> tuple[datetime, str] | None:
     """``(until, reason)`` when a monitor check must wait, else None."""
     try:
@@ -227,11 +276,11 @@ def pace(now: datetime) -> tuple[datetime, str] | None:
         return None
     if _room(led, MONITOR) <= 0:
         return now + RECHECK, f"this runner's allowance of {CAP} showtime requests is used"
-    used = led["spent"].get(MONITOR, 0)
-    share = CAP - (sum(led["spent"].values()) - used)
-    if (led.get("needed") or 0) <= share:
+    used, share, over = _over(led)
+    if not over:
         return None
-    ready = datetime.fromisoformat(led["started"]) + WINDOW * (used / share)
+    once = min(sum(int(r.get("once", 0)) for r in led.get("events", {}).values()), used, share - 1)
+    ready = datetime.fromisoformat(led["started"]) + WINDOW * ((used - once) / (share - once))
     if now >= ready:
         return None
     return ready, f"checks are spread out to stay within {CAP} showtime requests per run"

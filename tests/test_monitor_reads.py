@@ -226,13 +226,13 @@ def test_a_need_that_cannot_be_counted_keeps_everything_for_the_monitors(at, led
     assert allowance.spend(allowance.MONITOR, at) == ""
 
 
-@pytest.mark.parametrize("spent, asked", [(13, 5), (14, 3), (16, 0)])
-def test_a_read_that_does_not_fit_is_not_begun(watch, monkeypatch, at, ledger, spent, asked):  # noqa: F811
+@pytest.mark.parametrize("spent, asked", [(13, 5), (14, 4), (16, 2), (18, 0)])
+def test_a_read_that_does_not_fit_is_cut_to_the_dolby_event_or_not_begun(watch, monkeypatch, at, ledger, spent, asked):  # noqa: F811
     """Begun with too little left, its last requests were refused and what
     the first ones had answered — tickets included — was thrown away."""
     from monitor.state import load_state, upsert_monitor
 
-    monitor = watch(variants=FAMILY[:4])                        # five requests, three at the least
+    monitor = watch(variants=FAMILY[:4])                        # five requests, the Dolby event at the least
     upsert_monitor(monitor, mirror=False)
     for _ in range(spent):
         allowance.spend(allowance.OTHER, at)
