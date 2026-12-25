@@ -274,19 +274,19 @@ expected to. Neither TicketRadar nor any other installed package uses
 
 ## 19. Test results [LOCAL]
 
-Python 3.12, code of commit `06df593`. Suites were split into four processes.
+Python 3.12, code of commit `63e7396`. Suites were split into four processes.
 
 | Suite | Command | Passed | Failed | Skipped |
 |---|---|---|---|---|
 | Main, base revision | `python -m pytest -q --timeout=300` | 3,674 | 0 | 120 |
-| Main, this branch | the same | 4,017 | 0 | 150 |
-| Worker candidate | materialize, then the same | 4,067 | 0 | 153 |
+| Main, this branch | the same | 4,023 | 0 | 150 |
+| Worker candidate | materialize, then the same | 4,073 | 0 | 153 |
 | Capacity table | section 22 | 12 | 0 | 0 |
 | Monitors and catalogue on one runner | section 11 | 14 | 0 | 0 |
 
 The skipped ones are the browser, emulator, Windows and full capacity tests,
 which need their own switch. `worker-image` (Docker) runs only in CI,
-where it passed on `06df593` with every other job but `app-dependency-audit`.
+where it passed on `63e7396` with every other job but `app-dependency-audit`.
 
 Four independent reviews reported nine major findings in the program code; a
 fifth review, of the fixes, reported two more. All eleven were reproduced and
@@ -322,6 +322,8 @@ start signed in as an earlier test's person.
 
 ## 20. Browser verification [LOCAL]
 
+Run on `06df593`; only the catalogue's merge rules and documents changed since.
+
 `TR_BROWSER_TESTS=1 python -m pytest tests/test_auth_bridge_browser.py tests/test_bridge_origin_browser.py tests/test_transition_browser.py tests/test_layout_browser.py`:
 55 passed, 0 failed, 2 skipped (checks that apply to wide windows only).
 
@@ -330,6 +332,8 @@ invalid cookies, reload, sign-out, the recovery page, and five pages at nine
 widths (320 to 1920 px) without sideways scrolling.
 
 ## 21. Emulator verification [EMULATOR]
+
+Run locally on `06df593`, and by CI on `63e7396`.
 
 `npm test` in the materialized candidate's `tests/firestore_rules`: 27 rules,
 3 recovery, 52 discovery, 7 rate limit and 3 monitor-save tests passed, 0
