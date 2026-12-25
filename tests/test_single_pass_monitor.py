@@ -127,7 +127,9 @@ def test_no_second_scheduler_for_the_monitor_and_catalogue_unchanged():
                          "monitor-watchdog.yml": ["11,41 * * * *"],
                          # Backstop for a worker that died before its last step; it
                          # checks no monitor itself (monitor/supervisor.py).
-                         "monitor-supervisor.yml": ["23,53 * * * *"]}
+                         "monitor-supervisor.yml": ["23,53 * * * *"],
+                         # Known vulnerabilities in pinned packages; no secrets, no production access.
+                         "dependency-audit.yml": ["41 3 * * *"]}
     texts = {p.name: p.read_text(encoding="utf-8") for p in WORKFLOWS.glob("*.yml")}
     assert [n for n, t in texts.items() if "run_monitor.py" in t] == ["bookmyshow-monitor.yml"]
 

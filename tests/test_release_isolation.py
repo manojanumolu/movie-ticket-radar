@@ -166,11 +166,12 @@ def test_only_test_ci_can_change_on_release():
     # (test_single_pass_monitor pins the exact change).
     # monitor-watchdog.yml: the read-only monitoring watchdog (monitor/watchdog.py).
     # monitor-supervisor.yml: the handover supervisor (monitor/supervisor.py).
+    # dependency-audit.yml: the vulnerability audit, moved out of tests.yml; no secrets.
     # bms-diagnose.yml, resolve-movie.yml (and catalogue-sync.yml's sync job):
     # credential-free requesters; the worker job does their BookMyShow work
     # through the shared rate-limit gate (tools/bms_requests.py).
     assert changed == [".github/workflows/bms-diagnose.yml", ".github/workflows/bookmyshow-monitor.yml",
-                       ".github/workflows/catalogue-sync.yml",
+                       ".github/workflows/catalogue-sync.yml", ".github/workflows/dependency-audit.yml",
                        ".github/workflows/monitor-maintenance.yml", ".github/workflows/monitor-supervisor.yml",
                        ".github/workflows/monitor-watchdog.yml", ".github/workflows/resolve-movie.yml",
                        ".github/workflows/tests.yml"]
