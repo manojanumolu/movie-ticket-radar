@@ -455,7 +455,7 @@ def test_a_redirect_is_not_followed(read):
         def close(self):
             pass
 
-    session = http.build_session()                  # the real one, on a wire that goes nowhere
+    session = http._Session()                       # the real one, on a wire that goes nowhere
     session.mount("https://", Moved())
     provider = BookMyShowProvider(session=session, sleeper=lambda _s: None)
     gate = ratelimit.install()
