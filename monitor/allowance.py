@@ -54,6 +54,12 @@ RESERVE_WAIT_S = 60.0
 SYNC_WAIT_S = 720.0
 #: ``TICKETRADAR_ALLOWANCE_LEDGER`` (or, in Actions, a file in RUNNER_TEMP); "off" for none.
 LEDGER_ENV = "TICKETRADAR_ALLOWANCE_LEDGER"
+#: How long a runner's ledger is worth taking over: a whole segment and more.
+KEPT = timedelta(minutes=90)
+#: Requests a runner that ended without saying is taken to have sent. With 18
+#: that it may really have sent, the 8 left make 26 in ten minutes; 27 were
+#: answered (see above and docs/ARCHITECTURE_RECOVERY_REPORT.md).
+UNKNOWN = 10
 #: The worker document that carries the ledger to the next runner.
 DOC = "bookmyshow_allowance"
 
@@ -307,31 +313,56 @@ def note_events(key: str, record: dict, now: datetime) -> None:
 
 
 # ── from one runner to the next ───────────────────────────────────────────
-def hand_on(store, now: datetime) -> None:
-    """Save the ledger for the next runner. Never raises."""
+def hand_on(store, now: datetime, *, last: bool = False) -> None:
+    """Save the ledger for the next runner. ``last``: nothing on this runner
+    can send any more, so the ledger is complete. Never raises."""
+    path = _path()
+    if path is None or not path.exists():
+        return                              # nothing was counted here
     try:
         led = _read(now)
-        if led is not None and (led["sent"] or led["events"]):
-            store.save_worker_doc(DOC, {"at": now.isoformat(), "ledger": _dump(led, now)})
-    except Exception as exc:  # noqa: BLE001 - the next runner then starts by reading every event
+        if led is not None:
+            store.save_worker_doc(DOC, {"at": now.isoformat(), "complete": last, "ledger": _dump(led, now)})
+    except Exception as exc:  # noqa: BLE001 - the next runner then allows for what it cannot know
         print(f"::warning::the request allowance was not handed on ({type(exc).__name__})", flush=True)
 
 
+def complete() -> None:
+    """The job's last word on what it sent (``tools/bms_requests.py``)."""
+    from config.timezone import now_ist
+    from monitor.state import worker_store
+
+    hand_on(worker_store(), now_ist(), last=True)
+
+
 def resume(store, now: datetime) -> None:
-    """Take over the last runner's ledger, if it is recent. Never raises."""
+    """Take over the last runner's ledger, if it is recent. When that runner
+    ended without completing it (cancelled, killed) or it cannot be read,
+    :data:`UNKNOWN` requests more are taken to have been sent just now. This
+    runner's own is stored at once, incomplete, in case it ends the same way.
+    Never raises."""
     if _path() is None:
         return
+    before, unknown = _new(), 0
     try:
         doc = store.load_worker_doc(DOC)
-        if not doc or not timedelta(0) <= now - datetime.fromisoformat(doc["at"]) < 2 * HORIZON:
-            return
-        before = _parse(json.loads(doc["ledger"]))
-
-        def change(led: dict) -> bool:
-            led["sent"] = sorted((Counter(led["sent"]) | Counter(before["sent"])).elements())
-            led["events"] = {**before["events"], **led["events"]}
-            return True
-
-        _update(now, change)
-    except Exception as exc:  # noqa: BLE001 - as a first run
+        if doc and timedelta(0) <= now - datetime.fromisoformat(doc["at"]) < KEPT:
+            unknown = 0 if doc.get("complete") is True else UNKNOWN
+            before = _parse(json.loads(doc["ledger"]))
+    except Exception as exc:  # noqa: BLE001
+        unknown = UNKNOWN
         print(f"::warning::the last run's request allowance could not be read ({type(exc).__name__})", flush=True)
+    if unknown:
+        print(f"[allowance] the last runner did not say all it sent; {unknown} requests are allowed for", flush=True)
+
+    def change(led: dict) -> bool:
+        led["sent"] = sorted([*(Counter(led["sent"]) | Counter(before["sent"])).elements(), *[(now, OTHER)] * unknown])
+        led["events"] = {**before["events"], **led["events"]}
+        return True
+
+    try:
+        led = _update(now, change)
+        store.save_worker_doc(DOC, {"at": now.isoformat(), "complete": False, "ledger": _dump(led, now)})
+    except Exception as exc:  # noqa: BLE001 - as after a runner that said nothing
+        print(f"::warning::the request allowance was not stored ({type(exc).__name__})", flush=True)
+

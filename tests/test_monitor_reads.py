@@ -75,6 +75,18 @@ def test_a_need_that_cannot_be_counted_keeps_everything_for_the_monitors(at, led
     assert allowance.spend(allowance.MONITOR, at) is None
 
 
+# ── whose events come first ───────────────────────────────────────────────
+@pytest.mark.parametrize("theirs, taken", [("", 0), ("2026-09-24T09:00:00+05:30", 0), ("2026-09-24T11:00:00+05:30", 2)])
+def test_a_film_leaves_the_room_to_events_unread_for_longer(watch, at, theirs, taken):
+    """Two requests to spare. Taken in the order of the checks, the first film
+    of every tick had them all, and an event of the last was never read."""
+    [group] = group_for_fetch([watch(variants=FAMILY)])
+    old = "2026-09-24T10:00:00+05:30"
+    seen = {reads.film_key(group): {"read": dict.fromkeys([group.movie.event_code, *group.movie.variant_codes], old)}}
+    chosen = reads.choose(group, seen, at, extra=lambda _kept: 2, waiting=[(theirs, 1)] * 2)
+    assert chosen.key.request_count == 1 + taken
+
+
 # ── what was seen under other events ──────────────────────────────────────
 def test_a_theatre_seen_under_another_screen_is_not_said_to_be_unlisted(watch, at):
     m = watch(variants=FAMILY)

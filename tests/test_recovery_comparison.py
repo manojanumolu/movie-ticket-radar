@@ -149,6 +149,10 @@ def test_measure(name, monkeypatch, at, tmp_path, capsys):
             ratelimit.install(clock=clock).virtual_sleep = True
         worker.run_loop(max_minutes=50, poll_seconds=30, clock=clock, sleeper=sleep, use_git=False, chain=False,
                         notifier=lambda m, _c: mails.append(round((clock() - at).total_seconds() / 60)))
+        if hasattr(allowance, "complete"):
+            from monitor.state import worker_store
+
+            allowance.hand_on(worker_store(), clock(), last=True)
         runs.append(len(city.asked) + len(city.synced) - before)
         sleep(HANDOVER_S)
 

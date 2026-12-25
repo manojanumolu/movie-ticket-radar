@@ -100,8 +100,13 @@ catalogue. Five fit, but the catalogue's showtimes then stop refreshing while
 they run (the list of films still does), and the pages show their true age.
 The page says before the start when a monitor cannot have its interval.
 
-**Firestore:** one more document read and one more write per worker segment
-(at most about 30 of each a day). Nothing else changes.
+**Firestore:** one more document read and three more writes per worker run (at
+most about 30 reads and 90 writes a day). No document or field that exists is
+changed.
+
+**A runner that ends without a word** (cancelled, killed): what it sent is not
+known, so the next one takes 10 requests as sent. That leaves 8, enough for
+the checks to go on, and at most 26 in any ten minutes.
 
 ## Access to BookMyShow
 
@@ -127,10 +132,85 @@ paused, and monitors, history and stored catalogue stay as they are.
 - **Roll back:** revert the merge. No data is migrated. The one new worker
   document, `bookmyshow_allowance`, is ignored by older code.
 
-## Acceptance, after access is settled
+## Fixed in the review after the first version
 
-One session, with the owner's approval: one existing ALLU Dolby watch at five
-minutes for two worker runs. Pass: every gap between checks at most 6
-minutes, the handover included; no HTTP 403 or 429; the ledger never above 18
-in 10 or 36 in 30 minutes; the sync completes. On any refusal, stop. Then add
-a second film and repeat. Until then the figures above are simulations.
+- A cancelled or killed runner left no word of what it had sent, and the next
+  one started with a full allowance. See above.
+- With nothing to watch, a run ends in seconds while the catalogue sync beside
+  it goes on. What the sync sent then was not handed on. The job's last step
+  now completes the ledger (`allowance.complete`).
+- The rule that a film leaves room to events of other films unread for longer
+  had no test. Without it, with five dates of one film, the new show was never
+  mailed.
+
+Fourteen safety rules were broken on purpose, one at a time, in a scratch copy:
+refusals, `Retry-After`, the switch, both limits, the hand-over, unread events,
+the order of the films. The tests caught thirteen, and the last one, the order
+of the films, since its test was added.
+
+## Risks
+
+| Risk | What happens |
+| --- | --- |
+| BookMyShow refuses the honest client | One refusal, then no request for seven days, then one. The owners are told by mail |
+| The limits are too generous | HTTP 429: everything pauses for as long as `Retry-After` says, up to seven days |
+| Five or more films at once | The catalogue's showtimes age while they run |
+| A show under an event that never held the screen | Found late: 7 minutes with one film, up to an hour with five dates of a large one |
+| GitHub starts a run late | A gap no code here can close; supervisor and watchdog restart and report it |
+| Pillow 13.0.0, CVE-2026-137940 | No fixed release. The flaw is in `ImageMath`, which neither this project nor Streamlit calls. The audit stays on, and red |
+
+## Seen in production (read only)
+
+Main with PR 52 ran twice on 25 December: worker runs #1491 and #1492, both
+green. The store held 72 monitors and **none was running**, so there were no
+checks, and PR 52's five-minute behaviour is still not proven in production.
+The catalogue sync beside #1491 listed 28 films, sent 18 requests, had all 18
+answered, and left 110 of 111 event and date reads fresh.
+Merging this branch while nothing runs would stop only the catalogue.
+
+## Apps Scripts
+
+The repository holds none, in any commit, and calls none. `docs/audit-reports`
+mentions one only as a scheduler that was considered and rejected. They are
+not needed: nothing in the worker, the pages or the tests depends on them. Two
+earlier scripts of the owner (Doomsday at ALLU, Dada at AMB) are known only by
+name. Comparing them with this design would need copies without addresses,
+keys and tokens; that is optional.
+
+## Seats
+
+Alerts are about a show, or about a price category where a monitor names one
+(`tests/test_category_watch.py`). BookMyShow's listing gives no seat position,
+so no alert says upper, middle or any row, and there is no such setting to
+preserve in the code.
+
+## Acceptance, once access is settled
+
+Nothing here is permission to send a request. Each step needs the one before.
+
+**Before**
+
+- [ ] BookMyShow's written permission, or its terms allowing this, is on file.
+- [ ] The owner approves the pull request, with the adapter change.
+- [ ] `BOOKMYSHOW_APPROVED = True` in a reviewed change of one line.
+- [ ] All jobs of the Tests workflow are green on the commit to be merged.
+- [ ] The number of monitors and of history entries in the store is noted.
+- [ ] One ALLU Dolby watch runs at five minutes. (None runs now: the owner
+      resumes or creates it in the app.) No other monitor runs.
+
+**First film: two worker runs in a row**
+
+- [ ] `[worker] segment start` appears twice, the second by hand-over.
+- [ ] No two checks of the watch are more than 6 minutes apart, the hand-over
+      included (the monitor's history and the `[checker]` lines).
+- [ ] No HTTP 401, 403 or 429 in either log.
+- [ ] No line `the last runner did not say all it sent` in the second.
+- [ ] A catalogue sync completes: outcome `complete`, no pause.
+- [ ] No mail unless tickets were on sale, and then one.
+- [ ] The noted monitors and history are all there.
+
+**Second film: the same list again**, for both watches.
+
+**Stop at once** on any 401, 403 or 429, a gap over 6 minutes without a late
+GitHub start to explain it, a wrong or repeated mail, or missing data. Set the
+switch back to False, or disable the two workflows; then read the logs.

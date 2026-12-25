@@ -594,6 +594,20 @@ class Runner:
         return 1 if self.failures else 0
 
 
+def _complete_allowance() -> None:
+    """The segment and this runner's own work are over: the ledger the next
+    runner takes over is complete (``monitor.allowance.complete``). In a
+    process of its own, as all BookMyShow code here. When it fails, the ledger
+    stays incomplete, and the next runner allows for that."""
+    try:
+        code = subprocess.run([sys.executable, "-c", "from monitor import allowance; allowance.complete()"],
+                              cwd=ROOT, timeout=120).returncode
+    except (OSError, subprocess.SubprocessError) as exc:
+        code = type(exc).__name__
+    if code:
+        print(f"::warning::the request allowance was not completed ({code})", flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="BookMyShow work through the worker's shared gate")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -626,7 +640,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         worktree = _runner_worktree(args.worktree)
         runner = Runner(workspace=ROOT, worktree=worktree, stop_file=args.stop_file)
-        return runner.serve()
+        try:
+            return runner.serve()
+        finally:
+            _complete_allowance()
     except RequestError as exc:
         print(f"::error::{exc}")
         return 2

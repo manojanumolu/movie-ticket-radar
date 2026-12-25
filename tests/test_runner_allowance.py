@@ -195,7 +195,7 @@ def test_a_new_runner_is_not_a_new_allowance(tmp_path, monkeypatch, at, ledger):
     for _ in range(allowance.CAP):
         allowance.spend(allowance.MONITOR, at)                      # the same instant: each still counts
     allowance.note_events("film", {"read": {}}, at)
-    allowance.hand_on(store, at + timedelta(minutes=1))
+    allowance.hand_on(store, at + timedelta(minutes=1), last=True)
     monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "next.json"))
     allowance.resume(store, at + timedelta(minutes=2))
     assert allowance.left(at + timedelta(minutes=2)) == 0 and allowance.events(at) == {"film": {"read": {}}}
@@ -205,20 +205,73 @@ def test_a_new_runner_is_not_a_new_allowance(tmp_path, monkeypatch, at, ledger):
     assert allowance.events(at) == {}
 
 
-@pytest.mark.parametrize("doc", [{"at": "x", "ledger": "{}"}, {"at": None}, {"ledger": "[]"}, "broken"])
-def test_a_damaged_or_unreachable_hand_over_starts_afresh(monkeypatch, at, ledger, doc):
+@pytest.mark.parametrize("ending", ["killed", "cancelled after the segment"])
+def test_a_runner_that_ended_without_saying_is_allowed_for(tmp_path, monkeypatch, at, ledger, ending):
+    """Killed, or gone while a sync still sent: what it really sent is not
+    known, and the next runner must not start with a full allowance."""
+    store = worker_store()
+    allowance.resume(store, at)
+    if ending != "killed":
+        allowance.hand_on(store, at + timedelta(minutes=50))
+    monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "next.json"))
+    now = at + timedelta(minutes=55)
+    allowance.resume(store, now)
+    assert allowance.left(now) == allowance.CAP - allowance.UNKNOWN > 0
+    assert allowance.left(now + timedelta(minutes=10)) == allowance.CAP
+
+
+def test_what_the_sync_sent_after_the_segment_is_handed_on_too(tmp_path, monkeypatch, at, ledger):
+    """With nothing to watch the segment ends in seconds and the sync beside
+    it goes on (tools/bms_requests.py); its requests were lost."""
+    store = worker_store()
+    allowance.resume(store, at)
+    allowance.hand_on(store, at)
+    for _ in range(allowance.CAP):
+        allowance.spend(allowance.OTHER, at)
+    monkeypatch.setattr("config.timezone.now_ist", lambda: at)
+    allowance.complete()
+    monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "next.json"))
+    allowance.resume(store, at + timedelta(minutes=5))
+    assert allowance.left(at + timedelta(minutes=5)) == 0
+    assert allowance.left(at + timedelta(minutes=10)) == allowance.CAP            # complete: nothing is added
+
+
+@pytest.mark.parametrize("doc", [{"ledger": "{}"}, {"at": "x"}, {"ledger": "[]"}, "broken"])
+def test_a_damaged_or_unreachable_hand_over_is_allowed_for(at, ledger, doc):
     class Store:
         def load_worker_doc(self, _name):
             if doc == "broken":
                 raise OSError("synthetic")
-            return {"at": at.isoformat(), **doc} if doc.get("at", 1) else doc
+            return {"at": at.isoformat(), "complete": True, "ledger": "{}", **doc}
 
         def save_worker_doc(self, *_a):
             raise OSError("synthetic")
     allowance.resume(Store(), at)
-    assert allowance.left(at) == allowance.CAP
-    allowance.spend(allowance.MONITOR, at)
+    assert allowance.left(at) == allowance.CAP - allowance.UNKNOWN
     allowance.hand_on(Store(), at)
+
+
+def test_the_request_runner_completes_the_ledger_whatever_happens(monkeypatch):
+    from tools import bms_requests
+
+    ran = []
+
+    def serve(_self):
+        ran.append("serve")
+        raise bms_requests.RequestError("synthetic")
+    monkeypatch.setattr(bms_requests.Runner, "__init__", lambda self, **_k: None)
+    monkeypatch.setattr(bms_requests.Runner, "serve", serve)
+    monkeypatch.setattr(bms_requests, "_runner_worktree", lambda path: path)
+    monkeypatch.setattr(bms_requests.subprocess, "run", lambda argv, **_k: (
+        ran.append(argv[-1]), bms_requests.subprocess.CompletedProcess(argv, 0))[1])
+    monkeypatch.setenv("GITHUB_REF_NAME", "main")
+    assert bms_requests.main(["serve", "--worktree", "w", "--stop-file", "s"]) == 2
+    assert ran == ["serve", "from monitor import allowance; allowance.complete()"]
+
+
+def test_the_very_first_runner_starts_with_everything(at, ledger):
+    allowance.resume(worker_store(), at)
+    assert allowance.left(at) == allowance.CAP
 
 
 # ── the ledger ─────────────────────────────────────────────────────────────

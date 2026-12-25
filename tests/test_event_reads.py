@@ -19,7 +19,7 @@ import pytest
 from monitor import allowance, checker, discovery, ratelimit, reads, worker
 from monitor.models import ANY_FORMAT, Availability, Monitor, MovieRef, Snapshot, TheatreTarget
 from monitor.sharing import group_for_fetch
-from monitor.state import load_history, load_state, upsert_monitor
+from monitor.state import load_history, load_state, upsert_monitor, worker_store
 from platforms.bookmyshow import BookMyShowProvider
 from tests.conftest import FakeResponse, build_payload
 from tests.test_bookmyshow_rate_limit_gate import Clock
@@ -100,8 +100,9 @@ def watch(city, name="a", *, target=ALLU, dates=(DAY,), interval=5, names=NAMES,
     return monitor
 
 
-def run(city, segments=1, *, minutes=50):
-    """Segments through the real loop; ``city.todo`` holds (minute, action)."""
+def run(city, segments=1, *, minutes=50, completed=True):
+    """Segments through the real loop; ``city.todo`` holds (minute, action).
+    ``completed``: the job's last step ran (``allowance.complete``)."""
     def notify(monitor, change):
         city.mails.append((round((city.clock() - city.start).total_seconds() / 60, 1), monitor.id,
                            change.kind.value, tuple(change.time_labels)))
@@ -120,12 +121,32 @@ def run(city, segments=1, *, minutes=50):
         ratelimit.install(clock=city.clock).virtual_sleep = True
         worker.run_loop(max_minutes=minutes, poll_seconds=30, clock=city.clock, sleeper=sleep, notifier=notify,
                         use_git=False, chain=False)
+        if completed:
+            allowance.hand_on(worker_store(), city.clock(), last=True)
         city.per_runner.append(city.runner)
         sleep(HANDOVER)
 
 
 def gaps(minutes):
     return [round(b - a, 2) for a, b in zip(minutes, minutes[1:])]
+
+
+def test_a_killed_runner_is_followed_by_an_exact_but_careful_one(city):
+    """Cancelled three minutes after its first, largest reads, and restarted
+    at once: the checks go on, and no burst beyond what was seen answered."""
+    for name, event in (("a", MAIN), ("b", "ET00710000"), ("c", "ET00720000")):
+        watch(city, name, event=event, names=tuple((c.replace("ET00700", event[:7]), label) for c, label in NAMES))
+
+    def kill():
+        raise KeyboardInterrupt
+    city.todo = [(3, kill)]
+    with pytest.raises(KeyboardInterrupt):
+        run(city)
+    run(city, 1)
+    times = sorted(t for t, *_ in city.asked)
+    assert max(sum(t <= u < t + timedelta(minutes=10) for u in times) for t in times) <= 26
+    state = load_state()
+    assert all(state[n].check_count >= 10 for n in "abc")
 
 
 def answer(name="a"):

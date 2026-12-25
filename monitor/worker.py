@@ -1197,7 +1197,9 @@ def run_loop(
     # SystemExit — not ``Exception``) deliberately passes all of this by: a
     # run somebody stopped must not start its own replacement.
     if not dry_run:
-        allowance.hand_on(worker_store(), clock())      # before the successor starts
+        # Not complete yet: a catalogue sync may still be sending beside this
+        # segment. ``tools/bms_requests.py``, which outlives it, completes it.
+        allowance.hand_on(worker_store(), clock())
     if dry_run:
         # Never a successor from a dry run: the successor would be a real
         # segment, on whatever ref this dry run was dispatched on.
