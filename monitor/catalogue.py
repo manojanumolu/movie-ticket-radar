@@ -608,6 +608,23 @@ def _overdue(entry: dict[str, Any], at: datetime) -> bool:
     return resolved is None or at - resolved > DETAIL_OVERDUE
 
 
+def _list_city(provider, region_slug: str) -> list[MovieRef]:
+    """The city's films. This one request counts like any other, but does not
+    wait until the monitors leave room: a sync beside many monitors would
+    otherwise end as an error and the list of films would age with the rest."""
+    from platforms.request_gate import request_gate
+
+    gate = request_gate()
+    role = getattr(gate, "role", None)
+    if role is None:
+        return provider.list_movies(region_slug)
+    gate.role = allowance.OTHER
+    try:
+        return provider.list_movies(region_slug)
+    finally:
+        gate.role = role
+
+
 def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool = False,
                 detail_limit: int = DETAIL_LIMIT, detail: bool = True, budgeted: bool = False,
                 on_progress: Callable[[str], None] | None = None) -> dict[str, Any]:
@@ -652,7 +669,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         budget = room
 
     try:
-        movies = provider.list_movies(region_slug)
+        movies = _list_city(provider, region_slug)
     except PlatformBlocked as exc:
         say(f"blocked: {exc}")
         _record_sync(region_slug, SyncStatus.BLOCKED, str(exc), mirror=mirror, platform=platform)

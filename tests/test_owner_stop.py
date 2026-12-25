@@ -150,6 +150,8 @@ def test_a_refusal_met_in_a_dry_run_stops_everybody(at):
     process(clock)
     with readonly.read_only(), pytest.raises(PlatformBlocked):
         ask(site)
+    # In the shared record itself, not only in this runner's own files.
+    assert worker_store().load_worker_doc(ratelimit.COOLDOWN_DOC)["refused_at"] == at.isoformat()
     process(clock, "the worker")
     with pytest.raises(PlatformRateLimited):
         ask(site)

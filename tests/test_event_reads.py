@@ -16,10 +16,11 @@ from datetime import timedelta
 
 import pytest
 
-from monitor import allowance, checker, discovery, ratelimit, reads, worker
+from monitor import allowance, catalogue, checker, discovery, ratelimit, reads, worker
 from monitor.models import ANY_FORMAT, Availability, Monitor, MovieRef, Snapshot, TheatreTarget
 from monitor.sharing import group_for_fetch
 from monitor.state import load_history, load_state, upsert_monitor, worker_store
+from platforms.base import PlatformRateLimited
 from platforms.bookmyshow import BookMyShowProvider
 from platforms.request_gate import request_gate
 from tests.conftest import FakeResponse, build_payload
@@ -477,6 +478,20 @@ def test_the_catalogue_sync_takes_only_what_the_monitors_leave(city):
     city.todo = [(t, sync) for t in (1, 20, 40)]
     run(city)
     assert len(taken) >= 12 and set(gaps(city.minutes(city.start))) == {5.0}
+
+
+def test_the_list_of_films_is_synced_however_many_monitors_there_are(city, monkeypatch):
+    """Its one request is counted, and goes before what is kept for the monitors."""
+    monkeypatch.setenv(allowance.LEDGER_ENV, str(city.tmp / "many.json"))
+    ratelimit.reset_memory()
+    gate = ratelimit.install(clock=city.clock)
+    gate.virtual_sleep, gate.role = True, allowance.SYNC
+    allowance.expect(lambda _seen: [(city.start + timedelta(minutes=m), 6) for m in range(0, 30, 5)], city.start)
+    assert allowance.room_for_sync(city.start, sleeper=lambda _s: None) == 0
+    [listed] = catalogue._list_city(checker.get_provider("bookmyshow"), "hyderabad")
+    assert listed.event_code == MAIN and gate.role == allowance.SYNC and gate.sent == 1
+    with pytest.raises(PlatformRateLimited):                    # a film's details still wait
+        gate.before_request("bookmyshow")
 
 
 def test_several_films_and_dates_keep_their_intervals(city):
