@@ -146,3 +146,46 @@ def test_the_recent_history_range_is_allowed_by_the_rules_and_reads_only_recent_
                                                         "at": to_iso(at), "owner_uid": ADMIN["uid"]})
     state_mod.invalidate_cache()
     assert [h["message"] for h in state_mod.load_history()] == ["1"]
+
+
+def test_the_worker_counts_monitors_and_reads_only_the_active_ones(signed_in_admin):
+    """The aggregation query, answered by Firestore itself rather than the
+    in-memory fake: what the worker's start-up report and idle ticks rely on."""
+    publish(repository_rules())
+    running, finished = allu_dolby(5), allu_dolby(5)
+    for monitor in (running, finished):
+        state_mod.upsert_monitor(monitor, mirror=False)
+    state_mod.stop_monitor(finished.id, mirror=False)
+    worker = state_mod._FirestoreStore(fs.FirestoreClient(PROJECT, lambda: "owner", transport=transport), uid=None)
+    assert (worker.count_monitors(), worker.count_monitors(active=True)) == (2, 1)
+    assert [m.id for m in worker.load_monitors_for_checking()] == [running.id]
+    assert stored(finished.id)["status"] == "STOPPED"                     # kept, only not read
+    # An account may count its own monitors and nobody else's.
+    assert state_mod.count_monitors() == 2
+    account = fs.FirestoreClient(PROJECT, lambda: id_token(ADMIN, admin=True), transport=transport)
+    with pytest.raises(fs.FirestoreError) as refused:
+        account.count("monitors")
+    assert refused.value.status == 403
+
+
+def test_an_orphan_is_swept_and_the_day_recorded(signed_in_admin, monkeypatch):
+    from monitor import checker
+
+    publish(repository_rules())
+    worker = fs.FirestoreClient(PROJECT, lambda: "owner", transport=transport)
+    finished = allu_dolby(5)
+    state_mod.upsert_monitor(finished, mirror=False)
+    state_mod.stop_monitor(finished.id, mirror=False)
+    record = {**state_mod.MonitorState(check_count=3).to_dict(), fs.OWNER: ADMIN["uid"]}
+    for monitor_id in (finished.id, "0123456789ab"):
+        worker.set("monitor_state", monitor_id, record)
+    store = state_mod._FirestoreStore(worker, uid=None)
+    monkeypatch.setattr(state_mod, "_backend", lambda: store)
+    at = now_ist()
+
+    assert checker.run_once(at=at, notifier=lambda m, c: None).orphans_swept == ["0123456789ab"]
+    assert worker.get("monitor_state", finished.id)["check_count"] == 3
+    assert worker.get("worker_runtime", "orphan_sweep") == {"swept_at": at.isoformat()}
+    checker._orphan_swept_at = None                                        # the next runner
+    worker.set("monitor_state", "0123456789ab", record)
+    assert checker.run_once(at=at + timedelta(hours=1), notifier=lambda m, c: None).orphans_swept == []

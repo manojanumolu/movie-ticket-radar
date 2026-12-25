@@ -483,6 +483,26 @@ class FirestoreClient:
                 out[doc_id(document)] = fields_of(document)
         return out
 
+    def count(self, collection: str, *, equals: dict[str, Any] | None = None) -> int:
+        """How many documents :meth:`query` would return, without reading
+        them: Firestore bills an aggregation as one read per 1,000 matches."""
+        query: dict[str, Any] = {"from": [{"collectionId": collection}]}
+        filters = [
+            {"fieldFilter": {"field": {"fieldPath": k}, "op": "EQUAL", "value": encode(v)}}
+            for k, v in (equals or {}).items()
+        ]
+        if len(filters) == 1:
+            query["where"] = filters[0]
+        elif filters:
+            query["where"] = {"compositeFilter": {"op": "AND", "filters": filters}}
+        rows = self._call("POST", ":runAggregationQuery", {"structuredAggregationQuery": {
+            "structuredQuery": query, "aggregations": [{"alias": "n", "count": {}}]}}) or []
+        for row in rows:
+            fields = ((row.get("result") or {}).get("aggregateFields") or {}) if isinstance(row, dict) else {}
+            if "n" in fields:
+                return int(decode(fields["n"]))
+        raise FirestoreError("the count came back without a number")
+
     def commit(self, writes: list[tuple[str, str, dict[str, Any] | None]]) -> None:
         """Apply ``[(collection, doc, fields-or-None-to-delete), …]`` atomically."""
         if not writes:

@@ -77,6 +77,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 65   # a 50-minute segment plus setup and the final commit
 
+    outputs:
+      supervised: ${{ steps.supervise.outputs.dispatched }}
+
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -166,6 +169,7 @@ jobs:
         run: python -c "import sys; from monitor.worker import publish_final_state; sys.exit(0 if publish_final_state() else 1)"
 
       - name: Start the handover supervisor
+        id: supervise
         # A dispatch GitHub accepts is not a segment that runs: on 7 Dec the
         # successor ended in startup_failure and nothing checked for 9 h 32 min.
         # The supervisor (monitor/supervisor.py) waits for the next segment's
@@ -180,8 +184,36 @@ jobs:
           for attempt in 1 2 3; do
             if gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/monitor-supervisor.yml/dispatches" \
                  -f ref=main -f "inputs[after_run_id]=${GITHUB_RUN_ID}" --silent; then
+              echo "dispatched=true" >> "$GITHUB_OUTPUT"
               echo "[worker] handover supervisor: dispatched"; exit 0
             fi
             sleep $((attempt * 5))
           done
           echo "::warning::handover supervisor not dispatched; the supervisor's schedule and the watchdog remain"
+
+  # A runner GitHub loses mid-segment (or a job past its timeout) never reaches
+  # the last step above, so nothing would start a successor or notice there is
+  # none until a schedule fires, which has taken eleven hours. GitHub still ends
+  # the job, and this one then starts the supervisor in its place. Skipped, at
+  # no cost, whenever the step above did its work.
+  supervise-lost-run:
+    needs: check
+    if: ${{ always() && github.ref == 'refs/heads/main' && needs.check.outputs.supervised != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start the supervisor for a run that could not
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/monitor-supervisor.yml/dispatches" \
+                 -f ref=main -f "inputs[after_run_id]=${GITHUB_RUN_ID}" --silent; then
+              echo "[worker] handover supervisor: dispatched for a run that ended without it"; exit 0
+            fi
+            sleep $((attempt * 10))
+          done
+          echo "::error::the handover supervisor could not be started; its schedule and the watchdog remain"
+          exit 1

@@ -126,6 +126,11 @@ class MemoryFirestore:
                 return self._get(who, path)
             if path == ":runQuery":
                 return self._query(who, body)
+            if path == ":runAggregationQuery":
+                q = body["structuredAggregationQuery"]
+                assert q["aggregations"] == [{"alias": "n", "count": {}}]
+                status, rows = self._query(who, q)
+                return status, [{"result": {"aggregateFields": {"n": {"integerValue": str(len(rows))}}}}]
             if path == ":commit":
                 return self._commit(who, body)
             if path in (":beginTransaction", ":batchGet", ":rollback"):

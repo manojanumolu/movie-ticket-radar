@@ -442,6 +442,24 @@ def test_every_worker_run_on_main_starts_the_supervisor_whatever_its_outcome():
     assert steps[-2]["name"] == "Commit state"                         # after the publication step
 
 
+def test_a_lost_runner_still_gets_a_supervisor():
+    """The last step above never runs on a runner GitHub loses. A second job
+    starts the supervisor then, and only then: skipped after a normal run."""
+    jobs = yaml.safe_load((WF / "bookmyshow-monitor.yml").read_text())["jobs"]
+    assert set(jobs) == {"check", "supervise-lost-run"}
+    assert jobs["check"]["outputs"] == {"supervised": "${{ steps.supervise.outputs.dispatched }}"}
+    last = jobs["check"]["steps"][-1]
+    assert last["id"] == "supervise"
+    # The output is written only after GitHub accepted the dispatch.
+    assert last["run"].index("; then") < last["run"].index('dispatched=true" >> "$GITHUB_OUTPUT"')
+    guard = jobs["supervise-lost-run"]
+    assert guard["needs"] == "check" and "environment" not in guard and guard["permissions"] == {"actions": "write"}
+    assert guard["if"] == ("${{ always() && github.ref == 'refs/heads/main' "
+                           "&& needs.check.outputs.supervised != 'true' }}")
+    (step,) = guard["steps"]
+    assert "monitor-supervisor.yml/dispatches" in step["run"] and "${GITHUB_RUN_ID}" in step["run"]
+
+
 def test_the_supervisor_workflow_is_its_own_queue_with_narrow_rights():
     wf = yaml.safe_load((WF / "monitor-supervisor.yml").read_text())
     assert wf["concurrency"] == {"group": "monitor-supervisor", "cancel-in-progress": False}

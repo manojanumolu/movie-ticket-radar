@@ -337,8 +337,9 @@ def test_only_stopped_monitors_in_firestore_is_a_legitimate_idle_run(cutover, ca
     cutover.as_the_actions_worker()
 
     name, monitors = worker_mod.preflight(in_actions=True)
-    assert name == "firestore" and len(monitors) == 1
-    assert "[worker] running_monitor_count=0" in capsys.readouterr().out
+    assert name == "firestore" and monitors == []           # counted, not read
+    out = capsys.readouterr().out
+    assert "[worker] monitor_count=1" in out and "[worker] running_monitor_count=0" in out
     assert worker_mod.seconds_until_next_due(now_ist(), 30) is None
 
 

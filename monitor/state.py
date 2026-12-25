@@ -959,6 +959,12 @@ class _FirestoreStore:
         """
         return self._monitors({**(self._mine() or {}), "status": MonitorStatus.ACTIVE.value})
 
+    def count_monitors(self, *, active: bool = False) -> int:
+        """How many monitors are stored (``active``: how many are ACTIVE).
+        One billed read, whatever the answer; no document is returned."""
+        only = {"status": MonitorStatus.ACTIVE.value} if active else {}
+        return self.client.count(MONITORS, equals={**(self._mine() or {}), **only})
+
     def _monitors(self, equals: dict[str, Any] | None) -> list[Monitor]:
         monitors: list[Monitor] = []
         for doc_id, doc in self.client.query(MONITORS, equals=equals).items():
@@ -1963,6 +1969,11 @@ def load_monitors_for_checking() -> list[Monitor]:
     on JSON, the file. Never cached — the worker has no session to cache in,
     and must see a monitor stopped, created or expired since the last tick."""
     return _backend().load_monitors_for_checking()
+
+
+def count_monitors(*, active: bool = False) -> int:
+    """Firestore only: how many monitors are stored, for one billed read."""
+    return _backend().count_monitors(active=active)
 
 
 def save_monitors(monitors: list[Monitor], *, mirror: bool = True,
