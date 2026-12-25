@@ -145,7 +145,7 @@ index e782bb9..c16d68d 100644
          return _default_for(path)
      data.setdefault("movies", [])
 diff --git a/monitor/checker.py b/monitor/checker.py
-index e391c42..4c7d591 100644
+index a0374a6..2e881a5 100644
 --- a/monitor/checker.py
 +++ b/monitor/checker.py
 @@ -35,6 +35,7 @@ from __future__ import annotations
@@ -247,7 +247,7 @@ index e391c42..4c7d591 100644
          if sweeping or backend_name() != "firestore":
              state = load_state()
          else:
-@@ -1324,10 +1347,55 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1324,12 +1347,58 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
      # ``state.update_monitor_variants`` — so nothing here writes the tick's
      # stale copy of a monitor back over a stop, an expiry change or a
      # deletion made in the app since the tick began.
@@ -255,7 +255,9 @@ index e391c42..4c7d591 100644
 +    if not dry_run and execution is None:
          report.discovery = discover_siblings(monitors, due, state, at=at, mirror=mirror,
                                               naturally_due=naturally_due, decide=_decision_time,
-                                              room=lambda: _room_for_listing(running, due, at))
+                                              room=lambda: _room_for_listing(running, due, at),
+                                              every=lambda: reads.list_every(running, at,
+                                                                             resolve=with_current_variants))
 +    elif execution is not None and within_deadline():
 +        execution.verify()
 +        # A targeted request cannot issue an unrelated discovery pass.
@@ -287,6 +289,7 @@ index e391c42..4c7d591 100644
 +            naturally_due=naturally_due, persist=persist_fenced,
 +            load_pending=execution.discovery_pending, save_pending=execution.save_discovery_pending,
 +            decide=_decision_time, room=lambda: _room_for_listing(running, due, at),
++            every=lambda: reads.list_every(running, at, resolve=with_current_variants),
 +        )
 +        # Discovery stored its own changes (persist_fenced); only monitors the
 +        # screen clamped are written here.
@@ -304,7 +307,7 @@ index e391c42..4c7d591 100644
      if report.discovery.withdrawn:
          # Found deleted, stopped, expired or changed in the store while its
          # new events were being saved: not checked, emailed or recorded this
-@@ -1372,6 +1440,20 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1374,6 +1443,20 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
  
      queued = False
      for group in groups:
@@ -325,7 +328,7 @@ index e391c42..4c7d591 100644
          if group.shared:
              print(f"[checker] one read for {len(group.monitors)} monitors "
                    f"({len(group.subscribers)} account(s)) — {group.key.label}")
-@@ -1444,6 +1526,18 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1446,6 +1529,18 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
              # bookkeeping — is this monitor's problem this tick, and the
              # next monitor is still checked.
              try:
@@ -344,7 +347,7 @@ index e391c42..4c7d591 100644
                  if _check_one(monitor, listing, state, report, at=at, mirror=mirror,
                                notifier=notifier, carry=carry, dry_run=dry_run, read=read,
                                defer_validation=defer_validation, whole=not group.narrowed,
-@@ -1456,7 +1550,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1458,7 +1553,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                  print(f"::warning::monitor {short_id(monitor.id)} could not be processed this tick "
                        f"({type(exc).__name__}); the others continue", flush=True)
  
@@ -354,10 +357,10 @@ index e391c42..4c7d591 100644
          try:
              save_state(state, mirror=mirror, missing=report.gone, rejected=refused)
 diff --git a/monitor/discovery.py b/monitor/discovery.py
-index 7838402..b6b6b97 100644
+index cff33f4..c4d6212 100644
 --- a/monitor/discovery.py
 +++ b/monitor/discovery.py
-@@ -85,7 +85,7 @@ import os
+@@ -86,7 +86,7 @@ import os
  from config.timezone import now_ist, parse_iso, to_iso
  from monitor import policy
  from monitor.models import Availability, Monitor, MovieRef, normalise_format
@@ -366,7 +369,7 @@ index 7838402..b6b6b97 100644
  from platforms import get_provider, is_enabled
  from platforms.base import PlatformBlocked, PlatformError
  from platforms.request_gate import held_text
-@@ -480,6 +480,7 @@ def _save_clock(clock: dict, *, mirror: bool) -> None:
+@@ -481,6 +481,7 @@ def _save_clock(clock: dict, *, mirror: bool) -> None:
  def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[str, MonitorState],
                        *, at: datetime | None = None, mirror: bool = False,
                        provider_for: Callable[[str], Any] | None = None,
@@ -374,7 +377,7 @@ index 7838402..b6b6b97 100644
                        naturally_due: Iterable[str] | None = None,
                        persist: "Persist | None" = None,
                        load_pending: Callable[[], dict[str, Any]] | None = None,
-@@ -541,7 +542,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
+@@ -545,7 +546,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
          return report
      natural = {m.id for m in due} if naturally_due is None else set(naturally_due)
  
@@ -383,7 +386,7 @@ index 7838402..b6b6b97 100644
      clock.pop(PENDING_KEY, None)          # never kept in the (public) clock
      persist = persist or _persist_to_store(mirror)
      load_pending = load_pending or _load_pending
-@@ -611,6 +612,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
+@@ -616,6 +617,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
      #: cities whose listing's events were not all stored this tick
      unstored: set[str] = set()
      for region_key, why in reasons.items():
@@ -392,7 +395,7 @@ index 7838402..b6b6b97 100644
          platform, _, slug = region_key.partition(":")
          ttl = DISCOVERY_TTL
          if region_key in fast:
-@@ -745,7 +748,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
+@@ -752,7 +755,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                      dirty = True
                  _RELIST.discard(region_key)
      if dirty:

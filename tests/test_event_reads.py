@@ -560,7 +560,7 @@ def test_with_many_films_the_city_is_listed_less_often_and_every_event_is_still_
     run(city, 3)
     full = {k: v.success_count for k, v in load_state().items()}
     assert all(full[f"s{i}"] == 30 for i in range(4)) and full["big"] >= 15, full
-    assert city.listed <= 7                                          # in two and a half hours
+    assert city.listed <= 11                                         # not at each of the 30 checks
 
 
 def test_what_is_kept_for_a_stopped_watch_is_released(city, monkeypatch):
