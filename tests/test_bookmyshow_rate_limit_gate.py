@@ -917,6 +917,7 @@ HTTP_SITES = {
     "tools/export_auth_backup.py": "not BookMyShow: Firebase Auth",
     "tools/grant_admin.py": "not BookMyShow: Firebase Auth",
     "tools/refresh_disposable_list.py": "not BookMyShow: a public block list",
+    "tools/dependency_fixes.py": "not BookMyShow: PyPI, from the credential-free dependency audit",
     "worker_candidate/overlay/monitor/catalogue_refresh.py": "not BookMyShow: raw.githubusercontent.com",
     "app.py": "no request: names curl_cffi in a message only",
 }
