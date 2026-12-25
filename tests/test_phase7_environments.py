@@ -59,7 +59,9 @@ def test_the_supervisor_reads_with_the_worker_credential_and_mails_with_the_exis
 
 def test_the_worker_job_runs_in_the_production_environment():
     jobs = load("bookmyshow-monitor.yml")["jobs"]
-    assert list(jobs) == ["check"]
+    # The other job only starts the supervisor when a runner is lost: no secrets.
+    assert list(jobs) == ["check", "supervise-lost-run"]
+    assert secrets_used(jobs["supervise-lost-run"]) == set() and "environment" not in jobs["supervise-lost-run"]
     assert jobs["check"]["environment"] == "production"
     assert secrets_used(jobs["check"]) == set(PRODUCTION_SECRETS)
 
@@ -114,8 +116,8 @@ def test_every_job_that_holds_a_production_secret_names_an_environment():
 
 
 def test_the_environment_lines_change_nothing_else_about_the_worker():
-    """Single job, no needs/outputs to break, the same triggers, concurrency
-    and permissions as before the environment was added."""
+    """No needs to break, the same triggers, concurrency and permissions as
+    before the environment was added."""
     worker = load("bookmyshow-monitor.yml")
     triggers = worker.get("on", worker.get(True))
     assert set(triggers) == {"push", "schedule", "workflow_dispatch"}
@@ -124,7 +126,7 @@ def test_the_environment_lines_change_nothing_else_about_the_worker():
     # issues: the email safeguard's fallback issue (notifications.fallback).
     assert worker["permissions"] == {"contents": "write", "actions": "write", "issues": "write"}
     job = worker["jobs"]["check"]
-    assert "needs" not in job and "outputs" not in job
+    assert "needs" not in job and set(job["outputs"]) == {"supervised"}
     admin = load("grant-admin.yml")
     assert set(admin.get("on", admin.get(True))) == {"workflow_dispatch"}
     assert admin["permissions"] == {"contents": "read"}
