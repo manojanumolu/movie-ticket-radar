@@ -11,7 +11,6 @@ and registers itself below.
 
 from __future__ import annotations
 
-from platforms import access
 from platforms.base import Platform, PlatformBlocked, PlatformError, Provider
 from platforms.bookmyshow import BookMyShowProvider, is_bookmyshow_url
 from platforms.pvr_inox import PvrInoxProvider, is_pvr_url
@@ -49,12 +48,6 @@ def enabled_platforms() -> list[Platform]:
     return [p for p in PLATFORMS if p.enabled and p.slug in _PROVIDERS]
 
 
-def nothing_to_ask() -> bool:
-    """Is BookMyShow the only site enabled, and switched off? With another
-    one enabled the worker runs for that one; the gate holds BookMyShow."""
-    return not access.approved() and all(p.slug == "bookmyshow" for p in enabled_platforms())
-
-
 def platform_name(slug: str) -> str:
     """'BookMyShow', 'PVR INOX' — what people are told they are watching."""
     return next((p.name for p in PLATFORMS if p.slug == slug), slug or "BookMyShow")
@@ -81,6 +74,5 @@ __all__ = [
     "get_provider",
     "is_enabled",
     "is_platform_url",
-    "nothing_to_ask",
     "platform_name",
 ]

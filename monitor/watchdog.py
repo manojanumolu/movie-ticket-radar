@@ -863,9 +863,9 @@ def _census() -> dict:
 
 
 def main() -> int:
-    from platforms import access, nothing_to_ask
+    from platforms import access
 
-    if nothing_to_ask():
+    if access.nothing_to_ask():
         print(f"::notice::[watchdog] {access.PAUSED}; there are no checks to watch over")
         return 0
     token, repo = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY")

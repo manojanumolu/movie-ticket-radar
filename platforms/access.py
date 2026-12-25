@@ -36,6 +36,14 @@ def approved() -> bool:
     return BOOKMYSHOW_APPROVED
 
 
+def nothing_to_ask() -> bool:
+    """Is BookMyShow the only site enabled, and switched off? With another
+    one enabled the worker runs for that one; the gate holds BookMyShow."""
+    from platforms import enabled_platforms
+
+    return not approved() and all(p.slug == "bookmyshow" for p in enabled_platforms())
+
+
 def resumed(refused_at: datetime, now: datetime | None = None) -> bool:
     """Has the owner allowed requests again after the refusal at
     ``refused_at``? Not when the setting cannot be read, has no zone, or lies

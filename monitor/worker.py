@@ -65,7 +65,7 @@ from monitor.state import (
     load_state,
     worker_store,
 )
-from platforms import access, nothing_to_ask
+from platforms import access
 
 DEFAULT_MAX_MINUTES = 50
 DEFAULT_POLL_SECONDS = 30
@@ -1051,7 +1051,7 @@ def run_loop(
     print(f"[worker] segment start {fmt_datetime(started)} IST · up to {max_minutes} min · "
           f"poll {poll_seconds}s · git={'on' if use_git else 'off'} · chain={'on' if chain else 'off'}")
 
-    if nothing_to_ask():
+    if access.nothing_to_ask():
         # No successor and no catalogue sync: the schedule looks in again.
         loop.stopped_reason = "BookMyShow access is not approved"
         print(f"::notice::{access.PAUSED}. Nothing was requested; monitors and history are unchanged.", flush=True)

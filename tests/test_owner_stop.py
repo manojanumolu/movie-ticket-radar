@@ -16,7 +16,7 @@ from config import readonly
 from monitor import checker, dispatch, ratelimit, worker
 from monitor.models import Snapshot
 from monitor.state import Scope, load_state, set_scope_provider, upsert_monitor, worker_store
-from platforms import PLATFORMS, access, nothing_to_ask
+from platforms import PLATFORMS, access
 from platforms import request_gate as rg
 from platforms.base import PlatformBlocked, PlatformRateLimited
 from platforms.bookmyshow import BookMyShowProvider
@@ -195,7 +195,7 @@ def test_a_stopped_bookmyshow_does_not_stop_another_site(refused, make_monitor, 
     other = Other()
     monkeypatch.setattr("platforms.PLATFORMS", [replace(p, enabled=True) if p.slug == other.slug else p
                                                 for p in PLATFORMS])
-    assert not nothing_to_ask()
+    assert not access.nothing_to_ask()
     providers = {other.slug: other, "bookmyshow": BookMyShowProvider(session=site, sleeper=lambda _s: None)}
     monkeypatch.setattr(checker, "get_provider", providers.__getitem__)
     bms = make_monitor(interval=5, until=clock.at + timedelta(days=1))
