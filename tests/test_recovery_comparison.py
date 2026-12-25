@@ -152,7 +152,7 @@ def test_measure(name, monkeypatch, at, tmp_path, capsys):
         if hasattr(allowance, "complete"):
             from monitor.state import worker_store
 
-            allowance.hand_on(worker_store(), clock(), last=True)
+            allowance.hand_on(worker_store(), clock())
         runs.append(len(city.asked) + len(city.synced) - before)
         sleep(HANDOVER_S)
 

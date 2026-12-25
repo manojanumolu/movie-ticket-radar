@@ -63,7 +63,7 @@ from monitor.models import (
     merge_categories,
 )
 from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound, PlatformRateLimited
-from platforms.request_gate import PLATFORM as _GATED, RETRY_AFTER_MAX, report_429, request_gate
+from platforms.request_gate import PLATFORM as _GATED, parse_retry_after, report_429, request_gate
 
 API_URL = "https://in.bookmyshow.com/api/movies-data/v4/showtimes-by-event/primary-dynamic"
 #: The error of a request BookMyShow answered with HTTP 429. One attempt: a
@@ -73,9 +73,6 @@ RATE_LIMITED_TEXT = "BookMyShow rate-limited the request (HTTP 429 (rate limited
 NOT_REQUESTED_TEXT = "Not requested: BookMyShow rate-limited an earlier request of this read (HTTP 429)."
 #: The same after a refusal (HTTP 401 or 403).
 REFUSED_TEXT = "Not requested: BookMyShow refused an earlier request of this read."
-#: After HTTP 401 or 403 nobody asks BookMyShow again for this long; then one
-#: request may (``platforms.request_gate``).
-REFUSED_PAUSE = RETRY_AFTER_MAX
 SITE = "https://in.bookmyshow.com"
 
 #: City -> (regionCode, regionSlug, latitude, longitude, geohash).
@@ -620,7 +617,8 @@ class BookMyShowProvider:
         with the server's ``Retry-After`` and the moment it arrived, then
         raised at once — never retried, never followed by another request of
         the read. A refusal (HTTP 401 or 403) is taken at its word: every
-        process stops asking for :data:`REFUSED_PAUSE`.
+        process stops asking until the owner allows it again
+        (``platforms.access.RESUME_REFUSALS_UNTIL``).
         """
         gate = request_gate()
         gate.before_request(_GATED)
@@ -630,8 +628,9 @@ class BookMyShowProvider:
             # Recorded, then raised — always, whatever the header holds.
             report_429(gate, resp, where=url.rsplit("/", 1)[-1][:40])
         if status in (401, 403):
-            gate.rate_limited(_GATED, at=gate.now(), retry_after=REFUSED_PAUSE.total_seconds(),
-                              where=f"HTTP {status}, refused by BookMyShow")
+            at = gate.now()
+            asked = parse_retry_after((getattr(resp, "headers", None) or {}).get("Retry-After"), now=at)
+            gate.rate_limited(_GATED, at=at, retry_after=asked, where=f"HTTP {status}, refused by BookMyShow")
         if status == 200:
             gate.answered(_GATED)
         return resp

@@ -8,12 +8,23 @@ what it has, monitors and history stay as they are, and the pages say so.
 
 To allow requests, with BookMyShow's permission or terms that allow this use,
 set :data:`BOOKMYSHOW_APPROVED` to True in a reviewed change. The request
-limits, the HTTP 429 pause and the pause after a refusal then apply.
+limits and the HTTP 429 pause then apply.
+
+After a refusal (HTTP 401 or 403) every request stops, in every process, and
+stays stopped: no time that passes, no restart and no new release starts it
+again. To start again, the owner sets :data:`RESUME_REFUSALS_UNTIL`, in a
+reviewed change too, to a moment at or after that refusal. It covers what was
+refused up to then and nothing later: a new refusal stops everything again.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 BOOKMYSHOW_APPROVED = False
+
+#: "" (none), or a time with its zone, such as "2027-01-15T10:00:00+05:30".
+RESUME_REFUSALS_UNTIL = ""
 
 PAUSED = "BookMyShow checks are switched off until access to BookMyShow is approved"
 #: For the pages.
@@ -23,3 +34,14 @@ NOTICE = ("BookMyShow checks are paused. TicketRadar is not asking BookMyShow fo
 
 def approved() -> bool:
     return BOOKMYSHOW_APPROVED
+
+
+def resumed(refused_at: datetime, now: datetime | None = None) -> bool:
+    """Has the owner allowed requests again after the refusal at
+    ``refused_at``? Not when the setting cannot be read, has no zone, or lies
+    in the future: nobody can allow what has not been refused yet."""
+    try:
+        until = datetime.fromisoformat(RESUME_REFUSALS_UNTIL)
+        return refused_at <= until <= (now or datetime.now(timezone.utc))
+    except (TypeError, ValueError):
+        return False

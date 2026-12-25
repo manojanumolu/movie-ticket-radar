@@ -1,4 +1,4 @@
-"""How many showtime requests may be sent to BookMyShow, and when.
+"""How many requests may be sent to BookMyShow, and when.
 
 A rolling window, not a fixed number per run. What the logs show (24 Oct to
 25 Dec 2026):
@@ -13,17 +13,18 @@ So it is requests close together that are refused. :data:`LIMITS` stays at
 or under what was answered: 18 in any ten minutes, 36 in any thirty. This is
 our own caution, not a limit BookMyShow has published.
 
-The monitoring worker and the catalogue sync beside it share one ledger file
-on the runner. The worker carries it over to the next one (:func:`resume`,
-:func:`hand_on`), so a new runner is not a new allowance.
+There is one count for everybody: the worker document :data:`REQUESTS_DOC`.
+Every request, a city listing or a retry included, is written there in a
+transaction before it is sent (:func:`take`, called by the shared gate), at
+the time it is sent. A second worker, another branch or a new runner adds to
+the same count, and a runner that is killed leaves nothing to guess. When the
+count cannot be read or written, nothing is sent.
 
-Monitors come first: the worker writes down when its next checks fall due
-(:func:`expect`), and the sync, like a monitor's extra reads, may only send
-what leaves room for them (:func:`spare`).
-
-The ledger never makes a request possible that the shared cooldown holds; it
-only holds more. It is off outside GitHub Actions. An unreadable ledger holds
-(fail closed). City-listing requests are not counted (:func:`uncounted`).
+Beside it, each runner keeps a small file: the plan. Monitors come first, so
+the worker writes down when its next checks fall due (:func:`expect`), and the
+sync, like a monitor's extra reads, may only send what leaves room for them
+(:func:`spare`). The plan can hold a request; it can never allow one that the
+shared count or the shared cooldown holds. It is off outside GitHub Actions.
 """
 
 from __future__ import annotations
@@ -33,12 +34,11 @@ import json
 import os
 import threading
 import time
-from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Sequence
 
-#: (window, showtime requests that may be sent within it).
+#: (window, requests that may be sent within it).
 LIMITS = ((timedelta(minutes=10), 18), (timedelta(minutes=30), 36))
 #: The most that can be sent at one time, so the most one read may take.
 CAP = min(n for _, n in LIMITS)
@@ -56,14 +56,17 @@ SYNC_WAIT_S = 720.0
 LEDGER_ENV = "TICKETRADAR_ALLOWANCE_LEDGER"
 #: How long a runner's ledger is worth taking over: a whole segment and more.
 KEPT = timedelta(minutes=90)
-#: Requests a runner that ended without saying is taken to have sent. With 18
-#: that it may really have sent, the 8 left make 26 in ten minutes; 27 were
-#: answered (see above and docs/ARCHITECTURE_RECOVERY_REPORT.md).
-UNKNOWN = 10
-#: The worker document that carries the ledger to the next runner.
+#: The worker document that carries what each film's events held to the next runner.
 DOC = "bookmyshow_allowance"
+#: The worker document with every request sent of late: the one shared count.
+REQUESTS_DOC = "bookmyshow_requests"
+#: A request reaches BookMyShow a moment after it is counted, not always the
+#: same moment: the shared count looks back this much further.
+MARGIN = timedelta(seconds=5)
 
 MONITOR, SYNC, OTHER = "monitor", "sync", "other"
+#: Why a request waits when the limit is reached.
+SPENT = "waiting for the request limit"
 
 #: ``(when, requests)``
 Load = Sequence[tuple[datetime, int]]
@@ -82,22 +85,12 @@ def _path() -> Path | None:
 
 
 @contextlib.contextmanager
-def uncounted() -> Iterator[None]:
-    """City-listing requests made in this block (on this thread) are not
-    showtime requests. Everything not marked is counted."""
-    before = getattr(_local, "uncounted", False)
-    _local.uncounted = True
-    try:
-        yield
-    finally:
-        _local.uncounted = before
-
-
-@contextlib.contextmanager
 def counted_at(at: datetime) -> Iterator[None]:
-    """Requests made in this block (on this thread) count as sent at ``at``,
-    the time of their check, not some seconds later. Checks every five
-    minutes would otherwise seem to be seven in thirty minutes."""
+    """Requests made in this block (on this thread) are planned as sent at
+    ``at``, the time of their check, not some seconds later. Checks every five
+    minutes would otherwise seem to be seven in thirty minutes. Only the plan:
+    the shared count has the time each was really sent, and a request that is
+    some seconds early for it waits (``SharedGate``)."""
     before = getattr(_local, "at", None)
     _local.at = at
     try:
@@ -190,26 +183,37 @@ def _room(led: dict, role: str, now: datetime) -> int:
     return spare(_times(led), (led["ahead"] or []) if role == SYNC else [], now)
 
 
-def spend(role: str, now: datetime) -> tuple[datetime, str] | None:
-    """Take one showtime request (None), or ``(until, reason)`` it is held."""
-    if getattr(_local, "uncounted", False):
-        return None
-    held: list[tuple[datetime, str]] = []
+def _planned(now: datetime) -> datetime:
     at = getattr(_local, "at", None)
-    if at is not None and timedelta(0) <= now - at < timedelta(minutes=2):
-        now = at
+    return at if at is not None and timedelta(0) <= now - at < timedelta(minutes=2) else now
+
+
+def spend(role: str, now: datetime, take: Callable[[datetime], datetime | None] | None = None,
+          ) -> tuple[datetime, str] | None:
+    """Take one request (None), or ``(until, reason)`` it is held. ``take``
+    enters it in the shared count, or says when there will be room there."""
+    held: list[tuple[datetime, str]] = []
+    at = _planned(now)
+
+    def shared() -> bool:
+        until = take(at) if take is not None else None
+        if until is not None:
+            held.append((until, SPENT))
+        return until is None
 
     def change(led: dict) -> bool:
-        if _room(led, role, now) > 0:
-            led["sent"].append((now, role))
-            return True
-        until = _free_at(_times(led), now, 1)
-        held.append((until, "waiting for the request limit") if until > now else
-                    (now + timedelta(minutes=1), "the request limit is kept for the running monitors"))
+        if _room(led, role, at) > 0:
+            if shared():
+                led["sent"].append((at, role))
+            return not held
+        until = _free_at(_times(led), at, 1)
+        held.append((until, SPENT) if until > at else
+                    (at + timedelta(minutes=1), "the request limit is kept for the running monitors"))
         return False
 
     try:
-        _update(now, change)
+        if _update(at, change) is None:
+            shared()                                # no plan here: the shared count alone
     except Exception as exc:  # noqa: BLE001 - unknown spending is unsafe
         return now + RECHECK, f"the request allowance could not be read ({type(exc).__name__})"
     return held[0] if held else None
@@ -312,57 +316,88 @@ def note_events(key: str, record: dict, now: datetime) -> None:
         print(f"::warning::the events read could not be recorded ({type(exc).__name__})", flush=True)
 
 
+# ── the shared count ──────────────────────────────────────────────────────
+def _parse_requests(raw) -> list[tuple[datetime, datetime, str]]:
+    """``(sent at, planned for, whose)``; raises when damaged. Never written:
+    nothing was sent."""
+    if raw is None:
+        return []
+    if not isinstance(raw, dict) or not isinstance(raw.get("sent"), list):
+        raise ValueError("not a count of requests")
+    out = [(datetime.fromisoformat(r["at"]), datetime.fromisoformat(r["for"]), str(r["by"])) for r in raw["sent"]]
+    if any(t.tzinfo is None or planned.tzinfo is None for t, planned, _ in out):
+        raise ValueError("a time has no zone")
+    return out
+
+
+def take(store, role: str, now: datetime, planned: datetime) -> datetime | None:
+    """Count one request sent ``now``, in the store's own transaction (None),
+    or say when one may be sent. Raises when the count cannot be read, is
+    damaged or cannot be written: the caller then sends nothing."""
+    full: list[datetime] = []
+
+    def change(raw):
+        full.clear()                                # applied again when another process wrote first
+        sent = _parse_requests(raw)
+        times = sorted(t for t, _, _ in sent)
+        for window, limit in LIMITS:
+            close = [t for t in times if t > now - window - MARGIN]
+            if len(close) >= limit:
+                full.append(close[len(close) - limit] + window + MARGIN)
+        if full:
+            return None
+        recent = [r for r in sent if r[0] > now - HORIZON - MARGIN]
+        return {"sent": [{"at": t.isoformat(), "for": p.isoformat(), "by": who}
+                         for t, p, who in [*recent, (now, planned, role)]]}
+
+    store.update_worker_doc(REQUESTS_DOC, change)
+    return max(full) if full else None
+
+
+def adopt(store, now: datetime) -> None:
+    """Plan with what everybody really sent, not only this runner."""
+    sent = [(planned, who) for _, planned, who in _parse_requests(store.load_worker_doc_strict(REQUESTS_DOC))]
+
+    def change(led: dict) -> bool:
+        led["sent"] = sent
+        return True
+
+    _update(now, change)
+
+
 # ── from one runner to the next ───────────────────────────────────────────
-def hand_on(store, now: datetime, *, last: bool = False) -> None:
-    """Save the ledger for the next runner. ``last``: nothing on this runner
-    can send any more, so the ledger is complete. Never raises."""
+def hand_on(store, now: datetime) -> None:
+    """Save what each film's events held for the next runner. Never raises."""
     path = _path()
     if path is None or not path.exists():
-        return                              # nothing was counted here
+        return                              # nothing was read here
     try:
         led = _read(now)
         if led is not None:
-            store.save_worker_doc(DOC, {"at": now.isoformat(), "complete": last, "ledger": _dump(led, now)})
-    except Exception as exc:  # noqa: BLE001 - the next runner then allows for what it cannot know
-        print(f"::warning::the request allowance was not handed on ({type(exc).__name__})", flush=True)
-
-
-def complete() -> None:
-    """The job's last word on what it sent (``tools/bms_requests.py``)."""
-    from config.timezone import now_ist
-    from monitor.state import worker_store
-
-    hand_on(worker_store(), now_ist(), last=True)
+            store.save_worker_doc(DOC, {"at": now.isoformat(), "ledger": _dump(led, now)})
+    except Exception as exc:  # noqa: BLE001 - the next runner then reads every event again
+        print(f"::warning::what was read was not handed on ({type(exc).__name__})", flush=True)
 
 
 def resume(store, now: datetime) -> None:
-    """Take over the last runner's ledger, if it is recent. When that runner
-    ended without completing it (cancelled, killed) or it cannot be read,
-    :data:`UNKNOWN` requests more are taken to have been sent just now. This
-    runner's own is stored at once, incomplete, in case it ends the same way.
-    Never raises."""
+    """Begin with what everybody sent of late, and with what the last runner
+    knew of the events, if that is recent. Never raises."""
     if _path() is None:
         return
-    before, unknown = _new(), 0
+    before: dict = {}
     try:
         doc = store.load_worker_doc(DOC)
         if doc and timedelta(0) <= now - datetime.fromisoformat(doc["at"]) < KEPT:
-            unknown = 0 if doc.get("complete") is True else UNKNOWN
-            before = _parse(json.loads(doc["ledger"]))
+            before = _parse(json.loads(doc["ledger"]))["events"]
     except Exception as exc:  # noqa: BLE001
-        unknown = UNKNOWN
-        print(f"::warning::the last run's request allowance could not be read ({type(exc).__name__})", flush=True)
-    if unknown:
-        print(f"[allowance] the last runner did not say all it sent; {unknown} requests are allowed for", flush=True)
+        print(f"::warning::what the last run read could not be taken over ({type(exc).__name__})", flush=True)
 
     def change(led: dict) -> bool:
-        led["sent"] = sorted([*(Counter(led["sent"]) | Counter(before["sent"])).elements(), *[(now, OTHER)] * unknown])
-        led["events"] = {**before["events"], **led["events"]}
+        led["events"] = {**before, **led["events"]}
         return True
 
     try:
-        led = _update(now, change)
-        store.save_worker_doc(DOC, {"at": now.isoformat(), "complete": False, "ledger": _dump(led, now)})
-    except Exception as exc:  # noqa: BLE001 - as after a runner that said nothing
-        print(f"::warning::the request allowance was not stored ({type(exc).__name__})", flush=True)
-
+        _update(now, change)
+        adopt(store, now)
+    except Exception as exc:  # noqa: BLE001 - the gate holds every request on the same failure
+        print(f"::warning::the requests sent of late could not be read ({type(exc).__name__})", flush=True)

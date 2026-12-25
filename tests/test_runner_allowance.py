@@ -1,8 +1,8 @@
 """The shared allowance of BookMyShow showtime requests (``monitor.allowance``).
 
 ``LimitedBookMyShow`` answers like the measured one: 20 showtime requests
-close together, the next one HTTP 429 with a one-day Retry-After; the city
-listing is not counted. No request leaves the test.
+close together, the next one HTTP 429 with a one-day Retry-After. No request
+leaves the test.
 """
 from __future__ import annotations
 
@@ -189,84 +189,178 @@ def test_it_says_when_a_request_is_free(ledger, at):
     assert allowance.spend(allowance.MONITOR, until) is None
 
 
-# ── from one runner to the next ────────────────────────────────────────────
-def test_a_new_runner_is_not_a_new_allowance(tmp_path, monkeypatch, at, ledger):
-    store = worker_store()
-    for _ in range(allowance.CAP):
-        allowance.spend(allowance.MONITOR, at)                      # the same instant: each still counts
+# ── the shared count ───────────────────────────────────────────────────────
+def gate_at(clock, owner="p"):
+    """A gate as a new process has it, over the same shared store."""
+    gate = ratelimit.SharedGate(clock=clock, owner=owner, virtual_sleep=True)
+    gate.use_clock(clock)
+    return gate
+
+
+def send(gate, n=1):
+    """How many of ``n`` requests the gate let through."""
+    for sent in range(n):
+        try:
+            gate.before_request("bookmyshow")
+        except PlatformRateLimited as exc:
+            assert exc.refused and "request limit" in exc.reason
+            return sent
+    return n
+
+
+def test_a_new_runner_is_not_a_new_allowance_however_the_last_one_ended(tmp_path, monkeypatch, at, ledger):
+    """Killed, cancelled or finished: what it sent was counted before it was sent."""
+    clock, store = Clock(at), worker_store()
+    assert send(gate_at(clock), allowance.CAP + 1) == allowance.CAP
     allowance.note_events("film", {"read": {}}, at)
-    allowance.hand_on(store, at + timedelta(minutes=1), last=True)
+    allowance.hand_on(store, at + timedelta(minutes=1))
     monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "next.json"))
-    allowance.resume(store, at + timedelta(minutes=2))
-    assert allowance.left(at + timedelta(minutes=2)) == 0 and allowance.events(at) == {"film": {"read": {}}}
-    assert allowance.left(at + timedelta(minutes=11)) == allowance.CAP
+    clock.advance(seconds=120)
+    allowance.resume(store, clock())
+    assert allowance.left(clock()) == 0 and allowance.events(at) == {"film": {"read": {}}}
+    assert send(gate_at(clock, "q")) == 0
     monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "late.json"))
     allowance.resume(store, at + timedelta(hours=2))                # too old to mean anything
-    assert allowance.events(at) == {}
+    assert allowance.events(at) == {} and allowance.left(at + timedelta(hours=2)) == allowance.CAP
 
 
-@pytest.mark.parametrize("ending", ["killed", "cancelled after the segment"])
-def test_a_runner_that_ended_without_saying_is_allowed_for(tmp_path, monkeypatch, at, ledger, ending):
-    """Killed, or gone while a sync still sent: what it really sent is not
-    known, and the next runner must not start with a full allowance."""
+def test_workers_that_share_nothing_but_the_store_share_the_limits(at, monkeypatch):
+    """Two branches, two runners, no common file: 18 in ten minutes and 36 in
+    thirty, together. The count is always on, also where there is no plan."""
+    monkeypatch.setattr(ratelimit.SharedGate, "_count", lambda self, now, planned: allowance.take(
+        self._store(), self.role, now, planned))
+    clock, sent = Clock(at), []
+    gates = [gate_at(clock, str(i)) for i in range(3)]
+    for minute in range(120):
+        for gate in gates:
+            for _ in range(4):
+                if send(gate):
+                    sent.append(gate.now())
+                gate._skew = timedelta(0)
+        clock.advance(seconds=60)
+    for window, limit in allowance.LIMITS:
+        assert max(sum(t <= u < t + window for u in sent) for t in sent) == limit
+    assert len(sent) >= 36 * 3
+
+
+def test_the_time_a_request_is_really_sent_is_what_counts(at, ledger):
+    """A check that took its requests 40 seconds late does not give the next
+    one its place 40 seconds early: it waits, once and shortly."""
+    clock = Clock(at)
+    gate = gate_at(clock)
+    clock.advance(seconds=40)
+    with allowance.counted_at(at):
+        assert send(gate, allowance.CAP) == allowance.CAP
+    clock.advance(seconds=560)                                      # ten minutes after the check, not the requests
+    assert allowance.left(clock()) == allowance.CAP
+    assert send(gate) == 1 and gate._skew == timedelta(seconds=40) + allowance.MARGIN
+
+
+def test_a_request_much_too_early_is_held_not_waited_for(at, ledger):
+    clock = Clock(at)
+    gate = gate_at(clock)
+    assert send(gate, allowance.CAP) == allowance.CAP
+    clock.advance(seconds=300)
+    assert send(gate) == 0 and gate._skew == timedelta(0) and gate.sent == allowance.CAP
+
+
+def test_a_pause_that_begins_during_the_wait_holds_the_request(at, ledger):
+    clock = Clock(at)
+    gate = gate_at(clock)
+    send(gate, allowance.CAP)
+    clock.advance(seconds=590)
+    real = gate._wait
+
+    def wait(seconds):
+        real(seconds)
+        gate_at(clock, "other").rate_limited("bookmyshow", at=clock(), retry_after=600)
+    gate._wait = wait
+    with pytest.raises(PlatformRateLimited) as held:
+        gate.before_request("bookmyshow")
+    assert "429" in held.value.reason and gate.sent == allowance.CAP
+
+
+@pytest.mark.parametrize("doc", [{"sent": 3}, {"sent": [["x"]]}, {"other": 1},
+                                 {"sent": [{"at": "2026-09-25T10:00:00", "for": "2026-09-25T10:00:00", "by": "x"}]}])
+def test_a_damaged_count_holds_every_request(at, ledger, doc):
+    worker_store().save_worker_doc(allowance.REQUESTS_DOC, doc)
+    with pytest.raises(PlatformRateLimited) as held:
+        gate_at(Clock(at)).before_request("bookmyshow")
+    assert "could not be read" in held.value.reason
+
+
+def test_an_unreachable_count_holds_every_request(at, ledger, monkeypatch):
     store = worker_store()
-    allowance.resume(store, at)
-    if ending != "killed":
-        allowance.hand_on(store, at + timedelta(minutes=50))
-    monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "next.json"))
-    now = at + timedelta(minutes=55)
-    allowance.resume(store, now)
-    assert allowance.left(now) == allowance.CAP - allowance.UNKNOWN > 0
-    assert allowance.left(now + timedelta(minutes=10)) == allowance.CAP
+    real = type(store).update_worker_doc
+    monkeypatch.setattr(type(store), "update_worker_doc", lambda self, name, change: (
+        (_ for _ in ()).throw(OSError("synthetic")) if name == allowance.REQUESTS_DOC else real(self, name, change)))
+    with pytest.raises(PlatformRateLimited):
+        gate_at(Clock(at)).before_request("bookmyshow")
 
 
-def test_what_the_sync_sent_after_the_segment_is_handed_on_too(tmp_path, monkeypatch, at, ledger):
-    """With nothing to watch the segment ends in seconds and the sync beside
-    it goes on (tools/bms_requests.py); its requests were lost."""
-    store = worker_store()
-    allowance.resume(store, at)
-    allowance.hand_on(store, at)
-    for _ in range(allowance.CAP):
-        allowance.spend(allowance.OTHER, at)
-    monkeypatch.setattr("config.timezone.now_ist", lambda: at)
-    allowance.complete()
-    monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "next.json"))
-    allowance.resume(store, at + timedelta(minutes=5))
-    assert allowance.left(at + timedelta(minutes=5)) == 0
-    assert allowance.left(at + timedelta(minutes=10)) == allowance.CAP            # complete: nothing is added
+def test_a_dry_run_counts_what_it_sends_and_writes_nothing_else(at, ledger):
+    from config import readonly
+
+    with readonly.read_only():
+        assert send(gate_at(Clock(at)), allowance.CAP + 1) == allowance.CAP
+        with pytest.raises(readonly.ReadOnlyViolation):
+            worker_store().save_worker_doc("anything", {})
+    assert send(gate_at(Clock(at), "next")) == 0
+
+
+def test_a_retry_and_a_city_listing_are_requests_too(at, ledger):
+    clock = Clock(at)
+    ratelimit.reset_memory()
+    ratelimit.install(clock=clock).virtual_sleep = True
+
+    class Session:
+        def get(self, url, **_k):
+            return FakeResponse(503)
+    provider = BookMyShowProvider(session=Session(), sleeper=lambda _s: None)
+    for call in (lambda: provider.list_movies("hyderabad"), lambda: provider.fetch(
+            MovieRef(platform="bookmyshow", event_code="ET00000001", title="x", region_code="HYD",
+                     region_slug="hyderabad"), ["20260926"])):
+        with pytest.raises(Exception):
+            call()
+    raw = worker_store().load_worker_doc(allowance.REQUESTS_DOC)
+    assert len(raw["sent"]) == 3 + 3 == ratelimit.install().sent
+
+
+def _take_many(args):
+    from datetime import datetime, timezone
+    from pathlib import Path
+
+    from monitor.state import _JsonStore
+
+    folder, n = args
+
+    class Store(_JsonStore):
+        def _worker_file(self, name):
+            return Path(folder) / f"{name}.json"
+    return sum(allowance.take(Store(), "x", now, now) is None for now in (datetime.now(timezone.utc) for _ in range(n)))
+
+
+def test_processes_that_count_at_once_never_pass_the_limit(tmp_path):
+    with multiprocessing.get_context("spawn").Pool(3) as pool:
+        assert sum(pool.map(_take_many, [(str(tmp_path), 12)] * 3)) == allowance.CAP
 
 
 @pytest.mark.parametrize("doc", [{"ledger": "{}"}, {"at": "x"}, {"ledger": "[]"}, "broken"])
-def test_a_damaged_or_unreachable_hand_over_is_allowed_for(at, ledger, doc):
+def test_a_damaged_or_unreachable_hand_over_costs_only_what_was_read(at, ledger, doc):
     class Store:
         def load_worker_doc(self, _name):
             if doc == "broken":
                 raise OSError("synthetic")
-            return {"at": at.isoformat(), "complete": True, "ledger": "{}", **doc}
+            return {"at": at.isoformat(), "ledger": "{}", **doc}
+
+        def load_worker_doc_strict(self, _name):
+            return None
 
         def save_worker_doc(self, *_a):
             raise OSError("synthetic")
     allowance.resume(Store(), at)
-    assert allowance.left(at) == allowance.CAP - allowance.UNKNOWN
+    assert allowance.events(at) == {} and allowance.left(at) == allowance.CAP
     allowance.hand_on(Store(), at)
-
-
-def test_the_request_runner_completes_the_ledger_whatever_happens(monkeypatch):
-    from tools import bms_requests
-
-    ran = []
-
-    def serve(_self):
-        ran.append("serve")
-        raise bms_requests.RequestError("synthetic")
-    monkeypatch.setattr(bms_requests.Runner, "__init__", lambda self, **_k: None)
-    monkeypatch.setattr(bms_requests.Runner, "serve", serve)
-    monkeypatch.setattr(bms_requests, "_runner_worktree", lambda path: path)
-    monkeypatch.setattr(bms_requests.subprocess, "run", lambda argv, **_k: (
-        ran.append(argv[-1]), bms_requests.subprocess.CompletedProcess(argv, 0))[1])
-    monkeypatch.setenv("GITHUB_REF_NAME", "main")
-    assert bms_requests.main(["serve", "--worktree", "w", "--stop-file", "s"]) == 2
-    assert ran == ["serve", "from monitor import allowance; allowance.complete()"]
 
 
 def test_the_very_first_runner_starts_with_everything(at, ledger):
@@ -275,14 +369,6 @@ def test_the_very_first_runner_starts_with_everything(at, ledger):
 
 
 # ── the ledger ─────────────────────────────────────────────────────────────
-def test_the_listing_is_not_counted_and_everything_else_is(ledger, at):
-    with allowance.uncounted():
-        assert allowance.spend("monitor", at) is None
-    assert not ledger.exists()
-    assert allowance.spend("other", at) is None
-    assert [who for _, who in json.loads(ledger.read_text())["sent"]] == ["other"]
-
-
 @pytest.mark.parametrize("damage", ["", "[]", '{"sent": 3, "events": {}}', '{"sent": [["yesterday", "monitor"]], "events": {}}',
                                     '{"sent": [["2026-09-25T10:00:00", "monitor"]], "events": {}}',
                                     '{"spent": {"monitor": 1}, "started": "2026-09-25T10:00:00+05:30"}'])

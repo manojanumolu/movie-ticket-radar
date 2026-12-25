@@ -653,7 +653,7 @@ def test_further_dates_get_their_turn_when_a_run_may_send_only_a_few(make_monito
     budget(18)
     sync(w, monkeypatch)                                            # every film's nearest date, few others
     advance(monkeypatch, 31)                                        # and all of them are too old again
-    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 3)
+    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 4)      # one lists the city
     asked = []
     for _ in range(4):
         sync(w, monkeypatch)
@@ -666,7 +666,7 @@ def test_further_dates_get_their_turn_when_a_run_may_send_only_a_few(make_monito
 def test_the_previous_release_is_told_which_dates_were_not_read(make_monitor, monkeypatch):
     a, w = three_events(make_monitor)
     budget(8)
-    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 1)
+    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 2)      # one lists the city
     sync(w, monkeypatch)
     assert D2 in record(a)["missing_dates"]
     monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 18)

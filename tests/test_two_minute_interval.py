@@ -207,15 +207,14 @@ def test_8_restarts_and_overlapping_runs_do_not_add_checks(live):
 
 
 def test_8b_the_expedited_allu_watch_still_holds_at_two_minutes():
-    """Two minutes is the same release-day watch: it keeps the expedited
-    discovery and the failure emails that five minutes has."""
-    from monitor.discovery import EXPEDITED_WATCH, is_expedited_watch
+    """Two minutes keeps the quick discovery and the release watch's
+    failure emails that five minutes has."""
+    from monitor.discovery import is_fast, is_release_watch
+    from monitor.failure_alerts import watched
     from tests.test_expedited_dolby_discovery import watch
 
     at = now_ist()
-    assert is_expedited_watch(watch(at, interval=5))
-    assert is_expedited_watch(watch(at, interval=2))
-    assert not is_expedited_watch(watch(at, interval=10))
-    assert EXPEDITED_WATCH.interval_minutes == 5
+    for ok in (is_fast, watched, is_release_watch):
+        assert ok(watch(at, interval=5)) and ok(watch(at, interval=2)) and not ok(watch(at, interval=10))
 
 

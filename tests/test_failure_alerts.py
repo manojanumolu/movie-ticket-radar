@@ -27,7 +27,6 @@ from tests.test_expedited_dolby_discovery import (  # noqa: F401 - fixtures are 
     PRASADS_PCX,
     BookMyShow,
     _seed,
-    bound_watch,
     firestore,
     tick,
     watch,

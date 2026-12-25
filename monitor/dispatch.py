@@ -71,10 +71,10 @@ def _cooldown(uid: str, monitor_id: str) -> None:
         _last[(uid, monitor_id)] = now
 
 
-def _switched_on() -> None:
+def _switched_on(platform: str = "bookmyshow") -> None:
     """While BookMyShow access is not approved a started worker checks
     nothing, so none is started and nobody is told that one was."""
-    if not access.approved():
+    if platform == "bookmyshow" and not access.approved():
         raise DispatchNotAllowed(access.PAUSED + ".")
 
 
@@ -88,7 +88,7 @@ def check_now(monitor_id: str = "", *, force: bool = True) -> tuple[bool, str]:
         owned = state.get_monitor(monitor_id)   # the store reads this person's own only
         if owned is None or not owned.is_running():
             raise DispatchNotAllowed("That isn't one of your running monitors.")
-    _switched_on()
+    _switched_on(owned.movie.platform if monitor_id else "bookmyshow")
     if monitor_id:
         if not scope.admin:
             _cooldown(scope.uid, monitor_id)

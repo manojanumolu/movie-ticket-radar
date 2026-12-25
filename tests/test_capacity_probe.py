@@ -9,7 +9,7 @@ from datetime import timedelta
 import pytest
 
 from monitor import checker, state, supervisor, watchdog, worker
-from monitor.discovery import EXPEDITED_WATCH, is_expedited_watch
+from monitor.discovery import is_release_watch
 from monitor.ratelimit import COOLDOWN_DOC, reset_memory
 from platforms.request_gate import Cooldown
 from tests.test_scheduling import Clock
@@ -48,7 +48,7 @@ def _supervise(clock, *, after_run_id=1):
 
 def _capacity_monitor(title, *, until, interval, index):
     monitor = _monitor(title, until=until, interval=interval)
-    monitor.movie = replace(monitor.movie, event_code=EXPEDITED_WATCH.event_code)
+    monitor.movie = replace(monitor.movie, event_code="ET00439706")
     targets = [
         TheatreTarget("AMB", "AMB Cinemas", "Gachibowli", ANY_FORMAT),
         TheatreTarget("ALUC", "ALLU Cinemas", "Kokapet", normalise_format("Dolby Cinema")),
@@ -67,7 +67,7 @@ def _assert_allu_dolby_is_five_minutes(monitors):
                for target in monitor.targets)
     ]
     assert len(watched) == 1
-    assert watched[0].interval_minutes == 5 and is_expedited_watch(watched[0])
+    assert watched[0].interval_minutes == 5 and is_release_watch(watched[0])
 
 
 def _fake_bms_provider(transient_failures=0):
@@ -316,4 +316,4 @@ def test_mixed_segment_with_real_discovery_capacity_counts(firestore_worker, mon
         print(f"CAPACITY mixed+discovery reads={reads} writes={w.writes()} ticks={result.ticks} "
               f"bms_http_requests={len(session.calls)} discovery_doc_gets={worker_docs}")
     assert result.failed_ticks == 0
-    assert (reads, w.writes()) == (483, 86)       # +70 reads a segment over the stubbed 413
+    assert (reads, w.writes()) == (473, 86)       # +60 reads a segment over the stubbed 413

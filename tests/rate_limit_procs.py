@@ -124,8 +124,12 @@ def limited_without_store_writes(kind: str, where: str, at_iso: str, results) ->
 
     store = state_mod.worker_store()
 
-    def refuse(*_a, **_k):
-        raise OSError("injected: the shared cooldown cannot be written")
+    real = store.update_worker_doc
+
+    def refuse(name, change):
+        if name == ratelimit.COOLDOWN_DOC:
+            raise OSError("injected: the shared cooldown cannot be written")
+        return real(name, change)                  # the request itself was counted
 
     store.update_worker_doc = refuse
     at = datetime.fromisoformat(at_iso)

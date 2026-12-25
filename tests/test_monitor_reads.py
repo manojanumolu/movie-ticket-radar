@@ -44,25 +44,28 @@ def need(monitors, state, at, **kw):
 
 # ── how many, and when ────────────────────────────────────────────────────
 def test_one_watch_needs_one_read_per_interval(watch, at):
-    assert [need([watch(interval=i)], {}, at) for i in (2, 5, 10)] == [15, 6, 3]           # in thirty minutes
-    assert [n for _, n in reads.ahead([watch(variants=FAMILY)], {}, at)] == [1] * 6        # its own screen's event
-    assert reads.ahead([watch()], {}, at)[1][0] == at + timedelta(minutes=5)
+    assert [need([watch(interval=i)], {}, at) for i in (2, 5, 10)] == [20, 12, 5]          # in thirty minutes
+    # The checks (15, 6, 3) and the city listings that tell of new events (5, 6, 2).
+    assert [n for _, n in reads.ahead([watch(variants=FAMILY)], {}, at)] == [1] * 12       # its own screen's event
+    found = {"m1": seen(watch(), at - timedelta(hours=1), Availability.AVAILABLE)}
+    assert need([watch()], found, at) == 6                                                 # nothing to look for
+    assert reads.ahead([watch()], {}, at)[2][0] == at + timedelta(minutes=5)
 
 
 def test_watches_on_the_same_listing_are_counted_once_when_due_together(watch, at):
     three = [watch(x) for x in "abc"]
-    assert need(three, {}, at) == 6
+    assert need(three, {}, at) == 6 + 6                         # and one city listing for all of them
     apart = {m.id: seen(m, at - timedelta(minutes=i)) for i, m in enumerate(three)}
-    assert need(three, apart, at) == 5 + 6 + 6                  # due at different moments: no sharing assumed
-    assert need([watch("a"), watch("b", interval=10)], {}, at) == 6
+    assert need(three, apart, at) == 5 + 6 + 6 + 6              # due at different moments: no sharing assumed
+    assert need([watch("a"), watch("b", interval=10)], {}, at) == 6 + 6
 
 
 def test_a_watch_that_ends_or_was_just_checked_needs_less(watch, at):
-    assert need([watch(until=at + timedelta(minutes=12))], {}, at) == 3
+    assert need([watch(until=at + timedelta(minutes=12))], {}, at) == 3 + 3
     m = watch(interval=10)
-    assert need([m], {m.id: seen(m, at - timedelta(minutes=1))}, at) == 3       # 9, 19, 29
-    assert need([m], {m.id: seen(m, at - timedelta(hours=9))}, at) == 3         # overdue: one now, then on
-    assert need([m], {}, at, begun=[m.id]) == 2                                 # the one now is being made
+    assert need([m], {m.id: seen(m, at - timedelta(minutes=1))}, at) == 3 + 2   # 9, 19, 29; listed at 9, 29
+    assert need([m], {m.id: seen(m, at - timedelta(hours=9))}, at) == 3 + 2     # overdue: one now, then on
+    assert need([m], {}, at, begun=[m.id]) == 2 + 1                             # the one now is being made
     assert need([watch(until=at - timedelta(minutes=1))], {}, at) == 0
 
 
@@ -109,7 +112,7 @@ def test_a_listed_theatre_is_never_unlisted_by_a_read_that_left_events_out(watch
 
 
 # ── reads that do not fit ─────────────────────────────────────────────────
-@pytest.mark.parametrize("spent, asked", [(12, 5), (14, 3), (16, 1), (18, 0)])
+@pytest.mark.parametrize("spent, asked", [(11, 5), (13, 3), (16, 1), (18, 0)])
 def test_a_read_that_does_not_fit_is_cut_to_the_watched_event_or_not_begun(watch, monkeypatch, at, ledger, spent, asked):  # noqa: F811
     """Begun with too little left, its last requests were refused and what
     the first ones had answered — tickets included — was thrown away."""

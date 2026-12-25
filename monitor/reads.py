@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from typing import Callable, Iterable, Mapping, Sequence
 
 from monitor.allowance import CAP, HORIZON, KEPT_FOR_SYNC, LIMITS
+from monitor.discovery import DISCOVERY_TTL, EXPEDITED_TTL, is_fast, needs_discovery
 from monitor.models import ANY_FORMAT, Monitor, MovieRef, ReadFailure, Snapshot, TheatreTarget
 from monitor.sharing import SharedFetch, fetch_identity, group_for_fetch
 
@@ -221,8 +222,10 @@ def ahead(monitors: Sequence[Monitor], state: Mapping, at: datetime, seen: Mappi
           resolve: Resolve | None = None, begun: Iterable[str] = ()) -> list[tuple[datetime, int]]:
     """``(when, requests)`` of the monitors' checks from ``at`` on, over
     ``allowance.HORIZON``. Monitors of one listing due at the same moment
-    share a read. ``begun``: monitors whose check at ``at`` is being made."""
+    share a read. ``begun``: monitors whose check at ``at`` is being made.
+    The city listings that go with the checks are in it (:func:`_listings`)."""
     out, begun = [], set(begun)
+    looks: dict[str, dict[datetime, bool]] = {}         # city -> {when: for a fast watch}
     for group in group_for_fetch([m for m in monitors if m.movie.platform == "bookmyshow"], resolve=resolve):
         need = least(group, seen)
         if need > CAP:
@@ -232,11 +235,28 @@ def ahead(monitors: Sequence[Monitor], state: Mapping, at: datetime, seen: Mappi
             step = timedelta(minutes=max(1, m.interval_minutes))
             last = getattr(state.get(m.id), "last_check_at", None)
             moment = at + step if m.id in begun else at if last is None else max(at, last + step)
+            unresolved = needs_discovery(m, state.get(m.id))
             while moment < min(at + HORIZON, m.monitor_until):
                 due.add(moment)
+                if unresolved:
+                    city = looks.setdefault(m.movie.region_slug, {})
+                    city[moment] = city.get(moment, False) or is_fast(m)
                 moment += step
         out += [(moment, need) for moment in due]
+    for city in looks.values():
+        out += _listings(city, at if begun else None)
     return sorted(out)
+
+
+def _listings(looks: Mapping[datetime, bool], last: datetime | None) -> list[tuple[datetime, int]]:
+    """When the worker lists a city again to learn of new events
+    (``discovery.discover_siblings``): one request each time."""
+    out = []
+    for moment in sorted(looks):
+        if last is None or moment - last >= (EXPEDITED_TTL if looks[moment] else DISCOVERY_TTL):
+            out.append((moment, 1))
+            last = moment
+    return out
 
 
 def too_large(monitor: Monitor, *, resolve: Resolve | None = None) -> int:

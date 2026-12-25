@@ -139,7 +139,6 @@ def emulator(monkeypatch):
     state_mod.invalidate_cache()
     # The private, worker-only configuration — a real document in the
     # emulator, read by the worker's own store like production's.
-    service.app.set("worker_runtime", "expedited_discovery", {"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER})
     yield service
     service.reset()
 
@@ -368,7 +367,7 @@ def test_b3_pending_work_is_discarded_for_a_stopped_deleted_or_expired_watch(emu
 
 
 # ── Blocker 4 ─────────────────────────────────────────────────────────────
-def test_b4_only_the_bound_document_is_expedited_and_only_when_naturally_due(emulator, monkeypatch, at):
+def test_b4_a_watch_is_expedited_only_when_naturally_due(emulator, monkeypatch, at):
     bms = BookMyShow(monkeypatch)
     allu = watch(at)
     twin = watch(at, monitor_id="d44a3e4b0004", owner="uid-someone-else")
@@ -381,9 +380,6 @@ def test_b4_only_the_bound_document_is_expedited_and_only_when_naturally_due(emu
     natural = tick(at + timedelta(minutes=9))
     assert natural.discovery.expedited == ["hyderabad"]
     assert DOLBY in variants(emulator, allu.id) and DOLBY in variants(emulator, twin.id)
-    state_mod.save_monitors([twin], mirror=False)                    # only the twin left running
-    emulator.app.delete("monitors", allu.id)
-    assert not discovery.expedited_reason(twin, None)
 
 
 # ── Review 2 · blocker 1: nothing stale is accepted ──────────────────────
@@ -489,26 +485,7 @@ def test_r2_pending_work_is_valid_firestore_and_recovered_by_a_new_worker_proces
     assert pending(emulator) == {} and DOLBY in variants(emulator, allu.id)
 
 
-# ── Review 2 · blocker 5: the private configuration ──────────────────────
-def test_r5_without_a_valid_document_the_watch_itself_is_expedited_and_a_valid_one_narrows_it(
-        emulator, monkeypatch, at):
-    """Production never had the document. Missing or malformed: the exact
-    watch is expedited by its content. A valid document naming another
-    monitor narrows it away; one naming this monitor keeps it."""
-    BookMyShow(monkeypatch)
-    allu = watch(at)
-    emulator.store.save_monitors([allu], mirror=False)
-    emulator.app.delete("worker_runtime", "expedited_discovery")          # not configured
-    tick(at)
-    assert tick(at + timedelta(minutes=5)).discovery.expedited == ["hyderabad"]
-    emulator.app.set("worker_runtime", "expedited_discovery", {"monitor_id": ALLU_ID})   # incomplete
-    assert tick(at + timedelta(minutes=10)).discovery.expedited == ["hyderabad"]
-    emulator.app.set("worker_runtime", "expedited_discovery", {"monitor_id": "e5e5e5e5e5e5", "owner_uid": ALLU_OWNER})
-    assert tick(at + timedelta(minutes=15)).discovery.expedited == []      # another document named
-    emulator.app.set("worker_runtime", "expedited_discovery", {"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER})
-    assert tick(at + timedelta(minutes=20)).discovery.expedited == ["hyderabad"]
-
-
+# ── Review 2 · blocker 5: nothing private in a log ───────────────────────
 def test_r5_real_firestore_errors_reach_no_log_with_a_document_id(emulator, capsys, at):
     allu = watch(at)
     emulator.store.save_monitors([allu], mirror=False)

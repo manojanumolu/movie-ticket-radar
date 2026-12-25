@@ -189,9 +189,9 @@ def test_the_expected_pace_is_said_only_when_it_is_slower(make_monitor, at):
     m = replace(m, movie=replace(m.movie, variants=()), date_codes=["20260926"])
     others = [replace(m, id=f"o{i}", movie=replace(m.movie, event_code=f"ET9{i}")) for i in range(8)]
     assert reads.expected_minutes(m, [], at) is None
-    assert reads.expected_minutes(m, others[:5], at) is None                       # six films: 36 in 30 minutes
-    assert reads.expected_minutes(m, others[:6], at) == 6                          # seven: 42 for room of 36
-    assert reads.expected_minutes(m, others, at) == 8                              # nine: 54
+    assert reads.expected_minutes(m, others[:4], at) is None                       # five films and a city listing: 36 in 30 min
+    assert reads.expected_minutes(m, others[:5], at) == 6                          # six: 42 for room of 36
+    assert reads.expected_minutes(m, others, at) == 8                              # nine: 60
     assert reads.expected_minutes(m, [m], at) is None                              # itself is not another monitor
     stopped = [replace(o, status=MonitorStatus.STOPPED) for o in others]
     assert reads.expected_minutes(m, stopped, at) is None
@@ -207,7 +207,7 @@ def test_how_late_a_show_under_another_listing_can_be_noticed_is_said(make_monit
     films = [replace(many, id=f"o{i}", movie=replace(many.movie, event_code=f"ET9{i}")) for i in range(5)]
     assert reads.refresh_minutes(m, [], at) == 0                                   # one listing: always read
     assert reads.refresh_minutes(many, [], at) == 10
-    assert reads.refresh_minutes(many, films[:1], at) == 20
+    assert reads.refresh_minutes(many, films[:1], at) == 30
     assert reads.refresh_minutes(many, films, at) == 60                            # no room: an hour or more
     assert "Read about every 20 min" in detail.markup(many, state(at), at=at, others=20)
     assert "Read about every 60 min or more" in detail.markup(many, state(at), at=at, others=60)

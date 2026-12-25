@@ -20,7 +20,7 @@ import pytest
 import requests
 
 from config import firestore as fs
-from monitor import ratelimit
+from monitor import allowance, ratelimit
 from platforms import request_gate as rg
 from tests import rate_limit_procs
 
@@ -142,3 +142,13 @@ def test_the_requested_diagnostics_run_through_the_emulator_gate(requested, emul
     requested.serve(scheduled=False)
     assert requested.sent() and req.id not in requested.requests_on_main()
     assert _stored(emulator).permit_owner                             # it verified the shared gate first
+
+
+def test_processes_that_share_only_firestore_never_pass_the_request_limit(emulator):
+    """Six workers on six machines, two requests left in these ten minutes."""
+    before = [(AT - timedelta(minutes=1)).isoformat()] * (allowance.CAP - 2)
+    emulator.set("worker_runtime", allowance.REQUESTS_DOC, {"sent": [{"at": t, "for": t, "by": "sync"} for t in before]})
+    out = _spawn(6, AT)
+    assert sum(r[2] for r in out) == 2, out
+    assert all("request limit" in r[4] for r in out if not r[2]), out
+    assert len(emulator.get("worker_runtime", allowance.REQUESTS_DOC)["sent"]) == allowance.CAP

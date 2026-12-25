@@ -88,7 +88,7 @@ def test_a_watch_with_many_events_does_not_stop_another_due_with_it(watch, worke
     report = worker()
     assert report.fetches == 1 and len(worker.bms.asked) <= allowance.CAP              # they share it
     assert not any(saved_checks(*all_.values())) and "still to be read" in load_state()["aaa"].last_error
-    for _ in range(4):
+    for _ in range(6):                                          # the city listings take their part too
         worker(5)
     assert saved_checks(*all_.values()) == [True, True, True]
 

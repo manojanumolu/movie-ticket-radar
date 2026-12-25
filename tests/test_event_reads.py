@@ -21,6 +21,7 @@ from monitor.models import ANY_FORMAT, Availability, Monitor, MovieRef, Snapshot
 from monitor.sharing import group_for_fetch
 from monitor.state import load_history, load_state, upsert_monitor, worker_store
 from platforms.bookmyshow import BookMyShowProvider
+from platforms.request_gate import request_gate
 from tests.conftest import FakeResponse, build_payload
 from tests.test_bookmyshow_rate_limit_gate import Clock
 
@@ -44,16 +45,22 @@ class City:
 
     def __init__(self, clock):
         self.clock, self.asked, self.listed, self.runner = clock, [], 0, 0
+        self.sent, self.over = [], []
         self.shows = {MAIN: [show("1000", fmt="ATMOS")], **{code: [] for code, _ in NAMES}}
         self.answers: dict = {}                       # event -> what to answer instead
         self.family = NAMES
 
+    def count(self):
+        """One more request of any kind; ``run`` fails when a limit was passed."""
+        self.runner += 1
+        self.sent.append(self.clock())
+        self.over += [f"over {limit} in {window}" for window, limit in allowance.LIMITS
+                      if sum(t > self.clock() - window for t in self.sent) > limit]
+
     def get(self, url, headers=None, params=None, timeout=None):
         code, date = params["eventCode"], params["dateCode"]
-        self.runner += 1
         self.asked.append((self.clock(), code, date))
-        for window, limit in allowance.LIMITS:
-            assert sum(t > self.clock() - window for t, *_ in self.asked) <= limit, f"over {limit} in {window}"
+        self.count()
         if code in self.answers:
             return self.answers[code]
         if code not in self.shows:
@@ -72,7 +79,9 @@ def city(monkeypatch, at, tmp_path):
 
     class Provider(BookMyShowProvider):
         def list_movies(self, slug="hyderabad"):
+            request_gate().before_request("bookmyshow")          # counted like any request
             bms.listed += 1
+            bms.count()
             return [film(bms.family)]
 
     provider = Provider(session=bms, sleeper=lambda _s: None)
@@ -100,9 +109,8 @@ def watch(city, name="a", *, target=ALLU, dates=(DAY,), interval=5, names=NAMES,
     return monitor
 
 
-def run(city, segments=1, *, minutes=50, completed=True):
-    """Segments through the real loop; ``city.todo`` holds (minute, action).
-    ``completed``: the job's last step ran (``allowance.complete``)."""
+def run(city, segments=1, *, minutes=50):
+    """Segments through the real loop; ``city.todo`` holds (minute, action)."""
     def notify(monitor, change):
         city.mails.append((round((city.clock() - city.start).total_seconds() / 60, 1), monitor.id,
                            change.kind.value, tuple(change.time_labels)))
@@ -121,19 +129,18 @@ def run(city, segments=1, *, minutes=50, completed=True):
         ratelimit.install(clock=city.clock).virtual_sleep = True
         worker.run_loop(max_minutes=minutes, poll_seconds=30, clock=city.clock, sleeper=sleep, notifier=notify,
                         use_git=False, chain=False)
-        if completed:
-            allowance.hand_on(worker_store(), city.clock(), last=True)
         city.per_runner.append(city.runner)
         sleep(HANDOVER)
+    assert city.over == []
 
 
 def gaps(minutes):
     return [round(b - a, 2) for a, b in zip(minutes, minutes[1:])]
 
 
-def test_a_killed_runner_is_followed_by_an_exact_but_careful_one(city):
+def test_a_killed_runner_leaves_nothing_to_guess(city):
     """Cancelled three minutes after its first, largest reads, and restarted
-    at once: the checks go on, and no burst beyond what was seen answered."""
+    at once: the checks go on, and the limits hold across both."""
     for name, event in (("a", MAIN), ("b", "ET00710000"), ("c", "ET00720000")):
         watch(city, name, event=event, names=tuple((c.replace("ET00700", event[:7]), label) for c, label in NAMES))
 
@@ -143,8 +150,7 @@ def test_a_killed_runner_is_followed_by_an_exact_but_careful_one(city):
     with pytest.raises(KeyboardInterrupt):
         run(city)
     run(city, 1)
-    times = sorted(t for t, *_ in city.asked)
-    assert max(sum(t <= u < t + timedelta(minutes=10) for u in times) for t in times) <= 26
+    assert max(sum(t <= u < t + timedelta(minutes=10) for u in city.sent) for t in city.sent) <= 18
     state = load_state()
     assert all(state[n].check_count >= 10 for n in "abc")
 
@@ -390,10 +396,10 @@ def test_with_little_room_the_watched_event_is_read_and_the_rest_is_called_unrea
     monkeypatch.setenv(allowance.LEDGER_ENV, str(city.tmp / "short.json"))
     ratelimit.reset_memory()
     ratelimit.install(clock=city.clock).virtual_sleep = True
-    for _ in range(15):
+    for _ in range(13):
         allowance.spend(allowance.OTHER, city.start)
     checker.run_once(at=city.start, mirror=False)
-    assert [c for _, c, _ in city.asked] == [MAIN, DOLBY]       # one request is kept for the check in 5 minutes
+    assert [c for _, c, _ in city.asked] == [MAIN, DOLBY]       # one listed the city; two are kept for in 5 minutes
     ms = load_state()["a"]
     assert ms.last_success_at is None and "still to be read" in ms.last_error and answer() is Availability.UNKNOWN
     # Tickets are reported however little was read.
@@ -464,9 +470,10 @@ def test_the_catalogue_sync_takes_only_what_the_monitors_leave(city):
     taken = []
 
     def sync():
-        while not allowance.spend(allowance.SYNC, city.clock()):
+        now = city.clock()
+        while not allowance.spend(allowance.SYNC, now, lambda at: allowance.take(worker_store(), "sync", now, at)):
             taken.append(round((city.clock() - city.start).total_seconds() / 60))
-            city.asked.append((city.clock(), "sync", ""))
+            city.count()
     city.todo = [(t, sync) for t in (1, 20, 40)]
     run(city)
     assert len(taken) >= 12 and set(gaps(city.minutes(city.start))) == {5.0}
@@ -499,7 +506,7 @@ def test_more_monitors_than_there_is_room_for_take_turns(city):
     counts = [len(v) for v in checked.values()]
     mean = 150 / (sum(counts) / 10)
     assert len(checked) == 10 and max(counts) - min(counts) <= 2
-    assert said == 8 and mean <= said + 1.5 and max(slowest.values()) <= 21
+    assert said == 9 and mean <= said + 1.5 and max(slowest.values()) <= 21
 
 
 def test_an_any_format_watch_follows_every_event_that_lists_its_theatre(city):
@@ -544,7 +551,7 @@ def test_what_is_kept_for_a_stopped_watch_is_released(city, monkeypatch):
     m.stop(city.start)
     upsert_monitor(m, mirror=False)
     checker.run_once(at=city.start + timedelta(seconds=30), mirror=False)
-    assert (busy, allowance.room_for_sync(city.start + timedelta(seconds=30))) == (9, 11)
+    assert (busy, allowance.room_for_sync(city.start + timedelta(seconds=30))) == (6, 10)
 
 
 def test_the_page_promises_what_is_kept(city):
@@ -552,7 +559,7 @@ def test_the_page_promises_what_is_kept(city):
     other = watch(city, "b", dates=(NEXT,), save=False)
     assert reads.expected_minutes(one, [other], city.start) is None                  # as measured above
     assert reads.refresh_minutes(one, [], city.start) == 10
-    assert reads.refresh_minutes(one, [other], city.start) == 20
+    assert reads.refresh_minutes(one, [other], city.start) == 30
 
 
 def test_which_events_every_check_reads(city):

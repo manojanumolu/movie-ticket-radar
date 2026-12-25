@@ -24,9 +24,18 @@ Consistency guarantees
   probe lease, and ramp slots are handed out one at a time — each slot
   names its owner, so two processes deciding at the same instant cannot
   both read the one slot as theirs.
-* **Dry runs** (``config.readonly``) read the pause and obey it but write
-  nothing: no permit, no probe, no slot (a dry run meeting recovery is
-  held), and a 429 met in a dry run blocks that process only.
+* **Dry runs** (``config.readonly``) read the pause and obey it but take no
+  permit, no probe and no slot (a dry run meeting recovery is held). What
+  they really sent, and a 429 or refusal they met, is recorded like anyone's
+  (``readonly.requests_sent``): otherwise the next worker would send too much
+  or ask again after a refusal.
+* **One count.** Every request, retries and city listings included, is
+  entered in one shared document before it is sent (``allowance.take``): at
+  most 18 in any ten minutes and 36 in any thirty, whoever sends them. A
+  request that is at most :data:`COUNT_WAIT` early waits; others are held.
+* **A refusal has no end.** After HTTP 401 or 403 every request is held
+  until the owner allows it again (``platforms.access``). No clock, probe,
+  restart or new runner does.
 * **Fail closed.** If the document cannot be read, is corrupt
   (``CorruptState``), or cannot be written, no BookMyShow request is sent.
   A 429 blocks this process at once — before it is even written — and
@@ -90,6 +99,8 @@ from platforms.request_gate import (  # noqa: F401 - re-exported: one vocabulary
 COOLDOWN_DOC = "bookmyshow_cooldown"
 #: When the shared state cannot be verified: hold, and look again after this.
 UNVERIFIED_RETRY = timedelta(seconds=60)
+#: A request this much too early for the shared count is waited for.
+COUNT_WAIT = timedelta(seconds=60)
 #: Rounds of "wait for my slot / someone else took it" before giving up.
 DECIDE_ROUNDS = 6
 #: ``TICKETRADAR_GATE_SPOOL`` (or, in GitHub Actions, a file in RUNNER_TEMP):
@@ -145,6 +156,8 @@ class SharedGate:
         self.virtual_sleep = virtual_sleep
         self._skew = timedelta(0)
         self._lock = threading.RLock()
+        #: Has the request being decided already waited for the shared count?
+        self._waited = False
         #: 429s this process (or, through the spool, another process on this
         #: runner) met that are not in the shared document yet. While any is
         #: pending, this process sends nothing.
@@ -271,11 +284,10 @@ class SharedGate:
         self._merge_spool()
         while len(self._pending_ids) < len(self._pending):
             self._pending_ids.append(None)
-        if self._pending and readonly.active():
-            raise GateUnverified("a dry run may not write the shared cooldown")
         while self._pending:
             at, retry_after, where = self._pending[0]
-            self._transact(lambda cur: after_429(cur, at, retry_after, where))
+            with readonly.requests_sent():
+                self._transact(lambda cur: after_429(cur, at, retry_after, where))
             self._pending.pop(0)
             self._unspool(self._pending_ids.pop(0))
             print("[ratelimit] an earlier HTTP 429 is now in the shared cooldown", flush=True)
@@ -337,18 +349,35 @@ class SharedGate:
             view = self.last_view
         return hold_of(view, now, self.owner)
 
-    def _spend(self, now: datetime) -> None:
-        """One request from the shared allowance, or held: too many close
-        together are refused, and that pauses everyone for a day."""
-        held = allowance.spend(self.role, now)
-        if held:
-            raise self._refuse(now, *held)
+    def _count(self, now: datetime, planned: datetime) -> datetime | None:
+        with readonly.requests_sent():
+            return allowance.take(self._store(), self.role, now, planned)
+
+    def _spend(self, now: datetime) -> bool:
+        """Count one request (True), or wait a little for room (False: decide
+        again, a pause may have begun meanwhile), or raise: held."""
+        held = allowance.spend(self.role, now, lambda planned: self._count(now, planned))
+        if held is None:
+            return True
+        until, why = held
+        if why == allowance.SPENT:
+            wait = until - now
+            if timedelta(0) < wait <= max(COUNT_WAIT, self.hold_wait) and not self._waited:
+                self._waited = True
+                self._wait(wait.total_seconds())
+                return False
+            try:
+                allowance.adopt(self._store(), now)     # somebody else sent too: plan with that
+            except Exception:  # noqa: BLE001 - only the plan; this request is held anyway
+                pass
+        raise self._refuse(now, until, why)
 
     # -- the RequestGate protocol -------------------------------------------
     def before_request(self, platform: str) -> None:
         if platform != rg.PLATFORM:
             return
         with self._lock:
+            self._waited = False
             for _ in range(DECIDE_ROUNDS):
                 now = self.now()
                 if self._switched_off(now):
@@ -360,7 +389,8 @@ class SharedGate:
                     raise self._unverified(now, exc) from None
                 decision = decide(view, now, self.owner)
                 if decision.action == "allow":
-                    self._spend(now)
+                    if not self._spend(now):
+                        continue
                     self.sent += 1
                     return
                 if decision.action == "hold":
@@ -385,7 +415,8 @@ class SharedGate:
                 except GateUnverified as exc:
                     raise self._unverified(now, exc) from None
                 if granted(stored, decision):
-                    self._spend(now)
+                    if not self._spend(now):
+                        continue
                     self.sent += 1
                     if decision.reason == "recovery probe":
                         print(f"[ratelimit] recovery probe by {self.owner}: one BookMyShow request "
@@ -410,7 +441,7 @@ class SharedGate:
                 view = self._read()
             except GateUnverified as exc:
                 raise self._unverified(now, exc) from None
-            if view.until is not None and now < view.until:
+            if view.refused_at is not None or view.until is not None and now < view.until:
                 raise self._refuse(now, view.until, rg.paused_text(view))
 
     def rate_limited(self, platform: str, *, at: datetime, retry_after: float | None,
@@ -436,9 +467,10 @@ class SharedGate:
                 return
             view = self.last_view
             answered = where if where.startswith("HTTP ") else f"HTTP 429 ({where or 'a read'})"
-            print(f"::warning::BookMyShow answered {answered}: no BookMyShow request "
-                  f"until {view.until.isoformat() if view and view.until else '?'} "
-                  f"({view.reason if view else ''}). Monitors stay due; nothing is recorded as sold out.",
+            end = ("until the owner allows it again (platforms/access.py)" if view and view.refused_at else
+                   f"until {view.until.isoformat() if view and view.until else '?'} ({view.reason if view else ''})")
+            print(f"::warning::BookMyShow answered {answered}: no BookMyShow request {end}. "
+                  "Monitors stay due; nothing is recorded as sold out.",
                   flush=True)
 
     def answered(self, platform: str) -> None:
@@ -487,7 +519,7 @@ def current_hold(at: datetime) -> tuple[datetime, str] | None:
     read): used to *skip* work early, never to authorise a request."""
     gate = rg.request_gate()
     if isinstance(gate, SharedGate):
-        if gate.last_view is None and not gate._pending:
+        if gate.last_view is None and not gate._pending and access.approved():
             return None
         return gate.hold(at)
     hold = getattr(gate, "hold", None)
@@ -505,8 +537,9 @@ def require(name: str) -> SharedGate:
     if held is not None:
         until, reason = held
         verified = not access.approved() or (gate.last_view is not None and not gate._pending)
-        print(f"::{'notice' if verified else 'error'}::{name}: BookMyShow is not being asked now — {reason} "
-              f"(until {until.isoformat()}). Nothing was requested.", flush=True)
+        end = f" (until {until.isoformat()})" if gate_ends(gate) else ""
+        print(f"::{'notice' if verified else 'error'}::{name}: BookMyShow is not being asked now — {reason}"
+              f"{end}. Nothing was requested.", flush=True)
         # A pause in force is a normal skip; an unreachable shared state is
         # a failure the run must show (it fails closed). The worker's request
         # runner (tools/bms_requests.py) asks for a distinct code for a pause,
@@ -521,6 +554,12 @@ def require(name: str) -> SharedGate:
         except ValueError:
             raise SystemExit(0) from None
     return gate
+
+
+def gate_ends(gate: SharedGate) -> bool:
+    """Does what holds this gate end by itself? Not without approval, and not
+    after a refusal: only the owner ends those."""
+    return access.approved() and not (gate.last_view is not None and gate.last_view.refused_at is not None)
 
 
 def reset_memory() -> None:

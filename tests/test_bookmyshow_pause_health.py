@@ -1,6 +1,6 @@
 """Supervisor and watchdog during a long shared BookMyShow pause.
 
-A 429 can hold every BookMyShow request for up to seven days
+A 429 can hold every BookMyShow request for up to a year
 (``RETRY_AFTER_MAX``). No check can succeed meanwhile, so ``last_success_at``
 stops moving. Before this change both health checks read that as an outage
 ("monitoring has STOPPED") even with a healthy worker waiting out the pause.
@@ -189,8 +189,8 @@ def test_without_a_valid_pause_the_outage_behaviour_is_unchanged(case, handover)
         "unreadable": pause(),
         # Ended long enough ago for every interval's grace (max 30 minutes here).
         "expired": pause(at=T0 - timedelta(days=1, hours=2)),
-        # Longer than the gate's seven-day cap: not something the gate wrote.
-        "implausible": pause(length=timedelta(days=30)),
+        # Longer than the gate's one-year cap: not something the gate wrote.
+        "implausible": pause(length=timedelta(days=400)),
         "not_open": {**pause(), "open": False},
     }
     world = HeldWorld(cooldown=docs[case] if docs[case] is not None else {})
@@ -309,7 +309,7 @@ def test_watchdog_dead_worker_during_a_pause_alerts():
 
 
 @pytest.mark.parametrize("cooldown", [None, {"until": "garbage", "open": True}, OSError("down"),
-                                      pause(at=T0 - timedelta(days=2)), pause(length=timedelta(days=30))],
+                                      pause(at=T0 - timedelta(days=2)), pause(length=timedelta(days=400))],
                          ids=["missing", "corrupt", "unreadable", "expired", "implausible"])
 def test_watchdog_without_a_valid_pause_alerts_as_before(cooldown):
     result = watch(cooldown=cooldown)

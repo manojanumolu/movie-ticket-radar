@@ -17,6 +17,8 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from urllib.parse import urlsplit
+
 import pytest
 
 from config.timezone import IST
@@ -84,6 +86,12 @@ def fresh_bookmyshow_cooldown(monkeypatch):
     # gate over the test's own isolated store, sleeping virtually (its
     # pacing waits advance its clock instead of the test's wall time).
     ratelimit.reset_memory()
+    # The shared count of requests (18 in ten minutes) is always on in the
+    # code. A test about something else may send more: it counts only where
+    # the test also turns the runner's ledger on.
+    real = ratelimit.SharedGate._count
+    monkeypatch.setattr(ratelimit.SharedGate, "_count", lambda self, now, planned: (
+        real(self, now, planned) if os.environ.get("TICKETRADAR_ALLOWANCE_LEDGER") != "off" else None))
     ratelimit.install().virtual_sleep = True
     yield
     ratelimit.reset_memory()                     # back to the fail-closed default
@@ -385,6 +393,22 @@ def no_retry_waits(monkeypatch):
 @pytest.fixture
 def retry_waits(no_retry_waits):
     return no_retry_waits
+
+
+@pytest.fixture(autouse=True)
+def no_bookmyshow(monkeypatch):
+    """Nothing in the suite may reach BookMyShow itself, whatever it forgets
+    to replace: a real request is stopped where ``requests`` would send it."""
+    from requests.adapters import HTTPAdapter
+
+    real = HTTPAdapter.send
+
+    def send(self, request, *args, **kwargs):
+        host = (urlsplit(request.url).hostname or "").lower()
+        assert not host.endswith(("bookmyshow.com", "bmscdn.com")), f"a test tried to reach {host}"
+        return real(self, request, *args, **kwargs)
+
+    monkeypatch.setattr(HTTPAdapter, "send", send)
 
 
 @pytest.fixture(autouse=True)

@@ -39,7 +39,7 @@ from monitor.changes import Change, ChangeKind
 from monitor.models import Availability, MonitorStatus
 from tests.smtp_protocol import install_smtp
 from tests.test_expedited_dolby_discovery import (  # noqa: F401 - fixtures (two autouse)
-    ALLU_DOLBY, DOLBY, LIVE, BookMyShow, _allu_with_prior_state, bound_watch, firestore, github_issues, show,
+    ALLU_DOLBY, DOLBY, LIVE, BookMyShow, _allu_with_prior_state, firestore, github_issues, show,
     watch, worker_view)
 from tests.test_high_reliability import crash_on, later
 

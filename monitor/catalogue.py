@@ -642,6 +642,8 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     #: This runner's allowance is shared with the monitors it is checking,
     #: which come first: plan only what they leave.
     room = allowance.room_for_sync(started) if budget and platform == "bookmyshow" else None
+    if room:
+        room -= 1                                    # the city listing is one of the requests
     reserved = allowance.CAP - room if room is not None else None
     limited = room is not None and room < budget
     if limited:
@@ -650,8 +652,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         budget = room
 
     try:
-        with allowance.uncounted():
-            movies = provider.list_movies(region_slug)
+        movies = provider.list_movies(region_slug)
     except PlatformBlocked as exc:
         say(f"blocked: {exc}")
         _record_sync(region_slug, SyncStatus.BLOCKED, str(exc), mirror=mirror, platform=platform)

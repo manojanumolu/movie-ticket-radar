@@ -74,6 +74,7 @@ from monitor.state import (
 )
 from platforms import get_provider, is_enabled, platform_name
 from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound, PlatformRateLimited
+from platforms.request_gate import held_text
 
 
 MAX_ALIGNMENT_WAIT = timedelta(seconds=60)
@@ -628,6 +629,17 @@ def _choose(group, seen, running: list[Monitor], state: dict[str, MonitorState],
     except Exception as exc:  # noqa: BLE001 - never worth a check
         print(f"::warning::{group.key.label}: reading every event ({type(exc).__name__})", flush=True)
         return group
+
+
+def _room_for_listing(running: list[Monitor], due: list[Monitor], at: datetime) -> bool:
+    """Does a city listing leave the checks due now the requests they cannot
+    do without? They come first (``discovery.RELIST_AT_LATEST`` bounds that)."""
+    room = allowance.left(at)
+    if room is None:
+        return True
+    seen = allowance.events(at)
+    need = [reads.least(g, seen) for g in select_for_fetch(running, (m.id for m in due), resolve=with_current_variants)]
+    return room > sum(n for n in need if n <= allowance.CAP)
 
 
 #: "Listed", whatever could be bought there.
@@ -1259,7 +1271,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     running: list[Monitor] = []
     due: list[Monitor] = []
     #: Due on their own interval — as opposed to checked now only because the
-    #: run was forced ("Check now"). Discovery's expedited policy uses this.
+    #: run was forced ("Check now"). Discovery lists the city more often only for these.
     naturally_due: set[str] = set()
     for monitor in monitors:
         if not monitor.is_running(at):
@@ -1301,7 +1313,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         if held is not None:
             pause, pause_reason = held
             report.rate_limited_until = pause
-            print(f"[checker] BookMyShow held until {fmt_time(pause)}: {pause_reason}", flush=True)
+            print(f"[checker] BookMyShow held {held_text(pause, pause_reason, fmt_time)}", flush=True)
 
     # A theatre that is "not listed yet" may be listed under a sibling event
     # BookMyShow created after the monitor was saved. Learn of such events
@@ -1314,7 +1326,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     # deletion made in the app since the tick began.
     if not dry_run:
         report.discovery = discover_siblings(monitors, due, state, at=at, mirror=mirror,
-                                             naturally_due=naturally_due, decide=_decision_time)
+                                             naturally_due=naturally_due, decide=_decision_time,
+                                             room=lambda: _room_for_listing(running, due, at))
     if report.discovery.withdrawn:
         # Found deleted, stopped, expired or changed in the store while its
         # new events were being saved: not checked, emailed or recorded this
@@ -1374,8 +1387,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         if group.movie.platform == "bookmyshow" and pause is not None:
             report.rate_limited_until = pause
             for monitor in group.monitors:
-                report.skipped.append(f"{short_id(monitor.id)} (BookMyShow held until "
-                                      f"{fmt_time(pause)}: {pause_reason}; still due)")
+                report.skipped.append(f"{short_id(monitor.id)} (BookMyShow held "
+                                      f"{held_text(pause, pause_reason, fmt_time)}; still due)")
             continue
         if group.movie.platform == "bookmyshow":
             seen = allowance.events(at)

@@ -21,7 +21,7 @@ from monitor import state as state_mod
 from monitor.models import MonitorStatus
 from tests.smtp_protocol import SMTPProtocol, install_smtp
 from tests.test_expedited_dolby_discovery import (  # noqa: F401 - fixtures (two autouse)
-    ALLU_DOLBY, BookMyShow, _allu_with_prior_state, bound_watch, firestore, github_issues, watch, worker_view)
+    ALLU_DOLBY, BookMyShow, _allu_with_prior_state, firestore, github_issues, watch, worker_view)
 
 KEY = ALLU_DOLBY.key
 

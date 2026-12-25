@@ -40,7 +40,7 @@ from monitor.checker import run_once
 from monitor.models import Availability, MovieRef
 from platforms import request_gate as rg
 from platforms.base import PlatformBlocked, PlatformError, PlatformRateLimited
-from platforms.bookmyshow import NOT_REQUESTED_TEXT, RATE_LIMITED_TEXT, REFUSED_PAUSE, TIMEOUT, BookMyShowProvider
+from platforms.bookmyshow import NOT_REQUESTED_TEXT, RATE_LIMITED_TEXT, TIMEOUT, BookMyShowProvider
 from tests import rate_limit_procs
 from tests.conftest import FakeResponse, FakeSession, build_payload
 from tests.test_expedited_dolby_discovery import (  # noqa: F401 - fixtures used by name
@@ -962,7 +962,7 @@ def test_a_refusal_is_final_and_stops_every_process(provider_factory, listing_ur
     with pytest.raises(PlatformBlocked) as exc:
         provider.resolve(listing_url)
     assert not isinstance(exc.value, PlatformRateLimited)
-    assert stored().until == clock.at + REFUSED_PAUSE and f"HTTP {status}, refused" in stored().reason
+    assert stored().refused_at == clock.at and f"HTTP {status}, refused" in stored().reason
     for call in (lambda p: p.resolve(listing_url), lambda p: p.list_movies("hyderabad"), lambda p: p.fetch(movie())):
         new_process(clock)
         with pytest.raises(PlatformRateLimited) as held:
