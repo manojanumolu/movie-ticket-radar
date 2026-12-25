@@ -15,10 +15,13 @@ the city. That pair is the unit everything here is keyed by — a *part*:
 The record lives in ``data/showtimes.json`` beside the shows it describes
 (``explorer.snapshot`` is its reader), per film::
 
-    "parts":  {"ET1|20261224": {"read_at": …, "since": …, "failed_at": …, "fails": 1, "idle": [venue…]}},
-    "events": {"ET1": {"at": …, "dates": […], "closed": […], "gone_at": …}}
+    "parts":  {"ET1|20261224": {"read_at": …, "since": …, "failed_at": …, "fails": 1, "blank": …, "idle": [venue…]}},
+    "events": {"ET1": {"at": …, "dates": […], "closed": […], "gone_at": …, "not_found": …}}
 
-and each row of ``shows`` carries its event code as a ninth value. Older code
+and each row of ``shows`` carries its event code as a ninth value. A tenth is
+the moment it was seen, on a show no answer for its own date vouches for: one
+another date's answer named, or an older record's. Its age is its own, and no
+other answer renews it. Older code
 reads the first eight values and the film's ``read_at`` — the *oldest* part's,
 so it never takes old data for new — and older files are taken in by
 :func:`adopt`. ``data/catalogue.json`` keeps its shape: its rows are derived
@@ -144,7 +147,7 @@ def _sound(rec: dict[str, Any]) -> dict[str, Any]:
     for key, info in rec["parts"].items():
         if isinstance(info, dict) and SEP in key:
             idle, fails = _codes(info.get("idle")), info.get("fails")
-            parts[key] = {**stamps(info, ("read_at", "since", "failed_at")), **({"idle": idle} if idle else {}),
+            parts[key] = {**stamps(info, ("read_at", "since", "failed_at", "blank")), **({"idle": idle} if idle else {}),
                           **({"fails": fails} if type(fails) is int else {})}
     for code, info in rec["events"].items():
         if isinstance(info, dict):
@@ -154,7 +157,8 @@ def _sound(rec: dict[str, Any]) -> dict[str, Any]:
     return {**rec, "parts": parts, "events": events,
             "venues": {str(k): [str(v[0]), str(v[1])] for k, v in (venues if isinstance(venues, dict) else {}).items()
                        if isinstance(v, list) and len(v) >= 2},
-            "shows": [r for r in (rec.get("shows") if isinstance(rec.get("shows"), list) else [])
+            "shows": [r if len(r) == 9 or isinstance(r[9], str) and parse_iso(r[9]) else r[:9]
+                      for r in (rec.get("shows") if isinstance(rec.get("shows"), list) else [])
                       if isinstance(r, list) and len(r) >= 9 and all(isinstance(x, (str, int)) for x in r[:9])
                       and str(r[1]).isdigit()]}
 
@@ -219,6 +223,9 @@ def adopt(rec: Any, movie: MovieRef, entry: dict[str, Any] | None, at: datetime)
             out["parts"][f"{code}{SEP}{date}"] = {"read_at": stamp}
         if not strip:
             out["parts"][f"{code}{SEP}"] = {"read_at": stamp}
+    for row in out["shows"]:
+        if any(f"{owner}{SEP}{row[1]}" not in out["parts"] for owner in str(row[8]).split(EITHER)):
+            row.append(stamp)             # its own date is not covered: it was seen then
     idle = sorted(set(out["venues"]) - {str(r[0]) for r in out["shows"]})
     first = next(iter(out["parts"].values()), None)
     if idle and first is not None:
@@ -266,7 +273,7 @@ def _disown(rec: dict[str, Any], event: str, date: str | None) -> None:
             owners.remove(event)
             if not owners:
                 continue
-            row = [*row[:8], EITHER.join(owners)]
+            row = [*row[:8], EITHER.join(owners), *row[9:]]
         kept.append(row)
     rec["shows"] = kept
 
@@ -316,6 +323,11 @@ def _over_for_today(rec: dict[str, Any], event: str, at: datetime) -> bool:
     return bool(times) and all(t.isdigit() and len(t) == 4 and t < now for t in times)
 
 
+def _wait(info: dict[str, Any]) -> timedelta:
+    """How long a part whose own read failed waits before it is asked again."""
+    return min(RETRY_MAX, RETRY_BASE * 2 ** max(0, min(int(info.get("fails") or 1), 6) - 1))
+
+
 def due(rec: dict[str, Any], movie: MovieRef, at: datetime) -> list[Part]:
     """The parts of this film worth a request now, the most urgent first.
     Notes when each unread part was first wanted (``since``)."""
@@ -352,14 +364,33 @@ def due(rec: dict[str, Any], movie: MovieRef, at: datetime) -> list[Part]:
             tier = NEW_FILM if own_event_first else NEEDED if date in ("", near) else DUE
         failed = parse_iso(info.get("failed_at"))
         if failed is not None:
-            wait = min(RETRY_MAX, RETRY_BASE * 2 ** max(0, min(int(info.get("fails") or 1), 6) - 1))
+            wait = _wait(info)
             if at < failed + wait:
                 continue
             deadline = max(deadline, failed + wait)
         if date == upcoming and (read_at is None or midnight - read_at > EXPIRES):
             tier = NEXT
         out.append(Part(movie.id, event, date, deadline, tier))
+    for event, _ in events_of(movie):
+        out = _ask_the_event(rec, movie, event, out, at)
     return sorted(out, key=lambda p: (p.tier, p.deadline))
+
+
+def _ask_the_event(rec: dict[str, Any], movie: MovieRef, event: str, parts: list[Part], at: datetime) -> list[Part]:
+    """After a 404 for one of an event's dates (:func:`not_found`), its own
+    page is asked for before any other of its dates: only that can say whether
+    the event is gone. While that request waits after a failure, the dates go
+    on as usual."""
+    asked = parse_iso((rec["events"].get(event) or {}).get("not_found"))
+    mine = [p for p in parts if p.event == event]
+    if asked is None or any(not p.date for p in mine):
+        return parts
+    info = rec["parts"].get(f"{event}{SEP}") or {}
+    failed_at = parse_iso(info.get("failed_at"))
+    if failed_at is not None and at < failed_at + _wait(info):
+        return parts
+    probe = Part(movie.id, event, "", min([asked, *(p.deadline for p in mine)]), min([DUE, *(p.tier for p in mine)]))
+    return [p for p in parts if p.event != event] + [probe]
 
 
 def choose(waiting: list[Part], nth: int) -> Part:
@@ -393,15 +424,41 @@ def row_of(show: Showtime, event: str) -> list:
             show.event_format, show.session_id, 1 if show.availability is Availability.SOLD_OUT else 0, event]
 
 
+#: What an answer says about the date it was asked for (:func:`verdict`).
+SHOWS, EMPTY, NOT_ON_SALE, OTHER_DAY, NOTHING = "shows", "empty", "not on sale", "another day", "nothing"
+
+
+def verdict(snapshot: Snapshot, date: str) -> str:
+    """What this answer says about ``date``, from its own shows and dates:
+
+    * SHOWS: it holds shows on that date.
+    * NOT_ON_SALE: its list of dates leaves the date out, or names it closed.
+    * EMPTY: the date is on its list and it holds no show at all.
+    * OTHER_DAY: it holds other days' shows only. The platform fell back to
+      another day, which says nothing about this one.
+    * NOTHING: no show and no list of dates: perhaps not a real answer.
+    """
+    if any(s.date_code == date for s in snapshot.showtimes):
+        return SHOWS
+    if date not in snapshot.bookable_dates and (snapshot.bookable_dates or date in snapshot.closed_dates):
+        return NOT_ON_SALE
+    if any(s.date_code for s in snapshot.showtimes):
+        return OTHER_DAY
+    return EMPTY if snapshot.bookable_dates else NOTHING
+
+
 def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
           at: datetime) -> str:
     """Take in one answered request (:func:`named`). Replaces this event's shows on the date
-    that was answered; everything else stays. Returns that date.
+    that was answered; everything else stays. Returns that date, or "" when
+    the answer does not settle the date asked for (:func:`verdict`).
 
     * Asked for the default date, the answer is for the first date it holds.
-    * Asked for a date and answered with others only, the date has no shows:
-      the platform fell back to another day. Those shows are kept, but their
-      day is not marked read — the answer may not be all of it.
+    * Asked for a date still on sale and answered with others only, the date
+      is not read: what is stored for it stays, as old as it is, and it is
+      asked for again later. So is the first answer that holds nothing at all.
+    * Another day's shows are kept, each with the moment it was seen, but
+      their day is not marked read — the answer may not be all of it.
     * A date inside the event's own list of dates that the list no longer
       names is off sale: its shows go. One past the list's end is asked for
       once more (:func:`parts_of`): the list may only have been cut short.
@@ -416,6 +473,13 @@ def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
     first = min((s.date_code for s in snapshot.showtimes if s.date_code), default="")
     answered = date or first or (strip[0] if strip else "")
     dates = strip or days
+    said = verdict(snapshot, date) if date else SHOWS
+    held = rec["parts"].get(f"{event}{SEP}{date}") or {}
+    if said == OTHER_DAY or said == NOTHING and not held.get("blank"):
+        answered = ""
+        before = rec["events"].get(event) or {}
+        if not strip:                                      # no list of dates: the one known stands
+            dates = sorted({date, *days, *(d for d in before.get("dates") or () if d >= today)})
     if not date and not dates:
         answered = ""                                      # nothing from today on: known, not unread
     rec["events"][event] = {"at": stamp, "dates": dates,
@@ -425,7 +489,11 @@ def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
         if strip and old != answered and strip[0] <= old <= strip[-1] and old not in strip:
             del rec["parts"][f"{event}{SEP}{old}"]
             _disown(rec, event, old)
-    if date and strip and date not in strip and not any(s.date_code == date for s in shows):
+    if date and not answered:
+        failed(rec, Part("", event, date, at, DUE), at)
+        if said == NOTHING:
+            rec["parts"][f"{event}{SEP}{date}"]["blank"] = stamp
+    elif said == NOT_ON_SALE:
         rec["parts"].pop(f"{event}{SEP}{date}", None)      # not on sale: no part, no shows
         _disown(rec, event, date)
     else:
@@ -434,18 +502,20 @@ def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
         rec["parts"][f"{event}{SEP}{answered}"] = {"read_at": stamp, **({"idle": idle} if idle else {})}
         _disown(rec, event, answered)
     mine: list[list] = []
-    seen = {_identity(r) for r in _rows(rec) if str(r[8]) == event}
+    seen: set[tuple] = set()
     for show in shows:
         other = show.date_code != answered
         if other and (rec["parts"].get(f"{event}{SEP}{show.date_code}") or {}).get("read_at"):
             continue                                       # that day has its own answer
-        row = row_of(show, event)
+        row = row_of(show, event) + ([stamp] if other else [])
         if _identity(row) not in seen:
             seen.add(_identity(row))
             mine.append(row)
     fresh = {_identity(r) for r in mine}
-    # An older record's row, not yet placed, that this answer has now placed.
-    rec["shows"] = [r for r in _rows(rec) if not (EITHER in str(r[8]) and _identity(r) in fresh)] + mine
+    # Seen again (its time is now this answer's), or an older record's row,
+    # not yet placed, that this answer has now placed.
+    rec["shows"] = [r for r in _rows(rec) if not (
+        _identity(r) in fresh and (EITHER in str(r[8]) or str(r[8]) == event))] + mine
     for v in snapshot.venues:
         rec["venues"][v.code] = [v.name, v.area]
     for s in shows:
@@ -455,20 +525,23 @@ def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
 
 
 def not_found(rec: dict[str, Any], part: Part, at: datetime) -> bool:
-    """BookMyShow answered 404 for a sibling event on one date. Once, only
-    that date loses its shows and is asked for again; a second 404 with no
-    answer in between (or nothing to lose) means the event is gone. Returns
-    whether it is."""
+    """BookMyShow answered 404 for a sibling event. For one date, however
+    often, that is only a failed read of that date: every stored show stays,
+    as old as it is, and the event's own page is asked for next
+    (:func:`_ask_the_event`). A 404 for that page means the event is gone: at
+    once when it holds no shows, else the second time, hours apart, with no
+    answer in between. Returns whether it is."""
     info = rec["events"].get(part.event)
-    if (info is None or info.get("not_found") or not info.get("dates")
-            and not any(part.event in str(r[8]).split(EITHER) for r in _rows(rec))):
+    holds = any(part.event in str(r[8]).split(EITHER) for r in _rows(rec))
+    if not part.date and (not holds or (rec["parts"].get(part.key) or {}).get("blank")):
         merge_gone(rec, part.event, at)
         return True
+    if info is None:
+        info = rec["events"][part.event] = {"dates": [], "closed": []}
     info["not_found"] = to_iso(at)
-    _disown(rec, part.event, part.date or None)
-    rec["parts"][part.key] = {"since": to_iso(at)}
     failed(rec, part, at)
-    _settle(rec)
+    if not part.date:
+        rec["parts"][part.key]["blank"] = to_iso(at)
     return False
 
 

@@ -71,15 +71,39 @@ def _could_narrow(group: SharedFetch) -> bool:
             and all(_exact(m) for m in group.monitors))
 
 
-def _may_narrow(group: SharedFetch, state: Mapping) -> bool:
-    return _could_narrow(group) and all(_settled(m, state.get(m.id)) for m in group.monitors)
+def _smaller(group: SharedFetch) -> SharedFetch:
+    movie = _without_exclusive(group.movie)
+    return replace(group, movie=movie, key=fetch_identity(movie, group.date_codes), narrowed=True)
 
 
-def _never_whole(group: SharedFetch) -> bool:
-    """More than any runner may send, but not without those events: then the
-    smaller read is the only one there can be."""
-    return (group.key.request_count > CAP and _could_narrow(group)
-            and fetch_identity(_without_exclusive(group.movie), group.date_codes).request_count <= CAP)
+def _on_sale(monitor: Monitor, state: Mapping) -> bool:
+    ms = state.get(monitor.id)
+    return ms is not None and any(s.availability is Availability.AVAILABLE for s in ms.targets.values())
+
+
+def split(group: SharedFetch, room: int = CAP, state: Mapping | None = None) -> list[SharedFetch]:
+    """The group as it can be read with ``room`` requests. When the whole
+    family does not fit but the smaller read does, the watches it can answer
+    get that read, and the others, if any, keep the whole one: a watch that
+    cannot be read now never holds back one that can. Else the group itself.
+
+    ``state``: also leave a watch that has seen tickets with the whole read.
+    Needed only where the next runner may read it whole again: the smaller
+    read could miss them, and the next whole one would report them anew."""
+    if group.movie.platform != "bookmyshow" or group.narrowed or group.key.request_count <= room:
+        return [group]
+    able = [m for m in group.monitors if _could_narrow(replace(group, monitors=[m]))
+            and not (state is not None and _on_sale(m, state))]
+    if not able or (small := _smaller(replace(group, monitors=able))).key.request_count > room:
+        return [group]
+    rest = [m for m in group.monitors if m not in able]
+    return [small, *([replace(group, monitors=rest)] if rest else [])]
+
+
+def plan(groups: Iterable[SharedFetch]) -> list[SharedFetch]:
+    """The reads as any runner could make them (:func:`split`): for every
+    check, a forced or targeted one too."""
+    return [part for group in groups for part in split(group)]
 
 
 def too_large(monitor: Monitor, *, resolve: Callable[[MovieRef], MovieRef] | None = None) -> int:
@@ -89,19 +113,19 @@ def too_large(monitor: Monitor, *, resolve: Callable[[MovieRef], MovieRef] | Non
         return 0
     group = group_for_fetch([monitor], resolve=resolve)[0]
     cost = group.key.request_count
-    return cost if cost > CAP and not _never_whole(group) else 0
+    return cost if cost > CAP and not split(group)[0].narrowed else 0
 
 
 def narrowed(group: SharedFetch, state: Mapping, at: datetime) -> SharedFetch:
     """The group with the events that cannot carry what it waits for left
     out, or the group itself when this check must read the whole family."""
-    never_whole = _never_whole(group)
-    if not never_whole and not _may_narrow(group, state):
+    if group.key.request_count > CAP:
+        return split(group)[0] if _could_narrow(group) else group
+    if group.narrowed or not _could_narrow(group) or not all(_settled(m, state.get(m.id)) for m in group.monitors):
         return group
-    if not never_whole and any(_hour(state[m.id].last_check_at.astimezone(at.tzinfo)) != _hour(at) for m in group.monitors):
+    if any(_hour(state[m.id].last_check_at.astimezone(at.tzinfo)) != _hour(at) for m in group.monitors):
         return group
-    movie = _without_exclusive(group.movie)
-    return replace(group, movie=movie, key=fetch_identity(movie, group.date_codes), narrowed=True)
+    return _smaller(group)
 
 
 def _due_times(monitor: Monitor, last: datetime | None, at: datetime, end: datetime) -> Iterable[datetime]:
@@ -113,34 +137,43 @@ def _due_times(monitor: Monitor, last: datetime | None, at: datetime, end: datet
         moment += step
 
 
-def segment_need(monitors: Sequence[Monitor], state: Mapping, at: datetime, end: datetime, *,
-                 resolve: Callable[[MovieRef], MovieRef] | None = None) -> int:
-    """Showtime requests ``monitors`` will ask for from ``at`` until ``end``.
+def segment_reads(monitors: Sequence[Monitor], state: Mapping, at: datetime, end: datetime, *,
+                  resolve: Callable[[MovieRef], MovieRef] | None = None) -> list[tuple[int, ...]]:
+    """The showtime reads ``monitors`` will ask for from ``at`` until
+    ``end``: for each, the requests it is expected to take, then any other
+    size it may turn out to have.
 
     Never fewer than they send while nothing changes: checks run a little
     after they fall due, never before, and only monitors due at the very same
     moment are counted as sharing a read."""
-    total = 0
-    for group in group_for_fetch(monitors, resolve=resolve):
+    out = []
+    for group in plan(group_for_fetch(monitors, resolve=resolve)):
+        full = group.key.request_count
+        if group.movie.platform == "bookmyshow" and full > CAP:
+            continue                            # never begun: nothing is kept for it
         last = {m.id: getattr(state.get(m.id), "last_check_at", None) for m in group.monitors}
         due: dict[datetime, list[str]] = {}
         for m in group.monitors:
             for moment in _due_times(m, last[m.id], at, end):
                 due.setdefault(moment, []).append(m.id)
-        full = group.key.request_count
-        if _never_whole(group):
-            full = fetch_identity(_without_exclusive(group.movie), group.date_codes).request_count
-        elif full > CAP:
-            continue                            # never begun: nothing is kept for it
-        small = (fetch_identity(_without_exclusive(group.movie), group.date_codes).request_count
-                 if _may_narrow(group, state) else full)
+        alone = {m.id: replace(group, monitors=[m]) for m in group.monitors}
+        could = {i for i, g in alone.items() if not group.narrowed and _could_narrow(g)}
+        may = {i for i in could if _settled(alone[i].monitors[0], state.get(i))}
+        small = _smaller(group).key.request_count if could else full
         for moment in sorted(due):
             # As ``narrowed`` decides it: by each monitor due then.
-            whole = any(last[i] is None or _hour(last[i].astimezone(moment.tzinfo)) != _hour(moment)
+            whole = any(i not in may or last[i] is None or _hour(last[i].astimezone(moment.tzinfo)) != _hour(moment)
                         for i in due[moment])
-            total += full if whole else small
+            sizes = (full, small) if whole else (small, full)
+            out.append(sizes if could.intersection(due[moment]) else (full,))
             last.update(dict.fromkeys(due[moment], moment))
-    return total
+    return out
+
+
+def segment_need(monitors: Sequence[Monitor], state: Mapping, at: datetime, end: datetime, *,
+                 resolve: Callable[[MovieRef], MovieRef] | None = None) -> int:
+    """Showtime requests ``monitors`` will ask for from ``at`` until ``end``."""
+    return sum(sizes[0] for sizes in segment_reads(monitors, state, at, end, resolve=resolve))
 
 
 def expected_minutes(monitor: Monitor, others: Iterable[Monitor], at: datetime, *,
@@ -165,4 +198,4 @@ def expected_minutes(monitor: Monitor, others: Iterable[Monitor], at: datetime, 
     return round(monitor.interval_minutes * need / allowance.CAP)
 
 
-__all__ = ["EXCLUSIVE", "expected_minutes", "narrowed", "segment_need", "too_large"]
+__all__ = ["EXCLUSIVE", "expected_minutes", "narrowed", "plan", "segment_need", "segment_reads", "split", "too_large"]

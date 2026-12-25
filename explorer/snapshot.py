@@ -19,7 +19,7 @@ Shape (compact on purpose — it is committed with every sync)::
          "region": "hyderabad", "read_at": "…",
          "venues": {"AMBH": ["AMB Cinemas", "Gachibowli"]},
          "shows": [[venue, date, time_code, time_label, format, event_format,
-                    session_id, sold_out, event_code], …],
+                    session_id, sold_out, event_code, seen_at?], …],
          "parts": {…}, "events": {…}}}}
 
 ``parts`` and ``events`` say when each event was read for each date; they are
@@ -195,19 +195,17 @@ def movie_record(movie_id: str, *, at: datetime | None = None,
             if any(f"{o}|{row[1]}" in ages for o in owners):
                 return True
             # A show another date's answer named, its own date not read yet:
-            # as old as that event's last answer.
-            for o in owners:
-                part, info = rec["parts"].get(f"{o}|{row[1]}"), rec["events"].get(o)
-                seen = parse_iso(info.get("at")) if isinstance(info, dict) else None
-                if not (isinstance(part, dict) and part.get("read_at")) and seen and at - seen <= MAX_AGE:
-                    return True
-            return False
+            # as old as the moment it was seen, whatever was read since.
+            return (seen := seen_at(row)) is not None and at - seen <= MAX_AGE
+
+        def seen_at(row: list) -> datetime | None:
+            return parse_iso(row[9]) if len(row) > 9 and isinstance(row[9], str) else None
 
         shows = [r for r in rec.get("shows") or [] if offered(r)]
         dates = {str(r[1]) for r in shows} | {d for info in rec["events"].values() if isinstance(info, dict)
                                               for d in info.get("dates") or ()}
         short = sorted(d for d in dates if day_state(rec, d, at=at).state in (PARTIAL, EXPIRED, UNREAD))
-        out = {**rec, "shows": shows, "read_at": to_iso(min(ages.values()))}
+        out = {**rec, "shows": shows, "read_at": to_iso(min([*ages.values(), *(t for r in shows if (t := seen_at(r)))]))}
         out.pop("missing_dates", None)
         if short:
             out["missing_dates"] = short

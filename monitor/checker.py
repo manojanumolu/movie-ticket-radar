@@ -1216,7 +1216,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     if not dry_run:
         # What these monitors need of the runner's shared request allowance;
         # the catalogue sync beside this segment may use only the rest.
-        allowance.reserve(lambda end: reads.segment_need(
+        allowance.reserve(lambda end: reads.segment_reads(
             watched, state, at, end, resolve=with_current_variants), at)
     if any(m.movie.platform == "bookmyshow" for m in due):
         gate = ratelimit.install(clock=lambda: _decision_time(at))
@@ -1264,9 +1264,16 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     # A listing read serves only monitors that are due now. Each is evaluated
     # independently against the fresh response from this tick.
     groups = select_for_fetch(running, (m.id for m in due), resolve=with_current_variants)
+    groups = reads.plan(groups)
     if not force and not monitor_id:
         groups = [_narrowed(g, state, at) for g in groups]
-    groups, report.budget_deferred = _within_budget(groups, state, allowance.left(at))
+    room = allowance.left(at)
+    # A read no runner may make takes no place in this tick's budget; it is
+    # named below, after the ones that can be made.
+    never = [g for g in groups if room is not None and g.movie.platform == "bookmyshow"
+             and g.key.request_count > allowance.CAP]
+    groups, report.budget_deferred = _within_budget([g for g in groups if g not in never], state, room)
+    groups += never
     checked_ids = {m.id for g in groups for m in g.monitors}
     deferred_ids = {m.id for g in report.budget_deferred for m in g.monitors}
     for monitor in running:
@@ -1301,6 +1308,12 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                                       f"{fmt_time(pause)}: {pause_reason}; still due)")
             continue
         room = allowance.left(at) if group.movie.platform == "bookmyshow" else None
+        if room is not None and room < group.key.request_count:
+            # What fits of it is read now (``reads.split``); the rest waits.
+            group, *rest = reads.split(group, room, state)
+            for monitor in (m for g in rest for m in g.monitors):
+                report.skipped.append(f"{short_id(monitor.id)} (needs {rest[0].key.request_count} requests, "
+                                      f"{room} left on this runner; still due)")
         if room is not None and room < group.key.request_count:
             # Too little of this runner's allowance is left for the whole
             # read. It waits for the next runner, due as before; a smaller

@@ -1085,7 +1085,7 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
                 good.add(part.movie_id)
                 gone = refresh.not_found(rec, part, now_ist())
                 say(f"  {name}: no such event (HTTP 404)" + ("; it holds no shows" if gone else
-                                                             "; asked again before it is removed"))
+                                                             "; what is stored stays, and its own page is asked next"))
         except Exception as exc:  # noqa: BLE001 - one bad answer must not end the sync
             if held_by_gate(exc):
                 out.used -= 1                          # nothing was sent
@@ -1118,6 +1118,12 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
             snapshot = refresh.named(snapshot, dict(movie.variants).get(part.event, ""))
             answered = refresh.merge(rec, part.event, part.date, snapshot, now_ist())
             fresh.setdefault(part.movie_id, []).extend(snapshot.venues)
+            if part.date and not answered:
+                bad.add(part.movie_id)
+                say(f"  {name}: the answer does not cover this date; it stays unread and is asked again later")
+                save()
+                waiting = queue()
+                continue
             say(f"  {name}: {len(snapshot.venues)} theatre(s), {len(snapshot.showtimes)} showtime(s)"
                 + (f" for {answered}" if answered and not part.date else ""))
         save()

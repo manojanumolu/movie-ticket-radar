@@ -78,10 +78,26 @@ time.
 - A date that has passed, or that its event no longer lists as on sale.
 - A premium event BookMyShow's listing has left out for 6 hours. One odd
   listing removes nothing.
-- A premium event BookMyShow answers "no such event" (404) for twice in a
-  row. The first time, only the date asked for loses its shows.
+- A premium event whose own page BookMyShow answers "no such event" (404)
+  for twice, hours apart, with no answer in between. A 404 for one of its
+  dates, however often, removes nothing: it is a failed read of that date,
+  and the event's own page is asked next.
 - A film missing from the listing for 24 hours. If it comes back sooner, its
   record comes back without a request.
+
+What an answer says about the date it was asked for (`refresh.verdict`):
+
+| The answer | Taken as |
+|---|---|
+| has shows on the date | read |
+| lists the date, has no show at all | read, and empty |
+| has a list of dates without it, or names it closed | not on sale: its shows go |
+| has other days' shows only, and does not say the date is off sale | not read: what is stored stays with its own age, and the date is asked again after 2 h, doubled each time |
+| has no show and no list of dates | the same, and believed the second time in a row |
+
+A show that another date's answer named (after midnight, mostly) is stored
+with the moment it was seen, and is offered for 30 hours from then. No other
+answer renews it.
 
 A failed, refused or partial read never removes anything. A stored record
 that is damaged counts as not read: that film is read again, the others are
@@ -90,7 +106,8 @@ not affected.
 ## The files, before and after
 
 `data/showtimes.json` gains two keys per film, `parts` and `events`, and a
-ninth value (the event code) on each show. The previous release reads the
+ninth value (the event code) on each show, with a tenth (when it was seen)
+where the show's own date was not read. The previous release reads the
 first eight values and a `read_at` that is the *oldest* part's, so it never
 takes old data for new, and it can write the file too. Older files are taken
 in as they are, with their own ages. `data/catalogue.json` keeps its shape.
@@ -156,6 +173,12 @@ ledger for both, capped at 18:
 - A watch for exactly Dolby Cinema leaves out the events that sell only
   another screen (4DX, EPIQ, HDR By Barco), except on the first check of each
   clock hour and whenever the last answer was missing, failed or on sale.
+- When the whole family needs more than a run may send, or more than the
+  runner has left, such a watch still reads the smaller set, in a forced or
+  targeted check too. Watches due with it that need the whole family wait on
+  their own; they do not hold it back (`reads.split`).
+- When monitors need more than the cap, the sync may use only what no
+  combination of their whole reads could: three reads of 5 leave 3.
 - Monitors that need more are spread over the 50-minute segment. A 2-minute
   watch at one request per check runs about every 3 minutes.
 - A segment is never cut short to reach a new runner, and the shared pause

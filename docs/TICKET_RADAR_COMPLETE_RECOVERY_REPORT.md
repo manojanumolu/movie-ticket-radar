@@ -131,10 +131,55 @@ monitor is no longer started (before, it used up everyone's requests and never
 finished). The wizard now warns before it is saved, and the details dialog
 says "Cannot be checked". Choosing fewer dates, or one monitor for each date,
 solves it. An exact Dolby Cinema watch reads only the versions that can carry
-it when that fits.
+it when that fits, in scheduled, forced and targeted checks alike, and a watch
+that cannot be read no longer holds back a Dolby watch due with it.
 
 When the monitors due do not all fit, the one that has waited longest goes
 first.
+
+### Monitors and the catalogue on one runner [LOCAL]
+
+Four virtual days, 28 films, the real worker tick and sync, 12 runs a day
+unless noted, every watch at 5 minutes (the third mixed one at 10). The
+seven-event film has three events of other screens only: 7 requests whole, 4
+narrowed. Commit `2225288` against this one, where they differ. Reproduce with
+`MONITOR_SHARE=1 PYTHONHASHSEED=1 python -m pytest -q -s tests/test_monitor_catalogue_share.py`
+
+| Monitors | Minutes between checks | Requests a run for the catalogue | Films lacking their nearest date, average | Event dates fresh |
+|---|---|---|---|---|
+| None | | 15.3 | 0 | 87% |
+| Dolby, one event | 5.0 | 8.0 | 1.1 | 68% |
+| the same, observed GitHub runs | 5.0 | 8.0 | 2.9 | 58% |
+| the same, one 24-hour refusal | 5.0 outside the pause | 7.8 | 4.5 | 55% |
+| Dolby, seven events | 16.7 | 0 | 28 (all) | 0% |
+| the same, observed GitHub runs | 16.7 → 16.5 | 0 | 28 (all) | 0% |
+| the same, one 24-hour refusal | 16.8 outside the pause | 0 | 28 (all) | 0% |
+| Mixed: that one, one event, two events | 50, 12.5, 16.7 → 25, 16.7, 25 | 0 | 28 (all) | 0% |
+| A watch that can never be read (21 requests) | never | 15.3 | 0 | 87% |
+| That one beside a Dolby watch it blocked | never, never → never, 50 | 15.3 → 6.0 | 0 → 3.6 | 87% → 55% |
+
+"Minutes between checks" is inside a 50-minute run; between runs nothing is
+checked. After the 24-hour pause, all but three films had their nearest date
+again 15.5 hours later with the one-event watch. The mixed row is a trade: the
+expensive watch is now checked twice a run instead of once, and the two cheap
+ones less often.
+
+**The starvation cannot be scheduled away.** A seven-event watch can use all
+18 requests, so anything the catalogue gets, that watch loses. What was
+wasted is now used: when no combination of the monitors' reads can use the
+rest of the allowance, the sync gets it. **Decision for the owner:** setting
+requests aside for the catalogue on every run, with the seven-event watch:
+
+| Set aside | Minutes between checks | Films lacking their nearest date | Event dates fresh |
+|---|---|---|---|
+| 0 (as delivered) | 16.7 | 28 of 28 | 0% |
+| 2 | 25 | 22.2 | 13% |
+| 4 | 25 | 14.0 | 26% |
+| 6 | 25 | 3.6 | 53% |
+| 8 | 50 | 1.9 | 62% |
+
+Of these, 6 is the best exchange. It would also make every check of 13 to 18
+requests impossible. It is not enabled, and there is no setting for it yet.
 
 Not done: letting the catalogue reuse the monitors' reads. The adapter returns
 one merged answer for a film's events, so the parts cannot be told apart
@@ -209,8 +254,13 @@ run. Deleting old ones lowers it.
 
 ## 18. Dependencies
 
-Pillow 13.0.0 is affected by CVE-2026-137940 (a crash in `ImageMath` division)
-and the fix, 13.1.0, is not on PyPI. TicketRadar never calls `ImageMath`.
+Pillow 13.0.0 is affected by CVE-2026-137940 (a crash in `ImageMath` division).
+Checked again on 25 December 2026: 13.0.0 is the newest release on PyPI, the
+advisory names no fixed version there, and it covers the older releases too,
+which have dozens of further advisories. Streamlit's newest release (1.69.0)
+still requires Pillow. So no supported version solves it today; 13.1.0 is
+expected to. Neither TicketRadar nor any other installed package uses
+`ImageMath`.
 
 - **Worker:** Streamlit and everything it brought are gone from its lock (26
   packages). No remaining version changed. `pip-audit`: no known
@@ -237,7 +287,23 @@ which need their own switch. `worker-image` (Docker) runs only in CI.
 
 Four independent reviews reported nine major findings in the program code; a
 fifth review, of the fixes, reported two more. All eleven were reproduced and
-fixed, each with a regression test. Accepted as they are: a dated ticket email after an
+fixed, each with a regression test.
+
+A sixth, independent review of commit `2225288` found five more, all confirmed
+and fixed in `tests/test_independent_review.py`:
+
+| Defect | At `2225288` | Now |
+|---|---|---|
+| Two watches, 21 requests together, one of them feasible | neither checked | the Dolby watch is checked with 12 requests |
+| Forced or targeted check of such a Dolby watch | rejected | made with 12 requests |
+| A late show of another date | renewed by any answer of its event | expires 30 hours after it was seen |
+| A date answered with another day's shows | marked read and empty | stays unread or as old as it was, asked again |
+| 404 for two dates of an event | every date erased | nothing erased; the event's own page decides |
+
+Run against `2225288`, 33 of its 35 tests fail (some only because the function
+they call is new) and 2 pass, which check behaviour that had to stay.
+
+Accepted as they are: a dated ticket email after an
 earlier delivery failure (it says when the tickets were seen), and tickets
 seen by a read that the limit then cut short (needs the adapter).
 
@@ -340,10 +406,10 @@ so its time includes clearing the longer page.
 
 ## 23. Remaining limitations
 
-1. If the running monitors need the whole allowance, the catalogue details
+1. If the running monitors can use the whole allowance, the catalogue details
    stop refreshing for as long as they run. One 5-minute Avengers: Doomsday
-   watch is enough. Reserving a few requests for the catalogue would slow the
-   monitor, so it is your decision and was not made here.
+   watch is enough. The alternatives and their numbers are in section 11; the
+   choice is the owner's and was not made here.
 2. The 5-minute interval is not reachable for films with many events
    (section 11).
 3. A monitor may need more requests for one check than a run may send
@@ -355,6 +421,12 @@ so its time includes clearing the longer page.
 6. Email: a message Gmail accepted while the confirmation was lost may be
    repeated or reported as uncertain. Exactly-once is not promised.
 7. Pillow in the app (section 18).
+8. A monitor's own check still takes a 404 for one date of a premium event as
+   "no shows" there. The catalogue no longer does, but for monitors this is
+   decided inside the BookMyShow adapter, which needs separate approval.
+9. If BookMyShow often answered a date still on sale with another day's
+   shows, that date would stay "not read". Whether it does is not known
+   [POST-MERGE]: look for "does not cover this date" in the sync's log.
 
 ## 24. Production verification after the merge
 

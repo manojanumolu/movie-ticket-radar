@@ -223,10 +223,9 @@ def test_a_sibling_event_that_no_longer_exists_holds_no_shows(make_monitor, monk
     advance(monkeypatch, 13)
     del w.events[SIB[0][0]]                                         # HTTP 404 from now on
     result = sync(w, monkeypatch)
-    # One 404 costs that date its shows, and nothing else: it is asked again.
-    assert result["failed"] == 0
-    assert {r[1] for r in rows(a) if r[8] == SIB[0][0]} == {D2, D3}
-    assert explorer_snapshot.day_state(record(a), D1, at=now_ist()).state == explorer_snapshot.PARTIAL
+    # A 404 for one date removes nothing: the event's own page is asked next.
+    assert result["failed"] == 0 and (SIB[0][0], "") in w.calls
+    assert {r[1] for r in rows(a) if r[8] == SIB[0][0]} == {D1, D2, D3}
     advance(monkeypatch, 3)
     sync(w, monkeypatch)
     assert not [r for r in rows(a) if r[8] == SIB[0][0]]
@@ -603,8 +602,11 @@ def test_a_film_that_goes_off_sale_keeps_no_shows(make_monitor, monkeypatch):
     w.events[a.event_code] = {}
     advance(monkeypatch, 13)
     sync(w, monkeypatch)
-    advance(monkeypatch, 7)
-    sync(w, monkeypatch)
+    # An answer with no show and no date is believed the second time.
+    assert len(rows(a)) == 3
+    for hours in (7, 3):
+        advance(monkeypatch, hours)
+        sync(w, monkeypatch)
     assert rows(a) == [] and entry(a)["listings"] == {} and entry(a)["bookable_dates"] == []
 
 
