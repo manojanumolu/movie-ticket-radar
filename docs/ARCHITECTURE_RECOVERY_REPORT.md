@@ -171,7 +171,7 @@ and mail are synthetic or local emulators.
 | Suite | Passed | Failed | Skipped |
 | --- | --- | --- | --- |
 | Main (`python -m pytest`) | 4,139 | 0 | 164 |
-| Worker candidate | 4,186 | 0 | 167 |
+| Worker candidate | 4,189 | 0 | 167 |
 | Firebase emulators (`npm test`) | 97 | 0 | 0 |
 | Browser (`TR_BROWSER_TESTS=1`) | 55 | 0 | 2 |
 
