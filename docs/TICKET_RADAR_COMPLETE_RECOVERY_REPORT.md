@@ -49,6 +49,7 @@ adapter, or costs money.
 | 24 Dec 17:19 | First sync after it: 16 requests, 4 of 28 films finished, 16 overdue |
 | 24 Dec 20:12 | Beside a running monitor: 13 requests, 2 of 24 films finished, 21 overdue |
 | 24 Dec 22:11 | 18 requests, all answered; 15 of 28 films overdue. `main`'s catalogue at that moment was read by the new code with no show lost |
+| 25 Dec 02:30 | Newest catalogue on `main` (`f07f11f`, 28 films). The new code adopts it with no show lost and offers the same 1,770 shows; merging `main` into the branch is clean and leaves its data files as they are [LOCAL] |
 
 ## 4. Confirmed root causes
 
@@ -273,17 +274,19 @@ expected to. Neither TicketRadar nor any other installed package uses
 
 ## 19. Test results [LOCAL]
 
-Python 3.12, code of commit `021b90f`. Suites were split into four processes.
+Python 3.12, code of commit `06df593`. Suites were split into four processes.
 
 | Suite | Command | Passed | Failed | Skipped |
 |---|---|---|---|---|
 | Main, base revision | `python -m pytest -q --timeout=300` | 3,674 | 0 | 120 |
-| Main, this branch | the same | 3,979 | 0 | 137 |
-| Worker candidate | materialize, then the same | 4,029 | 0 | 140 |
+| Main, this branch | the same | 4,017 | 0 | 150 |
+| Worker candidate | materialize, then the same | 4,067 | 0 | 153 |
 | Capacity table | section 22 | 12 | 0 | 0 |
+| Monitors and catalogue on one runner | section 11 | 14 | 0 | 0 |
 
 The skipped ones are the browser, emulator, Windows and full capacity tests,
-which need their own switch. `worker-image` (Docker) runs only in CI.
+which need their own switch. `worker-image` (Docker) runs only in CI,
+where it passed on `06df593` with every other job but `app-dependency-audit`.
 
 Four independent reviews reported nine major findings in the program code; a
 fifth review, of the fixes, reported two more. All eleven were reproduced and
