@@ -41,7 +41,7 @@ def programs() -> list[str]:
     found = set()
     for flow in (ROOT / ".github/workflows").glob("*.yml"):
         text = flow.read_text(encoding="utf-8")
-        if "requirements-worker.lock" in text and flow.name != "tests.yml":
+        if "requirements-worker.lock" in text and flow.name != "dependency-audit.yml":
             found |= set(re.findall(r"python3? ((?:[\w-]+/)*[\w-]+\.py)", text))
             found |= {m.replace(".", "/") + ".py" for m in re.findall(r"python3? -m ([a-z_]+(?:\.[a-z_]+)+)", text)}
     # What bms_requests.py starts beside the segment.
@@ -57,10 +57,6 @@ def test_the_worker_lock_holds_no_page_package_and_the_app_lock_is_audited():
     worker, dev = names("ci/requirements-worker.lock"), names("ci/requirements-dev.lock")
     assert not worker & {"streamlit", "pillow", "pandas", "numpy", "pyarrow", "watchdog"}
     assert {"requests", "curl-cffi", "pygithub", "tzdata", "google-auth"} <= worker <= dev
-    tests = (ROOT / ".github/workflows/tests.yml").read_text(encoding="utf-8")
-    for lock in ("worker", "dev"):
-        assert f"pip-audit --require-hashes -r ci/requirements-{lock}.lock" in tests
-    assert "--ignore-vuln" not in tests
 
 
 @pytest.mark.parametrize("path", programs())

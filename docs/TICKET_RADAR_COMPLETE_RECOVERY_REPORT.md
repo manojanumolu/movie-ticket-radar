@@ -245,8 +245,9 @@ run. Deleting old ones lowers it.
 
 ## 17. Workflows
 
-- `tests.yml` only: a separate job audits the app's packages. No production
-  workflow, schedule or permission changed.
+- `tests.yml`: the functional jobs only. `dependency-audit.yml` (since the
+  merge of PR 49): known vulnerabilities in both locks, on every change and
+  daily. No production workflow, schedule or permission changed.
 - The Node 20 deprecation notices are warnings; GitHub already runs those
   actions on Node 24. The pinned revisions were left alone because the
   production workflows cannot be exercised before a merge.
@@ -259,16 +260,17 @@ Pillow 13.0.0 is affected by CVE-2026-137940 (a crash in `ImageMath` division).
 Checked again on 25 December 2026: 13.0.0 is the newest release on PyPI, the
 advisory names no fixed version there, and it covers the older releases too,
 which have dozens of further advisories. Streamlit's newest release (1.69.0)
-still requires Pillow. So no supported version solves it today; 13.1.0 is
-expected to. Neither TicketRadar nor any other installed package uses
+still requires Pillow. So no supported version solves it today. Public sources
+disagree on whether 13.1.0 will be the fixed one. Neither TicketRadar nor any other installed package uses
 `ImageMath`.
 
 - **Worker:** Streamlit and everything it brought are gone from its lock (26
   packages). No remaining version changed. `pip-audit`: no known
   vulnerabilities.
 - **App:** Streamlit needs Pillow, so the advisory stays open there. The job
-  `app-dependency-audit` **fails until 13.1.0 is released**. Nothing is
-  ignored. Then run:
+  `app-dependency-audit` **fails until a fixed release is out and taken**.
+  Nothing is ignored. Its last step says when one is out
+  (`tools/dependency_fixes.py`). Then run:
   `uv pip compile ci/requirements-dev.in --python-version 3.12 --generate-hashes --no-header --upgrade-package pillow -o ci/requirements-dev.lock`
 - filelock (test tools only) 4.2.10 to 4.3.0.
 
@@ -460,8 +462,8 @@ so its time includes clearing the longer page.
 
 ## 24. Production verification after the merge
 
-1. Actions: the merge commit's Tests run. Only `app-dependency-audit` may be
-   red, and only for Pillow.
+1. Actions: Tests is green. In Dependency audit only `app-dependency-audit`
+   may be red, and only for Pillow.
 2. Open the app: it starts, and the foot of the page shows the version.
 3. Sign in, reload twice: still signed in. Sign out, reload: signed out.
 4. My Monitors and History: everything from before is there.

@@ -1,0 +1,61 @@
+name: Dependency audit
+
+# Known vulnerabilities in the pinned packages: the worker's lock, and the
+# app's and the tests' lock. Apart from "Tests", so that each result says one
+# thing. Nothing is ignored: while an advisory is open, its job is red.
+#
+# It runs on every change and once a day, because advisories and fixed
+# releases appear without a change here. When a job fails, its last step says
+# whether a release without known vulnerabilities is out, and how to take it.
+#
+# Least privilege: a read-only token, no secrets, hash-pinned installs.
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  worker-dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r ci/requirements-dev.lock
+      - name: Known vulnerabilities in the worker's pinned dependencies
+        run: pip-audit --require-hashes -r ci/requirements-worker.lock --progress-spinner off
+      - name: Is a fixed release out?
+        if: failure()
+        run: python tools/dependency_fixes.py ci/requirements-worker.lock
+
+  # Streamlit and what it brings, which never reach the worker.
+  app-dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r ci/requirements-dev.lock
+      - name: Known vulnerabilities in the app's and the tests' pinned dependencies
+        run: pip-audit --require-hashes -r ci/requirements-dev.lock --progress-spinner off
+      - name: Is a fixed release out?
+        if: failure()
+        run: python tools/dependency_fixes.py ci/requirements-dev.lock
