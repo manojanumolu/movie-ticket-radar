@@ -654,7 +654,7 @@ def test_idle_ticks_count_the_running_monitors_instead_of_reading_them(swept_tod
     assert len(checking) == 10 and all(len(r.checked) == 20 for r in checking)
     # Preflight and every checking tick read the monitors; the others count.
     assert w.docs_read("monitors") == 20 * (1 + len(checking))
-    assert w.counts() == 1 + loop.ticks - len(checking)
+    assert w.counts() == 1 + 2 * (loop.ticks - len(checking))
 
 
 @pytest.mark.parametrize("change", ["create", "stop", "delete"])
@@ -686,25 +686,112 @@ def test_a_change_in_the_app_is_seen_by_the_next_idle_tick(swept_today, change):
         assert created[0] not in {m.id for m in seen.monitors} and len(seen.monitors) == 2
 
 
-def test_a_swap_that_keeps_the_count_is_seen_within_five_minutes(swept_today):
-    """One stopped and another started between two looks: the number of
-    ACTIVE monitors is the same, so only the regular re-read can see it."""
+def _extend(doc):
+    doc["monitor_until"] = (datetime.fromisoformat(doc["monitor_until"]) + timedelta(hours=24)).isoformat()
+
+
+#: What people do in the app between two looks: (name, acting on the three
+#: running monitors' documents, the number of monitors started).
+def _swap(w, held):
+    w.docs["monitors"][held[0].id]["status"] = "STOPPED"
+    return [w.app_creates("Swapped in").id]
+
+
+def _delete_and_create(w, held):
+    del w.docs["monitors"][held[0].id]
+    return [w.app_creates("Swapped in").id]
+
+
+def _several_people_at_once(w, held):
+    for m in held:
+        w.docs["monitors"][m.id]["status"] = "STOPPED"
+    return [w.app_creates(f"New {i}").id for i in range(3)]
+
+
+def _create_and_stop_the_new_one(w, held):
+    w.docs["monitors"][w.app_creates("Changed my mind").id]["status"] = "STOPPED"
+    return _swap(w, held)
+
+
+@pytest.mark.parametrize("act", [_swap, _delete_and_create, _several_people_at_once, _create_and_stop_the_new_one])
+@pytest.mark.parametrize("second", [1, 29, 30])
+def test_a_new_monitor_is_checked_at_the_next_look_though_the_count_is_the_same(swept_today, act, second):
+    """The number of ACTIVE monitors never changes here, only which they are."""
+    w = swept_today
+    held = [w.seed(_monitor("Film", until=w.now + timedelta(days=2), interval=10, owner=f"uid-{i}"), checked=False)
+            for i in range(3)]
+    clock, new, acted = Clock(w.now), [], []
+
+    def sleep(seconds):
+        due = w.now + timedelta(seconds=60 + second)           # between two looks
+        clock.sleep(seconds)
+        if not new and clock() >= due:
+            acted.append(due)
+            new.extend(act(w, held))
+
+    loop = worker.run_loop(max_minutes=4, poll_seconds=30, use_git=False, chain=False,
+                           clock=clock, sleeper=sleep, notifier=lambda m, c: None)
+    for monitor_id in new:
+        first = next(r.started_at for r in loop.reports if monitor_id in r.checked)
+        assert first - acted[0] <= timedelta(seconds=30)
+    after = [r for r in loop.reports if r.started_at > acted[0]]
+    assert all(held[0].id not in {m.id for m in r.monitors} for r in after)
+    assert loop.failed_ticks == 0
+
+
+@pytest.mark.parametrize("change", ["extended", "interval", "check now"])
+def test_a_change_to_a_running_monitor_is_seen_at_the_next_look(swept_today, change):
+    w = swept_today
+    held = [w.seed(_monitor("Film", until=w.now + timedelta(days=2), interval=10, owner=f"uid-{i}"), checked=False)
+            for i in range(3)]
+    clock, done = Clock(w.now), []
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        if clock() == w.now + timedelta(seconds=120) and not done:
+            doc = w.docs["monitors"][held[1].id]
+            if change == "extended":
+                _extend(doc)
+            elif change == "interval":
+                doc["interval_minutes"] = 2
+            else:
+                doc["first_check_requested_at"] = clock().isoformat()
+            done.append(doc)
+
+    loop = worker.run_loop(max_minutes=4, poll_seconds=30, use_git=False, chain=False,
+                           clock=clock, sleeper=sleep, notifier=lambda m, c: None)
+    seen = next(r for r in loop.reports if r.started_at == w.now + timedelta(seconds=120))
+    got = next(m for m in seen.monitors if m.id == held[1].id).to_dict()
+    assert all(got[k] == done[0][k] for k in ("monitor_until", "interval_minutes", "first_check_requested_at"))
+    assert (held[1].id in seen.checked) is (change == "interval")            # due at once under its new interval
+
+
+def test_a_swap_during_a_handover_is_checked_by_the_next_runner_at_once(swept_today):
     w = swept_today
     held = [w.seed(_monitor("Film", until=w.now + timedelta(days=2), interval=10, owner=f"uid-{i}"), checked=False)
             for i in range(3)]
     clock = Clock(w.now)
-    new = []
+    _segment(w, clock, minutes=4)
+    new = _swap(w, held)
+    clock.sleep(35)
+    checker._orphan_swept_at = None
+    assert _segment(w, clock, minutes=2).reports[0].checked == new
 
-    def sleep(seconds):
-        clock.sleep(seconds)
-        if not new:
-            w.docs["monitors"][held[0].id]["status"] = "STOPPED"
-            new.append(w.app_creates("Swapped in").id)
 
-    loop = worker.run_loop(max_minutes=9, poll_seconds=30, use_git=False, chain=False,
-                           clock=clock, sleeper=sleep, notifier=lambda m, c: None)
-    first = next(r.started_at for r in loop.reports if new[0] in r.checked)
-    assert first - w.now <= checker.ACTIVE_REREAD_EVERY
+def test_an_unanswerable_count_reads_the_monitors_as_before(swept_today, monkeypatch, capsys):
+    """Firestore refusing the question (400) costs reads, never a check."""
+    w = swept_today
+    held = [w.seed(_monitor("Film", until=w.now + timedelta(days=2), interval=10, owner=f"uid-{i}"), checked=False)
+            for i in range(3)]
+
+    def refuse(monitors):
+        raise fs.FirestoreError("no index", 400, "FAILED_PRECONDITION")
+
+    monkeypatch.setattr(state_mod, "active_unchanged", refuse)
+    loop = _segment(w, Clock(w.now), minutes=11)
+    assert loop.failed_ticks == 0 and w.docs_read("monitors") == len(held) * (1 + loop.ticks)
+    assert [len(r.checked) for r in loop.reports if r.checked] == [3, 3]
+    assert "the count was refused (FAILED_PRECONDITION)" in capsys.readouterr().out
 
 
 def test_a_refused_count_falls_back_to_a_failed_tick_not_a_stale_check(swept_today, monkeypatch):
@@ -713,16 +800,15 @@ def test_a_refused_count_falls_back_to_a_failed_tick_not_a_stale_check(swept_tod
     w = swept_today
     for i in range(3):
         w.seed(_monitor("Film", until=w.now + timedelta(days=2), owner=f"uid-{i}"), checked=False)
-    real, calls = state_mod.count_monitors, []
+    real, calls = state_mod.active_unchanged, []
 
-    def count(*, active=False):
-        if active:
-            calls.append(1)
-            if len(calls) == 1:
-                raise fs.FirestoreError("unavailable", 503, "UNAVAILABLE")
-        return real(active=active)
+    def ask(monitors):
+        calls.append(1)
+        if len(calls) == 1:
+            raise fs.FirestoreError("unavailable", 503, "UNAVAILABLE")
+        return real(monitors)
 
-    monkeypatch.setattr(state_mod, "count_monitors", count)
+    monkeypatch.setattr(state_mod, "active_unchanged", ask)
     loop = _segment(w, Clock(w.now), minutes=3)
     assert loop.failed_ticks == 1
     assert len([r for r in loop.reports if r.checked]) == 1       # the 10-minute check, once

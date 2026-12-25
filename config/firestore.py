@@ -483,18 +483,31 @@ class FirestoreClient:
                 out[doc_id(document)] = fields_of(document)
         return out
 
-    def count(self, collection: str, *, equals: dict[str, Any] | None = None) -> int:
-        """How many documents :meth:`query` would return, without reading
-        them: Firestore bills an aggregation as one read per 1,000 matches."""
+    #: Firestore's own limits on one query: alternatives, and filters in all.
+    MAX_ALTERNATIVES = 30
+    MAX_FILTERS = 100
+
+    def count(self, collection: str, *, equals: dict[str, Any] | None = None,
+              any_of: list[dict[str, Any]] | None = None) -> int:
+        """How many documents match, without reading them: Firestore bills an
+        aggregation as one read per 1,000 index entries, at least one.
+
+        ``equals``: every field has this value. ``any_of``: instead, all the
+        fields of at least one of these (within the two limits above).
+        Equalities only, so the automatic single-field indexes serve both."""
+        def alike(fields: dict[str, Any]) -> dict[str, Any]:
+            filters = [
+                {"unaryFilter": {"field": {"fieldPath": k}, "op": "IS_NULL"}} if v is None else
+                {"fieldFilter": {"field": {"fieldPath": k}, "op": "EQUAL", "value": encode(v)}}
+                for k, v in fields.items()]
+            return filters[0] if len(filters) == 1 else {"compositeFilter": {"op": "AND", "filters": filters}}
+
         query: dict[str, Any] = {"from": [{"collectionId": collection}]}
-        filters = [
-            {"fieldFilter": {"field": {"fieldPath": k}, "op": "EQUAL", "value": encode(v)}}
-            for k, v in (equals or {}).items()
-        ]
-        if len(filters) == 1:
-            query["where"] = filters[0]
-        elif filters:
-            query["where"] = {"compositeFilter": {"op": "AND", "filters": filters}}
+        if any_of:
+            query["where"] = (alike(any_of[0]) if len(any_of) == 1 else
+                              {"compositeFilter": {"op": "OR", "filters": [alike(f) for f in any_of]}})
+        elif equals:
+            query["where"] = alike(equals)
         rows = self._call("POST", ":runAggregationQuery", {"structuredAggregationQuery": {
             "structuredQuery": query, "aggregations": [{"alias": "n", "count": {}}]}}) or []
         for row in rows:

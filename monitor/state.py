@@ -965,6 +965,30 @@ class _FirestoreStore:
         only = {"status": MonitorStatus.ACTIVE.value} if active else {}
         return self.client.count(MONITORS, equals={**(self._mine() or {}), **only})
 
+    def active_unchanged(self, monitors: list[Monitor]) -> bool:
+        """Are ``monitors`` still exactly the ACTIVE ones, each as it was read?
+
+        Two counts, no document (one more per further 20 monitors): how many of them are ACTIVE with the end
+        time, interval and "check now" request they had, and how many are
+        ACTIVE in all. Both match only when none was stopped, deleted or
+        changed and none was started, so one stopped and another started
+        between two looks is seen although the total is the same.
+        """
+        held = []
+        for m in monitors:
+            doc = m.to_dict()
+            held.append({"id": m.id, "status": MonitorStatus.ACTIVE.value,
+                         **{key: doc[key] for key in self.APP_CHANGES}})
+        step = min(self.client.MAX_ALTERNATIVES, self.client.MAX_FILTERS // (2 + len(self.APP_CHANGES)))
+        for start in range(0, len(held), step):
+            chunk = held[start:start + step]
+            if self.client.count(MONITORS, any_of=chunk) != len(chunk):
+                return False
+        return self.count_monitors(active=True) == len(held)
+
+    #: What the app can change on a monitor that stays ACTIVE.
+    APP_CHANGES = ("monitor_until", "interval_minutes", "first_check_requested_at")
+
     def _monitors(self, equals: dict[str, Any] | None) -> list[Monitor]:
         monitors: list[Monitor] = []
         for doc_id, doc in self.client.query(MONITORS, equals=equals).items():
@@ -1974,6 +1998,11 @@ def load_monitors_for_checking() -> list[Monitor]:
 def count_monitors(*, active: bool = False) -> int:
     """Firestore only: how many monitors are stored, for one billed read."""
     return _backend().count_monitors(active=active)
+
+
+def active_unchanged(monitors: list[Monitor]) -> bool:
+    """Firestore only: are these still exactly the ACTIVE monitors, as read?"""
+    return _backend().active_unchanged(monitors)
 
 
 def save_monitors(monitors: list[Monitor], *, mirror: bool = True,

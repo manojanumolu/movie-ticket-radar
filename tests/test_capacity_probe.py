@@ -97,10 +97,10 @@ def _fake_bms_provider(transient_failures=0):
 
 @pytest.mark.parametrize(("intervals", "expected"), [
     ([5], (133, 21, 10, 90, 10, 2)),
-    ([5, 5], (173, 31, 10, 90, 20, 4)),
-    ([5, 5, 5], (203, 41, 10, 90, 30, 6)),
-    ([5] * 5, (263, 61, 10, 90, 50, 10)),
-    ([2, 5, 5, 10, 10], (373, 86, 30, 70, 55, 10)),
+    ([5, 5], (253, 31, 10, 90, 20, 4)),
+    ([5, 5, 5], (283, 41, 10, 90, 30, 6)),
+    ([5] * 5, (343, 61, 10, 90, 50, 10)),
+    ([2, 5, 5, 10, 10], (413, 86, 30, 70, 55, 10)),
 ])
 def test_segment_capacity_counts(firestore_worker, intervals, expected, monkeypatch, capsys):
     w = firestore_worker
@@ -160,13 +160,13 @@ def test_segment_capacity_counts(firestore_worker, intervals, expected, monkeypa
         before = _read_total(w)
         assert len(state.load_states_for([monitor.id for monitor in monitors])) == 5
         assert _read_total(w) - before == 5
-        assert round((reads + handover_reads) * 28.8 + 14_400 + 61 + 960) == 26_451
+        assert round((reads + handover_reads) * 28.8 + 14_400 + 61 + 960) == 27_603
 
 
 @pytest.mark.parametrize(("retries", "expected_reads", "expected_total"), [
-    (0, 398, 27171),
-    (1, 453, 28755),
-    (2, 508, 30339),
+    (0, 438, 28323),
+    (1, 493, 29907),
+    (2, 548, 31491),
 ])
 def test_incompatible_mixed_keys_capacity_counts(firestore_worker, retries, expected_reads,
                                                  expected_total, monkeypatch, capsys):
@@ -214,8 +214,8 @@ def test_incompatible_mixed_keys_capacity_counts(firestore_worker, retries, expe
 
 
 @pytest.mark.parametrize(("retries", "expected_reads", "expected_http", "expected_total"), [
-    (1, 403, 60, 27_315),
-    (2, 433, 90, 28_179),
+    (1, 443, 60, 28_467),
+    (2, 473, 90, 29_331),
 ])
 def test_mixed_retry_stress_capacity_counts(firestore_worker, retries, expected_reads,
                                              expected_http, expected_total, monkeypatch, capsys):
@@ -283,7 +283,7 @@ def test_held_segment_capacity_counts(firestore_worker, monkeypatch, capsys):
         print(f"CAPACITY held ticks={result.ticks} reads={reads} writes={w.writes()} "
               f"gate_writes={w.gate_writes()} listing_fetches={sum(r.fetches for r in result.reports)}")
     assert result.failed_ticks == 0
-    assert (reads, w.writes(), w.gate_writes(), result.ticks) == (252, 1, 0, 100)
+    assert (reads, w.writes(), w.gate_writes(), result.ticks) == (342, 1, 0, 100)
     assert not session.calls
     assert sum(r.fetches for r in result.reports) == sum(len(r.checked) for r in result.reports) == 0
 
@@ -316,4 +316,4 @@ def test_mixed_segment_with_real_discovery_capacity_counts(firestore_worker, mon
         print(f"CAPACITY mixed+discovery reads={reads} writes={w.writes()} ticks={result.ticks} "
               f"bms_http_requests={len(session.calls)} discovery_doc_gets={worker_docs}")
     assert result.failed_ticks == 0
-    assert (reads, w.writes()) == (443, 86)       # +70 reads a segment over the stubbed 373
+    assert (reads, w.writes()) == (483, 86)       # +70 reads a segment over the stubbed 413

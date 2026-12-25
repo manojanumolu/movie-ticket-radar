@@ -59,6 +59,7 @@ from monitor.state import (
 )
 from platforms.base import PlatformBlocked
 from tests.conftest import FakeResponse, build_payload, build_quickbook
+from tests.test_isolation import matches
 
 # ── The film as BookMyShow lists it in production (29 Nov 2026) ──────────
 DOOMSDAY = "ET00439706"
@@ -633,18 +634,11 @@ class VersionedFirestore:
         if path in (":runQuery", ":runAggregationQuery"):
             q = body.get("structuredAggregationQuery", body)["structuredQuery"]
             where = q.get("where") or {}
-            filters = ([where["fieldFilter"]] if "fieldFilter" in where else
-                       [f["fieldFilter"] for f in where.get("compositeFilter", {}).get("filters", [])])
-            id_from = next((f["value"]["referenceValue"].rsplit("/", 1)[-1] for f in filters
-                            if f["field"]["fieldPath"] == "__name__"), "")
-            equals = {f["field"]["fieldPath"]: fs.decode(f["value"]) for f in filters
-                      if f["field"]["fieldPath"] != "__name__"}
             collection = q["from"][0]["collectionId"]
             rows = [{"document": {"name": f"{ROOT}/{c}/{d}",
                                   "fields": {k: fs.encode(v, field=k) for k, v in fields.items()}}}
                     for (c, d), fields in self.docs.items()
-                    if c == collection and d >= id_from
-                    and all(fields.get(k) == v for k, v in equals.items())]
+                    if c == collection and matches(where, d, fields)]
             if path == ":runAggregationQuery":
                 return 200, [{"result": {"aggregateFields": {"n": {"integerValue": str(len(rows))}}}}]
             return 200, rows

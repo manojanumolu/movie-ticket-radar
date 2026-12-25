@@ -21,6 +21,7 @@ Two things are therefore proven here, and it matters which is which:
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import replace
 from datetime import timedelta
@@ -67,6 +68,24 @@ def reject_nested_arrays(fields: dict, path: str = "") -> None:
 
     for key, value in (fields or {}).items():
         walk(value, f"{path}{key}", False)
+
+
+def matches(where: dict, doc: str, fields: dict) -> bool:
+    """Firestore's filters, as far as the application uses them."""
+    if not where:
+        return True
+    if "compositeFilter" in where:
+        inner = where["compositeFilter"]
+        return {"AND": all, "OR": any}[inner["op"]](matches(f, doc, fields) for f in inner["filters"])
+    if "unaryFilter" in where:
+        assert where["unaryFilter"]["op"] == "IS_NULL"
+        name = where["unaryFilter"]["field"]["fieldPath"]
+        return name in fields and fields[name] is None
+    one = where["fieldFilter"]
+    if one["field"]["fieldPath"] == "__name__":
+        return doc >= one["value"]["referenceValue"].rsplit("/", 1)[-1]
+    assert one["op"] == "EQUAL"
+    return fields.get(one["field"]["fieldPath"]) == fs.decode(one["value"])
 
 
 class Denied(Exception):
@@ -129,6 +148,7 @@ class MemoryFirestore:
             if path == ":runAggregationQuery":
                 q = body["structuredAggregationQuery"]
                 assert q["aggregations"] == [{"alias": "n", "count": {}}]
+                assert json.dumps(q).count('"field":') <= fs.FirestoreClient.MAX_FILTERS      # Firestore refuses more
                 status, rows = self._query(who, q)
                 return status, [{"result": {"aggregateFields": {"n": {"integerValue": str(len(rows))}}}}]
             if path == ":commit":
@@ -186,19 +206,16 @@ class MemoryFirestore:
         q = body["structuredQuery"]
         collection = q["from"][0]["collectionId"]
         where = q.get("where") or {}
-        filters = ([where["fieldFilter"]] if "fieldFilter" in where else
-                   [f["fieldFilter"] for f in where.get("compositeFilter", {}).get("filters", [])])
-        # ``__name__ >= ref`` (an id range, as Firestore applies it); the rest are equalities.
-        id_from = next((f["value"]["referenceValue"].rsplit("/", 1)[-1] for f in filters
-                        if f["field"]["fieldPath"] == "__name__"), "")
-        equals = {f["field"]["fieldPath"]: fs.decode(f["value"]) for f in filters
-                  if f["field"]["fieldPath"] != "__name__"}
-        if who is not None and equals.get(fs.OWNER) != who:
+        composite = where.get("compositeFilter", {})
+        required = [where] if "fieldFilter" in where else composite.get("filters", []) if composite.get("op") == "AND" else []
+        owner = next((fs.decode(f["fieldFilter"]["value"]) for f in required
+                      if "fieldFilter" in f and f["fieldFilter"]["field"]["fieldPath"] == fs.OWNER), None)
+        if who is not None and owner != who:
             # Firestore refuses a query the rules can't prove safe.
             raise Denied("query is not restricted to the caller's documents")
         rows = []
         for doc, fields in self.docs.get(collection, {}).items():
-            if doc >= id_from and all(fields.get(k) == v for k, v in equals.items()):
+            if matches(where, doc, fields):
                 rows.append({"document": {"name": f"{ROOT}/{collection}/{doc}",
                                           "fields": {k: fs.encode(v, field=k) for k, v in fields.items()}}})
         if q.get("orderBy") and q["orderBy"][0].get("direction") == "DESCENDING":

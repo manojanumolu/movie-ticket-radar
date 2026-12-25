@@ -40,6 +40,7 @@ from datetime import datetime, timedelta
 from typing import Callable
 
 from config import readonly
+from config.firestore import FirestoreError
 from config.timezone import fmt_time, now_ist
 from monitor.changes import Change, apply_outcome, detect_changes, mark_notified
 from monitor.discovery import DiscoveryReport, discover_siblings, pin_stored_identity, watch_identity
@@ -117,8 +118,8 @@ class RunReport:
     #: tick only; the next tick reads afresh.
     monitors: list[Monitor] = field(default_factory=list)
     state: dict[str, MonitorState] = field(default_factory=dict)
-    #: What the next tick may reuse while the number of ACTIVE monitors stays
-    #: the same (``_unchanged_monitors``). None: it must read them.
+    #: What the next tick may reuse while the ACTIVE monitors stay the same
+    #: (``_unchanged_monitors``). None: it must read them.
     active: ActiveSnapshot | None = None
     #: True when this tick reused ``known_state``: it read no state document,
     #: or only those of the monitors that were due (see ``run_once``).
@@ -1101,8 +1102,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     it always has.
 
     ``known_active`` is what the previous tick read of the monitors. A tick
-    with nothing to check asks Firestore only how many are ACTIVE and reuses
-    it while that has not changed; see :func:`_unchanged_monitors`.
+    with nothing to check asks Firestore only whether they are still the same
+    and reuses it if so; see :func:`_unchanged_monitors`.
 
     ``carry`` is the segment's memory of state records a previous tick
     changed but could not save (the store was failing). They are laid over
@@ -1695,17 +1696,19 @@ def _unchanged_monitors(known: ActiveSnapshot | None, known_state: dict[str, Mon
 
     A segment looks every thirty seconds so that a monitor created in the app
     is checked at once. Fetching every monitor each time cost one billed read
-    per monitor per look. How many are ACTIVE costs one read in all, and
-    changes whenever one is created, stopped, deleted or resumed.
+    per monitor per look. Asking whether they are still the same ones,
+    unchanged, costs two in all (:meth:`_FirestoreStore.active_unchanged`),
+    so it is worth asking from three monitors up.
 
     Used only for a tick that will check nothing: each running monitor's
     state is known and none is due, or BookMyShow's pause is in force. A tick
     that checks always reads the monitors themselves, so no check, alert or
-    expiry rests on an old copy. A change that leaves the number alone (one
-    stopped and another started between two looks) is seen at the next check
-    or after ``ACTIVE_REREAD_EVERY``, whichever comes first.
+    expiry rests on an old copy. A monitor created, resumed, stopped, deleted,
+    extended or asked to check now is seen by this very look, whatever else
+    changed with it. ``ACTIVE_REREAD_EVERY`` is only a backstop for a record
+    edited outside the app.
     """
-    if (known is None or known_state is None or len(known.monitors) < 2 or backend_name() != "firestore"
+    if (known is None or known_state is None or len(known.monitors) < 3 or backend_name() != "firestore"
             or not timedelta(0) <= at - known.read_at < ACTIVE_REREAD_EVERY):
         return None
     if any(not m.is_running(at) for m in known.monitors):
@@ -1713,9 +1716,17 @@ def _unchanged_monitors(known: ActiveSnapshot | None, known_state: dict[str, Mon
     if ratelimit.current_hold(at) is None and any(
             m.id not in known_state or _is_due(m, known_state[m.id], at, exact=exact) for m in known.monitors):
         return None
-    from monitor.state import count_monitors
+    from monitor.state import active_unchanged
 
-    if count_monitors(active=True) != len(known.monitors):
+    try:
+        if not active_unchanged(list(known.monitors)):
+            return None
+    except FirestoreError as exc:
+        if exc.status != 400:
+            raise                                # the store is failing: a failed tick, as for any read
+        # Firestore will not answer the question: read the monitors, as before.
+        print(f"[checker] ACTIVE monitors read in full: the count was refused ({exc.reason or exc.status})",
+              flush=True)
         return None
     return copy.deepcopy(list(known.monitors))
 

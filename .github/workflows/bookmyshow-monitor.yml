@@ -191,11 +191,13 @@ jobs:
           done
           echo "::warning::handover supervisor not dispatched; the supervisor's schedule and the watchdog remain"
 
-  # A runner GitHub loses mid-segment (or a job past its timeout) never reaches
-  # the last step above, so nothing would start a successor or notice there is
-  # none until a schedule fires, which has taken eleven hours. GitHub still ends
-  # the job, and this one then starts the supervisor in its place. Skipped, at
-  # no cost, whenever the step above did its work.
+  # A runner GitHub loses mid-segment never reaches the last step above, so
+  # nothing would start a successor or notice there is none until a schedule
+  # fires, which has taken eleven hours. GitHub ends such a job itself after a
+  # while, and this one then starts the supervisor in its place; it also covers
+  # a last step whose three dispatches were all refused. Skipped, at no cost,
+  # whenever that step did its work, which it does after a failure, a timeout
+  # and a cancellation too. In a GitHub-wide outage neither can run.
   supervise-lost-run:
     needs: check
     if: ${{ always() && github.ref == 'refs/heads/main' && needs.check.outputs.supervised != 'true' }}
