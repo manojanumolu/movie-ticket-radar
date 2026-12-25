@@ -506,7 +506,7 @@ def test_more_monitors_than_there_is_room_for_take_turns(city):
     counts = [len(v) for v in checked.values()]
     mean = 150 / (sum(counts) / 10)
     assert len(checked) == 10 and max(counts) - min(counts) <= 2
-    assert said == 9 and mean <= said + 1.5 and max(slowest.values()) <= 21
+    assert said == 8 and mean <= said + 1.5 and max(slowest.values()) <= 21
 
 
 def test_an_any_format_watch_follows_every_event_that_lists_its_theatre(city):
@@ -541,6 +541,28 @@ def test_editing_stopping_and_resuming(city):
 
 
 # ── the plan and the record ───────────────────────────────────────────────
+def test_with_many_films_the_city_is_listed_less_often_and_every_event_is_still_read(city):
+    """Listed at every check, five films had never been read whole: their
+    checks could report tickets, and never say that there were none."""
+    films = [f"ET00{n}0000" for n in (71, 72, 73, 74, 75)]
+    every = [reads.list_every([watch(city, f"m{i}", event=e, save=False, names=tuple(
+        (c.replace("ET00700", e[:7]), label) for c, label in NAMES)) for i, e in enumerate(films[:n])], city.start)
+        for n in (0, 1, 2, 3, 5)]
+    assert [round(e.total_seconds() / 60, 1) for e in every] == [4.5, 4.5, 4.5, 15.0, 60.0]
+    single = [watch(city, f"s{i}", event=e, names=(), save=False) for i, e in enumerate(films)]
+    assert [round(reads.list_every(single[:n], city.start).total_seconds() / 60, 1) for n in (4, 5)] == [4.5, 15.0]
+    for i, e in enumerate(films[:4]):
+        city.shows[e] = []
+        watch(city, f"s{i}", event=e, names=())
+    names = tuple((c.replace("ET00700", films[4][:7]), n) for c, n in NAMES)
+    city.shows.update({c: [] for c in (films[4], *dict(names))})
+    watch(city, "big", event=films[4], names=names)
+    run(city, 3)
+    full = {k: v.success_count for k, v in load_state().items()}
+    assert all(full[f"s{i}"] == 30 for i in range(4)) and full["big"] >= 15, full
+    assert city.listed <= 7                                          # in two and a half hours
+
+
 def test_what_is_kept_for_a_stopped_watch_is_released(city, monkeypatch):
     monkeypatch.setenv(allowance.LEDGER_ENV, str(city.tmp / "kept.json"))
     ratelimit.reset_memory()

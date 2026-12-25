@@ -24,7 +24,7 @@ import pytest
 
 from monitor import checker, discovery, worker
 from monitor.models import Monitor, MovieRef, TheatreTarget
-from monitor.state import upsert_monitor
+from monitor.state import upsert_monitor, worker_store
 from platforms.bookmyshow import BookMyShowProvider
 from tests.conftest import FakeResponse, build_payload
 
@@ -86,7 +86,7 @@ def show(target, fmt, date, clock="0930", status="3"):
 
 class City:
     def __init__(self, clock):
-        self.clock, self.asked, self.synced, self.extra = clock, [], [], []
+        self.clock, self.asked, self.synced, self.extra, self.listed = clock, [], [], [], []
 
     def get(self, _url, headers=None, params=None, timeout=None):
         code, date = params["eventCode"], params["dateCode"]
@@ -104,6 +104,9 @@ def test_measure(name, monkeypatch, at, tmp_path, capsys):
 
     class Provider(BookMyShowProvider):
         def list_movies(self, slug="hyderabad"):
+            if hasattr(allowance, "take"):
+                ratelimit.install().before_request("bookmyshow")
+            city.listed.append(clock())
             return list(films.values())
 
     provider = Provider(session=city, sleeper=lambda _s: None)
@@ -137,29 +140,29 @@ def test_measure(name, monkeypatch, at, tmp_path, capsys):
         if allowance and clock() >= next_sync[0]:
             next_sync[0] += timedelta(minutes=120)
             sent = 0
-            while sent < 18 and not allowance.spend(allowance.SYNC, clock()):
+            take = getattr(allowance, "take", None)
+            count = (lambda planned: take(worker_store(), "sync", clock(), planned)) if take else None
+            while sent < 18 and not allowance.spend(allowance.SYNC, clock(), *([count] if take else [])):
                 sent += 1
             city.synced += [clock()] * sent
 
     for n in range(SEGMENTS):
-        before = len(city.asked) + len(city.synced)
+        before = len(city.asked) + len(city.synced) + len(city.listed)
         if allowance:
             monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / f"ledger{n}.json"))
             ratelimit.reset_memory()
             ratelimit.install(clock=clock).virtual_sleep = True
         worker.run_loop(max_minutes=50, poll_seconds=30, clock=clock, sleeper=sleep, use_git=False, chain=False,
                         notifier=lambda m, _c: mails.append(round((clock() - at).total_seconds() / 60)))
-        if hasattr(allowance, "complete"):
-            from monitor.state import worker_store
-
+        if hasattr(allowance, "hand_on"):
             allowance.hand_on(worker_store(), clock())
-        runs.append(len(city.asked) + len(city.synced) - before)
+        runs.append(len(city.asked) + len(city.synced) + len(city.listed) - before)
         sleep(HANDOVER_S)
 
     gaps = sorted((b - a).total_seconds() / 60 for seen in checks.values()
                   for (a, _), (b, _) in zip(seen, seen[1:]))
     every = [c for seen in checks.values() for c in seen]
-    sent = sorted(city.asked + city.synced)
+    sent = sorted(city.asked + city.synced + city.listed)
 
     def burst(minutes):
         return max(sum(t <= u < t + timedelta(minutes=minutes) for u in sent) for t in sent)
@@ -169,4 +172,4 @@ def test_measure(name, monkeypatch, at, tmp_path, capsys):
               f"full answers {sum(ok for _, ok in every)}; minutes between checks: median {statistics.median(gaps):.1f}, "
               f"longest {gaps[-1]:.1f}; requests a run {statistics.mean(runs):.0f}, in 10 minutes {burst(10)}, "
               f"in 30 minutes {burst(30)}, a check {len(city.asked) / len(every):.2f}; "
-              f"new show at 63 mailed at {mails[0] if mails else None} ({len(mails)} mail(s)); sync {len(city.synced)}")
+              f"new show at 63 mailed at {mails[0] if mails else None} ({len(mails)} mail(s)); sync {len(city.synced)}, city listings {len(city.listed)}")

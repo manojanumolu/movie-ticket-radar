@@ -24,7 +24,7 @@ from datetime import datetime, timedelta
 from typing import Callable, Iterable, Mapping, Sequence
 
 from monitor.allowance import CAP, HORIZON, KEPT_FOR_SYNC, LIMITS
-from monitor.discovery import DISCOVERY_TTL, EXPEDITED_TTL, is_fast, needs_discovery
+from monitor.discovery import DISCOVERY_TTL, EXPEDITED_TTL, RELIST_AT_LATEST, is_fast, needs_discovery
 from monitor.models import ANY_FORMAT, Monitor, MovieRef, ReadFailure, Snapshot, TheatreTarget
 from monitor.sharing import SharedFetch, fetch_identity, group_for_fetch
 
@@ -224,7 +224,16 @@ def ahead(monitors: Sequence[Monitor], state: Mapping, at: datetime, seen: Mappi
     ``allowance.HORIZON``. Monitors of one listing due at the same moment
     share a read. ``begun``: monitors whose check at ``at`` is being made.
     The city listings that go with the checks are in it (:func:`_listings`)."""
-    out, begun = [], set(begun)
+    out, looks = _checks(monitors, state, at, seen, resolve, set(begun))
+    every = list_every(monitors, at, resolve=resolve) if looks else DISCOVERY_TTL
+    for city in looks.values():
+        out += _listings(city, at if begun else None, every)
+    return sorted(out)
+
+
+def _checks(monitors: Sequence[Monitor], state: Mapping, at: datetime, seen: Mapping[str, Mapping] | None,
+            resolve: Resolve | None, begun: set[str]) -> tuple[list[tuple[datetime, int]], dict]:
+    out: list[tuple[datetime, int]] = []
     looks: dict[str, dict[datetime, bool]] = {}         # city -> {when: for a fast watch}
     for group in group_for_fetch([m for m in monitors if m.movie.platform == "bookmyshow"], resolve=resolve):
         need = least(group, seen)
@@ -243,17 +252,34 @@ def ahead(monitors: Sequence[Monitor], state: Mapping, at: datetime, seen: Mappi
                     city[moment] = city.get(moment, False) or is_fast(m)
                 moment += step
         out += [(moment, need) for moment in due]
-    for city in looks.values():
-        out += _listings(city, at if begun else None)
-    return sorted(out)
+    return out, looks
 
 
-def _listings(looks: Mapping[datetime, bool], last: datetime | None) -> list[tuple[datetime, int]]:
+def list_every(monitors: Iterable[Monitor], at: datetime, *, resolve: Resolve | None = None) -> timedelta:
+    """How often a city may be listed again for new events. With few films at
+    every five-minute check. A listing is a request, though, so with more films
+    it comes less often: first the checks, then every event of every film once
+    an hour, then the catalogue sync's share. (Listed at every check, five
+    films had never been read whole.) The same for every film."""
+    monitors = [m for m in monitors if m.movie.platform == "bookmyshow"]
+    running = [replace(m, monitor_until=at + 2 * HORIZON) for m in monitors]
+    checks, _ = _checks(running, {}, at, None, resolve, set())
+    hourly = sum(g.key.request_count - least(g, None) for g in group_for_fetch(running, resolve=resolve)
+                 if least(g, None) <= CAP) * (HORIZON / RELIED_ON)
+    room = dict(LIMITS)[HORIZON] - sum(n for _, n in checks) - hourly
+    cities = len({m.movie.region_slug for m in monitors})
+    for every, listings, kept in ((EXPEDITED_TTL, 6, KEPT_FOR_SYNC), (DISCOVERY_TTL, 2, 0), (HORIZON, 1, 0)):
+        if cities * listings + kept <= room:
+            return every
+    return RELIST_AT_LATEST
+
+
+def _listings(looks: Mapping[datetime, bool], last: datetime | None, every: timedelta) -> list[tuple[datetime, int]]:
     """When the worker lists a city again to learn of new events
     (``discovery.discover_siblings``): one request each time."""
     out = []
     for moment in sorted(looks):
-        if last is None or moment - last >= (EXPEDITED_TTL if looks[moment] else DISCOVERY_TTL):
+        if last is None or moment - last >= max(every, EXPEDITED_TTL if looks[moment] else DISCOVERY_TTL):
             out.append((moment, 1))
             last = moment
     return out
@@ -315,4 +341,4 @@ def refresh_minutes(monitor: Monitor, others: Iterable[Monitor], at: datetime, *
 
 
 __all__ = ["REFRESH", "RELIED_ON", "UNREAD", "ahead", "choose", "expected_minutes", "film_key", "home", "learn",
-           "least", "others_waiting", "refresh_every", "refresh_minutes", "too_large"]
+           "least", "list_every", "others_waiting", "refresh_every", "refresh_minutes", "too_large"]

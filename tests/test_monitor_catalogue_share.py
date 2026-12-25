@@ -51,7 +51,7 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2, watches=(), refused
     siblings = (0, 0, 0, 1, 0, 0, 2, 0, 1, 6)
     movies = [replace(base, event_code=f"ET0070{i:04d}", title=f"F{i}", variants=tuple(
         (f"ET8{i:03d}{k:04d}", LABELS[k]) for k in range(siblings[i % 10]))) for i in range(28)]
-    city, by_sync, refusing = City(movies, 10**9, 0.0), {}, [False]
+    city, by_sync, refusing, sent = City(movies, 10**9, 0.0), {}, [False], []
     answer = city.get
 
     def get(url, headers=None, params=None, timeout=None):
@@ -61,6 +61,7 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2, watches=(), refused
             refusal.headers = {"Retry-After": "86400"}
             return refusal
         before = dict(city.answered)
+        sent.append(now_ist())
         out = answer(url, headers, params, timeout)
         if ratelimit.install().role == allowance.SYNC:
             by_sync.update({k: v for k, v in city.answered.items() if before.get(k) != v})
@@ -68,7 +69,14 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2, watches=(), refused
 
     city.get = get
     _patch_provider(monkeypatch, city)
-    city.real.list_movies = city.list_movies
+
+    def list_movies(slug):
+        ratelimit.install().before_request("bookmyshow")        # a city listing is a request like any other
+        city.sent += 1
+        sent.append(now_ist())
+        return city.list_movies(slug)
+
+    city.real.list_movies = list_movies
     for module in (checker, discovery):
         monkeypatch.setattr(module, "get_provider", lambda _p: city.real)
     last_day = [(start + timedelta(days=days + k)).strftime("%Y%m%d") for k in range(1, 4)]
@@ -118,6 +126,8 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2, watches=(), refused
             parts = [(c, d) for cs in codes.values() for c in cs for d in city.on_sale[c]]
             rows.append({"t": t, "old": old,
                          "holes": sum(now - by_sync.get(p, now - 2 * FRESH) > FRESH for p in parts) / len(parts)})
+    for window, limit in allowance.LIMITS:
+        assert all(b - a >= window for a, b in zip(sent, sent[limit:])), f"over {limit} in {window}"
     late = [r for r in rows if r["t"] > days * 12]
     gaps = {i: [(b - a).total_seconds() / 60 for a, b in zip(v, v[1:])] for i, v in checks.items()}
     return {"refusals": city.refused, "sync_requests_per_hour": round(synced / days / 24, 1),
@@ -134,7 +144,8 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2, watches=(), refused
 def test_a_watch_keeps_its_five_minutes_and_the_sync_its_turn(make_monitor, monkeypatch, tmp_path):
     result = simulate(make_monitor, monkeypatch, tmp_path, days=.5, watches=SCENARIOS["Dolby, seven events"]["watches"])
     assert result["refusals"] == 0 and result["longest"] == [5.0], result
-    assert result["sync_requests_per_hour"] >= allowance.KEPT_FOR_SYNC / 2, result
+    # One sync every two hours, its city listing counted: 6 requests, 5 now and then.
+    assert result["sync_requests_per_hour"] >= (allowance.KEPT_FOR_SYNC - 1) / 2, result
 
 
 @pytest.mark.skipif(not os.environ.get("MONITOR_SHARE"), reason="the full table: set MONITOR_SHARE=1")

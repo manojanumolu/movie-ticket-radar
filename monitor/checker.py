@@ -1327,7 +1327,9 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     if not dry_run:
         report.discovery = discover_siblings(monitors, due, state, at=at, mirror=mirror,
                                              naturally_due=naturally_due, decide=_decision_time,
-                                             room=lambda: _room_for_listing(running, due, at))
+                                             room=lambda: _room_for_listing(running, due, at),
+                                             every=lambda: reads.list_every(running, at,
+                                                                            resolve=with_current_variants))
     if report.discovery.withdrawn:
         # Found deleted, stopped, expired or changed in the store while its
         # new events were being saved: not checked, emailed or recorded this

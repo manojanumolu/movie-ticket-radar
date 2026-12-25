@@ -53,8 +53,9 @@ So while something is being watched, the worker re-lists the city itself.
   for :data:`EXPEDITED_TTL` (4 min 30 s) instead of :data:`DISCOVERY_TTL`. That is
   one request per city, however many watches share it. It holds for every
   film, theatre and format (until 25 Dec 2026: for one watch only). It is one
-  of the counted requests, so the checks that are due come first
-  (:data:`RELIST_AT_LATEST`). A failed listing by the worker is retried after
+  of the counted requests, so the checks that are due come first, and with
+  many films it is made less often, hourly at the least
+  (``monitor.reads.list_every``, :data:`RELIST_AT_LATEST`). A failed listing by the worker is retried after
   :data:`DISCOVERY_RETRY` whatever else has listed the city since.
 * **Stored safely, then counted.** New siblings are stored through a
   ``persist`` hook — in production :func:`monitor.state.update_monitor_variants`,
@@ -485,7 +486,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                       load_pending: Callable[[], dict[str, Any]] | None = None,
                       save_pending: Callable[[dict[str, Any]], None] | None = None,
                       decide: Callable[[datetime], datetime] | None = None,
-                      room: Callable[[], bool] = lambda: True) -> DiscoveryReport:
+                      room: Callable[[], bool] = lambda: True,
+                      every: Callable[[], timedelta] = lambda: timedelta(0)) -> DiscoveryReport:
     """Re-list each city a due, unresolved monitor is watching, and store any
     sibling events the listing names that the monitors don't know yet.
 
@@ -495,6 +497,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
     :data:`EXPEDITED_TTL` — a forced "Check now" a few seconds early still
     checks, and still discovers on the ordinary policy, but never shortens it.
     ``room()``: is there a request for a listing beside the checks due now?
+    ``every()``: with many films, how long a listing is trusted at least
+    (``monitor.reads.list_every``).
 
     New siblings are stored on *every* running monitor of that movie — the
     listing is shared — with :func:`monitor.state.update_monitor_variants`,
@@ -608,6 +612,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                                f"{monitor.movie.title}: events from an earlier listing are still to be stored")
 
     dirty = False
+    pace = every() if reasons else timedelta(0)
     #: cities whose listing's events were not all stored this tick
     unstored: set[str] = set()
     for region_key, why in reasons.items():
@@ -616,6 +621,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
         if region_key in fast:
             ttl, why = EXPEDITED_TTL, fast[region_key]
             report.expedited.append(slug)
+        if platform == "bookmyshow":
+            ttl = max(ttl, pace)
         fresh, age = is_fresh(region_key, clock, at, ttl=ttl, own_only=region_key in fast)
         if fresh and not pending_known and not age.startswith("last attempt failed"):
             fresh, age = False, f"{age}; re-listing anyway: pending work is unreadable"
