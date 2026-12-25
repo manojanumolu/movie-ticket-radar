@@ -1,0 +1,77 @@
+# TEMPORARY, removed before merge: the job graph of bookmyshow-monitor.yml with
+# nothing in it, to see on GitHub itself when the backup job runs.
+name: Probe lost runner
+on:
+  push:
+    branches: [claude/firestore-read-optimisation]
+    paths: [".github/workflows/zz-probe*.yml"]
+permissions: {}
+jobs:
+  normal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      supervised: ${{ steps.supervise.outputs.dispatched }}
+    steps:
+      - run: echo ok
+      - id: supervise
+        if: always()
+        run: echo "dispatched=true" >> "$GITHUB_OUTPUT"
+  normal-guard:
+    needs: normal
+    if: ${{ always() && github.ref == 'refs/heads/claude/firestore-read-optimisation' && needs.normal.outputs.supervised != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "backup ran, primary was ${{ needs.normal.result }}"
+  failed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      supervised: ${{ steps.supervise.outputs.dispatched }}
+    steps:
+      - run: exit 1
+      - id: supervise
+        if: always()
+        run: echo "dispatched=true" >> "$GITHUB_OUTPUT"
+  failed-guard:
+    needs: failed
+    if: ${{ always() && github.ref == 'refs/heads/claude/firestore-read-optimisation' && needs.failed.outputs.supervised != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "backup ran, primary was ${{ needs.failed.result }}"
+  timeout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    outputs:
+      supervised: ${{ steps.supervise.outputs.dispatched }}
+    steps:
+      - run: sleep 240
+      - id: supervise
+        if: always()
+        run: echo "dispatched=true" >> "$GITHUB_OUTPUT"
+  timeout-guard:
+    needs: timeout
+    if: ${{ always() && github.ref == 'refs/heads/claude/firestore-read-optimisation' && needs.timeout.outputs.supervised != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "backup ran, primary was ${{ needs.timeout.result }}"
+  lost:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      supervised: ${{ steps.supervise.outputs.dispatched }}
+    steps:
+      - run: sudo poweroff -f
+      - id: supervise
+        if: always()
+        run: echo "dispatched=true" >> "$GITHUB_OUTPUT"
+  lost-guard:
+    needs: lost
+    if: ${{ always() && github.ref == 'refs/heads/claude/firestore-read-optimisation' && needs.lost.outputs.supervised != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "backup ran, primary was ${{ needs.lost.result }}"

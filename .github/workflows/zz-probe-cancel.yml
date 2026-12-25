@@ -1,0 +1,26 @@
+# TEMPORARY, removed before merge: the job graph of bookmyshow-monitor.yml with
+# nothing in it, to see on GitHub itself when the backup job runs.
+name: Probe cancelled run
+on:
+  push:
+    branches: [claude/firestore-read-optimisation]
+    paths: [".github/workflows/zz-probe*.yml"]
+permissions: {}
+jobs:
+  cancelled:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    outputs:
+      supervised: ${{ steps.supervise.outputs.dispatched }}
+    steps:
+      - run: sleep 600
+      - id: supervise
+        if: always()
+        run: echo "dispatched=true" >> "$GITHUB_OUTPUT"
+  cancelled-guard:
+    needs: cancelled
+    if: ${{ always() && github.ref == 'refs/heads/claude/firestore-read-optimisation' && needs.cancelled.outputs.supervised != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "backup ran, primary was ${{ needs.cancelled.result }}"
