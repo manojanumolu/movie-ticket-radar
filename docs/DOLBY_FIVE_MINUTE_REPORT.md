@@ -127,8 +127,9 @@ dialog, "Waiting: request limit" or "Waiting: BookMyShow pause until 14:20".
 ## Remaining risks
 
 1. The blind spot above.
-2. Two requests of slack. A run with three or more failed requests, or a second
-   event that holds Dolby shows, falls behind 5 minutes until the next run.
+2. Two requests of slack, and the catalogue may have used them. Every retry is
+   a request: one check that times out takes three. Beyond the slack, or with a
+   second event that holds Dolby shows, a run falls behind 5 minutes.
 3. A different film, date or non-Dolby watch running at the same time ends the
    exact 5 minutes for all of them.
 4. An event replaced by a new one, with nothing on sale in between, is mailed
