@@ -32,7 +32,8 @@ so it is not being checked; the watchdog reports it only in the run log.
 
 After an HTTP 429 the shared request gate holds every BookMyShow request
 until the pause in `worker_runtime/bookmyshow_cooldown` ends — honouring a
-`Retry-After` of up to seven days. No check can run meanwhile, so check times
+`Retry-After` of up to a year. After a refusal (HTTP 401 or 403) the hold has
+no end until the owner lifts it. No check can run meanwhile, so check times
 stop moving. The watchdog and the supervisor (`monitor/supervisor.py`)
 therefore read that one document, only when a monitor already looks stale or
 overdue (a healthy run reads nothing extra), and treat a monitor as **paused
@@ -40,8 +41,8 @@ by BookMyShow**, not stale, only when all of these hold:
 
 * a worker run is `in_progress` (GitHub's run list);
 * the document is readable and consistent with what the gate writes after
-  a 429: `open`, `strikes` at least 1, `pause_s` between 60 seconds and seven
-  days (plus two minutes of clock skew), a `last_429_at` not in the future
+  a 429: `open`, `strikes` at least 1, `pause_s` between 60 seconds and a
+  year (plus two minutes of clock skew), a `last_429_at` not in the future
   (same skew), and an `until` after `last_429_at` and no later than
   `pause_s` after it. A parseable record that breaks any of these — for
   example a missing `strikes` or `pause_s`, which read as 0 — is treated as

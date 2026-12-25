@@ -2,8 +2,8 @@
 
 Branch `claude/original-architecture-recovery`, from main `4edb449`. December 2026.
 
-**State: not ready for production.** The collection method is recovered and
-tested offline. Whether this app may read BookMyShow automatically is not
+**State: complete for review, not in use.** The five-minute monitoring is
+restored and tested offline. Whether this app may read BookMyShow automatically is not
 established, so the branch ships with BookMyShow requests switched off
 (`platforms/access.py`).
 
@@ -32,23 +32,48 @@ it was answered by posing as a browser.
 
 | Part | Now |
 | --- | --- |
-| `monitor/allowance.py` | 18 requests in any 10 minutes and 36 in any 30, handed on from runner to runner, instead of 18 a run |
+| `monitor/allowance.py` | One count of every request, for all workers, runners and branches: 18 in any 10 minutes, 36 in any 30. City listings, retries, dry runs and the catalogue sync are in it |
 | `monitor/reads.py` | Every check reads the events that hold what is watched. The film's other events follow when there is room, longest unread first across all films |
+| `monitor/discovery.py` | New events of a film are looked for at every check of any five-minute watch, not of one Dolby watch only |
 | `monitor/checker.py` | Whoever has waited longest goes first. A check that lacks room stays due |
-| `platforms/http.py` | An ordinary client that names itself. Browser imitation and `curl_cffi` are gone |
-| `platforms/bookmyshow.py` | HTTP 401 or 403 stops everything for seven days. No second strategy is tried |
+| `platforms/http.py` | An ordinary client that names itself. Browser imitation and `curl_cffi` are gone. Redirects are not followed |
+| `platforms/bookmyshow.py`, `platforms/request_gate.py` | HTTP 401 or 403 stops BookMyShow until the owner allows it again. No second strategy, no automatic retry |
+| `platforms/access.py` | The switch, and the owner's word after a refusal |
+
+**The count.** Each request is entered in the worker document
+`bookmyshow_requests`, in a transaction, right before it is sent. If the
+document cannot be read, is damaged or cannot be written, nothing is sent. A
+request that is up to a minute early waits, others are held and stay due. A
+runner that is killed leaves nothing to guess, and two runs that overlap share
+the count. The workflow's concurrency group still lets only one run at a time.
+
+**Planning.** No reservation is made on a run. Each runner keeps a small local
+file of when its next checks fall due, written again only when that changes,
+so that extra reads and the sync do not take their room. What each film's
+events held goes on to the next runner once, at the end of a segment.
+
+**After a refusal** no clock, restart, new runner, new release or environment
+variable starts requests again. The owner sets `RESUME_REFUSALS_UNTIL` in
+`platforms/access.py`, in a reviewed change, to a moment at or after that
+refusal. It allows one probing request first, and a new refusal stops
+everything again. Other ticket sites are not affected.
 
 **Restored from `e0f7655`:** a check at every configured interval, all events
-of a film watched, no format-specific rules, no per-run budget.
+of a film watched, no format-specific rules, no per-run budget, new events
+found at every five-minute check.
 
 **Removed:** the per-run reservation, segment planning, exclusive-format lists,
-the Dolby-only aimed read, the disguise probes in `tools/bms_diagnose.py`.
+the Dolby-only aimed read, the Dolby-only fast search for new events and its
+private setting, the disguise probes in `tools/bms_diagnose.py`.
 
 **Kept:** the partial-answer and alert-state protection of PR 52, HTTP 429 and
 `Retry-After` handling, the shared pause, Firestore saving and rules,
 authentication, supervisor, watchdog, history.
 
-No film, theatre, format or event code is named in the new code.
+No film, theatre, format or event code decides how or how often anything is
+read. One watch (Doomsday at ALLU's Dolby Cinema) is still named, for mails
+about failed checks and outages only: sending those for every watch would mean
+new mails nobody asked for.
 
 ## Offline comparison
 
@@ -58,55 +83,55 @@ Reproduce with `COMPARE=1 python -m pytest -q -s tests/test_recovery_comparison.
 A = `e0f7655`, B = main, C = this branch. Each cell: checks made of those
 wanted, longest gap in minutes, requests a run.
 
-| Monitors at 5 minutes | A | B | C |
-| --- | --- | --- | --- |
-| One ALLU Dolby, 7 events | 40/40, 5.0, 70 | 32/40, 10.9, 17 | 40/40, 5.0, 45 |
-| One AMB HDR By Barco, 7 events | 40/40, 5.0, 70 | 8/40, 31.1, 16 | 40/40, 5.0, 45 |
-| One film, 1 event | 40/40, 5.0, 10 | 40/40, 5.0, 14 | 40/40, 5.0, 18 |
-| Two dates, 7 events | 81/81, 5.0, 140 | 22/81, 29.0, 17 | 80/81, 5.0, 50 |
-| Two films, 7 events | 81/81, 5.0, 140 | 18/81, 50.4, 16 | 80/81, 5.0, 50 |
-| Three films, 7 events | 121/121, 5.0, 210 | 12/121, 50.1, 18 | 120/121, 5.0, 54 |
-| Five films, 1 event | 202/202, 5.0, 50 | 72/202, 22.5, 18 | 200/202, 5.0, 53 |
-| Five films, two with 7 events | 202/202, 5.0, 170 | 24/202, 50.2, 18 | 196/202, 10.1, 60 |
-| Five dates, 7 events | 202/202, 5.0, 350 | 12/202, 100, 18 | 196/202, 10.1, 60 |
-| Five watches of one listing | 202/202, 5.0, 70 | 160/202, 10.9, 18 | 200/202, 5.0, 45 |
+| Monitors at 5 minutes | A | B | C | C: full answers |
+| --- | --- | --- | --- | --- |
+| One ALLU Dolby, 7 events | 40/40, 5.0, 70 | 32/40, 10.9, 17 | 40/40, 5.0, 45 | 40 |
+| One AMB HDR By Barco, 7 events | 40/40, 5.0, 70 | 8/40, 31.1, 16 | 40/40, 5.0, 45 | 40 |
+| One film, 1 event | 40/40, 5.0, 10 | 40/40, 5.0, 14 | 40/40, 5.0, 21 | 40 |
+| Two dates, 7 events | 81/81, 5.0, 140 | 22/81, 29.0, 17 | 80/81, 5.0, 48 | 80 |
+| Two films, 7 events | 81/81, 5.0, 140 | 18/81, 50.4, 16 | 80/81, 5.0, 48 | 80 |
+| Three films, 7 events | 121/121, 5.0, 210 | 12/121, 50.1, 18 | 120/121, 5.0, 52 | 112 |
+| Five films, 1 event | 202/202, 5.0, 50 | 72/202, 22.5, 18 | 200/202, 5.0, 55 | 200 |
+| Five films, two with 7 events | 202/202, 5.0, 170 | 24/202, 50.2, 18 | 198/202, 10.0, 60 | 157 |
+| Five dates, 7 events | 202/202, 5.0, 350 | 12/202, 100, 18 | 198/202, 10.0, 60 | 33 |
+| Five watches of one listing | 202/202, 5.0, 70 | 160/202, 10.9, 18 | 200/202, 5.0, 45 | 200 |
+| Three at 2, 5 and 10 minutes | not run | not run | 153/162, 10.0, 58 | 123 |
 
-Requests a run include the catalogue sync in B and C. The synthetic BookMyShow
-never refuses, so A's figures for more than one film are not achievable ones.
+In C every request is counted, the sync and the city listings included. In A
+and B the listings are not, which favours them. The most in C was 18 in ten
+minutes and 36 in thirty. The synthetic BookMyShow never refuses, so A's
+figures for more than one film are not achievable ones.
 
-The longest delay until the new, unexpected listing was mailed, in C: 7
-minutes with one film, 17 with two, 27 with the mixed five, 57 with five dates
-of a seven-event film (in A 2, in B 37 with one film, never within the
-simulated time with three).
+"Full" means that every event was known. The other checks say "still to be
+read", report the tickets they find, and never say "not available".
 
-Not every check gives a full answer. In C, with five dates of seven events, 62
-of 196 did; the others say "still to be read", report tickets they find, and
-never say "not available". With up to two films every check was full.
+The delay until the new, unexpected listing was mailed, in C: 2 minutes for a
+film with one event, 7 for one with seven, 17 for two films, 22 for three, 87
+for five films or dates with seven events (in A 2, in B 37 with one film,
+never within the simulated time with three).
 
 Over two simulated days (`MONITOR_SHARE=1`, `tests/test_monitor_catalogue_share.py`),
 28 films in the catalogue, a sync every two hours:
 
-| Monitors | Longest gap between full answers | Films without today's shows | Event and date reads kept fresh |
+| Monitors | Minutes between full answers: median, longest | Films without today's shows | Event and date reads kept fresh |
 | --- | --- | --- | --- |
-| None | – | 0.2 | 86 % |
-| One Dolby, 1 event | 5.0 | 0.1 | 87 % |
-| One Dolby, 7 events | 5.0 | 0.3 | 76 % |
-| Three films, 5/5/10 minutes | 5.0, 5.0, 10.0 | 2.7 | 57 % |
-| One film, 7 events, three dates | 5.0 | 4.6 | 47 % |
-| Five films, 15 events | 5.0 each | 28 | 0 % |
+| None | – | 0.2 | 85 % |
+| One Dolby, 1 event | 5.0, 5.0 | 0.1 | 79 % |
+| One Dolby, 7 events | 5.0, 5.0 | 7.9 | 37 % |
+| Three films, 5/5/10 minutes | as set | 5.0 | 46 % |
+| One film, 7 events, three dates | 5.0, 15.0 | 11.8 | 30 % |
+| Five films, 15 events | 5.0, 6.0 | 28 | 0 % |
 
-So: one to three independent five-minute monitors fit beside a working
-catalogue. Five fit, but the catalogue's showtimes then stop refreshing while
-they run (the list of films still does), and the pages show their true age.
-The page says before the start when a monitor cannot have its interval.
+So one to three independent five-minute monitors keep their interval, five
+nearly always. **The price is the catalogue:** beside one large film more than
+half of its showtime reads are no longer fresh, and with five films none are
+while they run. The list of films is still synced, and the pages show the true
+age. This is worse than an earlier version of this table, which did not count
+the city listings.
 
-**Firestore:** one more document read and three more writes per worker run (at
-most about 30 reads and 90 writes a day). No document or field that exists is
-changed.
-
-**A runner that ends without a word** (cancelled, killed): what it sent is not
-known, so the next one takes 10 requests as sent. That leaves 8, enough for
-the checks to go on, and at most 26 in any ten minutes.
+**Firestore:** one more read and one more write for each request sent, so at most 1,728
+of each a day at the limit, and a few per worker run. No document or field
+that exists is changed or migrated.
 
 ## Access to BookMyShow
 
@@ -124,44 +149,54 @@ the checks to go on, and at most 26 in any ten minutes.
 
 While `BOOKMYSHOW_APPROVED` is False the worker ends in seconds, the sync asks
 nothing, the supervisor and watchdog stay quiet, the page says checks are
-paused, and monitors, history and stored catalogue stay as they are.
+paused, and monitors, history and stored catalogue stay as they are. Saved
+showtimes are labelled with their age, and as old after 12 hours.
 
 ## Pause, switch on, roll back
 
-- **Pause today without merging:** GitHub, Actions, disable the workflows
-  "BookMyShow monitor" and "Catalogue sync". Enable them again to resume.
-  Both are needed: the monitor's job also runs the sync that is due. What
+- **Paused today:** the owner had the four BookMyShow workflows disabled on 25
+  December 2026. For a pause, disabling "BookMyShow monitor" and "Catalogue
+  sync" is enough, and both are needed: the monitor's job also runs the sync that is due. What
   stops: checks, alerts, and new films, theatres and showtimes in the pickers.
   What stays: accounts, monitors, history, the stored catalogue, the pages. A
   watch started meanwhile is saved, and its card says the check could not be
   started.
 - **Pause by merging:** this branch as it is.
 - **Switch on:** once permission or suitable terms are confirmed, set
-  `BOOKMYSHOW_APPROVED = True` in a reviewed change.
+  `BOOKMYSHOW_APPROVED = True` in a reviewed change, and enable the workflows.
+- **After a refusal:** set `RESUME_REFUSALS_UNTIL`, see above.
 - **Stop after a switch-on:** set it back to False. This is the first choice.
 - **Roll back:** revert the merge (rehearsed locally: the files are then those
   of main, all of them). This also brings the browser imitation back, so
-  disable the two workflows first. No data is migrated. The one new worker
-  document, `bookmyshow_allowance`, is ignored by older code.
+  disable the two workflows first. No data is migrated. The new worker
+  documents, `bookmyshow_requests` and `bookmyshow_allowance`, are ignored by
+  older code.
 
-## Fixed in the review after the first version
+## Fixed in review
 
-- A cancelled or killed runner left no word of what it had sent, and the next
-  one started with a full allowance. See above.
-- With nothing to watch, a run ends in seconds while the catalogue sync beside
-  it goes on. What the sync sent then was not handed on. The job's last step
-  now completes the ledger (`allowance.complete`).
-- With the switch off, the page still said "First check is starting now" after
-  a watch was made, and "the worker is checking again" after a retry. It now
-  says the watch is saved and not being checked, and starts no worker.
-- The rule that a film leaves room to events of other films unread for longer
-  had no test. Without it, with five dates of one film, the new show was never
-  mailed.
+- The limits did not hold strictly. City listings were not counted, requests
+  counted as sent when their check began, and after a killed runner 26 in ten
+  minutes were possible. Now there is one count, at the moment of sending.
+- **Redirects.** The HTTP library follows up to 30 by itself. With retries, 93
+  requests could have gone out while 3 were counted. They are not followed now.
+- Five-minute discovery was tied to one Dolby watch. With it open to all and
+  its requests counted, listing the city at every check starved the reads
+  themselves: five films were never read whole. The more films, the less often
+  a city is listed, at least hourly (`monitor.reads.list_every`).
+- Beside many monitors the sync ended as an error before it had the list of
+  films. That one request no longer waits for them; it is counted.
+- A refusal ended by itself after seven days. A refusal met in a dry run was
+  not recorded for the others.
+- With BookMyShow off, the worker also ended when another site was enabled.
+- The Explorer promised a live refresh that did not happen, and showed old
+  saved showtimes without calling them old.
+- With the switch off, the page said that a first check was starting.
 
-Fourteen safety rules were broken on purpose, one at a time, in a scratch copy:
-refusals, `Retry-After`, the switch, both limits, the hand-over, unread events,
-the order of the films. The tests caught thirteen, and the last one, the order
-of the films, since its test was added.
+Twenty-three safety rules were broken on purpose, one at a time, in scratch
+copies: refusals, resuming, `Retry-After`, the switch, both limits, the count,
+dry runs, redirects, the listings, the order of the films. The tests caught
+all but one, a refusal in a dry run, and that one since its test was made
+stricter.
 
 ## Test results
 
@@ -170,8 +205,8 @@ and mail are synthetic or local emulators.
 
 | Suite | Passed | Failed | Skipped |
 | --- | --- | --- | --- |
-| Main (`python -m pytest`) | 4,139 | 0 | 164 |
-| Worker candidate | 4,189 | 0 | 167 |
+| Main (`python -m pytest`) | 4,147 | 0 | 164 |
+| Worker candidate | 4,197 | 0 | 167 |
 | Firebase emulators (`npm test`) | 97 | 0 | 0 |
 | Browser (`TR_BROWSER_TESTS=1`) | 55 | 0 | 2 |
 
@@ -183,10 +218,11 @@ dependency audit are green; the app's dependency audit is red for Pillow only.
 
 | Risk | What happens |
 | --- | --- |
-| BookMyShow refuses the honest client | One refusal, then no request for seven days, then one. The owners are told by mail |
-| The limits are too generous | HTTP 429: everything pauses for as long as `Retry-After` says, up to seven days |
-| Five or more films at once | The catalogue's showtimes age while they run |
-| A show under an event that never held the screen | Found late: 7 minutes with one film, up to an hour with five dates of a large one |
+| BookMyShow refuses the honest client | One refusal, then no request until the owner allows it. The owner is told by mail |
+| The limits are too generous | HTTP 429: everything pauses for as long as `Retry-After` says |
+| A film with many events, or five films | The catalogue's showtimes age while they run |
+| A show under an event that never held the screen | Found late: 7 minutes with one film, about an hour and a half with five large ones |
+| BookMyShow answers with a redirect | Such a read fails and says so. Whether it ever did is unknown: until now redirects were followed silently |
 | GitHub starts a run late | A gap no code here can close; supervisor and watchdog restart and report it |
 | Pillow 13.0.0, CVE-2026-137940 | No fixed release. The flaw is in `ImageMath`, which neither this project nor Streamlit calls, and the app takes no image from anyone. 12.3.0 has dozens of flaws that 13.0.0 fixed, so 13.0.0 is the safest there is. The audit stays on, and red |
 
@@ -263,7 +299,8 @@ Nothing here is permission to send a request. Each step needs the one before.
 - [ ] No two checks of the watch are more than 6 minutes apart, the hand-over
       included (the monitor's history and the `[checker]` lines).
 - [ ] No HTTP 401, 403 or 429 in either log.
-- [ ] No line `the last runner did not say all it sent` in the second.
+- [ ] The document `bookmyshow_requests` never holds more than 18 requests of
+      ten minutes or 36 of thirty.
 - [ ] A catalogue sync completes: outcome `complete`, no pause.
 - [ ] No mail unless tickets were on sale, and then one.
 - [ ] The noted monitors and history are all there.

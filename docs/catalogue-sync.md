@@ -164,11 +164,11 @@ pace.
 BookMyShow refused runs that sent about 21 showtime requests close together,
 with a one-day `Retry-After` that pauses every monitor, and answered 50-minute
 runs that sent about 61 spread out. (Worker logs, October to December 2026.
-City listings were not part of those counts.) The sync and the monitors run on
-the same runner, so `monitor/allowance.py` keeps one ledger for both: 18
-requests in any 10 minutes and 36 in any 30. The ledger is handed on to the
-next runner, so a new runner is not a new allowance. These are our own limits,
-not published ones.
+City listings were not part of those counts.) So `monitor/allowance.py` keeps
+one count for everybody, in Firestore: 18 requests in any 10 minutes and 36 in
+any 30, city listings and retries included. A new runner, a second run or
+another branch adds to the same count. These are our own limits, not published
+ones.
 
 - Monitors come first. The worker writes down when its next checks fall due,
   and the sync may send only what leaves room for them. It waits up to 12
@@ -182,5 +182,7 @@ not published ones.
 - With three or more films of seven events each, or five films, the monitors
   use nearly all of the allowance and the catalogue's details age. The
   pages show their true age.
-- The shared pause, `Retry-After` and the pause after a refusal (HTTP 401 or
-  403: seven days, no other attempt) are obeyed as before.
+- The city listing is one of the counted requests.
+- The shared pause and `Retry-After` are obeyed as before. After a refusal
+  (HTTP 401 or 403) nothing is asked until the owner allows it again
+  (`RESUME_REFUSALS_UNTIL` in `platforms/access.py`).
