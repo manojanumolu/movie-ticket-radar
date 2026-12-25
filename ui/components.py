@@ -32,7 +32,7 @@ from config.timezone import (
 )
 from monitor.models import Availability, Monitor, MonitorStatus, describe_date_codes
 from monitor.state import MonitorState
-from platforms import is_platform_url, platform_name
+from platforms import access, is_platform_url, platform_name
 
 ASSETS = Path(__file__).parent / "assets"
 
@@ -801,8 +801,15 @@ def problem_card(problems: list[tuple[str, str]]) -> None:
     )
 
 
+def checks_paused(monitor: Monitor) -> bool:
+    """Is nothing of this monitor checked, for BookMyShow access is not approved?"""
+    return monitor.movie.platform == "bookmyshow" and not access.approved()
+
+
 def next_check_text(monitor: Monitor, state: MonitorState, at: datetime) -> tuple[str, str]:
     """(value, css) for the "Next check" metric. Never pretends to be exact."""
+    if checks_paused(monitor):
+        return "paused", "amber"
     next_at = state.next_check_at(monitor.interval_minutes)
     if next_at is None:
         requested = monitor.first_check_requested_at
@@ -858,7 +865,9 @@ def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> 
                 '<div class="s">Open PROBLEM OCCURRED below for the reason, then Retry.</div></div></div>')
     if phase.key == "waiting":
         requested = monitor.first_check_requested_at
-        if requested is None:
+        if checks_paused(monitor):
+            sub = access.PAUSED + "."
+        elif requested is None:
             sub = "It'll be picked up on the next scheduled run."
         elif at - requested > FIRST_CHECK_GRACE:
             sub = (f"Requested at {fmt_time(requested)} — not picked up yet; the scheduled "

@@ -115,8 +115,12 @@ the checks to go on, and at most 26 in any ten minutes.
 - Its terms and robots file could not be opened from here, so whether they
   allow this use is **unknown**. The one test request was allowed only if the
   terms permit it; it was not sent.
-- Plain clients got HTTP 403 from GitHub's runners in September. The honest
-  client here may well be refused. If so it stops, and that is the answer.
+- **Expect the honest client to be refused.** In both diagnostic runs in
+  September every request of a plain client from GitHub's runners got HTTP 403
+  (`platforms/http.py` before this branch). So terms that allow the use are not
+  enough on their own: BookMyShow must also let a client that says what it is
+  through, by an API, a key or an exception. If it refuses, all requests stop,
+  and that is the answer.
 
 While `BOOKMYSHOW_APPROVED` is False the worker ends in seconds, the sync asks
 nothing, the supervisor and watchdog stay quiet, the page says checks are
@@ -126,10 +130,18 @@ paused, and monitors, history and stored catalogue stay as they are.
 
 - **Pause today without merging:** GitHub, Actions, disable the workflows
   "BookMyShow monitor" and "Catalogue sync". Enable them again to resume.
+  Both are needed: the monitor's job also runs the sync that is due. What
+  stops: checks, alerts, and new films, theatres and showtimes in the pickers.
+  What stays: accounts, monitors, history, the stored catalogue, the pages. A
+  watch started meanwhile is saved, and its card says the check could not be
+  started.
 - **Pause by merging:** this branch as it is.
 - **Switch on:** once permission or suitable terms are confirmed, set
   `BOOKMYSHOW_APPROVED = True` in a reviewed change.
-- **Roll back:** revert the merge. No data is migrated. The one new worker
+- **Stop after a switch-on:** set it back to False. This is the first choice.
+- **Roll back:** revert the merge (rehearsed locally: the files are then those
+  of main, all of them). This also brings the browser imitation back, so
+  disable the two workflows first. No data is migrated. The one new worker
   document, `bookmyshow_allowance`, is ignored by older code.
 
 ## Fixed in the review after the first version
@@ -139,6 +151,9 @@ paused, and monitors, history and stored catalogue stay as they are.
 - With nothing to watch, a run ends in seconds while the catalogue sync beside
   it goes on. What the sync sent then was not handed on. The job's last step
   now completes the ledger (`allowance.complete`).
+- With the switch off, the page still said "First check is starting now" after
+  a watch was made, and "the worker is checking again" after a retry. It now
+  says the watch is saved and not being checked, and starts no worker.
 - The rule that a film leaves room to events of other films unread for longer
   had no test. Without it, with five dates of one film, the new show was never
   mailed.
@@ -150,12 +165,12 @@ of the films, since its test was added.
 
 ## Test results
 
-On `6d6d1c1`, 25 December 2026. Nothing left the machine: BookMyShow, Firestore
+On the last commit of 25 December 2026 that changes code. Nothing left the machine: BookMyShow, Firestore
 and mail are synthetic or local emulators.
 
 | Suite | Passed | Failed | Skipped |
 | --- | --- | --- | --- |
-| Main (`python -m pytest`) | 4,136 | 0 | 164 |
+| Main (`python -m pytest`) | 4,139 | 0 | 164 |
 | Worker candidate | 4,186 | 0 | 167 |
 | Firebase emulators (`npm test`) | 97 | 0 | 0 |
 | Browser (`TR_BROWSER_TESTS=1`) | 55 | 0 | 2 |
@@ -173,16 +188,43 @@ dependency audit are green; the app's dependency audit is red for Pillow only.
 | Five or more films at once | The catalogue's showtimes age while they run |
 | A show under an event that never held the screen | Found late: 7 minutes with one film, up to an hour with five dates of a large one |
 | GitHub starts a run late | A gap no code here can close; supervisor and watchdog restart and report it |
-| Pillow 13.0.0, CVE-2026-137940 | No fixed release. The flaw is in `ImageMath`, which neither this project nor Streamlit calls. The audit stays on, and red |
+| Pillow 13.0.0, CVE-2026-137940 | No fixed release. The flaw is in `ImageMath`, which neither this project nor Streamlit calls, and the app takes no image from anyone. 12.3.0 has dozens of flaws that 13.0.0 fixed, so 13.0.0 is the safest there is. The audit stays on, and red |
 
 ## Seen in production (read only)
 
-Main with PR 52 ran twice on 25 December: worker runs #1491 and #1492, both
-green. The store held 72 monitors and **none was running**, so there were no
-checks, and PR 52's five-minute behaviour is still not proven in production.
-The catalogue sync beside #1491 listed 28 films, sent 18 requests, had all 18
-answered, and left 110 of 111 event and date reads fresh.
-Merging this branch while nothing runs would stop only the catalogue.
+From the logs of the monitor runs of 12 to 25 December (#1303 to #1492).
+
+**72 monitors are stored and none is running, because each one has ended.** The
+worker reads those with status ACTIVE and there are none; the watchdog also
+reports none running, stale or unreadable. It is no fault of schedule, filter,
+configuration or deployment: a watch started on 24 December was picked up at
+once. In these runs no monitor reached its end time (`expired=0` throughout)
+and the number stored never fell. The last six watches left the
+running ones between two ticks, which only "Stop" in the app does:
+
+| Watch | Stopped (UTC) | Before that |
+| --- | --- | --- |
+| Avengers: Doomsday, ALLU Dolby | 14 December, 09:57 | alert sent at 09:44 |
+| Avengers: Doomsday, three watches | 14 December, 10:20 | failed checks (HTTP 429) |
+| Avengers: Doomsday, ALLU Dolby | 15 December, 09:44 | paused after HTTP 429 |
+| Miss Kaalika Missing, INOX | 24 December, 20:11 | alert sent at 20:07 |
+
+Why each of the older ones ended (stopped or past its end time) is in the store
+only, which was not read.
+
+**Alerts.** None can be sent while nothing is watched. The path itself worked
+last on 24 December: started 20:06, checked and mailed 20:07. That was before
+pull requests 51 and 52 were merged; there has been no check since, so their
+code, and the five-minute interval, are not proven in production.
+
+**Catalogue.** The last sync (run #1491, 25 December) listed 28 films, sent 18
+requests, had all 18 answered, and left 110 of 111 event and date reads fresh.
+It is needed only to choose films, theatres and dates for a new watch; a
+running watch reads its own.
+
+**Main still imitates browsers** (`curl_cffi`), and after a 401 or 403 tries
+again as another one, up to its retry limit. That breaks the owner's rules for
+this project. This branch has neither.
 
 ## Apps Scripts
 
@@ -206,13 +248,14 @@ Nothing here is permission to send a request. Each step needs the one before.
 
 **Before**
 
-- [ ] BookMyShow's written permission, or its terms allowing this, is on file.
+- [ ] BookMyShow's written permission is on file, or its terms allowing this,
+      and it says how a client that does not pose as a browser gets through.
 - [ ] The owner approves the pull request, with the adapter change.
 - [ ] `BOOKMYSHOW_APPROVED = True` in a reviewed change of one line.
 - [ ] All jobs of the Tests workflow are green on the commit to be merged.
 - [ ] The number of monitors and of history entries in the store is noted.
-- [ ] One ALLU Dolby watch runs at five minutes. (None runs now: the owner
-      resumes or creates it in the app.) No other monitor runs.
+- [ ] One new ALLU Dolby watch, for a film and dates still to come, runs at
+      five minutes. No old monitor is resumed, and no other runs.
 
 **First film: two worker runs in a row**
 

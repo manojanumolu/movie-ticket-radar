@@ -26,6 +26,7 @@ from typing import Callable
 
 from config import store
 from monitor import state
+from platforms import access
 
 #: Seconds between two on-demand checks of the same monitor by an ordinary
 #: account. Enough to stop a Retry button being hammered; short enough that
@@ -70,6 +71,13 @@ def _cooldown(uid: str, monitor_id: str) -> None:
         _last[(uid, monitor_id)] = now
 
 
+def _switched_on() -> None:
+    """While BookMyShow access is not approved a started worker checks
+    nothing, so none is started and nobody is told that one was."""
+    if not access.approved():
+        raise DispatchNotAllowed(access.PAUSED + ".")
+
+
 def check_now(monitor_id: str = "", *, force: bool = True) -> tuple[bool, str]:
     """Ask the worker to check now. Raises :class:`DispatchNotAllowed`."""
     scope = _scope()
@@ -80,6 +88,8 @@ def check_now(monitor_id: str = "", *, force: bool = True) -> tuple[bool, str]:
         owned = state.get_monitor(monitor_id)   # the store reads this person's own only
         if owned is None or not owned.is_running():
             raise DispatchNotAllowed("That isn't one of your running monitors.")
+    _switched_on()
+    if monitor_id:
         if not scope.admin:
             _cooldown(scope.uid, monitor_id)
     with store.dispatch_grant():
@@ -91,6 +101,7 @@ def refresh_catalogue(city: str) -> tuple[bool, str]:
     scope = _scope()
     if not scope.admin:
         raise DispatchNotAllowed("Only the admin account can refresh the catalogue.")
+    _switched_on()
     with store.dispatch_grant():
         return store.dispatch_workflow(CATALOGUE_WORKFLOW, {"city": city})
 

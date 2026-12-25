@@ -552,6 +552,8 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
     #    worker reads it from there; with the JSON store it is mirrored to
     #    the repo, and that commit is itself what starts the worker (the
     #    workflow listens for pushes to data/monitors.json).
+    paused = not access.approved()
+    start_now = start_now and not paused
     if start_now:
         monitor.first_check_requested_at = now_ist()
     # Saving, mirroring and asking the worker to start take a second or
@@ -606,7 +608,9 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
     where = (f"Watching **{monitor.movie.title}** across {len(targets)} theatre/format "
              f"combination(s), every {interval} minutes, until {fmt_datetime(until)}"
              + (f", shows on {monitor.date_range_label}" if monitor.date_range_label else "") + ".")
-    if started_by:
+    if paused:
+        flash("warning", f"Saved, but not being checked yet. {where} {access.NOTICE}")
+    elif started_by:
         flash("success", where + " First check is starting now.")
     elif start_now:
         flash("error", where + " PROBLEM: the first check could not be started — see the "
@@ -1090,6 +1094,9 @@ def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | Non
               "open Extend again if you want more time.")
         return
     until = fmt_datetime(result.until)
+    if not access.approved():
+        flash("warning", f"Extended by {_days(days)}, until {until} IST. {access.NOTICE}")
+        return
     if result.outcome == "extended":
         flash("success", f"Extended by {_days(days)} — now monitoring until {until} IST. "
               "It kept running: no restart, nothing else changed.")
@@ -1115,7 +1122,7 @@ def extend_panel(monitor: Monitor) -> None:
     options = list(EXTENSION_DAYS)
     with st.container(border=True, key=f"trcard_ext_{monitor.id}"):
         st.markdown(
-            f"**Status:** {'Active — checking now' if running else 'Finished (' + monitor.status.value.lower() + ')'}  \n"
+            f"**Status:** {('Active — checking now' if access.approved() else 'Active — checks paused') if running else 'Finished (' + monitor.status.value.lower() + ')'}  \n"
             f"**Current end time:** {fmt_datetime(monitor.monitor_until)} IST")
         days = st.radio("Extend by", options, index=0, horizontal=True, format_func=_days,
                         key=f"m_extdays_{monitor.id}")
@@ -1226,6 +1233,8 @@ def page_monitors(monitors, states) -> None:
     C.hero("My Monitors", "Everything you've asked us to watch.",
            "Active alerts first, then the ones that finished.")
     drain_flash()
+    if not access.approved():
+        st.warning(access.NOTICE)
     if not monitors:
         st.session_state[DELETE_ALL_KEY] = False
         C.empty_card()
@@ -1332,7 +1341,8 @@ def page_settings(settings) -> None:
         try:
             moment = now_ist()
             upcoming = schedule.next_sync(catalogue.load_catalogue().get("sync"), moment)
-            for kind, text in schedule.lines(upcoming, moment):
+            for kind, text in (schedule.lines(upcoming, moment) if access.approved()
+                               else [("info", "Next catalogue sync: none — " + access.PAUSED + ".")]):
                 C.status_line(kind, text)
         except Exception:  # noqa: BLE001 - a display aid must never break the Settings page
             C.status_line("info", "Next catalogue sync: not available right now.")

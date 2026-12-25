@@ -36,7 +36,7 @@ from monitor.allowance import CAP
 from monitor.ratelimit import is_rate_limited
 from monitor.models import Availability, Monitor
 from monitor.state import MonitorState
-from platforms import access, is_platform_url, platform_name
+from platforms import is_platform_url, platform_name
 from platforms.bookmyshow import is_bookmyshow_url
 from ui import radar
 from ui import components as C
@@ -75,7 +75,7 @@ def checks_now(monitor: Monitor, state: MonitorState, at, pace: int | None = Non
     """(text, css): what the checks are doing, from the record the page has
     already read. A wait for the request limit is not stored anywhere; it is
     concluded from ``pace`` (``reads.expected_minutes``) and worded so."""
-    if monitor.movie.platform == "bookmyshow" and not access.approved():
+    if C.checks_paused(monitor):
         return "Paused — BookMyShow access is not approved", "amber"
     if state.last_check_at is None:
         return "Waiting for the first check", "amber"
