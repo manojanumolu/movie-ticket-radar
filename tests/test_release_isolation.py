@@ -128,8 +128,9 @@ CATALOGUE_RECOVERY = ["monitor/refresh.py", "monitor/reads.py", "ui/catalogue_he
 #: (tests/test_worker_dependencies.py). No other pin changed.
 WORKER_WITHOUT_PAGE_PACKAGES = ["ci/requirements-worker.lock"]
 #: The switch that keeps every BookMyShow request off until access is approved,
-#: and the pages' requirements without the browser-imitating client (curl_cffi).
-ACCESS_SWITCH = ["platforms/access.py", "requirements.txt"]
+#: the pages' requirements without the browser-imitating client (curl_cffi), and
+#: the page's "check now", which starts no worker while requests are off.
+ACCESS_SWITCH = ["monitor/dispatch.py", "platforms/access.py", "requirements.txt"]
 
 
 def test_production_runtime_files_match_the_baseline():
