@@ -127,8 +127,9 @@ CATALOGUE_RECOVERY = ["monitor/refresh.py", "monitor/reads.py", "ui/catalogue_he
 #: no longer installed on the runner that holds the production credentials
 #: (tests/test_worker_dependencies.py). No other pin changed.
 WORKER_WITHOUT_PAGE_PACKAGES = ["ci/requirements-worker.lock"]
-#: The switch that keeps every BookMyShow request off until access is approved.
-ACCESS_SWITCH = ["platforms/access.py"]
+#: The switch that keeps every BookMyShow request off until access is approved,
+#: and the pages' requirements without the browser-imitating client (curl_cffi).
+ACCESS_SWITCH = ["platforms/access.py", "requirements.txt"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -141,7 +142,8 @@ def test_production_runtime_files_match_the_baseline():
                              + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR + HISTORICAL_ALERTS
                              + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD + TWO_MINUTE_INTERVAL
                              + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING
-                             + RUNNER_ALLOWANCE + CATALOGUE_RECOVERY + WORKER_WITHOUT_PAGE_PACKAGES + ACCESS_SWITCH), changed
+                             + RUNNER_ALLOWANCE + CATALOGUE_RECOVERY + WORKER_WITHOUT_PAGE_PACKAGES
+                             + ACCESS_SWITCH), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
