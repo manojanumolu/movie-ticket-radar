@@ -33,6 +33,7 @@ from config.seat_sections import VERIFIED_VENUES
 from config.timezone import fmt_datetime, fmt_time, now_ist
 from monitor import reads
 from monitor.allowance import CAP
+from monitor.ratelimit import is_rate_limited
 from monitor.models import Availability, Monitor
 from monitor.state import MonitorState
 from platforms import is_platform_url, platform_name
@@ -68,6 +69,24 @@ def _fact(label: str, value: str, cls: str = "", icon: str = "") -> str:
     ic = f'{C.icon(icon, 11, "currentColor", "1.9")}' if icon else ""
     return (f'<div class="tr-det-fact"><div class="k">{ic}{C.e(label)}</div>'
             f'<div class="v{" " + cls if cls else ""}">{C.e(value)}</div></div>')
+
+
+def checks_now(monitor: Monitor, state: MonitorState, at, pace: int | None = None) -> tuple[str, str]:
+    """(text, css): what the checks are doing, from the record the page has
+    already read. A wait for the request limit is not stored anywhere; it is
+    concluded from ``pace`` (``reads.expected_minutes``) and worded so."""
+    if state.last_check_at is None:
+        return "Waiting for the first check", "amber"
+    if state.consecutive_errors and is_rate_limited(state.last_error):
+        return "BookMyShow asked for a pause (HTTP 429) — availability unknown until it ends", "amber"
+    if state.consecutive_errors:
+        return "Availability unknown — the last check got no full answer", "amber"
+    waited = (at - state.last_check_at).total_seconds() / 60
+    if pace and monitor.interval_minutes + 1 < waited <= pace + monitor.interval_minutes:
+        return f"Probably waiting for the request limit — next about {max(1, round(pace - waited))} min from now", "amber"
+    if C.checks_overdue(monitor, state, at):
+        return "Delayed", "amber"
+    return "Normal", ""
 
 
 def _eyebrow(icon: str, text: str) -> str:
@@ -238,6 +257,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None =
           <div class="tr-det-facts">
             {_fact("Status", phase.label.capitalize(), icon="monitor")}
             {_fact("Check interval", f"Every {monitor.interval_minutes} min", icon="clock")}
+            {_fact("Checks", *checks_now(monitor, state, at, pace), icon="radar") if running and not too_large else ""}
             {_fact("Expected pace", f"About every {pace} min — BookMyShow limits requests", "amber", icon="clock") if pace and running and not too_large else ""}
             {_fact("Cannot be checked", f"One check needs {too_large} BookMyShow requests and a run may send {CAP}. Stop it and watch fewer show dates.", "amber", icon="clock") if too_large and running else ""}
             {_fact("Checks completed", checks, icon="check")}

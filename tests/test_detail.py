@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import re
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -147,3 +148,19 @@ def test_the_dialog_stylesheet_is_small_and_folds_on_a_phone():
     assert "@media (max-width: 768px)" in detail.CSS
     assert ".tr-det-grid { grid-template-columns:1fr; gap:12px; }" in detail.CSS
     assert "[class*=\"st-key-detail_\"] .stButton button" in __import__("ui.theme", fromlist=["CSS"]).CSS
+
+
+@pytest.mark.parametrize("minutes, error, pace, says", [
+    (2, "", None, "Normal"), (2, "", 17, "Normal"), (9, "", 17, "request limit — next about 8 min"),
+    (30, "", 17, "Delayed"), (2, "BookMyShow rate-limited the request (HTTP 429 (rate limited)).", None, "asked for a pause"),
+    (2, "2 other version(s) of this film are still to be read", None, "Availability unknown"),
+    (None, "", None, "Waiting for the first check")])
+def test_the_dialog_says_what_the_checks_are_doing(make_monitor, at, minutes, error, pace, says):
+    state = MonitorState()
+    if minutes is not None:
+        state.last_check_at = at - timedelta(minutes=minutes)
+        state.last_success_at = at - timedelta(minutes=minutes + (5 if error else 0))
+        state.last_error, state.consecutive_errors = error, int(bool(error))
+    page = detail.markup(make_monitor(interval=5, until=at + timedelta(hours=9)), state, at=at, pace=pace)
+    assert says in detail.checks_now(make_monitor(interval=5), state, at, pace)[0] and says in page
+    assert ("About every 17 min" in page) == bool(pace) and "Every 5 min" in page and "Last successful check" in page

@@ -83,7 +83,7 @@ run needs to start: 44 to 55 seconds in the production starts measured so far.
 | Tickets open in the Dolby event | read at every check | at most 5 min |
 | BookMyShow adds a new event | read alone at the next check, once the city list shows it | list every 5 min for the configured Doomsday watch, 15 for others, plus 5 |
 | The shows leave the Dolby event | "unknown", then every event is read | next check; one long gap can follow in that run (30 min in the test) |
-| The Dolby event is gone (404) | failed check, then every event is read | as above |
+| The Dolby event answers 404 | failed check, asked once more; after a second 404 every event is read | as above, plus 5 min |
 | One event does not answer | "unknown"; only that event is asked again | next check |
 | Little allowance left | Dolby event first; the rest is named as unread | next run |
 | **A Dolby show appears in another, already read event** | **not seen until the next run reads it** | **up to about 50 min** |
@@ -98,12 +98,14 @@ elsewhere since the run began.
 It can be shortened: reading the film's own event and its 3D event once more in
 the middle of the run cuts it to about 25 minutes for those two. That uses the
 last 2 requests, so the catalogue gets nothing while the monitor runs, and one
-failed request then delays a check. It is not built; it is the owner's choice.
+failed request then delays a check. It is not built: the owner accepted the longer
+time on 25 December 2026 and keeps the 2 requests.
 
 ## Catalogue and Firestore
 
-- The catalogue gets the 2 requests left beside one Doomsday watch (0 before).
-  That is not enough to keep it fresh: over four simulated days, 22 of 28 films
+- The catalogue may use what is left beside one Doomsday watch: **at most 2
+  requests, and none is promised.** Monitors, their retries and any other event
+  come first. Even 2 is too few to keep it fresh: over four simulated days, 22 of 28 films
   lacked their nearest date. The city list still refreshes.
 - The request ledger is a file on the runner, so this adds no Firestore
   documents. Five-minute checks that really happen do cost more than checks
@@ -120,9 +122,12 @@ the new plan: nothing for one Doomsday Dolby watch, 17 minutes for two dates, 8
 beside a one-event watch (measured: 5.0, 16.7 and 8.3). A check that could not
 read every event says so instead of blaming the connection.
 
-Not shown: that a check waits because the allowance is used, or because
-BookMyShow asked for a pause. Proposal, not built: one line in the details
-dialog, "Waiting: request limit" or "Waiting: BookMyShow pause until 14:20".
+One line, "Checks", was added to the details dialog: normal, waiting for the
+first check, probably waiting for the request limit, paused by BookMyShow (HTTP
+429), availability unknown, or delayed. It uses only the record the page has
+already read. Two limits: the wait for the request limit is concluded from the
+expected pace, because the worker does not store it, and the end of a
+BookMyShow pause is not shown, because that would take another read.
 
 ## Remaining risks
 

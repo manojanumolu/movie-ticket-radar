@@ -265,6 +265,28 @@ def test_an_event_replaced_by_a_new_one_is_followed(city):
     assert len(city.mails) == 2
 
 
+def test_one_404_from_the_dolby_event_costs_one_check(city):
+    """It read every event at every later check, and the run was used up."""
+    watch(city)
+    city.todo = [(12, lambda: city.answers.update({DOLBY: FakeResponse(404)})), (17, city.answers.clear),
+                 (22, lambda: city.shows[DOLBY].append(show()))]
+    run(city, 2)
+    assert set(gaps(city.minutes(city.start))[:9]) == {5.0} and city.per_runner[0] == 16
+    assert [m[0] for m in city.mails] == [25.0]
+
+
+@pytest.mark.parametrize("answer_", [FakeResponse(404), FakeResponse(503), FakeResponse(403),
+                                     FakeResponse(200, build_payload([]))])
+def test_tickets_already_mailed_are_not_forgotten_by_a_check_that_saw_less(city, answer_):
+    watch(city)
+    city.shows[DOLBY] = [show()]
+    known = []
+    city.todo = [(12, lambda: city.answers.update({DOLBY: answer_})), (17, city.answers.clear)]
+    city.todo += [(t, lambda: known.append(answer())) for t in (14, 16, 19, 21, 40)]
+    run(city, 3)
+    assert set(known) == {Availability.AVAILABLE} and len(city.mails) == 1
+
+
 def test_a_dolby_show_under_an_unexpected_event_is_found_by_the_next_runner_then_followed(city):
     """The blind spot: an event known, read and empty is read once a runner."""
     watch(city)

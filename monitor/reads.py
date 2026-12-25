@@ -212,7 +212,8 @@ def learn(group: SharedFetch, snapshot: Snapshot | None, seen: Mapping[str, Mapp
     answer as unread, so that no "not available" is concluded from it. That
     includes every other event when the shows a theatre had are no longer
     where they were: they may have moved, and the next check reads them all.
-    ``gone``: BookMyShow answered that the event asked does not exist."""
+    ``gone``: BookMyShow answered that the event asked does not exist. Said
+    twice, every other event is read again."""
     film = (group.whole or group).movie
     labels = _labels(film)
     if seen is None or film.platform != "bookmyshow" or not _named(labels):
@@ -221,7 +222,10 @@ def learn(group: SharedFetch, snapshot: Snapshot | None, seen: Mapping[str, Mapp
     if snapshot is None:
         if not gone or group.whole is None:
             return None, None
-        return None, {**record, "read": {}, "gone": sorted({*record.get("gone", ()), group.movie.event_code})}
+        code = group.movie.event_code
+        if code not in record.get("missing", ()):               # one 404 may be a slip: ask it once more
+            return None, {**record, "missing": sorted({*record.get("missing", ()), code})}
+        return None, {**record, "read": {}, "gone": sorted({*record.get("gone", ()), code})}
     if group.whole is not None:
         snapshot = _own_labels(group, snapshot)
 
@@ -241,6 +245,7 @@ def learn(group: SharedFetch, snapshot: Snapshot | None, seen: Mapping[str, Mapp
         read = {}
     read.update(dict.fromkeys(answered, at.isoformat()))
     record = {"read": read, "gone": record.get("gone", []),
+              "missing": sorted(set(record.get("missing", ())) - answered),
               "home": sorted((set(record.get("home", ())) - answered) | home),
               "had": sorted(has if answered == asked else had | has),
               "once": record.get("once", 0) + once,
