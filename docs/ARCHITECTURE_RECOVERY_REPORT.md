@@ -148,6 +148,22 @@ refusals, `Retry-After`, the switch, both limits, the hand-over, unread events,
 the order of the films. The tests caught thirteen, and the last one, the order
 of the films, since its test was added.
 
+## Test results
+
+On `6d6d1c1`, 25 December 2026. Nothing left the machine: BookMyShow, Firestore
+and mail are synthetic or local emulators.
+
+| Suite | Passed | Failed | Skipped |
+| --- | --- | --- | --- |
+| Main (`python -m pytest`) | 4,136 | 0 | 164 |
+| Worker candidate | 4,186 | 0 | 167 |
+| Firebase emulators (`npm test`) | 97 | 0 | 0 |
+| Browser (`TR_BROWSER_TESTS=1`) | 55 | 0 | 2 |
+
+The main suite skips what the other two rows or the Windows job run, and the
+opt-in measurements. GitHub: every job of the Tests workflow and the worker's
+dependency audit are green; the app's dependency audit is red for Pillow only.
+
 ## Risks
 
 | Risk | What happens |
