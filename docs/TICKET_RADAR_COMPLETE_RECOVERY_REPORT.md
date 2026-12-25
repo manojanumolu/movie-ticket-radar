@@ -243,6 +243,32 @@ Counted on the repository's fake Firestore [LOCAL]:
 Finished monitors are the largest multiplier: about 3 reads each per worker
 run. Deleting old ones lowers it.
 
+### Reads removed on 25 December 2026
+
+The figures above are from before this change. The worker no longer reads
+finished monitors: its start-up report counts them (one read), a check reads
+the state of the monitors it can check, and the search for state left behind
+by deleted monitors runs once a day instead of twice a segment. A look that
+has nothing to check asks Firestore whether the ACTIVE monitors are still the
+same ones, with the same end time, interval and check request (two counts, two
+reads), instead of reading each. Nothing stored was deleted or moved.
+
+Counted on the fake Firestore, 72 finished monitors, 5-minute monitors on one
+listing, a 50-minute segment that is not the day's first [LOCAL]. Checks and
+BookMyShow requests are the same before and after.
+
+| Running monitors | Reads before | Reads after | Writes |
+|---|---|---|---|
+| 0 (one short run) | 217 | 4 | 0 |
+| 1 | 491 | 134 | 20 |
+| 5 | 935 | 341 | 60 |
+| 10 | 1,490 | 501 | 110 |
+| 20 | 2,600 | 821 | 210 |
+
+The day's first segment adds two reads per finished monitor and one write.
+A monitor started in the app is still checked at the next 30-second look, also
+when another was stopped at the same moment and the total did not change.
+
 ## 17. Workflows
 
 - `tests.yml`: the functional jobs only. `dependency-audit.yml` (since the

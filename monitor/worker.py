@@ -51,12 +51,14 @@ from typing import Callable
 
 from config.store import MONITOR_WORKFLOW, REPO_ROOT, dispatch_workflow, running_in_actions
 from config.timezone import fmt_datetime, now_ist, parse_iso
-from monitor.checker import RunReport, run_once
+from monitor.checker import ActiveSnapshot, RunReport, run_once
 from monitor.models import Monitor
 from monitor.state import (
     DUE_TOLERANCE_SECONDS,
     MonitorState,
     backend_report,
+    count_monitors,
+    fetch_monitor,
     load_monitors,
     load_monitors_for_checking,
     load_state,
@@ -157,8 +159,21 @@ def preflight(*, in_actions: bool, monitor_id: str = "",
     # One read, so the segment's first decision is visible rather than
     # inferred from the fact that it exited. Deliberately not cached: the
     # worker has no Streamlit session and must see every tick's writes.
+    # On Firestore only the ACTIVE monitors are read; the finished ones are
+    # counted (one billed read), not fetched — they are kept for ever, and
+    # reading them all at every start was most of an idle day's quota.
+    total = None
+    requested = None
     try:
-        monitors = load_monitors()
+        if report.name == "firestore":
+            monitors = load_monitors_for_checking()
+            total = count_monitors()
+            if monitor_id:
+                requested = next((m for m in monitors if m.id == monitor_id), None) or fetch_monitor(monitor_id)
+        else:
+            monitors = load_monitors()
+            total = len(monitors)
+            requested = next((m for m in monitors if m.id == monitor_id), None) if monitor_id else None
     except Exception as exc:  # noqa: BLE001 - a report, not a gate
         # This read only feeds the lines below. The store being unreachable
         # for a moment is the first tick's to deal with (it retries, and the
@@ -169,11 +184,10 @@ def preflight(*, in_actions: bool, monitor_id: str = "",
         return report.name, []
     at = at or now_ist()
     running = [m for m in monitors if m.is_running(at)]
-    print(f"[worker] monitor_count={len(monitors)}")
+    print(f"[worker] monitor_count={total}")
     print(f"[worker] running_monitor_count={len(running)}")
     print(f"[worker] requested_monitor_id={monitor_id[:8] if monitor_id else ''}")
 
-    requested = next((m for m in monitors if m.id == monitor_id), None) if monitor_id else None
     print(f"[worker] requested_monitor_found={_yn(requested is not None)}")
     print(f"[worker] requested_monitor_status="
           f"{requested.status.value if requested is not None else 'N/A'}")
@@ -1043,6 +1057,7 @@ def run_loop(
 
     first = True
     known_state: dict[str, MonitorState] | None = None
+    known_active: ActiveSnapshot | None = None
     #: State records a tick changed but could not save (``run_once``): held
     #: here, in this process, and handed to the next tick so that nobody is
     #: emailed or checked twice while the store is failing.
@@ -1090,6 +1105,7 @@ def run_loop(
                     # nothing is due skip the state read. Never carried across
                     # segments.
                     known_state=known_state,
+                    known_active=known_active,
                     carry=carry,
                     dry_run=dry_run,
                     align_before=align_before,
@@ -1106,6 +1122,7 @@ def run_loop(
                 # The in-memory copy can no longer be assumed to be what the
                 # store holds: the next tick reads state afresh.
                 known_state = None
+                known_active = None
                 print(f"::warning::worker tick {loop.ticks} failed ({describe_failure(exc)}); "
                       f"{len(carry)} unsaved state record(s) kept in memory — the segment continues",
                       flush=True)
@@ -1131,6 +1148,7 @@ def run_loop(
 
             failures_in_a_row = permanent_in_a_row = 0
             known_state = report.state
+            known_active = report.active
             loop.ticks += 1
             loop.reports.append(report)
             first = False

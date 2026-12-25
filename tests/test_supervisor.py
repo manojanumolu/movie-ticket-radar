@@ -282,6 +282,19 @@ def test_a_missing_successor_is_dispatched_after_the_grace_period():
     assert world.dispatches[0] - T0 >= sup.GRACE
 
 
+@pytest.mark.parametrize("ending", ["failure", "cancelled", "timed_out"])
+def test_a_run_that_ended_badly_without_a_successor_is_replaced_once(ending):
+    """A lost runner ends as ``failure``; a cancelled or timed-out job as
+    named. None started a successor. A second supervisor for the same run (the
+    last step's dispatch was accepted although it looked refused) adds none."""
+    world = World()
+    world.pred["conclusion"] = ending
+    world.recovery_that_checks()
+    assert world.supervise().verdict == "recovered" and len(world.dispatches) == 1
+    assert world.supervise().recoveries == 0 and len(world.dispatches) == 1
+    assert world.issues == []
+
+
 def test_a_successor_that_fails_before_its_first_check_is_replaced():
     world = World()
     world.successor(start_after=timedelta(seconds=30), conclusion_after=timedelta(minutes=1, seconds=30),
@@ -440,6 +453,26 @@ def test_every_worker_run_on_main_starts_the_supervisor_whatever_its_outcome():
     assert "monitor-supervisor.yml/dispatches" in last["run"] and "${GITHUB_RUN_ID}" in last["run"]
     assert "uses" not in last and "python" not in last["run"]          # no dependency on the job's setup
     assert steps[-2]["name"] == "Commit state"                         # after the publication step
+
+
+def test_a_lost_runner_still_gets_a_supervisor():
+    """The last step above never runs on a runner GitHub loses. A second job
+    starts the supervisor then, and only then: skipped after a normal run.
+    Seen on GitHub itself on 25 Dec with this job graph (PR #51): skipped after
+    a success, a failure and a timeout, whose last step still runs."""
+    jobs = yaml.safe_load((WF / "bookmyshow-monitor.yml").read_text())["jobs"]
+    assert set(jobs) == {"check", "supervise-lost-run"}
+    assert jobs["check"]["outputs"] == {"supervised": "${{ steps.supervise.outputs.dispatched }}"}
+    last = jobs["check"]["steps"][-1]
+    assert last["id"] == "supervise"
+    # The output is written only after GitHub accepted the dispatch.
+    assert last["run"].index("; then") < last["run"].index('dispatched=true" >> "$GITHUB_OUTPUT"')
+    guard = jobs["supervise-lost-run"]
+    assert guard["needs"] == "check" and "environment" not in guard and guard["permissions"] == {"actions": "write"}
+    assert guard["if"] == ("${{ always() && github.ref == 'refs/heads/main' "
+                           "&& needs.check.outputs.supervised != 'true' }}")
+    (step,) = guard["steps"]
+    assert "monitor-supervisor.yml/dispatches" in step["run"] and "${GITHUB_RUN_ID}" in step["run"]
 
 
 def test_the_supervisor_workflow_is_its_own_queue_with_narrow_rights():

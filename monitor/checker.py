@@ -40,6 +40,7 @@ from datetime import datetime, timedelta
 from typing import Callable
 
 from config import readonly
+from config.firestore import FirestoreError
 from config.timezone import fmt_time, now_ist
 from monitor.changes import Change, apply_outcome, detect_changes, mark_notified
 from monitor.discovery import DiscoveryReport, discover_siblings, pin_stored_identity, watch_identity
@@ -78,6 +79,20 @@ from platforms.base import PlatformBlocked, PlatformError, PlatformRateLimited
 MAX_ALIGNMENT_WAIT = timedelta(seconds=60)
 
 
+#: The longest a segment goes without reading the ACTIVE monitors themselves
+#: (``_unchanged_monitors``).
+ACTIVE_REREAD_EVERY = timedelta(minutes=5)
+
+
+@dataclass(frozen=True)
+class ActiveSnapshot:
+    """The ACTIVE monitors exactly as one tick read them, before the policy
+    normalized anything, and when."""
+
+    monitors: tuple[Monitor, ...]
+    read_at: datetime
+
+
 @dataclass
 class RunReport:
     """What one worker tick did — printed to the Actions log and asserted in tests."""
@@ -103,8 +118,11 @@ class RunReport:
     #: tick only; the next tick reads afresh.
     monitors: list[Monitor] = field(default_factory=list)
     state: dict[str, MonitorState] = field(default_factory=dict)
-    #: True when this tick decided from ``known_state`` that nothing was due
-    #: and read no state document at all (see ``run_once``).
+    #: What the next tick may reuse while the ACTIVE monitors stay the same
+    #: (``_unchanged_monitors``). None: it must read them.
+    active: ActiveSnapshot | None = None
+    #: True when this tick reused ``known_state``: it read no state document,
+    #: or only those of the monitors that were due (see ``run_once``).
     state_read_skipped: bool = False
     #: Monitor id → why ``monitor.policy`` refused it this tick. A refused
     #: monitor is never checked, never emailed, and never keeps a segment
@@ -1032,7 +1050,8 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
              mirror: bool = False, notifier=None,
              known_state: dict[str, MonitorState] | None = None,
              carry: dict[str, MonitorState] | None = None,
-             dry_run: bool = False, align_before: datetime | None = None) -> RunReport:
+             dry_run: bool = False, align_before: datetime | None = None,
+             known_active: ActiveSnapshot | None = None) -> RunReport:
     """Check every monitor that is due (see :func:`_run_once`).
 
     A segment passes ``align_before`` to use exact due times and allow a
@@ -1051,7 +1070,8 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
     """
     if not dry_run:
         return _run_once(at=at, force=force, monitor_id=monitor_id, mirror=mirror, notifier=notifier,
-                         known_state=known_state, carry=carry, dry_run=False, align_before=align_before)
+                         known_state=known_state, carry=carry, dry_run=False, align_before=align_before,
+                         known_active=known_active)
     with readonly.read_only():
         return _run_once(at=at, force=force, monitor_id=monitor_id, mirror=False,
                          notifier=_no_mail_in_a_dry_run, known_state=known_state, carry=None,
@@ -1061,7 +1081,8 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
 def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool, notifier,
               known_state: dict[str, MonitorState] | None,
               carry: dict[str, MonitorState] | None, dry_run: bool,
-              align_before: datetime | None = None) -> RunReport:
+              align_before: datetime | None = None,
+              known_active: ActiveSnapshot | None = None) -> RunReport:
     """Check every monitor that is due. This is what the workflow calls.
 
     ``mirror`` is False by default because inside Actions the workflow makes
@@ -1076,9 +1097,13 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     it and none is due, this tick reads no state document: nothing would be
     checked, so nothing would be written. Anything else — a monitor that is
     new, extended, due, or was never checked; a forced tick; a tick for a
-    named monitor — reads the collection exactly as before. Monitors are
-    read every tick regardless, so a monitor stopped or created in the app
-    is seen at once and expiry runs as it always has.
+    named monitor — reads the state it needs. A monitor stopped or created
+    in the app is noticed every tick (``known_active``), and expiry runs as
+    it always has.
+
+    ``known_active`` is what the previous tick read of the monitors. A tick
+    with nothing to check asks Firestore only whether they are still the same
+    and reuses it if so; see :func:`_unchanged_monitors`.
 
     ``carry`` is the segment's memory of state records a previous tick
     changed but could not save (the store was failing). They are laid over
@@ -1115,7 +1140,13 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         stored, newly_expired = load_monitors_for_checking(), []
         report.would_expire = [m.id for m in stored if m.status.is_running and m.is_expired(at)]
     else:
-        stored, newly_expired = expire_due_monitors(load_monitors_for_checking(), at=at, mirror=mirror)
+        stored = None if force or monitor_id or carry else _unchanged_monitors(
+            known_active, known_state, at, exact=align_before is not None)
+        if stored is None:
+            stored = load_monitors_for_checking()
+            known_active = ActiveSnapshot(tuple(copy.deepcopy(stored)), at)
+        report.active = known_active
+        stored, newly_expired = expire_due_monitors(stored, at=at, mirror=mirror)
     report.expired = [m.id for m in newly_expired]
 
     # The worker is a security boundary of its own: a stored monitor is
@@ -1138,14 +1169,13 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         # The whole list: the JSON store rewrites its file from what it is
         # given, so a subset would drop every other monitor.
         save_monitors(stored, mirror=mirror, changed=screened.clamped)
+        report.active = None                     # the store holds something newer now
     monitors = screened.eligible
 
     def is_due(monitor: Monitor, current: MonitorState) -> bool:
-        if align_before is None:
-            return current.is_due(monitor.interval_minutes, at)
-        deadline = current.next_check_at(monitor.interval_minutes)
-        return deadline is None or deadline <= at
+        return _is_due(monitor, current, at, exact=align_before is not None)
 
+    sweeping = False
     confirmed_hold = ratelimit.current_hold(at)
     if known_state is not None and confirmed_hold is not None and not force and not monitor_id:
         state = known_state
@@ -1156,20 +1186,23 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     ):
         state = known_state
         report.state_read_skipped = True
-    elif (known_state is not None and backend_name() == "firestore" and not force and not monitor_id
-          and (_orphan_swept_at is not None and
-               _monotonic() - _orphan_swept_at < ORPHAN_SWEEP_EVERY.total_seconds())):
-        # Refresh only watches that are due. The guarded state write still
-        # checks the live monitor definition before any consequential action.
-        from monitor.state import load_states_for
-
-        state = dict(known_state)
-        due_ids = [m.id for m in monitors if m.is_running(at) and
-                   (m.id not in state or is_due(m, state[m.id]))]
-        state.update(load_states_for(due_ids))
-        report.state_read_skipped = True
     else:
-        state = load_state()
+        sweeping = not dry_run and _sweep_due(at)
+        if sweeping or backend_name() != "firestore":
+            state = load_state()
+        else:
+            # Only the records of monitors that can be checked: a finished
+            # monitor's is kept for its owner and never needed here. Of those,
+            # only the due ones when this process already holds the rest. The
+            # guarded state write still checks the live monitor definition
+            # before any consequential action.
+            from monitor.state import load_states_for
+
+            reuse = known_state is not None and not force and not monitor_id
+            state = dict(known_state) if reuse else {}
+            state.update(load_states_for([m.id for m in monitors if m.is_running(at) and
+                                          (m.id not in state or is_due(m, state[m.id]))]))
+            report.state_read_skipped = reuse
     if carry:
         # Records an earlier tick could not save: newer than the store's —
         # for the monitors still being checked. One stopped or deleted in
@@ -1179,7 +1212,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             carry.pop(stale)
         state.update(carry)
     dirty = bool(newly_expired) or bool(carry)
-    if not dry_run and not report.state_read_skipped:
+    if sweeping:
         _sweep_orphans(state, {m.id for m in stored}, carry, report)
     running: list[Monitor] = []
     due: list[Monitor] = []
@@ -1385,6 +1418,10 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         if carry is not None:
             carry.clear()
 
+    if report.active is not None:
+        held = {m.id: m.movie.variants for m in report.active.monitors}
+        if any(m.movie.variants != held.get(m.id) for m in stored):
+            report.active = None                 # discovery added a sibling event
     report.monitors = monitors
     report.state = state
     print(f"[checker] {report.summary()}")
@@ -1632,10 +1669,91 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
     return True
 
 
-#: How often a process looks for state documents whose monitor is gone.
-ORPHAN_SWEEP_EVERY = timedelta(minutes=30)
-#: Monotonic time of this process's last orphan sweep (None: not yet).
+#: How often the state of deleted monitors is looked for. The app removes a
+#: monitor's state itself when it deletes one; this only catches what it could
+#: not. It is the one job that reads every stored state record, so on
+#: Firestore it runs once a day (``worker_runtime/orphan_sweep`` remembers it
+#: between runners), not once a segment.
+ORPHAN_SWEEP_EVERY = timedelta(days=1)
+#: How soon a process looks again whether a sweep is due.
+ORPHAN_SWEEP_RECHECK = timedelta(minutes=30)
+ORPHAN_SWEEP_DOC = "orphan_sweep"
+#: Monotonic time of this process's last look (None: not yet).
 _orphan_swept_at: float | None = None
+
+
+def _is_due(monitor: Monitor, current: MonitorState, at: datetime, *, exact: bool) -> bool:
+    if not exact:
+        return current.is_due(monitor.interval_minutes, at)
+    deadline = current.next_check_at(monitor.interval_minutes)
+    return deadline is None or deadline <= at
+
+
+def _unchanged_monitors(known: ActiveSnapshot | None, known_state: dict[str, MonitorState] | None,
+                        at: datetime, *, exact: bool) -> list[Monitor] | None:
+    """The previous read of the ACTIVE monitors, when this tick may use it
+    again; None when it has to read them.
+
+    A segment looks every thirty seconds so that a monitor created in the app
+    is checked at once. Fetching every monitor each time cost one billed read
+    per monitor per look. Asking whether they are still the same ones,
+    unchanged, costs two in all (:meth:`_FirestoreStore.active_unchanged`),
+    so it is worth asking from three monitors up.
+
+    Used only for a tick that will check nothing: each running monitor's
+    state is known and none is due, or BookMyShow's pause is in force. A tick
+    that checks always reads the monitors themselves, so no check, alert or
+    expiry rests on an old copy. A monitor created, resumed, stopped, deleted,
+    extended or asked to check now is seen by this very look, whatever else
+    changed with it. ``ACTIVE_REREAD_EVERY`` is only a backstop for a record
+    edited outside the app.
+    """
+    if (known is None or known_state is None or len(known.monitors) < 3 or backend_name() != "firestore"
+            or not timedelta(0) <= at - known.read_at < ACTIVE_REREAD_EVERY):
+        return None
+    if any(not m.is_running(at) for m in known.monitors):
+        return None                              # one to mark EXPIRED, or expired by us
+    if ratelimit.current_hold(at) is None and any(
+            m.id not in known_state or _is_due(m, known_state[m.id], at, exact=exact) for m in known.monitors):
+        return None
+    from monitor.state import active_unchanged
+
+    try:
+        if not active_unchanged(list(known.monitors)):
+            return None
+    except FirestoreError as exc:
+        if exc.status != 400:
+            raise                                # the store is failing: a failed tick, as for any read
+        # Firestore will not answer the question: read the monitors, as before.
+        print(f"[checker] ACTIVE monitors read in full: the count was refused ({exc.reason or exc.status})",
+              flush=True)
+        return None
+    return copy.deepcopy(list(known.monitors))
+
+
+def _sweep_due(at: datetime) -> bool:
+    """Is it time to look for orphaned state? Never raises: a store that
+    cannot say is asked again later, and monitoring goes on."""
+    global _orphan_swept_at
+    now = _monotonic()
+    if _orphan_swept_at is not None and now - _orphan_swept_at < ORPHAN_SWEEP_RECHECK.total_seconds():
+        return False
+    if backend_name() != "firestore":
+        return True
+    from monitor.state import load_worker_doc
+
+    _orphan_swept_at = now
+    try:
+        last = (load_worker_doc(ORPHAN_SWEEP_DOC) or {}).get("swept_at")
+    except Exception as exc:  # noqa: BLE001 - housekeeping never stops a check
+        print(f"::warning::the last orphan sweep could not be read ({type(exc).__name__}); asked again later",
+              flush=True)
+        return False
+    try:
+        since = at - datetime.fromisoformat(last)
+    except (TypeError, ValueError):
+        return True                              # never swept, or an unreadable record
+    return not timedelta(0) <= since < ORPHAN_SWEEP_EVERY
 
 
 def _sweep_orphans(state: dict[str, MonitorState], live_ids: set[str],
@@ -1648,22 +1766,18 @@ def _sweep_orphans(state: dict[str, MonitorState], live_ids: set[str],
     are candidates too); :func:`monitor.state.sweep_orphan_states` deletes a
     record only after proving, in the same transaction, that its monitor
     document is absent, so a monitor that exists never loses its state.
-    At most once every :data:`ORPHAN_SWEEP_EVERY` per process (each segment
-    and each single pass sweeps once at its start). Never raises.
+    Called when :func:`_sweep_due` says so. Never raises.
     """
     global _orphan_swept_at
-    now = _monotonic()
-    if _orphan_swept_at is not None and now - _orphan_swept_at < ORPHAN_SWEEP_EVERY.total_seconds():
-        return
     candidates = sorted(mid for mid, ms in state.items()
                         if mid not in live_ids and ms.loaded_as is not None)
-    _orphan_swept_at = now
-    if not candidates:
-        return
-    from monitor.state import sweep_orphan_states
+    _orphan_swept_at = _monotonic()
+    from monitor.state import save_worker_doc, sweep_orphan_states
 
     try:
-        swept = sweep_orphan_states(candidates)
+        swept = sweep_orphan_states(candidates) if candidates else []
+        if backend_name() == "firestore":
+            save_worker_doc(ORPHAN_SWEEP_DOC, {"swept_at": report.started_at.isoformat()})
     except Exception as exc:  # noqa: BLE001 - retried by the next sweep
         # Retried by the next sweep (this process's next interval, or the
         # next segment): the records are inert meanwhile — nothing writes a

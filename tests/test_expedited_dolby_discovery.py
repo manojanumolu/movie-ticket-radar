@@ -59,6 +59,7 @@ from monitor.state import (
 )
 from platforms.base import PlatformBlocked
 from tests.conftest import FakeResponse, build_payload, build_quickbook
+from tests.test_isolation import matches
 
 # ── The film as BookMyShow lists it in production (29 Nov 2026) ──────────
 DOOMSDAY = "ET00439706"
@@ -630,21 +631,17 @@ class VersionedFirestore:
                 return 404, {"error": {"code": 404, "message": "not found", "status": "NOT_FOUND"}}
             return 200, {"name": f"{ROOT}{path}", "updateTime": self.versions[key],
                          "fields": {k: fs.encode(v, field=k) for k, v in self.docs[key].items()}}
-        if path == ":runQuery":
-            q = body["structuredQuery"]
+        if path in (":runQuery", ":runAggregationQuery"):
+            q = body.get("structuredAggregationQuery", body)["structuredQuery"]
             where = q.get("where") or {}
-            filters = ([where["fieldFilter"]] if "fieldFilter" in where else
-                       [f["fieldFilter"] for f in where.get("compositeFilter", {}).get("filters", [])])
-            id_from = next((f["value"]["referenceValue"].rsplit("/", 1)[-1] for f in filters
-                            if f["field"]["fieldPath"] == "__name__"), "")
-            equals = {f["field"]["fieldPath"]: fs.decode(f["value"]) for f in filters
-                      if f["field"]["fieldPath"] != "__name__"}
             collection = q["from"][0]["collectionId"]
-            return 200, [{"document": {"name": f"{ROOT}/{c}/{d}",
-                                       "fields": {k: fs.encode(v, field=k) for k, v in fields.items()}}}
-                         for (c, d), fields in self.docs.items()
-                         if c == collection and d >= id_from
-                         and all(fields.get(k) == v for k, v in equals.items())]
+            rows = [{"document": {"name": f"{ROOT}/{c}/{d}",
+                                  "fields": {k: fs.encode(v, field=k) for k, v in fields.items()}}}
+                    for (c, d), fields in self.docs.items()
+                    if c == collection and matches(where, d, fields)]
+            if path == ":runAggregationQuery":
+                return 200, [{"result": {"aggregateFields": {"n": {"integerValue": str(len(rows))}}}}]
+            return 200, rows
         if path == ":beginTransaction":
             self._tx_counter = getattr(self, "_tx_counter", 0) + 1
             tx = f"tx-{self._tx_counter}"

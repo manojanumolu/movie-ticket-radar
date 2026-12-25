@@ -82,7 +82,7 @@ def _without_request_runner(current: bytes) -> bytes:
 
 
 def test_the_request_runner_gets_the_gate_credential_and_nothing_else():
-    [job] = load("bookmyshow-monitor.yml")["jobs"].values()
+    job = load("bookmyshow-monitor.yml")["jobs"]["check"]
     [start] = [s for s in job["steps"] if s.get("name") == "Start requested BookMyShow work"]
     assert set(start["env"]) == {"FIREBASE_PROJECT_ID", "FIREBASE_SERVICE_ACCOUNT", "TZ"}     # no mail, no token
     assert "tools/bms_requests.py serve" in start["run"] and "${{" not in start["run"]
@@ -90,15 +90,25 @@ def test_the_request_runner_gets_the_gate_credential_and_nothing_else():
     assert "env" not in finish and finish["continue-on-error"] is True
 
 
+SUPERVISED_OUTPUT = b"""    outputs:
+      supervised: ${{ steps.supervise.outputs.dispatched }}
+
+"""
+
+
 def test_the_monitor_workflow_is_the_proven_baseline_segment_loop():
     """Keep the production triggers, setup and segment execution identical."""
     baseline = subprocess.check_output(
         ["git", "show", "1f4650104bc153a8bab794ddd82d55da8cb86e70:.github/workflows/bookmyshow-monitor.yml"],
         cwd=ROOT)
-    # The two authorized differences are event-file monitor ID handling and
-    # the final Git publication step. Everything before publication is fixed.
+    # The authorized differences are event-file monitor ID handling, the
+    # output naming whether the supervisor was started (for the job that covers
+    # a lost runner, tests/test_supervisor.py) and the final Git publication
+    # step. Everything else before publication is fixed.
     publication = b"      - name: Commit state\n"
     current = _without_request_runner((WORKFLOWS / "bookmyshow-monitor.yml").read_text(encoding="utf-8").encode())
+    assert current.count(SUPERVISED_OUTPUT) == 1
+    current = current.replace(SUPERVISED_OUTPUT, b"")
     assert publication in current and publication in baseline
     assert current.split(publication, 1)[0] == baseline.replace(
         MONITOR_ID_IN_ENV_BASELINE, MONITOR_ID_FROM_EVENT).replace(
@@ -106,7 +116,7 @@ def test_the_monitor_workflow_is_the_proven_baseline_segment_loop():
     wf = load("bookmyshow-monitor.yml")
     assert wf["concurrency"] == {"group": "bookmyshow-monitor", "cancel-in-progress": False}
     assert wf["permissions"] == {"contents": "write", "actions": "write", "issues": "write"}
-    [job] = wf["jobs"].values()
+    job = wf["jobs"]["check"]
     assert job["environment"] == "production"
     [run] = [s for s in job["steps"] if "run_monitor.py" in s.get("run", "")]
     assert "python run_monitor.py --loop --max-minutes 50 --poll-seconds 30" in run["run"]

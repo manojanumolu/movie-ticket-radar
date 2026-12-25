@@ -376,7 +376,7 @@ def test_10e_the_request_push_never_stores_the_token(world, monkeypatch):
 
 
 def test_10b_only_the_worker_job_holds_the_gate_credential_and_its_runner_gets_no_mail_secret():
-    [job] = _load("bookmyshow-monitor.yml")["jobs"].values()
+    job = _load("bookmyshow-monitor.yml")["jobs"]["check"]
     assert job["environment"] == "production"
     holders = [s["name"] for s in job["steps"] if "FIREBASE_SERVICE_ACCOUNT" in (s.get("env") or {})]
     assert holders == ["Start requested BookMyShow work", "Run monitor segment"]

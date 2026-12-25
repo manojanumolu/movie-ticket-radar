@@ -146,3 +146,162 @@ def test_the_recent_history_range_is_allowed_by_the_rules_and_reads_only_recent_
                                                         "at": to_iso(at), "owner_uid": ADMIN["uid"]})
     state_mod.invalidate_cache()
     assert [h["message"] for h in state_mod.load_history()] == ["1"]
+
+
+def test_the_worker_counts_monitors_and_reads_only_the_active_ones(signed_in_admin):
+    """The aggregation query, answered by Firestore itself rather than the
+    in-memory fake: what the worker's start-up report and idle ticks rely on."""
+    publish(repository_rules())
+    running, finished = allu_dolby(5), allu_dolby(5)
+    for monitor in (running, finished):
+        state_mod.upsert_monitor(monitor, mirror=False)
+    state_mod.stop_monitor(finished.id, mirror=False)
+    worker = state_mod._FirestoreStore(fs.FirestoreClient(PROJECT, lambda: "owner", transport=transport), uid=None)
+    assert (worker.count_monitors(), worker.count_monitors(active=True)) == (2, 1)
+    assert [m.id for m in worker.load_monitors_for_checking()] == [running.id]
+    assert stored(finished.id)["status"] == "STOPPED"                     # kept, only not read
+    # An account may count its own monitors and nobody else's.
+    assert state_mod.count_monitors() == 2
+    account = fs.FirestoreClient(PROJECT, lambda: id_token(ADMIN, admin=True), transport=transport)
+    with pytest.raises(fs.FirestoreError) as refused:
+        account.count("monitors")
+    assert refused.value.status == 403
+
+
+def test_an_orphan_is_swept_and_the_day_recorded(signed_in_admin, monkeypatch):
+    from monitor import checker
+
+    publish(repository_rules())
+    worker = fs.FirestoreClient(PROJECT, lambda: "owner", transport=transport)
+    finished = allu_dolby(5)
+    state_mod.upsert_monitor(finished, mirror=False)
+    state_mod.stop_monitor(finished.id, mirror=False)
+    record = {**state_mod.MonitorState(check_count=3).to_dict(), fs.OWNER: ADMIN["uid"]}
+    for monitor_id in (finished.id, "0123456789ab"):
+        worker.set("monitor_state", monitor_id, record)
+    store = state_mod._FirestoreStore(worker, uid=None)
+    monkeypatch.setattr(state_mod, "_backend", lambda: store)
+    at = now_ist()
+
+    assert checker.run_once(at=at, notifier=lambda m, c: None).orphans_swept == ["0123456789ab"]
+    assert worker.get("monitor_state", finished.id)["check_count"] == 3
+    assert worker.get("worker_runtime", "orphan_sweep") == {"swept_at": at.isoformat()}
+    checker._orphan_swept_at = None                                        # the next runner
+    worker.set("monitor_state", "0123456789ab", record)
+    assert checker.run_once(at=at + timedelta(hours=1), notifier=lambda m, c: None).orphans_swept == []
+
+
+def _worker_store():
+    return state_mod._FirestoreStore(fs.FirestoreClient(PROJECT, lambda: "owner", transport=transport), uid=None)
+
+
+def test_firestore_itself_tells_a_swap_and_a_change_from_no_change(signed_in_admin):
+    """``active_unchanged`` as Firestore evaluates it, on documents the app
+    wrote and with more monitors than one query's alternatives."""
+    publish(repository_rules())
+    worker = _worker_store()
+    for i in range(33):
+        monitor = allu_dolby(5)
+        monitor.id = f"{i:012x}"
+        if i % 2:
+            monitor.first_check_requested_at = now_ist()
+        worker.client.set("monitors", monitor.id, {**monitor.to_dict(), fs.OWNER: f"uid-{i}"})
+    held = worker.load_monitors_for_checking()
+    assert len(held) == 33 and worker.active_unchanged(held)
+
+    def changed(monitor_id, **fields):
+        before = worker.client.get("monitors", monitor_id)
+        worker.client.set("monitors", monitor_id, {**before, **fields})
+        seen = not worker.active_unchanged(held)
+        worker.client.set("monitors", monitor_id, before)
+        assert worker.active_unchanged(held)
+        return seen
+
+    for monitor_id in ("000000000000", "000000000001", "000000000020"):       # the last is in the second query
+        assert changed(monitor_id, monitor_until=(now_ist() + timedelta(days=3)).isoformat())
+        assert changed(monitor_id, interval_minutes=2)
+        assert changed(monitor_id, first_check_requested_at=(now_ist() + timedelta(seconds=1)).isoformat())
+    # One stopped and another started: the number is the same.
+    new = allu_dolby(5)
+    worker.client.set("monitors", new.id, {**new.to_dict(), fs.OWNER: "uid-new"})
+    assert not worker.active_unchanged(held)                                   # one more
+    worker.client.set("monitors", held[0].id, {**worker.client.get("monitors", held[0].id), "status": "STOPPED"})
+    assert worker.count_monitors(active=True) == len(held) and not worker.active_unchanged(held)
+
+
+def test_a_monitor_saved_or_stopped_during_the_sweep_keeps_its_state(signed_in_admin, monkeypatch):
+    """People create and stop monitors while the daily sweep is between its
+    reads and its delete. Only the state of the monitor that is really gone
+    may go; monitors and history are never touched."""
+    publish(repository_rules())
+    store = _worker_store()
+    worker = store.client
+    record = {**state_mod.MonitorState(check_count=3).to_dict(), fs.OWNER: ADMIN["uid"]}
+    running, finished, back = allu_dolby(5), allu_dolby(5), allu_dolby(5)
+    for monitor in (running, finished):
+        state_mod.upsert_monitor(monitor, mirror=False)
+    state_mod.stop_monitor(finished.id, mirror=False)
+    gone = "0123456789ab"
+    for monitor_id in (running.id, finished.id, back.id, gone):
+        worker.set("monitor_state", monitor_id, record)
+    worker.set("history", "20261225T000000-old", {"monitor_id": gone, "message": "kept", "owner_uid": ADMIN["uid"]})
+    history = worker.query("history")
+
+    real, acted = worker.begin_transaction, []
+
+    def begin():
+        # The candidates are chosen; now the app saves one of them again and
+        # stops the running one, before this transaction looks.
+        if not acted:
+            acted.append(worker.set("monitors", back.id, {**back.to_dict(), fs.OWNER: ADMIN["uid"]}))
+            worker.set("monitors", running.id, {**worker.get("monitors", running.id), "status": "STOPPED"})
+        return real()
+
+    monkeypatch.setattr(worker, "begin_transaction", begin)
+    assert store.sweep_orphan_states([finished.id, back.id, running.id, gone]) == [gone]
+    assert set(worker.query("monitor_state")) == {running.id, finished.id, back.id}
+    assert set(worker.query("monitors")) == {running.id, finished.id, back.id}
+    assert worker.query("history") == history
+
+
+def test_a_monitor_saved_after_the_sweep_looked_is_not_undone(signed_in_admin, monkeypatch):
+    """Saved between the transaction's read (absent) and its commit: Firestore
+    makes one wait for the other, so the monitor is always there afterwards."""
+    import threading
+
+    publish(repository_rules())
+    store = _worker_store()
+    worker = store.client
+    back = allu_dolby(5)
+    record = {**state_mod.MonitorState(check_count=3).to_dict(), fs.OWNER: ADMIN["uid"]}
+    worker.set("monitor_state", back.id, record)
+    real, saves, errors = worker.commit_in, [], []
+
+    def save():
+        app = fs.FirestoreClient(PROJECT, lambda: "owner", transport=lambda m, u, t, b: _patient(m, u, t, b))
+        try:
+            app.set("monitors", back.id, {**back.to_dict(), fs.OWNER: ADMIN["uid"]})
+        except Exception as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+
+    def commit(tx, writes):
+        if not saves:
+            saves.append(threading.Thread(target=save))
+            saves[0].start()
+            time.sleep(0.5)
+        return real(tx, writes)
+
+    monkeypatch.setattr(worker, "commit_in", commit)
+    swept = store.sweep_orphan_states([back.id])
+    saves[0].join(60)
+    assert errors == [] and worker.get("monitors", back.id)["status"] == "ACTIVE"
+    # Either the save came first (state kept) or the sweep did (state of the
+    # monitor that did not exist then removed); a running monitor with no
+    # record is a new one, checked at once.
+    assert (worker.get("monitor_state", back.id) is None) is (swept == [back.id])
+
+
+def _patient(method, url, token, body):
+    reply = requests.request(method, f"http://{FIRESTORE}/v1{url.removeprefix(fs.BASE)}", json=body, timeout=50,
+                             headers={"Authorization": f"Bearer {token}"}, allow_redirects=False)
+    return reply.status_code, reply.json()

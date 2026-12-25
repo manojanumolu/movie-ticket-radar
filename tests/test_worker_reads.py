@@ -44,6 +44,10 @@ GATE_DOC = f"/worker_runtime/{COOLDOWN_DOC}"
 OWNER = "uid-friend-1"
 
 
+#: When orphaned state was last looked for (once a day, across runners).
+SWEEP_DOC = "/worker_runtime/orphan_sweep"
+
+
 def _monitor(title: str, *, until: datetime, owner: str = OWNER, interval: int = 10) -> Monitor:
     return Monitor(
         movie=MovieRef(platform="bookmyshow", event_code="ET1", title=title,
@@ -58,7 +62,7 @@ def firestore_worker(monkeypatch):
     """The Actions worker against the rules-enforcing fake, with a tally of
     what each request cost: documents returned per query, GETs, writes."""
     store = MemoryFirestore()
-    tally = {"queries": [], "gets": 0, "writes": 0, "get_paths": [], "tx_reads": []}
+    tally = {"queries": [], "gets": 0, "writes": 0, "get_paths": [], "tx_reads": [], "counts": 0}
 
     def counting(method, url, token, body):
         status, payload = store(method, url, token, body)
@@ -66,6 +70,8 @@ def firestore_worker(monkeypatch):
             collection = body["structuredQuery"]["from"][0]["collectionId"]
             docs = sum(1 for r in payload if isinstance(r, dict) and r.get("document"))
             tally["queries"].append((collection, docs, body["structuredQuery"].get("where")))
+        elif url.endswith(":runAggregationQuery"):
+            tally["counts"] += 1                 # one billed read per 1,000 matches
         elif method == "GET":
             tally["gets"] += 1
             tally["get_paths"].append(url.split("/documents", 1)[1])
@@ -143,6 +149,12 @@ def firestore_worker(monkeypatch):
             tally["get_paths"].clear()
             tally["tx_reads"].clear()
             tally["gate_writes"] = 0
+            tally["counts"] = 0
+
+        @staticmethod
+        def counts() -> int:
+            """Count queries: one billed read each."""
+            return tally["counts"]
 
         @staticmethod
         def docs_read(collection: str) -> int:
@@ -283,7 +295,8 @@ def test_one_tick_reads_each_collection_once(firestore_worker):
     # is accepted (deleted, stopped or changed meanwhile → not accepted).
     # Never one per stored or finished monitor. The shared HTTP 429 pause
     # (monitor.ratelimit) is read inside transactions, never by a bare GET.
-    assert w.get_paths() == [f"/monitors/{active.id}"]
+    # The other GET asks when orphaned state was last looked for.
+    assert w.get_paths() == [SWEEP_DOC, f"/monitors/{active.id}"]
     assert w.gate_reads() >= 1
 
 
@@ -331,14 +344,14 @@ def test_monitors_are_read_every_tick_and_state_only_when_something_can_be_due(f
     # The second checks nothing and reads no individual documents at all —
     # not even the shared HTTP 429 pause, which only a tick that reads
     # BookMyShow consults.
-    assert w.gets() == 0
+    assert w.get_paths() == [SWEEP_DOC]          # once, on the first tick
     assert w.transaction_reads() == 2
 
 
 def test_the_state_hint_never_outlives_its_segment(firestore_worker):
     """A new segment starts from a fresh read, whatever the last one held."""
     w = firestore_worker
-    w.seed(_monitor("Active one", until=w.now + timedelta(days=2)), checked=False)
+    active = w.seed(_monitor("Active one", until=w.now + timedelta(days=2)), checked=False)
     clock = Clock(w.now)
     worker.run_loop(max_minutes=1, poll_seconds=30, use_git=False, chain=False,
                     clock=clock, sleeper=clock.sleep, notifier=lambda m, c: None)
@@ -346,7 +359,9 @@ def test_the_state_hint_never_outlives_its_segment(firestore_worker):
     loop = worker.run_loop(max_minutes=1, poll_seconds=30, use_git=False, chain=False,
                            clock=clock, sleeper=clock.sleep, notifier=lambda m, c: None)
     assert loop.reports[0].state_read_skipped is False
-    assert len(w.queries("monitor_state")) >= 1
+    # That monitor's own record, not the collection: today's orphan sweep is done.
+    assert w.get_paths()[0] == f"/monitor_state/{active.id}"
+    assert w.queries("monitor_state") == []
 
 
 def test_a_due_monitor_is_checked_on_time_across_skipped_ticks(firestore_worker):
@@ -419,7 +434,8 @@ def test_a_forced_or_named_tick_always_reads_state(firestore_worker):
         w.reset()
         tick = checker.run_once(at=w.now + timedelta(seconds=30), mirror=False,
                                 notifier=lambda m, c: None, known_state=tick1.state, **kw)
-        assert tick.state_read_skipped is False and len(w.queries("monitor_state")) == 1
+        assert tick.state_read_skipped is False
+        assert f"/monitor_state/{active.id}" in w.get_paths()
 
 
 def test_a_monitor_the_app_stops_is_gone_from_the_next_tick(firestore_worker, monkeypatch):
@@ -571,14 +587,277 @@ def test_finished_monitors_state_keeps_its_owner_without_a_second_read(firestore
     # The one monitor GET is the checked monitor's re-read before its result
     # is accepted — never an owner lookup (the guarded save takes the owner
     # from the monitor document it reads in its own transaction).
-    assert w.get_paths() == [f"/monitors/{active.id}"]
-    # The checked monitor's record, plus the shared HTTP 429 gate's own
-    # worker_runtime record — never a finished monitor's state.
+    assert w.get_paths() == [SWEEP_DOC, f"/monitors/{active.id}"]
+    # The checked monitor's record, the date of the orphan sweep, and the
+    # shared HTTP 429 gate's own worker_runtime record — never a finished
+    # monitor's state.
     assert w.gate_writes() == 1                        # one per tick: the permit
-    assert w.writes() == 1 + w.gate_writes()
+    assert w.writes() == 2 + w.gate_writes()
     assert {m.id: dict(w.docs["monitor_state"][m.id]) for m in finished} == docs_before
     assert {m.id: w.docs["monitor_state"][m.id][fs.OWNER] for m in finished} == owners_before
     assert w.docs["monitor_state"][active.id][fs.OWNER] == OWNER
     # …and the owner's own live read of a finished monitor's state still works.
     theirs = fs.FirestoreClient(PROJECT, lambda: f"id.{OWNER}", transport=state_mod._transport)
     assert theirs.get("monitor_state", finished[0].id) is not None
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Finished monitors, and idle looks at several running ones, cost nothing
+# ──────────────────────────────────────────────────────────────────────────
+def _segment(w, clock, minutes=50):
+    w.reset()
+    return worker.run_loop(max_minutes=minutes, poll_seconds=30, use_git=False, chain=False,
+                           clock=clock, sleeper=clock.sleep, notifier=lambda m, c: None)
+
+
+def _reads(w) -> int:
+    return sum(max(1, n) for _, n, _ in w.queries()) + w.gets() + w.transaction_reads() + w.counts()
+
+
+@pytest.fixture
+def swept_today(firestore_worker):
+    w = firestore_worker
+    w.docs.setdefault("worker_runtime", {})["orphan_sweep"] = {"swept_at": w.now.isoformat()}
+    return w
+
+
+@pytest.mark.parametrize("running", [0, 1, 5])
+def test_finished_monitors_do_not_add_a_read_to_a_segment(swept_today, monkeypatch, running):
+    w = swept_today
+    monkeypatch.setattr(checker, "_monotonic", lambda: clock().timestamp())
+    for i in range(running):
+        w.seed(_monitor("Film", until=w.now + timedelta(days=2), interval=5, owner=f"uid-{i}"), checked=False)
+    clock = Clock(w.now)
+    _segment(w, clock)
+    without = _reads(w)
+
+    kept = [w.seed(_monitor(f"Old {i}", until=w.now + timedelta(days=2)), status="STOPPED") for i in range(72)]
+    before = {m.id: (dict(w.docs["monitors"][m.id]), dict(w.docs["monitor_state"][m.id])) for m in kept}
+    checker._orphan_swept_at = None                    # a new runner
+    for state in w.docs["monitor_state"].values():
+        state["last_check_at"] = (clock() - timedelta(hours=1)).isoformat()
+    before = {m.id: (dict(w.docs["monitors"][m.id]), dict(w.docs["monitor_state"][m.id])) for m in kept}
+    loop = _segment(w, clock)
+
+    assert loop.failed_ticks == 0
+    # A segment that starts with records already written reads each once.
+    assert _reads(w) <= without + running
+    assert {m.id: (w.docs["monitors"][m.id], w.docs["monitor_state"][m.id]) for m in kept} == before
+
+
+def test_idle_ticks_count_the_running_monitors_instead_of_reading_them(swept_today):
+    w = swept_today
+    for i in range(20):
+        w.seed(_monitor("Film", until=w.now + timedelta(days=2), interval=5, owner=f"uid-{i}"), checked=False)
+    loop = _segment(w, Clock(w.now))
+    checking = [r for r in loop.reports if r.checked]
+    assert len(checking) == 10 and all(len(r.checked) == 20 for r in checking)
+    # Preflight and every checking tick read the monitors; the others count.
+    assert w.docs_read("monitors") == 20 * (1 + len(checking))
+    assert w.counts() == 1 + 2 * (loop.ticks - len(checking))
+
+
+@pytest.mark.parametrize("change", ["create", "stop", "delete"])
+def test_a_change_in_the_app_is_seen_by_the_next_idle_tick(swept_today, change):
+    w = swept_today
+    held = [w.seed(_monitor("Film", until=w.now + timedelta(days=2), owner=f"uid-{i}"), checked=False)
+            for i in range(3)]
+    clock = Clock(w.now)
+    created = []
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        if clock() == w.now + timedelta(seconds=60) and not created:
+            if change == "create":
+                created.append(w.app_creates("New one").id)
+            else:
+                created.append(held[0].id)
+                if change == "stop":
+                    w.docs["monitors"][held[0].id]["status"] = "STOPPED"
+                else:
+                    del w.docs["monitors"][held[0].id]
+
+    loop = worker.run_loop(max_minutes=3, poll_seconds=30, use_git=False, chain=False,
+                           clock=clock, sleeper=sleep, notifier=lambda m, c: None)
+    seen = next(r for r in loop.reports if r.started_at == w.now + timedelta(seconds=60))
+    if change == "create":
+        assert seen.checked == created
+    else:
+        assert created[0] not in {m.id for m in seen.monitors} and len(seen.monitors) == 2
+
+
+def _extend(doc):
+    doc["monitor_until"] = (datetime.fromisoformat(doc["monitor_until"]) + timedelta(hours=24)).isoformat()
+
+
+#: What people do in the app between two looks: (name, acting on the three
+#: running monitors' documents, the number of monitors started).
+def _swap(w, held):
+    w.docs["monitors"][held[0].id]["status"] = "STOPPED"
+    return [w.app_creates("Swapped in").id]
+
+
+def _delete_and_create(w, held):
+    del w.docs["monitors"][held[0].id]
+    return [w.app_creates("Swapped in").id]
+
+
+def _several_people_at_once(w, held):
+    for m in held:
+        w.docs["monitors"][m.id]["status"] = "STOPPED"
+    return [w.app_creates(f"New {i}").id for i in range(3)]
+
+
+def _create_and_stop_the_new_one(w, held):
+    w.docs["monitors"][w.app_creates("Changed my mind").id]["status"] = "STOPPED"
+    return _swap(w, held)
+
+
+@pytest.mark.parametrize("act", [_swap, _delete_and_create, _several_people_at_once, _create_and_stop_the_new_one])
+@pytest.mark.parametrize("second", [1, 29, 30])
+def test_a_new_monitor_is_checked_at_the_next_look_though_the_count_is_the_same(swept_today, act, second):
+    """The number of ACTIVE monitors never changes here, only which they are."""
+    w = swept_today
+    held = [w.seed(_monitor("Film", until=w.now + timedelta(days=2), interval=10, owner=f"uid-{i}"), checked=False)
+            for i in range(3)]
+    clock, new, acted = Clock(w.now), [], []
+
+    def sleep(seconds):
+        due = w.now + timedelta(seconds=60 + second)           # between two looks
+        clock.sleep(seconds)
+        if not new and clock() >= due:
+            acted.append(due)
+            new.extend(act(w, held))
+
+    loop = worker.run_loop(max_minutes=4, poll_seconds=30, use_git=False, chain=False,
+                           clock=clock, sleeper=sleep, notifier=lambda m, c: None)
+    for monitor_id in new:
+        first = next(r.started_at for r in loop.reports if monitor_id in r.checked)
+        assert first - acted[0] <= timedelta(seconds=30)
+    after = [r for r in loop.reports if r.started_at > acted[0]]
+    assert all(held[0].id not in {m.id for m in r.monitors} for r in after)
+    assert loop.failed_ticks == 0
+
+
+@pytest.mark.parametrize("change", ["extended", "interval", "check now"])
+def test_a_change_to_a_running_monitor_is_seen_at_the_next_look(swept_today, change):
+    w = swept_today
+    held = [w.seed(_monitor("Film", until=w.now + timedelta(days=2), interval=10, owner=f"uid-{i}"), checked=False)
+            for i in range(3)]
+    clock, done = Clock(w.now), []
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        if clock() == w.now + timedelta(seconds=120) and not done:
+            doc = w.docs["monitors"][held[1].id]
+            if change == "extended":
+                _extend(doc)
+            elif change == "interval":
+                doc["interval_minutes"] = 2
+            else:
+                doc["first_check_requested_at"] = clock().isoformat()
+            done.append(doc)
+
+    loop = worker.run_loop(max_minutes=4, poll_seconds=30, use_git=False, chain=False,
+                           clock=clock, sleeper=sleep, notifier=lambda m, c: None)
+    seen = next(r for r in loop.reports if r.started_at == w.now + timedelta(seconds=120))
+    got = next(m for m in seen.monitors if m.id == held[1].id).to_dict()
+    assert all(got[k] == done[0][k] for k in ("monitor_until", "interval_minutes", "first_check_requested_at"))
+    assert (held[1].id in seen.checked) is (change == "interval")            # due at once under its new interval
+
+
+def test_a_swap_during_a_handover_is_checked_by_the_next_runner_at_once(swept_today):
+    w = swept_today
+    held = [w.seed(_monitor("Film", until=w.now + timedelta(days=2), interval=10, owner=f"uid-{i}"), checked=False)
+            for i in range(3)]
+    clock = Clock(w.now)
+    _segment(w, clock, minutes=4)
+    new = _swap(w, held)
+    clock.sleep(35)
+    checker._orphan_swept_at = None
+    assert _segment(w, clock, minutes=2).reports[0].checked == new
+
+
+def test_an_unanswerable_count_reads_the_monitors_as_before(swept_today, monkeypatch, capsys):
+    """Firestore refusing the question (400) costs reads, never a check."""
+    w = swept_today
+    held = [w.seed(_monitor("Film", until=w.now + timedelta(days=2), interval=10, owner=f"uid-{i}"), checked=False)
+            for i in range(3)]
+
+    def refuse(monitors):
+        raise fs.FirestoreError("no index", 400, "FAILED_PRECONDITION")
+
+    monkeypatch.setattr(state_mod, "active_unchanged", refuse)
+    loop = _segment(w, Clock(w.now), minutes=11)
+    assert loop.failed_ticks == 0 and w.docs_read("monitors") == len(held) * (1 + loop.ticks)
+    assert [len(r.checked) for r in loop.reports if r.checked] == [3, 3]
+    assert "the count was refused (FAILED_PRECONDITION)" in capsys.readouterr().out
+
+
+def test_a_refused_count_falls_back_to_a_failed_tick_not_a_stale_check(swept_today, monkeypatch):
+    """The store being down on an idle look is a failed tick like any other:
+    the next one reads the monitors themselves."""
+    w = swept_today
+    for i in range(3):
+        w.seed(_monitor("Film", until=w.now + timedelta(days=2), owner=f"uid-{i}"), checked=False)
+    real, calls = state_mod.active_unchanged, []
+
+    def ask(monitors):
+        calls.append(1)
+        if len(calls) == 1:
+            raise fs.FirestoreError("unavailable", 503, "UNAVAILABLE")
+        return real(monitors)
+
+    monkeypatch.setattr(state_mod, "active_unchanged", ask)
+    loop = _segment(w, Clock(w.now), minutes=3)
+    assert loop.failed_ticks == 1
+    assert len([r for r in loop.reports if r.checked]) == 1       # the 10-minute check, once
+
+
+def test_orphaned_state_is_looked_for_once_a_day_across_runners(firestore_worker):
+    w = firestore_worker
+    w.seed(_monitor("Active one", until=w.now + timedelta(days=9)))
+    gone = w.seed(_monitor("Deleted", until=w.now + timedelta(days=9)))
+
+    def delete():
+        w.docs["monitors"].pop(gone.id, None)
+        w.docs["monitor_state"][gone.id] = {**MonitorState(check_count=1).to_dict(), fs.OWNER: OWNER}
+
+    def tick(after):
+        checker._orphan_swept_at = None                # a new runner each time
+        return checker.run_once(at=w.now + after, force=True, mirror=False,
+                                notifier=lambda m, c: None).orphans_swept
+
+    delete()
+    assert tick(timedelta()) == [gone.id]
+    delete()
+    assert tick(timedelta(hours=23)) == [] and gone.id in w.docs["monitor_state"]
+    assert tick(timedelta(hours=24)) == [gone.id]
+
+
+def test_five_minutes_hold_across_three_runners_and_a_stop_ends_the_checks(firestore_worker, monkeypatch):
+    """Two hours and a half beside 72 finished monitors, each segment on a new
+    runner that starts 35 seconds after the last one ended (production, 11-12
+    Dec: 26 to 43). The check that falls in a handover waits only for that."""
+    w = firestore_worker
+    clock = Clock(w.now)
+    monkeypatch.setattr(checker, "_monotonic", lambda: clock().timestamp())
+    watch = w.seed(_monitor("Dolby", until=w.now + timedelta(days=2), interval=5), checked=False)
+    other = w.seed(_monitor("Other", until=w.now + timedelta(days=2), interval=10, owner="uid-2"), checked=False)
+    for i in range(72):
+        w.seed(_monitor(f"Old {i}", until=w.now + timedelta(days=2)), status="STOPPED")
+    checks = []
+    for _ in range(3):
+        checker._orphan_swept_at = None
+        loop = _segment(w, clock)
+        assert loop.failed_ticks == 0
+        checks += [r.started_at for r in loop.reports if watch.id in r.checked]
+        clock.sleep(35)
+    gaps = [(b - a).total_seconds() for a, b in zip(checks, checks[1:])]
+    assert len(checks) == 30 and set(gaps[:9] + gaps[10:19] + gaps[20:]) == {300}
+    assert all(300 <= gaps[i] <= 335 for i in (9, 19))
+
+    w.app_stops(watch.id)
+    loop = _segment(w, clock)
+    assert not any(watch.id in r.checked for r in loop.reports)
+    assert any(other.id in r.checked for r in loop.reports)

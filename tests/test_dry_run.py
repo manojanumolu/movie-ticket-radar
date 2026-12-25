@@ -226,6 +226,7 @@ def test_dry_runs_change_nothing_a_real_run_would_record(cloud):
     cloud.docs.clear()
     cloud.docs.update(copy.deepcopy(pristine))
     cloud.inbox.clear()
+    checker._orphan_swept_at = None                    # a new process, as the first world had
     for minutes in (0, 10, 20):
         run_once(at=cloud.now + timedelta(minutes=minutes), force=True, dry_run=True)
     run_once(at=cloud.now + timedelta(minutes=30), force=True, notifier=cloud.notify)
