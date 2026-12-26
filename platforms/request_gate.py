@@ -281,9 +281,10 @@ RENEWAL_GAP = timedelta(hours=1)
 
 
 #: What stops requests is named by text, kept in ``Cooldown.reason``.
-#: "HTTP 403, …" (any but 429) is a refusal, and so are these two:
+#: "HTTP 403, …" (any but 429) is a refusal, and so are these three:
 UNKNOWN_ANSWER = "HTTP answer unknown: a worker ended during a request"
 LOST_RECORD = "HTTP answers unknown: the record of pauses and refusals is missing"
+NO_DATA_AGAIN = "HTTP answers without data, again and again"
 #: These are pauses. Anything else is where an HTTP 429 was met.
 WAIT_503 = "a server error with a time to wait (503)"
 NOT_DATA = "an answer that is not data"
@@ -299,7 +300,7 @@ def after_429(cur: Cooldown, at: datetime, retry_after: float | None, where: str
     same = cur.last_429_at is not None and abs(at - cur.last_429_at) <= STRIKE_WINDOW
     strikes = (cur.strikes if same else 0) + 1
     if where.startswith(NOT_DATA) and strikes >= NOT_DATA_STOPS:
-        where = f"HTTP answers without data, again and again: {where}"
+        where = f"{NO_DATA_AGAIN}: {where}"
     refused = _later(cur.refused_at, at if is_refusal(where) else None)
     pause, why = pause_for(strikes, retry_after)
     until = _later(cur.until if cur.refused_at is None else None, at + pause)
@@ -338,7 +339,7 @@ def was_refused(cur: Cooldown) -> bool:
 
 def known_refusal(cur: Cooldown) -> bool:
     """...and did BookMyShow really say no, or does nobody know?"""
-    return was_refused(cur) and not cur.reason.startswith((UNKNOWN_ANSWER, LOST_RECORD, NOT_DATA))
+    return was_refused(cur) and not cur.reason.startswith((UNKNOWN_ANSWER, LOST_RECORD, NO_DATA_AGAIN))
 
 
 #: How the reason of a hold that has no end by itself says so.

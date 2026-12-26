@@ -57,7 +57,7 @@ lost runners should end this way. That is an estimate. The owner gets a mail.
 | Any status with a known bot-check or block page (Akamai, Cloudflare, AWS, PerimeterX, DataDome, Imperva, a gateway's "access denied") | Refusal, recorded with the status it really had |
 | 429 | Pause, as long as `Retry-After` says |
 | 503 with `Retry-After` | Pause for that long |
-| A redirect, or a web page where data was asked for | Pause; the third in a row is a refusal |
+| A redirect, or a web page where data was asked for | Pause; the third in a row is a refusal (429s just before it count too) |
 | 200 with damaged data | A failed read. Never "no tickets" |
 | 200 with an empty listing | An empty listing |
 | A film called "Access Denied", a page that merely loads a bot-check script | An ordinary answer |
