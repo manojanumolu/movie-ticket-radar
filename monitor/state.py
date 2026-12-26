@@ -1517,6 +1517,11 @@ class _FirestoreStore:
                     fs._sleep(fs.backoff_delay(attempt))
                     continue
                 raise
+            except BaseException:
+                # ``change`` itself raised. Not rolled back, the transaction
+                # would keep its lock and block whoever writes here next.
+                self.client.rollback(tx)
+                raise
         raise AssertionError("unreachable")  # pragma: no cover
 
     def clear_monitor_state(self, monitor_id: str, *, mirror: bool = True) -> None:

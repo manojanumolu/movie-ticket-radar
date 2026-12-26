@@ -147,6 +147,8 @@ def test_the_requested_diagnostics_run_through_the_emulator_gate(requested, emul
 def test_processes_that_share_only_firestore_never_pass_the_request_limit(emulator):
     """Six workers on six machines, two requests left in these ten minutes."""
     before = [(AT - timedelta(minutes=1)).isoformat()] * (allowance.CAP - 2)
+    # Written before the first request ever, so it is there when requests are.
+    emulator.set("worker_runtime", ratelimit.COOLDOWN_DOC, rg.Cooldown(permit_at=AT, permit_owner="sync").to_dict())
     emulator.set("worker_runtime", allowance.REQUESTS_DOC, {"sent": [{"at": t, "for": t, "by": "sync"} for t in before]})
     out = _spawn(6, AT)
     assert sum(r[2] for r in out) == 2, out

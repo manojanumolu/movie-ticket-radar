@@ -139,7 +139,7 @@ answers (`COMPARE=1`, `tests/test_recovery_comparison.py`; `MONITOR_SHARE=1`,
 | One film with seven events on three dates | 5, 15 | 30 % |
 | Five films | 5, 6 | 0 % |
 | Five watches, two of large films | 5, 10; one check in five not complete | – |
-| Three large films at 2, 5 and 10 minutes | 2, 10; one check in four not complete | – |
+| Three at 2, 5 and 10 minutes, two of large films | 2 (the first), 10; one check in four not complete | – |
 
 **No interval is a guarantee.** Two, five and ten minutes are what a watch
 asks for. It is kept while there is room under the limits, GitHub starts runs
@@ -169,12 +169,20 @@ the account's own watches; it cannot see other accounts'.
 | 13 | "We retry automatically" and a next check after a refusal | shown | "stopped" |
 | 14 | "Every 5 min" on a card that cannot keep it | shown | "about every N min" |
 
-Two more were made while fixing these, and found before the end. In the first
-version a request that was early by some microseconds was held for minutes: a
-simulation of five films showed gaps of up to three hours where the branch
-had six minutes before. And the simulation itself noted the time of a request
-without the seconds it had waited, so it could not have shown a breach of the
-limits reliably. Both are fixed, the first has a test.
+| 15 | A shared document that was damaged left its Firestore transaction open, and with it a lock | the next writer waits | released at once |
+
+Two more were made while fixing these, and found before the end:
+
+- A request that was early by some microseconds was held for minutes. A
+  simulation of five films showed gaps of up to three hours where the branch
+  had six minutes before.
+- A worker waiting for its turn left its transaction open (number 15, now at
+  every wait). On the Firestore emulator eight of ten concurrency tests failed;
+  the local files had shown nothing.
+
+The simulation also noted the time of a request without the seconds it had
+waited, so it could not have shown a breach of the limits reliably. All of
+this is fixed, and both mistakes have a test.
 
 ## What remains
 

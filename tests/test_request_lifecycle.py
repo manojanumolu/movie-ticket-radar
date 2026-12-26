@@ -9,7 +9,7 @@ from __future__ import annotations
 import multiprocessing
 import threading
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -23,6 +23,7 @@ from platforms.base import PlatformBlocked, PlatformError, PlatformRateLimited
 from platforms.bookmyshow import BookMyShowProvider
 from tests import rate_limit_procs
 from tests.conftest import FakeResponse, build_payload
+from tests.test_worker_reads import firestore_worker  # noqa: F401 - a fixture
 
 FILM = MovieRef("bookmyshow", "ET00700001", "Synthetic", "HYD", "hyderabad")
 
@@ -360,3 +361,22 @@ def test_a_request_early_by_less_than_the_clock_moves_is_sent(world, tmp_path):
         gate.before_request(rg.PLATFORM)
         gate.finished(rg.PLATFORM)
         assert gate.sent == 1
+
+
+@pytest.mark.parametrize("raised", [allowance.UnderWay("x", datetime.now(timezone.utc)), ValueError("damaged"), KeyboardInterrupt()],
+                         ids=["another request under way", "damaged document", "stopped"])
+def test_a_transaction_that_is_given_up_leaves_no_lock(firestore_worker, raised):  # noqa: F811
+    """Firestore keeps the document locked until it is committed or rolled
+    back. A worker waiting for its turn would have kept the one whose turn it
+    is from recording the end of its request."""
+    seen = []
+    client = worker_store().client
+    real_begin, real_rollback = client.begin_transaction, client.rollback
+    client.begin_transaction = lambda: (seen.append(real_begin()), seen[-1])[1]
+    client.rollback = lambda tx: (seen.remove(tx), real_rollback(tx))
+
+    def change(_raw):
+        raise raised
+    with pytest.raises(type(raised)):
+        worker_store().update_worker_doc(allowance.REQUESTS_DOC, change)
+    assert seen == []
