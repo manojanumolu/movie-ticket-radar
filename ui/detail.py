@@ -211,7 +211,8 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool,
         lang = f"{monitor.movie.language} " if monitor.movie.language else ""
         shows = f"the {lang}shows watched here" + (f" ({times})" if times else "")
         hint = (f"{monitor.category_label}: no seats left at {shows}" if monitor.is_category_watch
-                else f"Every seat is taken at {shows}") + " — you'll be emailed if seats come back."
+                else f"Every seat is taken at {shows}") + f", {C.answer_note(monitor, state, target.key)}" + (
+                    " — you'll be emailed if seats come back.")
     elif availability in (Availability.ERROR, Availability.NOT_FOUND):
         hint = "The last check didn't get an answer for this theatre — it is retried automatically."
     else:

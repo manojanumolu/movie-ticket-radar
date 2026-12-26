@@ -197,7 +197,8 @@ def test_maintenance_is_manual_dry_run_by_default_and_shares_the_monitor_lock():
     assert wf["permissions"] == {"contents": "read"}
     [job] = wf["jobs"].values()
     run = job["steps"][-1]["run"]
-    assert '[ "$INPUT_CONFIRM" = "APPLY" ] && args+=(--apply)' in run
+    assert run == "python tools/narrow_monitor_targets.py --from-event" and "INPUT" not in str(job)
+    assert not wf["on"]["workflow_dispatch"]["inputs"]["confirm"]["default"]
     assert "--extend" not in run and "monitor_until" not in run
 
 
@@ -320,9 +321,9 @@ def test_check_now_for_one_monitor_then_serves_every_other_due_monitor(monkeypat
     else; a single pass does the same in one run, so a targeted dispatch
     never takes the place of a scheduled pass."""
     run_monitor, calls = _record_passes(monkeypatch)
-    argv = ["--force", "--monitor", "af1711d4"] + (["--dry-run"] if dry_run else [])
+    argv = ["--force", "--monitor", "0a1b2c3d"] + (["--dry-run"] if dry_run else [])
     assert run_monitor.main(argv) == 0
-    assert [(c["monitor_id"], c.get("force", False)) for c in calls] == [("af1711d4", True), ("", False)]
+    assert [(c["monitor_id"], c.get("force", False)) for c in calls] == [("0a1b2c3d", True), ("", False)]
     assert all(c["dry_run"] is dry_run for c in calls)
 
 

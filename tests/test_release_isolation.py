@@ -139,6 +139,8 @@ ANSWERS = ["platforms/answers.py"]
 ANSWERS_SHARED = ["monitor/handoff.py"]
 #: What a set of watches costs, what an answer is worth, what became of
 #: requests, and names kept out of public logs.
+#: Admin and maintenance tools: nothing of whose account or which monitor in the log.
+QUIET_TOOLS = ["tools/grant_admin.py"]
 CAPACITY = ["config/publiclog.py", "monitor/admission.py", "monitor/capacity.py", "monitor/evidence.py", "monitor/metrics.py"]
 
 
@@ -154,7 +156,7 @@ def test_production_runtime_files_match_the_baseline():
                              + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING
                              + RUNNER_ALLOWANCE + CATALOGUE_RECOVERY + WORKER_WITHOUT_PAGE_PACKAGES
                              + ACCESS_SWITCH + DRY_RUN_COUNTS + ANSWERS + ANSWERS_SHARED
-                             + CAPACITY), changed
+                             + CAPACITY + QUIET_TOOLS), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():

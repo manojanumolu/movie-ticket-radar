@@ -83,7 +83,6 @@ from monitor.state import (  # noqa: E402
     load_settings,
     record_history,
     stop_monitor,
-    upsert_monitor,
 )
 from notifications.email import NotificationError, is_configured, send_account_test_email  # noqa: E402
 from platforms import PLATFORMS, is_enabled  # noqa: E402
@@ -610,9 +609,9 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
         elif not started_by:
             reasons.append(f"Starting the worker on demand failed — {why}")
         if not started_by:
-            monitor.first_check_requested_at = None
-            monitor.set_problem("FIRST_CHECK_NOT_STARTED", " ".join(reasons) or "Unknown reason.")
-            upsert_monitor(monitor, mirror=mirrored())
+            # Only that, on the stored record: written whole it would undo what
+            # was changed meanwhile, and bring a deleted monitor back.
+            state_store.record_first_check_problem(monitor.id, " ".join(reasons) or "Unknown reason.", mirror=mirrored())
 
     where = (f"Watching **{monitor.movie.title}** across {len(targets)} theatre/format "
              f"combination(s), every {interval} minutes, until {fmt_datetime(until)}"
@@ -922,23 +921,16 @@ def page_home(monitors, states, history, settings) -> None:
 _estimates: dict = {}
 
 
-def _conditions(own) -> tuple[int, float, int]:
+def _conditions(own) -> tuple[int | None, float, int]:
     """What the estimate cannot see in the monitors themselves: how large the
     catalogue is, how often BookMyShow has not answered this account's
     monitors ``own`` of late, and how many requests an hour other people's
     take (a number the worker leaves with each check)."""
-    from explorer import snapshot as saved
-
-    parts = sum(len(r.get("parts") or {}) for r in saved.shared()["movies"].values() if isinstance(r, dict))
-    if not parts:
-        # Nothing read yet: about two dates of every version there is.
-        parts = 2 * sum(1 + len(e.get("variants") or ()) for e in catalogue.load_catalogue().get("movies", [])
-                        if isinstance(e, dict))
     states, at = [state_store.get_monitor_state(m.id) for m in own], now_ist()
     missed = [ms.unanswered for ms in states if ms.check_count]
     beside = [ms.beside for ms in states if ms.beside is not None and ms.last_check_at is not None
               and at - ms.last_check_at < timedelta(hours=3)]
-    return parts, round(sum(missed) / len(missed), 1) if missed else 0.0, max(beside, default=0)
+    return capacity.catalogue_parts(), round(sum(missed) / len(missed), 1) if missed else 0.0, max(beside, default=0)
 
 
 def _estimate(monitors, own, *, opened: bool = False):
@@ -956,7 +948,7 @@ def _estimate(monitors, own, *, opened: bool = False):
     # again at every click.
     key = (parts, fails, beside, tuple(sorted(waits)), *sorted((m.id, m.interval_minutes, tuple(m.date_codes), cv.current_film(m.movie),
                                           tuple((t.venue_code, t.fmt) for t in m.targets)) for m in monitors))
-    return _remember(key, lambda: capacity.estimate(monitors, at, resolve=cv.current_film, catalogue_parts=parts or None,
+    return _remember(key, lambda: capacity.estimate(monitors, at, resolve=cv.current_film, catalogue_parts=parts,
                                                     elsewhere_per_hour=beside, fails=fails,
                                                     shut=lambda code, day: (code, day) in waits))
 
@@ -1024,7 +1016,8 @@ def overload_note(monitors) -> None:
         return
     try:
         titles = {m.id: m.movie.title for m in running}
-        verdict, why = admission.judge(_estimate(running, running), name=lambda i: titles.get(i, "another monitor"))
+        verdict, why = admission.standing(_estimate(running, running), _estimate(running, running, opened=True),
+                                          name=lambda i: titles.get(i, "another monitor"))
         if verdict is not admission.Verdict.SUPPORTED:
             st.warning(("**More is watched than can be checked well.** " if verdict is admission.Verdict.UNSUPPORTED else
                         "**Your monitors run with limits.** ") + "As an estimate, " + flow._plain("; ".join(why)) + ". Fewer show "

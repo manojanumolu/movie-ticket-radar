@@ -82,6 +82,10 @@ class _Hidden:
         self._stream.write(hide(text) if isinstance(text, str) else text)
         return len(text)
 
+    def writelines(self, lines) -> None:
+        for line in lines:
+            self.write(line)
+
     def __getattr__(self, name):
         return getattr(self._stream, name)
 

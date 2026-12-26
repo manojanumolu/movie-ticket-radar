@@ -487,4 +487,5 @@ def test_a_check_answered_in_part_is_called_that_and_no_connection_problem(make_
     state.targets[monitor.targets[0].key] = state.target(monitor.targets[0].key)
     state.targets[monitor.targets[0].key].availability = Availability.AVAILABLE
     state.last_error = checker.describe_failures([ReadFailure("ET1", DAY, reads.UNREAD)])
-    assert C.phase_for(monitor, state, at=at).key == "available"               # what was found stands
+    # Found earlier, and not said again by the last check: last seen, not on sale now.
+    assert C.phase_for(monitor, state, at=at).key == "partial" and C.live_target_keys(monitor, state, at) == []

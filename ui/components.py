@@ -667,13 +667,11 @@ def live_target_keys(monitor: Monitor, state: MonitorState, at: datetime | None 
 
 
 def _on_sale(monitor: Monitor, state: MonitorState, ts, at: datetime) -> bool:
-    """Tickets, said by a check that is recent for this very screen: another
-    screen's answers do not keep this one's fresh."""
-    from monitor.watchdog import stale_after
-
-    seen = evidence.seen_at(state, ts) if ts.availability is Availability.AVAILABLE else None
-    return seen is not None and timedelta(0) <= at - seen + evidence.AHEAD and at - seen <= stale_after(
-        monitor.interval_minutes)
+    """Tickets, said for this very screen by the last check, and recently.
+    When a later check failed or could not say, they were on sale and may be
+    gone: that is shown as last seen, not as on sale."""
+    key = next((k for k, held in state.targets.items() if held is ts), "")
+    return ts.availability is Availability.AVAILABLE and evidence.answer(monitor, state, key, at).on_sale_now
 
 
 def _clock(moment: datetime | None, at: datetime) -> str:
@@ -684,11 +682,13 @@ def answer_note(monitor: Monitor, state: MonitorState, key: str, at: datetime | 
     """What a screen's answer is worth, and how old it is, in a few words."""
     at = at or now_ist()
     known = evidence.answer(monitor, state, key, at)
+    held = state.targets.get(key)
+    listed = held is not None and held.availability in (Availability.SOLD_OUT, Availability.NOT_BOOKABLE)
     seen, read = _clock(known.seen_at, at), _clock(known.read_at, at)
     return {
         evidence.Answer.LIVE: f"as of {seen}",
         evidence.Answer.EMPTY: f"confirmed at {seen}: not listed in any version",
-        evidence.Answer.CACHED: f"not seen as of {seen}" + (
+        evidence.Answer.CACHED: f"{'as' if listed else 'not seen as'} of {seen}" + (
             f"; the film's other versions were read since {read}" if known.seen_at != known.read_at else "") + (
             "" if not known.old_list else f"; versions listed at {_clock(known.listed_at, at)}, a newer one may exist"
             if known.listed_at else "; a newer version may exist"),
@@ -1019,7 +1019,7 @@ def target_row_markup(monitor: Monitor, state: MonitorState, target, finished: s
         row_cls = ""
     elif stale_live:
         # Tickets were seen, but not by a check recent enough to stand now.
-        last = last_successful_check(state)
+        last = evidence.seen_at(state, ts)
         sub = f"{target.fmt} · last seen available {fmt_time(last) if last else '—'} · not current"
         right = '<div class="r warn">◷ Not current</div>'
         row_cls = ""
@@ -1042,7 +1042,7 @@ def target_row_markup(monitor: Monitor, state: MonitorState, target, finished: s
         right = '<div class="r"><span class="tr-spin grey"></span>Watching</div>'
         row_cls = ""
     else:
-        sub = f"{target.fmt} · {label.lower()}"
+        sub = f"{target.fmt} · {label.lower()} · {answer_note(monitor, state, target.key)}"
         right = f'<div class="r {cls}">{e(glyph)} {e(label)}</div>'
         row_cls = f" {cls}" if cls else ""
 

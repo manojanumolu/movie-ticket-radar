@@ -78,7 +78,8 @@ the same check.
 
 How old the list of versions is and how old a read is are two things, kept and
 shown apart. A version that did not answer keeps the time it was last read; it
-is not one read now. Only *empty* is called confirmed. An answer counts for the version **and the
+is not one read now. Only *live* tickets are shown as on sale, with a button to book. When the next
+check fails or cannot say, they are "last seen available". Only *empty* is called confirmed. An answer counts for the version **and the
 date** it was given for. Not answers at all:
 
 - another day's shows for a date that BookMyShow itself lists as on sale (it
@@ -129,7 +130,10 @@ running watch asks nothing. No watch is changed for another.
 
 A decision holds for the watches it was made for (`admission.fingerprint`).
 The store compares them when it writes (`state.save_admitted`), and looks
-again afterwards: of two saved at the same moment at most one stays.
+again afterwards: of two saved at the same moment at most one stays. In a
+deployment the store starts no person's monitor any other way
+(`state._assert_admitted`), and the maintenance tool resumes one only when it
+is supported.
 
 **What it cannot know.** Outages, and versions BookMyShow adds later: My
 Monitors judges everything that runs again at each visit and says when it no

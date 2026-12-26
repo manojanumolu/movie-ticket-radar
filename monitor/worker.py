@@ -190,8 +190,9 @@ def preflight(*, in_actions: bool, monitor_id: str = "",
     running = [m for m in monitors if m.is_running(at)]
     print(f"[worker] monitor_count={total}")
     print(f"[worker] running_monitor_count={len(running)}")
-    print(f"[worker] requested_monitor_id={monitor_id[:8] if monitor_id else ''}")
-
+    # Not which one, not even the beginning of it: this log is public, and the
+    # mask set for the whole ID does not cover a part.
+    print(f"[worker] requested_monitor={_yn(bool(monitor_id))}")
     print(f"[worker] requested_monitor_found={_yn(requested is not None)}")
     print(f"[worker] requested_monitor_status="
           f"{requested.status.value if requested is not None else 'N/A'}")

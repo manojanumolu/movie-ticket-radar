@@ -105,6 +105,18 @@ class Estimate:
         return min(FRESH_AT_BEST, round(100 * (self.fed + reads_kept) / self.catalogue_parts))
 
 
+def catalogue_parts() -> int | None:
+    """How many listings the catalogue holds, a version on a date each; None
+    when nothing is known of it."""
+    from config.store import load_catalogue
+    from explorer import snapshot
+
+    parts = sum(len(r.get("parts") or {}) for r in snapshot.shared()["movies"].values() if isinstance(r, dict))
+    # Nothing read yet: about two dates of every version there is.
+    return parts or 2 * sum(1 + len(e.get("variants") or ()) for e in load_catalogue().get("movies", [])
+                            if isinstance(e, dict)) or None
+
+
 #: Is this version not on sale on this date? What the catalogue last saw.
 Shut = Callable[[str, str], bool]
 
@@ -341,4 +353,4 @@ def _partial(checks: list[tuple[datetime, bool]]) -> int:
     return round(100 * sum(not ok for _, ok in checks) / len(checks)) if checks else 100
 
 
-__all__ = ["Estimate", "PER_HOUR", "WatchPace", "estimate", "play"]
+__all__ = ["Estimate", "PER_HOUR", "WatchPace", "catalogue_parts", "estimate", "play"]

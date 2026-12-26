@@ -1170,7 +1170,12 @@ class _FirestoreStore:
         then finds a different end time and writes nothing (``"changed"``).
         """
         for attempt in range(1, self.EXTEND_ATTEMPTS + 1):
-            doc, version = self.client.get_versioned(MONITORS, monitor_id)
+            try:
+                doc, version = self.client.get_versioned(MONITORS, monitor_id)
+            except fs.FirestoreError as exc:
+                if self.uid is not None and exc.status == 403:
+                    return Extension("missing")     # to an account "gone" and "not yours" are one answer
+                raise
             if doc is None or not self._owned(doc):
                 return Extension("missing")
             fields, result = _plan_extension(Monitor.from_dict({**doc, "id": monitor_id}), hours=hours,
@@ -2096,6 +2101,7 @@ def upsert_monitor(monitor: Monitor, *, mirror: bool = True) -> list[Monitor]:
     monitors = load_monitors()
     _assert_may_create_or_keep(monitor, monitors)
     _assert_interval_allowed(monitor)
+    _assert_admitted(monitor, monitors)
     if _signed_in_scope() is not None and monitor.is_running():
         # Refused with a reason, not silently shortened: this is the
         # person's own choice being saved.
@@ -2127,6 +2133,26 @@ Admit = Callable[[list[Monitor]], None]
 
 #: The app is one process: its sessions decide and write one after another.
 _ADMITTING = threading.RLock()
+#: ``held``: this thread is writing what was admitted.
+_admission = threading.local()
+
+NOT_ADMITTED = "Not saved: it was not estimated what this monitor would take. Please try again."
+
+
+def _assert_admitted(monitor: Monitor, monitors: list[Monitor] = ()) -> None:
+    """In a deployment a person's monitor starts, or asks for more than it did,
+    only by way of :func:`_admitted`. Whatever page or tool calls the store
+    some other way is refused here, not served without a decision. The worker
+    and the command line have no signed-in scope and start none."""
+    scope = _signed_in_scope()
+    if scope is None or not scope.deployment or not monitor.is_running() or getattr(_admission, "held", False):
+        return
+    stored = next((m for m in monitors if m.id == monitor.id), None)
+    if stored is monitor:                           # the page changed the cached record itself
+        stored = next((m for m in _backend().load_monitors() if m.id == monitor.id), None)
+    if stored is None or not stored.is_running() or monitor.interval_minutes < stored.interval_minutes or any(
+            stored.to_dict().get(k) != monitor.to_dict().get(k) for k in WATCH_IDENTITY_FIELDS):
+        raise policy.MonitorNotAllowed(NOT_ADMITTED)
 
 
 def _admitted(admit: Admit, write: Callable[[], Any], undo: Callable[[], None]) -> Any:
@@ -2142,7 +2168,11 @@ def _admitted(admit: Admit, write: Callable[[], Any], undo: Callable[[], None]) 
     with _ADMITTING, _backend().taking_turns():
         invalidate_cache("monitors")
         admit(load_monitors())
-        out = write()
+        _admission.held = True
+        try:
+            out = write()
+        finally:
+            _admission.held = False
         invalidate_cache("monitors")
         try:
             now = load_monitors()
@@ -2355,6 +2385,22 @@ def record_retry(monitor_id: str, *, ok: bool, message: str = "", at: datetime |
     return stored
 
 
+def record_first_check_problem(monitor_id: str, message: str, *, at: datetime | None = None, mirror: bool = True) -> None:
+    """The first check of a monitor just saved could not be started. Written
+    like a retry: these fields, on the stored record, and nothing for one that
+    is gone."""
+    def apply(monitor: Monitor) -> None:
+        monitor.first_check_requested_at = None
+        monitor.set_problem("FIRST_CHECK_NOT_STARTED", message, at or now_ist())
+
+    def decide(monitor: Monitor) -> dict[str, Any]:
+        apply(monitor)
+        data = monitor.to_dict()
+        return {key: data.get(key) for key in _FirestoreStore.RETRY_FIELDS}
+    _backend().update_monitor_fields(monitor_id, decide, mirror=mirror)
+    invalidate_cache("monitors")
+
+
 def extend_monitor(monitor_id: str, hours: int = 24, *, mirror: bool = True) -> Monitor | None:
     """Extending a finished monitor makes it ACTIVE again, so it is a slot
     like any other and the same limit applies — checked before the flip."""
@@ -2374,6 +2420,10 @@ def extend_monitor(monitor_id: str, hours: int = 24, *, mirror: bool = True) -> 
         # rules refuse to make such a monitor running again, so say why here
         # (as a message) rather than let Firestore's refusal reach the page.
         policy.assert_affordable(target)
+        if not target.is_running():
+            again = deepcopy(target)
+            again.extend(hours)
+            _assert_admitted(again)
     target.extend(hours)
     save_monitors(monitors, mirror=mirror, changed=[target])
     return target
@@ -2407,6 +2457,10 @@ def extend_monitor_by(monitor_id: str, days: int, *, seen_until: datetime | None
         if _signed_in_scope() is not None:
             policy.assert_until_allowed(new_until, at)
             policy.assert_affordable(monitor)
+            if not was_running:
+                restarted = deepcopy(monitor)
+                restarted.extend(24 * days, at)
+                _assert_admitted(restarted)
 
     def extend() -> Extension:
         return _backend().extend_monitor_until(monitor_id, hours=24 * days, seen_until=seen_until,
@@ -3039,6 +3093,7 @@ __all__ = [
     "Extension",
     "extend_monitor_by",
     "extend_monitor",
+    "record_first_check_problem",
     "may_create_monitors",
     "get_monitor",
     "get_monitor_state",

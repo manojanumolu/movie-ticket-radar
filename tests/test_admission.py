@@ -604,4 +604,4 @@ def test_start_goes_through_the_store_s_gate():
     source = Path("app.py").read_text(encoding="utf-8")
     start = source.split("def start_monitor(")[1].split("\ndef ")[0]
     assert "state_store.save_admitted(monitor, gate(monitor, accepted)" in start
-    assert start.index("save_admitted(") < start.index("upsert_monitor(")       # that one only marks a first check that failed
+    assert "upsert_monitor(" not in source

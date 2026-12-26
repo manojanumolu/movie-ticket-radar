@@ -103,6 +103,11 @@ def allu_dolby(interval: int) -> Monitor:
     return monitor
 
 
+def _save(monitor: Monitor, *, mirror: bool = False) -> None:
+    """As the app saves: a deployment's store takes a new monitor no other way."""
+    state_mod.save_admitted(monitor, lambda _stored: None, mirror=mirror)
+
+
 def repository_rules() -> str:
     rules = (ROOT / "firestore.rules").read_text(encoding="utf-8")
     assert rules.count(CURRENT) == 1
@@ -112,7 +117,7 @@ def repository_rules() -> str:
 def test_with_the_repository_rules_a_two_minute_monitor_is_saved(signed_in_admin):
     publish(repository_rules())
     monitor = allu_dolby(2)
-    state_mod.upsert_monitor(monitor, mirror=False)
+    _save(monitor, mirror=False)
     doc = stored(monitor.id)
     assert doc and doc["interval_minutes"] == 2 and doc["status"] == "ACTIVE"
     assert doc["date_codes"] == ["20261217"] and doc["targets"][0]["venue_code"] == "ALUC"
@@ -122,11 +127,11 @@ def test_with_the_rules_production_still_had_two_minutes_is_refused_and_nothing_
     publish(repository_rules().replace(CURRENT, PUBLISHED_BEFORE))
     monitor = allu_dolby(2)
     with pytest.raises(fs.FirestoreError) as refused:
-        state_mod.upsert_monitor(monitor, mirror=False)
+        _save(monitor, mirror=False)
     assert refused.value.status == 403 and refused.value.reason == "PERMISSION_DENIED"   # the production log's
     assert stored(monitor.id) is None                                                    # nothing partly written
     five = allu_dolby(5)                                                                 # and creation still works
-    state_mod.upsert_monitor(five, mirror=False)
+    _save(five, mirror=False)
     assert stored(five.id)["interval_minutes"] == 5
 
 
@@ -154,7 +159,7 @@ def test_the_worker_counts_monitors_and_reads_only_the_active_ones(signed_in_adm
     publish(repository_rules())
     running, finished = allu_dolby(5), allu_dolby(5)
     for monitor in (running, finished):
-        state_mod.upsert_monitor(monitor, mirror=False)
+        _save(monitor, mirror=False)
     state_mod.stop_monitor(finished.id, mirror=False)
     worker = state_mod._FirestoreStore(fs.FirestoreClient(PROJECT, lambda: "owner", transport=transport), uid=None)
     assert (worker.count_monitors(), worker.count_monitors(active=True)) == (2, 1)
@@ -174,7 +179,7 @@ def test_an_orphan_is_swept_and_the_day_recorded(signed_in_admin, monkeypatch):
     publish(repository_rules())
     worker = fs.FirestoreClient(PROJECT, lambda: "owner", transport=transport)
     finished = allu_dolby(5)
-    state_mod.upsert_monitor(finished, mirror=False)
+    _save(finished, mirror=False)
     state_mod.stop_monitor(finished.id, mirror=False)
     record = {**state_mod.MonitorState(check_count=3).to_dict(), fs.OWNER: ADMIN["uid"]}
     for monitor_id in (finished.id, "0123456789ab"):
@@ -239,7 +244,7 @@ def test_a_monitor_saved_or_stopped_during_the_sweep_keeps_its_state(signed_in_a
     record = {**state_mod.MonitorState(check_count=3).to_dict(), fs.OWNER: ADMIN["uid"]}
     running, finished, back = allu_dolby(5), allu_dolby(5), allu_dolby(5)
     for monitor in (running, finished):
-        state_mod.upsert_monitor(monitor, mirror=False)
+        _save(monitor, mirror=False)
     state_mod.stop_monitor(finished.id, mirror=False)
     gone = "0123456789ab"
     for monitor_id in (running.id, finished.id, back.id, gone):
@@ -347,3 +352,27 @@ def test_what_another_process_saved_in_between_takes_ours_back(signed_in_admin, 
     with pytest.raises(admission.Changed):
         state_mod.save_admitted(ours, _gate([], ours), mirror=False)
     assert stored(ours.id) is None and stored(theirs.id) is not None
+
+
+def test_the_store_starts_nothing_undecided_and_writes_no_more_than_it_says(signed_in_admin):
+    """Phase 9, with the account's own token and Firestore's own answers."""
+    publish(repository_rules())
+    monitor = allu_dolby(5)
+    with pytest.raises(state_mod.policy.MonitorNotAllowed):
+        state_mod.upsert_monitor(monitor, mirror=False)
+    assert stored(monitor.id) is None
+    _save(monitor)
+    before = stored(monitor.id)
+    state_mod.record_first_check_problem(monitor.id, "no worker", mirror=False)
+    after = stored(monitor.id)
+    assert after["problem"]["kind"] == "FIRST_CHECK_NOT_STARTED"
+    assert {k: v for k, v in after.items() if k not in ("problem", "first_check_requested_at")} == {
+        k: v for k, v in before.items() if k not in ("problem", "first_check_requested_at")}
+    state_mod.stop_monitor(monitor.id, mirror=False)
+    with pytest.raises(state_mod.policy.MonitorNotAllowed):
+        state_mod.extend_monitor_by(monitor.id, 1, mirror=False)
+    assert stored(monitor.id)["status"] == "STOPPED"
+    # Gone and not ours are one answer to an account: 403. It is said as "missing", not as a failure.
+    assert state_mod.extend_monitor_by("0123456789ab", 1, mirror=False).outcome == "missing"
+    state_mod.record_first_check_problem("0123456789ab", "no worker", mirror=False)
+    assert stored("0123456789ab") is None

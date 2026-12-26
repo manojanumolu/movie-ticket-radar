@@ -228,6 +228,19 @@ def judge(estimate: Estimate, *, name: Callable[[str], str] = lambda _id: "a mon
     return (Verdict.DEGRADED if why else Verdict.SUPPORTED), tuple(why)
 
 
+def standing(now: Estimate, opened: Estimate, *, name: Callable[[str], str] = lambda _id: "a monitor",
+             mine: str = "") -> tuple[Verdict, tuple[str, ...]]:
+    """:func:`judge`, and what comes to it once all the show dates are on sale
+    (``opened``). The same for a monitor that is to be saved and for those
+    that run: what was accepted with limits is shown with them afterwards."""
+    verdict, why = judge(now, name=name, mine=mine)
+    later, more = judge(opened, name=name, mine=mine)
+    more = [w for w in more if w not in why]
+    if verdict is Verdict.UNSUPPORTED or later is Verdict.SUPPORTED or not more:
+        return verdict, why
+    return Verdict.DEGRADED, (*why, "once all the show dates are on sale, " + " and ".join(more))
+
+
 def harmed(before: Estimate, after: Estimate, *, but: str = "") -> tuple[Harm, ...]:
     """The watches running already that would get noticeably less: a tenth
     longer between checks, more than five more partial checks in 100, or a longest wait
@@ -256,8 +269,10 @@ def assess(running: Iterable[Monitor], proposed: Monitor, at: datetime, estimate
     beside, what = fingerprint(running, at, but=proposed.id), _digest(_bears(proposed))
     if proposed.movie.platform != "bookmyshow":
         return Assessment(Verdict.SUPPORTED, beside=beside, proposal=what)       # takes nothing of the limit
+    less_than_now = any(_asks_less(m, proposed) for m in running)
     if too_much := reads.too_large(proposed, resolve=resolve):
-        return Assessment(Verdict.UNSUPPORTED, (
+        # It cannot be checked as it is either; asking for less is not refused.
+        return Assessment(Verdict.DEGRADED if less_than_now else Verdict.UNSUPPORTED, (
             f"a single check of it needs {too_much} requests, more than may ever be sent at once",), beside=beside,
             proposal=what)
     try:
@@ -265,21 +280,18 @@ def assess(running: Iterable[Monitor], proposed: Monitor, at: datetime, estimate
         verdict, why = judge(after, name=name, mine=proposed.id)
         less = harmed(before, after, but=proposed.id)
         then = opened([*others, proposed]) if opened is not None and verdict is not Verdict.UNSUPPORTED else after
-        later, more = judge(then, name=name, mine=proposed.id)
+        verdict, why = standing(after, then, name=name, mine=proposed.id)
         fresh = min((f for f in (_freshness(after)[1], _freshness(then)[1]) if f is not None), default=None)
         new = max(_until_read(after), _until_read(then))
     except Exception as exc:  # noqa: BLE001 - whatever it is: nothing is known then
         print(f"[admission] no estimate: {type(exc).__name__}", flush=True)
         return Assessment(Verdict.DEGRADED, ("what it would take could not be estimated just now",), beside=beside,
                           proposal=what, known=False)
-    if verdict is Verdict.UNSUPPORTED and any(_asks_less(m, proposed) for m in running):
+    if verdict is Verdict.UNSUPPORTED and less_than_now:
         # Too much runs already, and this makes it less: never refused.
         verdict = Verdict.DEGRADED
     if less and verdict is Verdict.SUPPORTED:
         verdict, why = Verdict.DEGRADED, ("monitors that run already would get less than they do now",)
-    if later is not Verdict.SUPPORTED and (more := [w for w in more if w not in why]) and then is not after:
-        verdict = Verdict.DEGRADED if verdict is Verdict.SUPPORTED else verdict
-        why = (*why, "once all the show dates are on sale, " + " and ".join(more))
     careful, once = (expected(e.watches[proposed.id]) if proposed.id in e.watches else None for e in (after, then))
     return Assessment(verdict, why, careful, once if once != careful else None, fresh,
                       new, less, after.unsure, beside, what)
@@ -380,4 +392,4 @@ def admit(running: Iterable[Monitor], proposed: Monitor, decided: Assessment | N
 
 
 __all__ = ["Alternative", "Assessment", "Changed", "ERROR", "Expected", "HARDLY", "Harm", "NotAdmitted", "TARGETS", "Targets",
-           "Verdict", "admit", "alternatives", "assess", "expected", "fingerprint", "harmed", "judge"]
+           "Verdict", "admit", "alternatives", "assess", "expected", "fingerprint", "harmed", "judge", "standing"]
