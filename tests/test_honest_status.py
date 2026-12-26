@@ -204,21 +204,22 @@ def test_how_late_a_show_under_another_listing_can_be_noticed_is_said(make_monit
     m = replace(m, movie=replace(m.movie, variants=()), date_codes=["20260926"])
     many = replace(m, movie=replace(m.movie, variants=tuple((f"ET{i}", f"{n} 3D") for i, n in enumerate(
         ("4DX", "IMAX", "Dolby Cinema", "EPIQ", "ICE", "Barco")))))
-    films = [replace(many, id=f"o{i}", movie=replace(many.movie, event_code=f"ET9{i}")) for i in range(5)]
+    films = [replace(many, id=f"o{i}", movie=replace(many.movie, event_code=f"ET9{i}", variants=tuple(
+        (f"ET9{i}{k}", name) for k, (_, name) in enumerate(many.movie.variants)))) for i in range(5)]
     assert reads.refresh_minutes(m, [], at) == 0                                   # one listing: always read
     assert reads.refresh_minutes(many, [], at) == 10
     assert reads.refresh_minutes(many, films[:1], at) == 30
-    assert reads.refresh_minutes(many, films, at) == 60                            # no room: an hour or more
+    assert reads.refresh_minutes(many, films, at) == 90                            # no room: an hour and a half or more
     assert "Read about every 20 min" in detail.markup(many, state(at), at=at, others=20)
-    assert "Read about every 60 min or more" in detail.markup(many, state(at), at=at, others=60)
+    assert "Read about every 90 min or more" in detail.markup(many, state(at), at=at, others=90)
     said = []
     for kind in ("error", "warning", "info"):
         monkeypatch.setattr(flow.st, kind, lambda text, kind=kind: said.append((kind, text)))
     flow.pace_note(5, None, 0, 0)
     assert said == []
-    flow.pace_note(5, 8, 0, 60)
+    flow.pace_note(5, 8, 0, 90)
     assert [k for k, _ in said] == ["warning", "info"]
-    assert "every 8 minutes, not every 5" in said[0][1] and "about every 60 minutes or more" in said[1][1]
+    assert "every 8 minutes, not every 5" in said[0][1] and "about every 90 minutes or more" in said[1][1]
 
 
 def test_a_monitor_no_run_could_ever_check_is_named_as_one(make_monitor, at):

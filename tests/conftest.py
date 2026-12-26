@@ -47,6 +47,7 @@ def isolated_marker_state(tmp_path, monkeypatch):
     from monitor import allowance
 
     monkeypatch.setattr(allowance, "SYNC_WAIT_S", 0.0)          # never sleep for the monitors' leave
+    monkeypatch.setattr(allowance, "TURN_S", 0.0)               # nor for more of it
 
 
 @pytest.fixture(autouse=True)

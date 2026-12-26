@@ -2557,6 +2557,10 @@ class TargetState:
         return at - self.new_showtime_notice_at >= NEW_SHOWTIME_COOLDOWN
 
 
+#: In every reason of a check that got part of its answer.
+PARTLY = "can't say what is or isn't listed"
+
+
 @dataclass
 class MonitorState:
     """Run bookkeeping for one monitor."""
@@ -2606,6 +2610,12 @@ class MonitorState:
     @property
     def is_blocked(self) -> bool:
         return bool(self.consecutive_errors) and self.last_error_kind == "BLOCKED"
+
+    @property
+    def is_partial(self) -> bool:
+        """BookMyShow answered, but not for all of the film's listings: what
+        was found is known, "not available" is not (``checker.describe_failures``)."""
+        return bool(self.consecutive_errors) and not self.is_blocked and PARTLY in self.last_error
 
     def target(self, key: str) -> TargetState:
         return self.targets.setdefault(key, TargetState())

@@ -59,6 +59,13 @@ RECHECK = timedelta(minutes=5)
 RESERVE_WAIT_S = 60.0
 #: ...and then for the monitors to leave it :data:`KEPT_FOR_SYNC` requests.
 SYNC_WAIT_S = 720.0
+#: The sync's turn (:func:`begin_turn`): how long the watches' extra reads,
+#: never their checks, step aside for it, and it waits for room.
+TURN_S = 1200.0
+#: ...and the requests of a turn it gets even before a watch's reads of events
+#: nobody has read for an hour. Without them that watch may say what it found,
+#: but not "not available"; without these the catalogue would go blank.
+TURN_FLOOR = 2
 #: ``TICKETRADAR_ALLOWANCE_LEDGER`` (or, in Actions, a file in RUNNER_TEMP); "off" for none.
 LEDGER_ENV = "TICKETRADAR_ALLOWANCE_LEDGER"
 #: How long a runner's ledger is worth taking over: a whole segment and more.
@@ -77,6 +84,8 @@ IN_FLIGHT = timedelta(minutes=3)
 MONITOR, SYNC, OTHER = "monitor", "sync", "other"
 #: Why a request waits when the limit is reached.
 SPENT = "waiting for the request limit"
+#: ...and when what is left belongs to the running watches' next checks.
+KEPT_FOR_CHECKS = "the request limit is kept for the running monitors"
 
 #: ``(when, requests)``
 Load = Sequence[tuple[datetime, int]]
@@ -147,7 +156,7 @@ def _free_at(sent: Iterable[datetime], now: datetime, wanted: int) -> datetime:
 
 # ── the ledger ────────────────────────────────────────────────────────────
 def _new() -> dict:
-    return {"sent": [], "ahead": None, "events": {}}
+    return {"sent": [], "ahead": None, "events": {}, "turn": None}
 
 
 def _parse(raw) -> dict:
@@ -158,18 +167,20 @@ def _parse(raw) -> dict:
     ahead = raw.get("ahead")
     if ahead is not None:
         ahead = [(datetime.fromisoformat(t), int(n)) for t, n in ahead]
-    if any(t.tzinfo is None for t, _ in [*sent, *(ahead or [])]):
+    turn = raw.get("turn")
+    turn = datetime.fromisoformat(turn) if turn is not None else None
+    if any(t.tzinfo is None for t, _ in [*sent, *(ahead or []), *([(turn, 0)] if turn else [])]):
         raise ValueError("a time has no zone")
     if not all(isinstance(r, dict) for r in raw["events"].values()):
         raise ValueError("the events read are not records")
-    return {"sent": sent, "ahead": ahead, "events": raw["events"]}
+    return {"sent": sent, "ahead": ahead, "events": raw["events"], "turn": turn}
 
 
 def _dump(led: dict, now: datetime) -> str:
     return json.dumps({
         "sent": [[t.isoformat(), who] for t, who in led["sent"] if t > now - HORIZON],
         "ahead": None if led["ahead"] is None else [[t.isoformat(), n] for t, n in led["ahead"]],
-        "events": led["events"]})
+        "events": led["events"], "turn": led["turn"].isoformat() if led["turn"] else None})
 
 
 def _update(now: datetime, change: Callable[[dict], bool]) -> dict | None:
@@ -226,7 +237,7 @@ def spend(role: str, now: datetime, take: Callable[[datetime], datetime | None] 
             return not held
         until = _free_at(_times(led), at, 1)
         held.append((until, SPENT) if until > at else
-                    (at + timedelta(minutes=1), "the request limit is kept for the running monitors"))
+                    (at + timedelta(minutes=1), KEPT_FOR_CHECKS))
         return False
 
     try:
@@ -254,11 +265,18 @@ def left(now: datetime) -> int | None:
 
 
 def extra(ahead: Load, now: datetime, *, kept: int = 0) -> int:
-    """Showtime requests a check may add now without delaying ``ahead``."""
+    """Showtime requests a check may add now without delaying ``ahead``.
+    ``kept``: requests to leave to the sync; with any, the read is one that
+    can wait, and waits while the sync has its turn. One that cannot
+    (``kept`` 0) waits only for the first :data:`TURN_FLOOR` of a turn."""
     try:
         led = _read(now)
     except Exception:  # noqa: BLE001 - spend() would hold every request
         return 0
+    if led is not None and led["turn"] is not None and now < led["turn"] <= now + timedelta(seconds=TURN_S):
+        began = led["turn"] - timedelta(seconds=TURN_S)
+        if kept or sum(who == SYNC and t >= began for t, who in led["sent"]) < TURN_FLOOR:
+            return 0
     return CAP if led is None else spare(_times(led), ahead, now, kept=kept)
 
 
@@ -291,6 +309,29 @@ def expect(ahead: Callable[[dict], Load], now: datetime) -> None:
         _update(now, change)
     except Exception as exc:  # noqa: BLE001 - spend() holds on the same failure
         print(f"::warning::the request allowance could not be written ({type(exc).__name__})", flush=True)
+
+
+def begin_turn(now: datetime) -> datetime | None:
+    """The sync has something to read. Beside large films the watches' extra
+    reads, every ten minutes, took nearly all that their checks left, and the
+    catalogue went stale. Now they leave it to the sync for its turn, and go
+    on afterwards. Returns when the turn is over; None: no ledger."""
+    return _set_turn(now, now + timedelta(seconds=TURN_S))
+
+
+def end_turn(now: datetime) -> None:
+    _set_turn(now, None)
+
+
+def _set_turn(now: datetime, until: datetime | None) -> datetime | None:
+    def change(led: dict) -> bool:
+        led["turn"] = until
+        return True
+
+    try:
+        return until if _update(now, change) is not None else None
+    except Exception:  # noqa: BLE001 - only the plan; without a turn the sync takes what is left
+        return None
 
 
 def room_for_sync(now: datetime, *, sleeper: Callable[[float], None] = time.sleep) -> int | None:

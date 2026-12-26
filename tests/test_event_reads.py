@@ -330,7 +330,7 @@ def test_an_answer_that_cannot_be_placed_is_no_answer(city, monkeypatch):
     watch(city)
     city.shows[DOLBY] = [show()]
     city.todo = [(12, lambda: monkeypatch.setattr(reads, "learn", lambda *_a, **_k: 1 / 0))]
-    run(city)
+    run(city, minutes=30)                          # soon after, the whole film is read again: that can be placed
     assert load_state()["a"].consecutive_errors and answer() is Availability.AVAILABLE and len(city.mails) == 1
 
 

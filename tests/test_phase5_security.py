@@ -185,7 +185,7 @@ def test_a_tick_with_room_for_everything_is_unchanged(firestore_worker, monkeypa
 
 def test_a_single_read_over_budget_is_still_made_so_nothing_starves(monkeypatch):
     monkeypatch.setattr(policy, "TICK_REQUEST_BUDGET", 5)
-    group = types.SimpleNamespace(key=types.SimpleNamespace(request_count=50), monitors=[])
+    group = types.SimpleNamespace(key=types.SimpleNamespace(request_count=50, region_slug="", event_code="", date_codes=()), monitors=[])
     taken, left = checker._within_budget([group], {})
     assert taken == [group] and left == []
 

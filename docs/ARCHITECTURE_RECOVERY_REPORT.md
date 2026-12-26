@@ -112,24 +112,8 @@ film with one event, 7 for one with seven, 17 for two films, 22 for three, 87
 for five films or dates with seven events (in A 2, in B 37 with one film,
 never within the simulated time with three).
 
-Over two simulated days (`MONITOR_SHARE=1`, `tests/test_monitor_catalogue_share.py`),
-28 films in the catalogue, a sync every two hours:
-
-| Monitors | Minutes between full answers: median, longest | Films without today's shows | Event and date reads kept fresh |
-| --- | --- | --- | --- |
-| None | – | 0.2 | 85 % |
-| One Dolby, 1 event | 5.0, 5.0 | 0.1 | 79 % |
-| One Dolby, 7 events | 5.0, 5.0 | 6.7 | 40 % |
-| Three films, 5/5/10 minutes | as set | 5.0 | 46 % |
-| One film, 7 events, three dates | 5.0, 15.0 | 11.8 | 30 % |
-| Five films, 15 events | 5.0, 6.0 | 28 | 0 % |
-
-So one to three independent five-minute monitors keep their interval, five
-nearly always. **The price is the catalogue:** beside one large film more than
-half of its showtime reads are no longer fresh, and with five films none are
-while they run. The list of films is still synced, and the pages show the true
-age. This is worse than an earlier version of this table, which did not count
-the city listings.
+How the catalogue fares beside the watches, and what changed since, is in
+[SCHEDULING.md](SCHEDULING.md).
 
 **Firestore:** about four reads and two writes for each request sent, so at most 6,912
 and 3,456 a day at the limit of 1,728 requests (free: 50,000 and 20,000), and a few per worker run. No document or field
@@ -219,7 +203,7 @@ They are in the pull request, with the commit they were run on.
 | --- | --- |
 | BookMyShow refuses the honest client | One refusal, then no request until the owner allows it. The owner is told by mail |
 | The limits are too generous | HTTP 429: everything pauses for as long as `Retry-After` says |
-| A film with many events, or five films | The catalogue's showtimes age while they run |
+| Five films, or watches at two minutes | The catalogue's showtimes age while they run, and some checks are complete only in part |
 | A show under an event that never held the screen | Found late: 7 minutes with one film, about an hour and a half with five large ones |
 | BookMyShow answers with a redirect | Such a read fails and says so. Whether it ever did is unknown: until now redirects were followed silently |
 | GitHub starts a run late | A gap no code here can close; supervisor and watchdog restart and report it |

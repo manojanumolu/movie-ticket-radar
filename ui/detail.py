@@ -83,6 +83,8 @@ def checks_now(monitor: Monitor, state: MonitorState, at, pace: int | None = Non
         return "BookMyShow asked for a pause (HTTP 429) — availability unknown until it ends", "amber"
     if state.is_blocked:
         return "Stopped — BookMyShow refused a check and is not asked again until the owner allows it", "amber"
+    if state.is_partial:
+        return "Read in part — the film's other listings follow as the request limit allows", "amber"
     if state.consecutive_errors:
         return "Availability unknown — the last check got no full answer", "amber"
     waited = (at - state.last_check_at).total_seconds() / 60
@@ -226,7 +228,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None =
     # is doing, which check it is on, when the next sweep is due.
     if running:
         doing = {"available": "TICKETS FOUND", "sold_out": "WATCHING FOR A REOPEN", "waiting": "WAITING FOR FIRST CHECK",
-                 "problem": "NEEDS ATTENTION", "blocked": "CHECKS STOPPED", "error": "RETRYING",
+                 "problem": "NEEDS ATTENTION", "blocked": "CHECKS STOPPED", "partial": "PARTLY CHECKED", "error": "RETRYING",
                  "stale": "CHECKS DELAYED"}.get(phase.key, "SCANNING")
         marks = [f"LIVE MONITOR · {doing}"]
         if state.success_count:
@@ -264,11 +266,11 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None =
             {_fact("Check interval", f"Every {monitor.interval_minutes} min", icon="clock")}
             {_fact("Checks", *checks_now(monitor, state, at, pace), icon="radar") if running and not too_large else ""}
             {_fact("Expected pace", f"About every {pace} min — BookMyShow limits requests", "amber", icon="clock") if pace and running and not too_large else ""}
-            {_fact("This movie's other listings", f"Read about every {others} min{' or more' if others >= 60 else ''}", icon="clock") if others > monitor.interval_minutes and running and not too_large else ""}
+            {_fact("This movie's other listings", f"Read about every {others} min{' or more' if others >= 90 else ''}", icon="clock") if others > monitor.interval_minutes and running and not too_large else ""}
             {_fact("Cannot be checked", f"One check needs {too_large} BookMyShow requests and at most {CAP} may be sent at once. Stop it and watch fewer show dates.", "amber", icon="clock") if too_large and running else ""}
             {_fact("Checks completed", checks, icon="check")}
             {_fact("Last successful check", fmt_time(C.last_successful_check(state, at)), icon="clock")}
-            {_fact("Last attempt", f"{fmt_time(state.last_check_at)} — not successful", "amber", icon="clock") if state.consecutive_errors and state.last_check_at else ""}
+            {_fact("Last attempt", f"{fmt_time(state.last_check_at)} — {'answered in part' if state.is_partial else 'not successful'}", "amber", icon="clock") if state.consecutive_errors and state.last_check_at else ""}
             {_fact("Next check", next_value, next_class, icon="radar")}
             {_fact(until_label, until_value, icon="calendar")}
           </div>

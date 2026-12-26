@@ -591,7 +591,32 @@ class Runner:
                     self.sleep(POLL_SECONDS)
                 continue
             self.run_one(task)
+        self.pass_on()
         return 1 if self.failures else 0
+
+    def pass_on(self) -> None:
+        """At the end: what the segment's watches read, for the pages
+        (``monitor.handoff``). It requests nothing. One commit at most, and
+        none when there is no news. Never a failure of the run: what is lost
+        here is read again by a sync."""
+        answers = Path(os.environ.get("RUNNER_TEMP", "")) / "ticketradar-answers"
+        if not os.environ.get("RUNNER_TEMP") or not any(answers.glob("show-*.json")):
+            return
+        try:
+            self.refresh()
+            if (self.execute or self._execute)(["sync_catalogue.py", "--from-watches"], self.worktree, 120.0) != 0:
+                return
+            git = self._git()
+            for path in (CATALOGUE_FILE, SHOWTIMES_FILE):
+                if (self.worktree / path).exists():
+                    git("add", path)
+            if git("diff", "--cached", "--quiet", check=False).returncode == 0:
+                return
+            done = push_commit(git, "chore: showtimes the watches read [skip ci]", branch=self.branch, sleep=self.sleep)
+            print("[bms-requests] the watches' answers are written for the pages" if done else
+                  "::warning::the watches' answers could not be pushed; a sync reads them again", flush=True)
+        except Exception as exc:  # noqa: BLE001 - never worth the run
+            print(f"::warning::the watches' answers were not written for the pages ({type(exc).__name__})", flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:

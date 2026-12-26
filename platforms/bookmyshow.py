@@ -1020,6 +1020,25 @@ class BookMyShowProvider:
         movie = self._movie_ref(payload, parsed, region, source_url=url.strip())
         return self._snapshot(payload, movie)
 
+    #: The answers of the worker's present tick (``monitor.handoff.Tick``); None elsewhere.
+    tick: Any = None
+
+    def _answer(self, event_code: str, date_code: str, region: tuple[str, str, str, str, str]) -> dict[str, Any]:
+        """This tick's own answer to the same question, or BookMyShow's."""
+        held = self.tick.get(region[1], event_code, date_code) if self.tick is not None else None
+        if held is not None:
+            return held
+        payload = self._get(event_code, date_code, region)
+        if self.tick is not None:
+            self.tick.put(region[1], event_code, date_code, payload)
+        return payload
+
+    def read_kept(self, payload: dict[str, Any], movie: MovieRef, at: Any) -> Snapshot:
+        """An answer that was kept (``monitor.handoff``), read as :meth:`fetch`
+        reads one for this event alone, as old as it is."""
+        validate_showtimes_payload(payload, movie.event_code)
+        return replace(self._snapshot(payload, movie), fetched_at=at)
+
     def fetch(self, movie: MovieRef, date_codes: list[str] | None = None) -> Snapshot:
         region = region_for(movie.region_slug)
         wanted = [c for c in (date_codes or []) if c] or [""]
@@ -1047,7 +1066,7 @@ class BookMyShowProvider:
             if idx:  # be a polite client when sweeping several dates
                 self._sleep(1.0)
             try:
-                payload = self._get(movie.event_code, date_code, region)
+                payload = self._answer(movie.event_code, date_code, region)
             except (PlatformRateLimited, PlatformBlocked) as exc:
                 if not named or getattr(exc, "refused", False):
                     raise            # held by the gate, or nothing answered yet: the read is the 429 or refusal
@@ -1100,7 +1119,7 @@ class BookMyShowProvider:
                     continue
                 self._sleep(1.0)
                 try:
-                    payload = self._get(code, date_code, region)
+                    payload = self._answer(code, date_code, region)
                     snap = self._snapshot(payload, sibling, default_format=fallback)
                 except (PlatformRateLimited, PlatformBlocked) as exc:
                     if getattr(exc, "refused", False):

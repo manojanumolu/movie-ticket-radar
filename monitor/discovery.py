@@ -84,7 +84,7 @@ from typing import Any, Callable, Iterable
 from config.store import load_discovery, save_discovery
 import os
 from config.timezone import now_ist, parse_iso, to_iso
-from monitor import policy
+from monitor import handoff, policy
 from monitor.models import Availability, Monitor, MovieRef, normalise_format
 from monitor.state import DUE_TOLERANCE_SECONDS, MonitorState, update_monitor_variants
 from platforms import get_provider, is_enabled
@@ -696,6 +696,9 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
 
         report.listed.append(slug)
         print(f"[discover] {slug}: {len(listed)} movie(s) listed")
+        if platform == "bookmyshow":
+            # The sync starts with this very list: it need not ask again.
+            handoff.keep_listing(slug, listed, getattr(provider_for(platform), "base_dimensions", None), now_ist())
 
         stored_all = True
         for monitor in watched:

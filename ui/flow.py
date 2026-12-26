@@ -1028,7 +1028,7 @@ def pace_note(interval: int, minutes: int | None, too_large: int = 0, others: in
                    "fewer monitors make checks more frequent.")
     if others > interval:
         st.info(f"This movie is sold as several separate listings. The one your screen is in is read at every check; "
-                f"the others about every {others} minutes{' or more' if others >= 60 else ''}. Tickets that appear "
+                f"the others about every {others} minutes{' or more' if others >= 90 else ''}. Tickets that appear "
                 "in one of those can be noticed that much later.")
 
 

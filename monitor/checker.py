@@ -35,9 +35,10 @@ from __future__ import annotations
 
 import copy
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Iterator
 
 from config import readonly
 from config.firestore import FirestoreError
@@ -46,6 +47,7 @@ from monitor.changes import Change, apply_outcome, detect_changes, mark_notified
 from monitor.discovery import DiscoveryReport, discover_siblings, pin_stored_identity, watch_identity
 from monitor import allowance
 from monitor import failure_alerts
+from monitor import handoff
 from monitor import ratelimit
 from monitor import reads
 from monitor.models import (
@@ -428,17 +430,32 @@ def _evaluate_categories(monitor: Monitor, target: TheatreTarget, snapshot: Snap
 
 def with_current_variants(movie: MovieRef) -> MovieRef:
     """The movie with its sibling events as the catalogue knows them today,
-    unioned with the ones saved on the monitor. Never removes a sibling."""
-    from dataclasses import replace
+    unioned with the ones saved on the monitor. Never removes a sibling.
 
+    Asked some thirty times a tick, so the answer is kept until the
+    catalogue's file changes; the file was parsed anew each time."""
+    from config.store import catalogue_file
     from monitor import catalogue
 
-    entry = catalogue.find_entry(movie.id)
-    if not entry:
-        return movie
-    current = catalogue.movie_from_entry(entry).variants
-    merged = tuple(dict.fromkeys((*movie.variants, *current)))
-    return movie if merged == movie.variants else replace(movie, variants=merged)
+    path = catalogue_file(movie.platform)
+    try:
+        stat = path.stat()
+        version = (str(path), stat.st_mtime_ns, stat.st_size, stat.st_ino, catalogue.find_entry)
+    except OSError:
+        version = None
+    if version is None or _variants_of[0] != version:
+        _variants_of[:] = [version, {}]
+    known: dict[MovieRef, MovieRef] = _variants_of[1]
+    if movie not in known:
+        entry = catalogue.find_entry(movie.id)
+        current = catalogue.movie_from_entry(entry).variants if entry else ()
+        merged = tuple(dict.fromkeys((*movie.variants, *current)))
+        known[movie] = movie if merged == movie.variants else replace(movie, variants=merged)
+    return known[movie]
+
+
+#: ``[the catalogue file's version, {film: the film with its events}]``
+_variants_of: list = [None, {}]
 
 
 def _hint_other_rows(monitor: Monitor, target: TheatreTarget | None) -> None:
@@ -558,7 +575,13 @@ def fetch_listing(movie: MovieRef, date_codes: list[str] | None = None,
         if getattr(provider, "reads_per_venue", False):
             snapshot = provider.fetch(movie, date_codes or None, venue_codes=list(venue_codes or []))
         else:
-            snapshot = provider.fetch(movie, date_codes or None)
+            if _tick is not None and hasattr(provider, "tick"):
+                provider.tick = _tick
+            try:
+                snapshot = provider.fetch(movie, date_codes or None)
+            finally:
+                if _tick is not None and hasattr(provider, "tick"):
+                    provider.tick = None
     except PlatformBlocked as exc:
         return Listing(error=str(exc), blocked=True)
     except PlatformRateLimited as exc:
@@ -615,20 +638,43 @@ def outcome_for(monitor: Monitor, listing: Listing, *, at: datetime | None = Non
     return CheckOutcome(monitor.id, at, ok=True, results=results, partial=bool(missing))
 
 
-def _choose(group, seen, running: list[Monitor], state: dict[str, MonitorState], at: datetime, everything: bool):
+def _choose(group, seen, running: list[Monitor], state: dict[str, MonitorState], at: datetime, everything: bool,
+            have: reads.Have = lambda _e, _d: False, pace: tuple[timedelta, timedelta] | None = None):
     """``reads.choose`` with the room there is now. It only saves requests: if
     it cannot decide, the whole family is read, when that fits."""
     def extra(kept: int) -> int:
         ahead = reads.ahead(running, state, at, seen, resolve=with_current_variants, begun=[m.id for m in group.monitors])
-        return allowance.extra([(at, reads.least(group, seen)), *ahead], at, kept=kept)
+        return allowance.extra([(at, reads.least(group, seen, have)), *ahead], at, kept=kept)
 
     try:
-        refresh = reads.refresh_every(running, at, resolve=with_current_variants)
+        refresh, relied = pace or (reads.REFRESH, reads.RELIED_ON)
         waiting = reads.others_waiting(group, running, seen, at, refresh=refresh, resolve=with_current_variants)
-        return reads.choose(group, seen, at, extra=extra, refresh=refresh, waiting=waiting, everything=everything)
+        return reads.choose(group, seen, at, extra=extra, refresh=refresh, waiting=waiting, everything=everything,
+                            have=have, relied=relied)
     except Exception as exc:  # noqa: BLE001 - never worth a check
         print(f"::warning::{group.key.label}: reading every event ({type(exc).__name__})", flush=True)
         return group
+
+
+def _have(tick: handoff.Tick | None, group) -> reads.Have:
+    """Which parts of this film were answered in this very tick already."""
+    region = group.key.region_slug
+    return lambda event, date: tick is not None and tick.has(region, event, date)
+
+
+#: The answers of the read being made (:func:`fetch_listing`).
+_tick: handoff.Tick | None = None
+
+
+@contextmanager
+def _answers_shared(platform: str, tick: handoff.Tick | None) -> Iterator[None]:
+    """While a watch is read, the adapter passes answers on (``monitor.handoff``)."""
+    global _tick
+    _tick = tick if platform == "bookmyshow" else None
+    try:
+        yield
+    finally:
+        _tick = None
 
 
 def _room_for_listing(running: list[Monitor], due: list[Monitor], at: datetime) -> bool:
@@ -646,11 +692,21 @@ def _room_for_listing(running: list[Monitor], due: list[Monitor], at: datetime) 
 _LISTED = frozenset({Availability.SHOW_NOT_AVAILABLE, Availability.SOLD_OUT, Availability.NOT_BOOKABLE})
 
 
-def _learned(group, listing: Listing, seen, at: datetime) -> tuple[Listing, dict | None]:
+def _pace(running: list[Monitor], at: datetime) -> tuple[timedelta, timedelta]:
+    """``reads.pace``, worked out once for a tick: the same for every film."""
+    try:
+        return reads.pace(running, at, resolve=with_current_variants)
+    except Exception as exc:  # noqa: BLE001 - never worth a check
+        print(f"::warning::the watches' pace could not be worked out ({type(exc).__name__})", flush=True)
+        return reads.REFRESH, reads.RELIED_ON
+
+
+def _learned(group, listing: Listing, seen, at: datetime,
+             relied: timedelta = reads.RELIED_ON) -> tuple[Listing, dict | None]:
     """The listing to judge the monitors by, and the film's record of what
     has been read (``reads.learn``; stored for this runner's later checks)."""
     try:
-        snapshot, record = reads.learn(group, listing.snapshot, seen, at, gone=listing.gone)
+        snapshot, record = reads.learn(group, listing.snapshot, seen, at, gone=listing.gone, relied=relied)
     except Exception as exc:  # noqa: BLE001 - one film's answer is never worth the tick
         print(f"::warning::{group.key.label}: the answer could not be placed ({type(exc).__name__})", flush=True)
         if group.whole is None:
@@ -1043,7 +1099,9 @@ def _within_budget(groups: list, state: dict[str, MonitorState],
     their own checks, not everybody else's.
     """
     def waited(group) -> tuple[float, int]:
-        seen = [state.get(m.id).last_check_at for m in group.monitors
+        # Since when it is due by its own interval, not since when it was
+        # checked: ten minutes are late for one watch and nothing for another.
+        seen = [state.get(m.id).last_check_at + timedelta(minutes=m.interval_minutes) for m in group.monitors
                 if state.get(m.id) is not None and state.get(m.id).last_check_at is not None]
         if not seen or len(seen) < len(group.monitors):
             return float("inf"), 0           # a member never checked waits longest
@@ -1068,7 +1126,13 @@ def _within_budget(groups: list, state: dict[str, MonitorState],
         return taken, left
     # Keep the original order among the reads taken, so a tick with room
     # for everything behaves exactly as it always has.
-    order = {id(g): i for i, g in enumerate(groups)}
+    # Only among the watches of one film the one with the most dates goes
+    # first: what it reads answers for the others (``handoff.Tick``).
+    first: dict[tuple, int] = {}
+    for i, g in enumerate(groups):
+        first.setdefault((g.key.region_slug, g.key.event_code), i)
+    order = {id(g): (first[(g.key.region_slug, g.key.event_code)], -len(g.key.date_codes), i)
+             for i, g in enumerate(groups)}
     return sorted(taken, key=lambda g: order[id(g)]), left
 
 
@@ -1373,6 +1437,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         print(f"[checker] sharing: {report.sharing.summary()}")
 
     queued = False
+    pace = _pace(running, at) if groups else (reads.REFRESH, reads.RELIED_ON)
+    tick = handoff.Tick() if not dry_run and any(g.movie.platform == "bookmyshow" for g in groups) else None
     for group in groups:
         if group.shared:
             print(f"[checker] one read for {len(group.monitors)} monitors "
@@ -1394,7 +1460,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             continue
         if group.movie.platform == "bookmyshow":
             seen = allowance.events(at)
-            room, need = allowance.left(at), reads.least(group, seen)
+            have = _have(tick, group)
+            room, need = allowance.left(at), reads.least(group, seen, have)
             if room is not None and (room < need or queued):
                 # No room for this check yet. It stays due, and those that
                 # have waited less do not overtake it. (One that needs more
@@ -1410,12 +1477,13 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                 for monitor in group.monitors:
                     report.skipped.append(f"{short_id(monitor.id)} ({why}; still due)")
                 continue
-            group = _choose(group, seen, running, state, at, force or bool(monitor_id))
+            group = _choose(group, seen, running, state, at, force or bool(monitor_id), have, pace)
         with allowance.counted_at(at):
             if reads_per_venue(group.movie.platform):
                 listing = fetch_listing(group.movie, group.date_codes, venue_codes=group.venue_codes)
             else:
-                listing = fetch_listing(_aimed_movie(group), group.date_codes)
+                with _answers_shared(group.movie.platform, tick):
+                    listing = fetch_listing(_aimed_movie(group), group.date_codes)
         if group.movie.platform == "bookmyshow" and listing is not None and listing.refused:
             # The gate held the read before anything was sent: not a check.
             # Nothing is recorded for these monitors; they stay due.
@@ -1438,7 +1506,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         if not group.narrowed:
             _warn_if_listing_vanished(group, listing, state)
 
-        listing, record = _learned(group, listing, allowance.events(at), at)
+        listing, record = _learned(group, listing, allowance.events(at), at, pace[1])
         read = read_codes(group.movie)
         for monitor in group.monitors:
             # One monitor is one unit of failure. Whatever goes wrong inside

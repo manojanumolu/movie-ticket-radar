@@ -707,6 +707,8 @@ def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = No
     if state.consecutive_errors:
         if state.is_blocked:
             return Phase("blocked", "BLOCKED", "bad", True)
+        if state.is_partial:
+            return Phase("partial", "PARTLY CHECKED", "warn", True)
         return Phase("error", "ERROR", "bad", True)
     if state.last_check_at is None:
         if monitor.problem:
@@ -758,7 +760,7 @@ def problems_for(monitor: Monitor, state: MonitorState, *, at: datetime | None =
                     f"A check was requested at {fmt_time(monitor.first_check_requested_at)} but no run "
                     "has reported back. GitHub may be queueing the run; if this persists, the "
                     "workflow itself failed — open the repository's Actions tab."))
-    if state.consecutive_errors:
+    if state.consecutive_errors and not state.is_partial:            # read in part: the card says so itself
         if state.is_blocked:
             out.append((f"{_pname(monitor)} blocked the request",
                         f"{state.last_error or 'Bot check refused the request.'} — "
@@ -884,6 +886,12 @@ def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> 
                 f'<div><div class="t">{e(_pname(monitor))} refused the check</div>'
                 f'<div class="s">Bot check, not a "no tickets" answer · last good check '
                 f"{e(fmt_time(last_successful_check(state, at)))} · not asked again until the owner allows it</div></div></div>")
+    if phase.key == "partial":
+        return ('<div class="tr-note warn"><span class="tr-spin amber"></span>'
+                f'<div><div class="t">{e(_pname(monitor))} answered in part</div>'
+                f'<div class="s">No tickets in the part that was read; the film\'s other listings are read as the request '
+                f'limit allows, so this is not a "no tickets" answer · last complete check '
+                f"{e(fmt_time(last_successful_check(state, at)))}</div></div></div>")
     if phase.key == "error":
         return ('<div class="tr-note bad"><span style="color:#FF6B85;font-size:14px;">!</span>'
                 f'<div><div class="t">Couldn\'t check {e(_pname(monitor))}</div>'
@@ -1021,7 +1029,7 @@ def target_rows(monitor: Monitor, state: MonitorState) -> None:
 PILL_LABEL = {
     "available": "AVAILABLE", "sold_out": "SOLD OUT", "stopped": "STOPPED", "expired": "EXPIRED",
     "problem": "PROBLEM", "blocked": "BLOCKED", "error": "ERROR", "waiting": "WAITING",
-    "not_released": "ACTIVE", "stale": "DELAYED",
+    "not_released": "ACTIVE", "stale": "DELAYED", "partial": "PARTLY CHECKED",
 }
 #: One plain sentence per status, shown on hover of the pill and the Status
 #: cell. Beginner-friendly; nothing about how the check is made.
@@ -1033,6 +1041,7 @@ PILL_HELP = {
     "problem": "Something needs your attention — open PROBLEM OCCURRED on the card.",
     "blocked": "BookMyShow refused the last check. TicketRadar asks again only once its owner allows it.",
     "error": "The last check failed. We retry automatically.",
+    "partial": "The last check read part of this film's listings. The rest follows as the request limit allows.",
     "waiting": "Saved. The first check runs within a minute or two.",
     "not_released": "Being checked on schedule. You are emailed the moment tickets open.",
     "stale": "No check has reported in on schedule. The last result may be out of date.",
@@ -1070,7 +1079,7 @@ def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None =
     phase = phase_for(monitor, state, at=at)
     finished = phase.key if not monitor.is_running(at) else ""
     tone = {"available": "ok", "sold_out": "warn", "waiting": "warn", "expired": "warn",
-            "problem": "bad", "blocked": "bad", "error": "bad", "stopped": "muted"}.get(phase.key, "ok")
+            "problem": "bad", "blocked": "bad", "error": "bad", "partial": "warn", "stopped": "muted"}.get(phase.key, "ok")
     next_value, next_class = next_check_text(monitor, state, at) if not finished else ("—", "soft")
 
     venues = dedupe_names([t.venue_name for t in monitor.targets])

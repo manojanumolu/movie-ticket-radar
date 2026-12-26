@@ -126,29 +126,7 @@ nothing was switched here.
 
 ## How fresh a watch really is
 
-Measured with the real worker loop and a synthetic BookMyShow that always
-answers (`COMPARE=1`, `tests/test_recovery_comparison.py`; `MONITOR_SHARE=1`,
-`tests/test_monitor_catalogue_share.py`). Projections, not production.
-
-| Running watches | Minutes between checks: usual, longest | Reads of the catalogue's showtimes kept fresh |
-| --- | --- | --- |
-| None | – | 85 % |
-| One at five minutes, film with one event | 5, 5 | 79 % |
-| One at five minutes, film with seven events | 5, 5 | 40 % |
-| Three: 5, 5 and 10 minutes | as chosen | 46 % |
-| One film with seven events on three dates | 5, 15 | 30 % |
-| Five films | 5, 6 | 0 % |
-| Five watches, two of large films | 5, 10; one check in five not complete | – |
-| Three at 2, 5 and 10 minutes, two of large films | 2 (the first), 10; one check in four not complete | – |
-
-**No interval is a guarantee.** Two, five and ten minutes are what a watch
-asks for. It is kept while there is room under the limits, GitHub starts runs
-on time and BookMyShow answers. Whoever has waited longest goes first, so no
-watch starves another; the catalogue comes last and does go stale beside many
-watches. A check without a complete answer says so and never says "not
-available". When the watches need more than the limits allow, the cards now
-say "about every 12 min" in place of "every 5 min". That is an estimate from
-the account's own watches; it cannot see other accounts'.
+In [SCHEDULING.md](SCHEDULING.md), with the measurements.
 
 ## Defects found and fixed
 
