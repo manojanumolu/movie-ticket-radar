@@ -181,3 +181,32 @@ def test_finished_monitors_come_ten_at_a_time(chromium, seeded):  # noqa: F811
     settled(tab)
     assert 0 < first < FINISHED and titles.count() == first + 10
     context.close()
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_another_interval_says_what_to_expect_before_anything_changes(chromium, seeded, width):  # noqa: F811
+    shots = os.environ.get("TR_BROWSER_SHOTS")
+    context = chromium.new_context(viewport={"width": 1280, "height": 900}, device_scale_factor=2 if shots else 1)
+    tab = context.new_page()
+    tab.viewport_name = "wide"
+    sign_in(tab, seeded)
+    go(tab, "My Monitors")
+    tab.set_viewport_size({"width": width, "height": 900})
+    tab.wait_for_timeout(500)
+    running = f"syn{FINISHED:09d}"
+    tab.locator(f".st-key-m_int_{running}").get_by_role("button", name="Interval").first.click()
+    settled(tab)
+    confirm = tab.locator(f".st-key-m_intok_{running} button")
+    assert confirm.is_disabled()
+    tab.locator(f".st-key-m_intsel_{running} label", has_text="30 min").click()
+    wait_for(tab, lambda t: t.get_by_text("What to expect:").count() == 1, 20, "what to expect")
+    settled(tab)
+    assert tab.get_by_text("not a guarantee").count() == 1 and confirm.is_enabled()
+    problems = audit(tab, f"interval at {width}")
+    if shots:
+        tab.locator(f".st-key-trcard_int_{running}").screenshot(path=os.path.join(shots, f"interval-{width}.png"))
+        tab.locator(f".st-key-tractions_{running}").screenshot(path=os.path.join(shots, f"actions-{width}.png"))
+    tab.locator(f".st-key-m_intno_{running} button").click()
+    settled(tab)
+    assert tab.locator(f".st-key-trcard_int_{running}").count() == 0 and problems == []
+    context.close()

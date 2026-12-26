@@ -237,18 +237,6 @@ def test_more_than_there_is_room_for_is_shared_evenly_and_no_film_twice_running(
     assert reads.turns(watches, watches, {}, now, reads.Slower()) == watches
 
 
-def test_a_setting_that_does_not_fit_is_answered_with_one_that_does():
-    others = [_watch(i) for i in range(3)]
-    new = replace(_watch(5, every=2), date_codes=[DAY, NEXT])
-    before = [m.to_dict() for m in (*others, new)]
-    assert capacity.suggest(others, new, lambda ms: ms[-1].interval_minutes >= 10, (2, 5, 10, 15)) == (
-        "every 10 minutes it would fit")
-    assert "one show date" in capacity.suggest(others, new, lambda ms: len(ms[-1].date_codes) == 1, (2, 5, 10))
-    assert capacity.suggest(others, new, lambda ms: False, (2, 5, 10)) == ""
-    assert [m.to_dict() for m in (*others, new)] == before                    # nobody's settings change
-    assert capacity.fits([_watch(1)], START) and not capacity.fits([_watch(i, every=2) for i in range(9)], START)
-
-
 def test_the_estimate_says_how_long_something_new_goes_unseen():
     one, many = capacity.estimate([_watch(1)], START), capacity.estimate([_watch(i) for i in range(6)], START)
     assert 0 < one.new_version[0] <= one.new_version[1] and 0 < one.noticed[0] <= one.noticed[1]

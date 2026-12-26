@@ -279,6 +279,16 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films
         monkeypatch.setattr(suite, "SUITE_NOW", start + timedelta(hours=hours))
         return now_ist()
 
+    def estimated(these, now):
+        """As the pages ask for it: what the catalogue and earlier checks know."""
+        parts, states = sum(len(city.on_sale[c]) for m in movies for c in (m.event_code, *m.variant_codes)), load_state()
+        missed = [getattr(states[m.id], "unanswered", 0.0) for m in these if m.id in states]
+        shut = {c: list(d) for c, d in city.on_sale.items()}
+        return capacity.estimate(
+            [replace(m, status=type(m.status)("ACTIVE"), monitor_until=now + timedelta(days=9)) for m in these], now,
+            catalogue_parts=parts, **({"fails": statistics.mean(missed)} if missed and hasattr(capacity, "play") else {}),
+            **({"shut": lambda code, day: day not in shut.get(code, ())} if hasattr(capacity, "Shut") else {}))
+
     last_days = [(start + timedelta(days=days + k)).strftime("%Y%m%d") for k in range(1, 5)]
     monitors, lives = {}, {}
     for n, (film, screen, every, first, n_dates, *life) in enumerate(watches):
@@ -297,6 +307,7 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films
     tries = failed = wrong = confirmed = 0
     sale_at = 0
     draw, sale, sales, gone_at = random.Random(int(os.environ.get("SEED", "11"))), None, [], {}
+    at_saving = None
     late = 0                                        # checks that say "on sale" after a whole check of it said not
     grows, appeared = list(grows), {}
     waited = defaultdict(float)
@@ -344,6 +355,9 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films
                 monitors[mid].stop(now) if hasattr(monitors[mid], "stop") else None
                 upsert_monitor(monitors[mid], mirror=False)
                 running.discard(mid)
+        if minute == round(60 * max((begin for begin, _ in lives.values()), default=0)) and hasattr(capacity, "estimate"):
+            # What the app would say when the last watch is saved, with what is on sale by then.
+            at_saving = estimated([monitors[i] for i in sorted(running)], now)
         began = time.process_time()
         if running:
             due = {mid for mid in running if (last := checks[mid][-1] if checks[mid] else None) is None
@@ -407,14 +421,7 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films
 
     told = {}
     if metrics is not None:
-        parts = sum(len(city.on_sale[c]) for m in movies for c in (m.event_code, *m.variant_codes))
-        states = load_state()
-        missed = [getattr(states[i], "unanswered", 0.0) for i in monitors if i in states]
-        guess = capacity.estimate([replace(m, status=type(m.status)("ACTIVE"), monitor_until=now + timedelta(days=9))
-                                   for i, m in monitors.items() if lives[i][1] > t], now, catalogue_parts=parts, **(
-                                      {"fails": statistics.mean(missed)} if missed and hasattr(capacity, "play") else {}), **(
-                                          {"shut": lambda code, day: day not in city.on_sale.get(code, ())}
-                                          if hasattr(capacity, "suggest") else {}))
+        guess = at_saving
         told = {"counted": metrics.total(), "estimate": {
             "per_hour": getattr(guess, "sent_per_hour", None) or guess.wanted_per_hour, "sustainable": guess.sustainable,
             "fresh": guess.fresh_percent(days * 18) if callable(guess.fresh_percent) else guess.fresh_percent,
@@ -433,6 +440,7 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films
         "not_all_read": unread[1],
         "asked_every": [monitors[i].interval_minutes for i in sorted(gaps)],
         "average_gap": [round(statistics.mean(gaps[i]), 1) for i in sorted(gaps)],
+        "partial_of_each": [round(100 * (1 - len(full[i]) / len(checks[i]))) for i in sorted(gaps)],
         "longest_gap": [round(max(gaps[i])) for i in sorted(gaps)],
         "longest_without_full_answer": [round(max(((b - a).total_seconds() / 60 for a, b in zip(full[i], full[i][1:])),
                                                   default=-1)) for i in sorted(gaps)],

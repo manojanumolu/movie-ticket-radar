@@ -24,7 +24,7 @@ from typing import Callable, Iterable
 
 from monitor import reads
 from monitor.allowance import CAP, HORIZON, LIMITS, TURN_FLOOR, spare
-from monitor.models import Monitor
+from monitor.models import ANY_FORMAT, Monitor
 from monitor.sharing import SharedFetch, select_for_fetch
 
 #: Requests an hour the limits allow, for everybody together.
@@ -56,6 +56,9 @@ class WatchPace:
     whole_minutes: float        # ...and how far apart those are, on average
     #: The same once tickets are found under another version of the film.
     partial_later: int = 0
+    #: ``(minutes, longest wait for a whole answer)`` in the worst of the three
+    #: plays: as things are, with tickets found, with new versions opening.
+    worst: tuple[float, float] = (0.0, 0.0)
 
     @property
     def kept(self) -> bool:
@@ -109,12 +112,15 @@ Shut = Callable[[str, str], bool]
 def play(running: list[Monitor], at: datetime, *, resolve: reads.Resolve | None = None, found: bool = False,
          opens: bool = False, elsewhere_per_hour: float = 0.0, fails: float = 0.0,
          shut: Shut = lambda _code, _day: False) -> dict:
-    """The worker's decisions over the next hours. ``found``: each film's
-    screens are listed under one more of its versions. ``opens``: BookMyShow
+    """The worker's decisions over the next hours. ``found``: the watched
+    screens are listed under more versions (:func:`_found`). ``opens``: BookMyShow
     opens a new version every fifty minutes, of one film after another."""
-    resolve = _remembered(resolve)
     end = at + WARM_UP + COUNTED
-    running = [replace(m, monitor_until=end + 2 * HORIZON) for m in running]
+    # The film as the catalogue knows it, once: asked again on the way it would
+    # not know the versions that open here, and none would ever be read.
+    running = [replace(m, monitor_until=end + 2 * HORIZON, movie=resolve(m.movie) if resolve is not None else m.movie)
+               for m in running]
+    resolve = None
     sent: list[datetime] = []
     state: dict[str, SimpleNamespace] = {}
     seen: dict[str, dict] = {}
@@ -248,23 +254,28 @@ def _record(group: SharedFetch, small: SharedFetch, seen: dict, told: set, now: 
             else:
                 missed = missed or code in main
     if found and "held" not in record:
-        others = [c for c in reads._labels(group.movie) if c not in reads.home(group, {})]
-        shows = [[t.venue_code, t.venue_name, t.fmt] for m in group.monitors for t in m.targets]
-        record["held"] = {c: shows for c in [*reads.home(group, {}), *others[:1]]}
-        record["open"] = {f"{c}|{day}": shows for c in others[:1] for day in days}
+        record["held"], record["open"] = _found(group)
     return not missed and len(reads._known(group, record, now, relied)) == group.key.request_count
 
 
-def _remembered(resolve: reads.Resolve | None) -> reads.Resolve | None:
-    if resolve is None:
-        return None
-    known: dict = {}
-
-    def remembered(movie):
-        if movie not in known:
-            known[movie] = resolve(movie)
-        return known[movie]
-    return remembered
+def _found(group: SharedFetch) -> tuple[dict, dict]:
+    """The watched screens once tickets are found: what each version holds, and
+    what is on sale. A screen that versions are named after is under one more
+    of them. One that none is named after ("2D", any format) may be under all,
+    and all of them are then read at every check."""
+    labels, first = reads._labels(group.movie), reads.home(group, {})
+    held: dict[str, list] = {}
+    opened: dict[str, list] = {}
+    for t in (t for m in group.monitors for t in m.targets):
+        show = [t.venue_code, t.venue_name, t.fmt]
+        named = t.fmt != ANY_FORMAT and any(label and t.matches_format(label) for label in labels.values())
+        more = [c for c in labels if c not in first][:1 if named else None]
+        for code in (*first, *more):
+            held.setdefault(code, []).append(show)
+        for code in more:
+            for day in group.key.date_codes or ("",):
+                opened.setdefault(f"{code}|{day}", []).append(show)
+    return held, opened
 
 
 def estimate(monitors: Iterable[Monitor], at: datetime, *, resolve: reads.Resolve | None = None,
@@ -282,15 +293,17 @@ def estimate(monitors: Iterable[Monitor], at: datetime, *, resolve: reads.Resolv
         times = now["checks"][m.id]
         given = now["slower"].step(m.interval_minutes) / timedelta(minutes=1)
         if len(times) < 2:
-            paces[m.id] = WatchPace(m.id, m.interval_minutes, 999.0, 999.0, 100, 999.0, 999.0, 100)
+            paces[m.id] = WatchPace(m.id, m.interval_minutes, 999.0, 999.0, 100, 999.0, 999.0, 100, (999.0, 999.0))
             continue
         gaps = _gaps([t for t, _ in times])
         whole = [at + WARM_UP, *(t for t, ok in times if ok), at + WARM_UP + COUNTED]
         good = _gaps([t for t, ok in times if ok])
-        partial, partial_later = (_partial(p["checks"][m.id]) for p in (now, later))
+        partial, partial_later, partial_more = (_partial(p["checks"][m.id]) for p in (now, later, more))
+        worst = [_worst(p["checks"][m.id], at) for p in (now, later, more)]
         paces[m.id] = WatchPace(m.id, m.interval_minutes, round(max(given, sum(gaps) / len(gaps)), 1), round(max(gaps), 1),
                                 partial, round(max(_gaps(whole)), 1),
-                                round(sum(good) / len(good), 1) if good else 999.0, max(partial, partial_later))
+                                round(sum(good) / len(good), 1) if good else 999.0, max(partial, partial_later, partial_more),
+                                tuple(round(max(values), 1) for values in zip(*worst)))
     if any(w.partial_later - w.partial_percent > SPREAD for w in paces.values()):
         unsure.append("more checks are partial once tickets are found under another version of a film")
     if elsewhere_per_hour > 0:
@@ -317,36 +330,15 @@ def _gaps(times: list[datetime]) -> list[float]:
     return [(b - a) / timedelta(minutes=1) for a, b in zip(times, times[1:])]
 
 
+def _worst(checks: list[tuple[datetime, bool]], at: datetime) -> tuple[float, float]:
+    """Minutes between checks on average, and the longest without a whole answer."""
+    gaps = _gaps([t for t, _ in checks])
+    whole = _gaps([at + WARM_UP, *(t for t, ok in checks if ok), at + WARM_UP + COUNTED])
+    return (sum(gaps) / len(gaps) if gaps else 999.0), max(whole)
+
+
 def _partial(checks: list[tuple[datetime, bool]]) -> int:
     return round(100 * sum(not ok for _, ok in checks) / len(checks)) if checks else 100
 
 
-def fits(monitors: Iterable[Monitor], at: datetime, *, resolve: reads.Resolve | None = None,
-         shut: Shut = lambda _code, _day: False) -> bool:
-    """:attr:`Estimate.sustainable`, for a question and no more."""
-    running = [m for m in monitors if m.movie.platform == "bookmyshow" and m.is_running(at)]
-    got = play(running, at, resolve=resolve, shut=shut)
-    return got["slower"].times == 1 and all(
-        _partial(got["checks"][m.id]) <= 5 and got["slower"].step(m.interval_minutes) <= timedelta(
-            minutes=m.interval_minutes + 0.3) for m in running)
-
-
-def suggest(others: list[Monitor], new: Monitor, fits: Callable[[list[Monitor]], bool], intervals: Iterable[int]) -> str:
-    """What would fit beside ``others``: the shortest interval for the new
-    watch, or its first date alone. "" when neither would. Only said: nobody's
-    settings are changed."""
-    for minutes in sorted(i for i in intervals if i > new.interval_minutes)[:2]:
-        if fits([*others, replace(new, interval_minutes=minutes)]):
-            return f"every {minutes} minutes it would fit"
-    if len(new.date_codes) > 1 and fits([*others, replace(new, date_codes=new.date_codes[:1])]):
-        return "with one show date it would fit"
-    return ""
-
-
-def affected(before: Estimate, after: Estimate) -> list[tuple[WatchPace, WatchPace]]:
-    """The watches running already that would get less than they do now."""
-    return [(old, after.watches[i]) for i, old in before.watches.items() if i in after.watches and (
-        after.watches[i].minutes > old.minutes + 0.4 or after.watches[i].partial_percent > old.partial_percent + 5)]
-
-
-__all__ = ["Estimate", "PER_HOUR", "WatchPace", "affected", "estimate", "fits", "play", "suggest"]
+__all__ = ["Estimate", "PER_HOUR", "WatchPace", "estimate", "play"]

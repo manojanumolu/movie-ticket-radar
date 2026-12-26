@@ -20,8 +20,11 @@ one is, a check may report tickets but never "not available"
 from __future__ import annotations
 
 import math
+from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from functools import lru_cache
+from types import MappingProxyType
 from typing import Callable, Iterable, Mapping, Sequence
 
 from monitor.allowance import CAP, HORIZON, KEPT_FOR_SYNC, LIMITS
@@ -60,10 +63,12 @@ def film_key(group: SharedFetch) -> str:
     return f"{key.region_slug}:{key.event_code}:{','.join(key.date_codes)}"
 
 
-def _labels(movie: MovieRef) -> dict[str, str]:
-    """Every event of the film with BookMyShow's name for it; its own has none."""
+@lru_cache(maxsize=1024)
+def _labels(movie: MovieRef) -> Mapping[str, str]:
+    """Every event of the film with BookMyShow's name for it; its own has none.
+    Asked thousands of times for one estimate: kept, and never changed."""
     names = dict(movie.variants)
-    return {movie.event_code: "", **{code: names.get(code, "") for code in movie.variant_codes}}
+    return MappingProxyType({movie.event_code: "", **{code: names.get(code, "") for code in movie.variant_codes}})
 
 
 def _targets(group: SharedFetch) -> list[TheatreTarget]:
@@ -272,10 +277,11 @@ def spacing(running: Iterable[Monitor], at: datetime, *, resolve: Resolve | None
     groups = [g for g in group_for_fetch(running, resolve=resolve) if least(g, seen) <= CAP]
     fits = dict(LIMITS)[HORIZON] - _rest(groups, seen) * (HORIZON / (RELIED_ON_AT_MOST - MARGIN)) - 1
     room = fits - CATALOGUE_SHARE
+    parts = _parts_of(groups, seen)
 
     def sent(slower: Slower) -> float:
         # Over two hours: a longer interval need not divide the half hour.
-        return _per_horizon(groups, seen, slower)
+        return _per_horizon(parts, slower)
     fast = [m for m in running if timedelta(minutes=m.interval_minutes) < FAST]
     slower = Slower()
     if fast:
@@ -322,16 +328,41 @@ def turns(due: Sequence[Monitor], running: Sequence[Monitor], state: Mapping, at
     return [m for m in due if m.id in keep]
 
 
-def _per_horizon(groups: Iterable[SharedFetch], seen: Mapping[str, Mapping] | None, slower: Slower) -> float:
-    """Requests the checks take in :data:`allowance.HORIZON`, evenly spread:
-    of what several watches read, at the pace of the fastest."""
-    fastest: dict[tuple[str, str, str], timedelta] = {}
+def _parts_of(groups: Iterable[SharedFetch], seen: Mapping[str, Mapping] | None) -> dict[tuple[str, str, str], int]:
+    """What the checks read, each with the shortest interval it is read at."""
+    fastest: dict[tuple[str, str, str], int] = {}
     for g in groups:
-        step = min(slower.step(m.interval_minutes) for m in g.monitors)
+        minutes = min(m.interval_minutes for m in g.monitors)
         for part in _home_parts(g, seen):
             key = (g.key.region_slug, *part)
-            fastest[key] = min(step, fastest.get(key, step))
-    return sum(HORIZON / step for step in fastest.values())
+            fastest[key] = min(minutes, fastest.get(key, minutes))
+    return fastest
+
+
+def _per_horizon(parts: Mapping[tuple[str, str, str], int], slower: Slower) -> float:
+    """Requests the checks take in :data:`allowance.HORIZON`, evenly spread:
+    of what several watches read, at the pace of the fastest."""
+    return sum(n * (HORIZON / slower.step(minutes)) for minutes, n in Counter(parts.values()).items())
+
+
+def beside(running: Iterable[Monitor], at: datetime, *, resolve: Resolve | None = None,
+           seen: Mapping[str, Mapping] | None = None) -> dict[str, int]:
+    """For each owner, about how many requests an hour the checks of everybody
+    else's watches add to their own: a number, and nothing of whose or what.
+    The app sees one account only; without this it would promise room that
+    others take. Rounded up to the next six."""
+    running = [replace(m, monitor_until=at + 2 * HORIZON) for m in running if m.movie.platform == "bookmyshow"]
+    owners = {m.owner_uid for m in running}
+    if len(owners) < 2:
+        return dict.fromkeys(owners, 0)
+
+    def takes(watches: list[Monitor]) -> float:
+        groups = [g for g in group_for_fetch(watches, resolve=resolve) if least(g, seen) <= CAP]
+        each_hour = timedelta(hours=1) / HORIZON
+        return each_hour * (_per_horizon(_parts_of(groups, seen), Slower()) + _rest(groups, seen) * (HORIZON / RELIED_ON))
+    everybody = takes(running)
+    return {uid: 6 * math.ceil(max(0.0, everybody - takes([m for m in running if m.owner_uid == uid])) / 6)
+            for uid in owners}
 
 
 def _rest(groups: Iterable[SharedFetch], seen: Mapping[str, Mapping] | None = None) -> int:
@@ -652,5 +683,5 @@ def refresh_minutes(monitor: Monitor, others: Iterable[Monitor], at: datetime, *
     return round(refresh_every(_beside(monitor, others, at), at, resolve=resolve).total_seconds() / 60)
 
 
-__all__ = ["Have", "REFRESH", "RELIED_ON", "RELIED_ON_AT_MOST", "UNREAD", "ahead", "choose", "coverage", "details", "due_again", "expected_minutes", "film_key", "home", "learn",
+__all__ = ["Have", "REFRESH", "RELIED_ON", "RELIED_ON_AT_MOST", "UNREAD", "ahead", "beside", "choose", "coverage", "details", "due_again", "expected_minutes", "film_key", "home", "learn",
            "least", "list_every", "others_waiting", "pace", "refresh_every", "refresh_minutes", "Slower", "rests_on", "spacing", "too_large", "turns"]

@@ -139,7 +139,7 @@ ANSWERS = ["platforms/answers.py"]
 ANSWERS_SHARED = ["monitor/handoff.py"]
 #: What a set of watches costs, what an answer is worth, what became of
 #: requests, and names kept out of public logs.
-CAPACITY = ["config/publiclog.py", "monitor/capacity.py", "monitor/evidence.py", "monitor/metrics.py"]
+CAPACITY = ["config/publiclog.py", "monitor/admission.py", "monitor/capacity.py", "monitor/evidence.py", "monitor/metrics.py"]
 
 
 def test_production_runtime_files_match_the_baseline():

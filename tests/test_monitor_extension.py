@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.conftest import agree
+
 from config.timezone import IST, now_ist, parse_iso
 from monitor import state as state_mod
 from monitor.models import MonitorStatus
@@ -244,7 +246,7 @@ def test_choosing_three_days_shows_and_saves_exactly_that_end_without_a_restart(
     app.button(key=f"m_ext_{monitor.id}").click().run()
     app.radio(key=f"m_extdays_{monitor.id}").set_value(3).run()
     assert f"New end time:** {fmt_datetime(until + timedelta(days=3))} IST" in _shown(app)
-    app.button(key=f"m_extok_{monitor.id}").click().run()
+    agree(app).button(key=f"m_extok_{monitor.id}").click().run()
     saved = get_monitor(monitor.id)
     assert saved.monitor_until == until + timedelta(days=3) and saved.status is MonitorStatus.ACTIVE
     assert checks == []                                                   # no worker started for a running one
@@ -267,7 +269,7 @@ def test_an_expired_monitor_is_restarted_with_a_check(make_monitor, checks):
     app.button(key=f"m_ext_{monitor.id}").click().run()
     assert "Finished" in _shown(app) and "starts again" in _shown(app)
     app.radio(key=f"m_extdays_{monitor.id}").set_value(2).run()
-    app.button(key=f"m_extok_{monitor.id}").click().run()
+    agree(app).button(key=f"m_extok_{monitor.id}").click().run()
     saved = get_monitor(monitor.id)
     assert saved.status is MonitorStatus.ACTIVE
     assert timedelta(days=2) - timedelta(minutes=2) < saved.monitor_until - now_ist() <= timedelta(days=2)
@@ -284,8 +286,8 @@ def test_a_second_tab_confirming_the_same_extension_changes_nothing(make_monitor
     tab_a, tab_b = run("My Monitors"), run("My Monitors")
     for tab in (tab_a, tab_b):
         tab.button(key=f"m_ext_{monitor.id}").click().run()
-    tab_a.button(key=f"m_extok_{monitor.id}").click().run()
-    tab_b.button(key=f"m_extok_{monitor.id}").click().run()
+    agree(tab_a).button(key=f"m_extok_{monitor.id}").click().run()
+    agree(tab_b).button(key=f"m_extok_{monitor.id}").click().run()
     assert get_monitor(monitor.id).monitor_until == until + timedelta(days=1)
     assert any("Not extended" in w.value for w in tab_b.warning) or "Not extended" in _shown(tab_b)
 
@@ -339,7 +341,7 @@ def test_confirming_an_active_extension_never_calls_the_old_24_hour_extension(ma
     app.radio(key=f"m_extdays_{monitor.id}").set_value(days).run()
     preview = f"New end time:** {fmt_datetime(until + timedelta(days=days))} IST"
     assert preview in _shown(app)
-    app.button(key=f"m_extok_{monitor.id}").click().run()
+    agree(app).button(key=f"m_extok_{monitor.id}").click().run()
     assert not app.exception
     assert spies.calls == [(monitor.id, days)]                            # once, the chosen days
     assert spies.checks == []                                             # no check, no worker
@@ -356,7 +358,7 @@ def test_confirming_an_expired_extension_restarts_once_with_the_chosen_duration(
     app = _app_with(monitor)
     app.button(key=f"m_ext_{monitor.id}").click().run()
     app.radio(key=f"m_extdays_{monitor.id}").set_value(5).run()
-    app.button(key=f"m_extok_{monitor.id}").click().run()
+    agree(app).button(key=f"m_extok_{monitor.id}").click().run()
     assert not app.exception
     assert spies.calls == [(monitor.id, 5)]
     assert spies.checks == [monitor.id]                                   # exactly one check
@@ -377,8 +379,8 @@ def test_a_stale_confirmation_writes_nothing_and_starts_nothing(make_monitor, sp
     tab_a, tab_b = run("My Monitors"), run("My Monitors")
     for tab in (tab_a, tab_b):
         tab.button(key=f"m_ext_{monitor.id}").click().run()
-    tab_a.button(key=f"m_extok_{monitor.id}").click().run()
-    tab_b.button(key=f"m_extok_{monitor.id}").click().run()
+    agree(tab_a).button(key=f"m_extok_{monitor.id}").click().run()
+    agree(tab_b).button(key=f"m_extok_{monitor.id}").click().run()
     assert get_monitor(monitor.id).monitor_until == until + timedelta(days=1)
     assert spies.checks == []
     assert [k for k, _ in spies.flashes] == ["success"]                   # tab B: a warning, not a 2nd success
@@ -413,7 +415,7 @@ def test_a_restart_whose_check_cannot_be_started_says_so(make_monitor, monkeypat
     monitor = make_monitor(until=now_ist() - timedelta(minutes=5))
     app = _app_with(monitor)
     app.button(key=f"m_ext_{monitor.id}").click().run()
-    app.button(key=f"m_extok_{monitor.id}").click().run()
+    agree(app).button(key=f"m_extok_{monitor.id}").click().run()
     assert not app.exception
     assert get_monitor(monitor.id).status is MonitorStatus.ACTIVE
     warning = " ".join(w.value for w in app.warning)
@@ -431,7 +433,7 @@ def test_a_store_error_during_an_extension_is_shown_not_raised(make_monitor, mon
     app = _app_with(monitor)
     monkeypatch.setattr(state_mod, "extend_monitor_by", unavailable)
     app.button(key=f"m_ext_{monitor.id}").click().run()
-    app.button(key=f"m_extok_{monitor.id}").click().run()
+    agree(app).button(key=f"m_extok_{monitor.id}").click().run()
     assert not app.exception
     assert any("Couldn't confirm the extension" in e.value for e in app.error)
     assert checks == []

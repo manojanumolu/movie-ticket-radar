@@ -760,6 +760,15 @@ def _listed_at(group, clock: Callable[[], dict]) -> datetime | None:
     return when if ok else None
 
 
+def _beside(running: list[Monitor], at: datetime) -> dict[str, int]:
+    """``reads.beside``; an estimate is never worth a check."""
+    try:
+        return reads.beside(running, at, resolve=with_current_variants, seen=allowance.events(at))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[checker] not known what others take: {type(exc).__name__}", flush=True)
+        return {}
+
+
 def _unanswered(group, listing: Listing) -> float:
     """Of the requests of this check, the share that got no answer."""
     if not listing.ok:
@@ -1584,6 +1593,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     read_before: list = []
     pace = _pace(running, at) if groups else (reads.REFRESH, reads.RELIED_ON)
     tick = handoff.Tick(pass_on=not dry_run) if any(g.movie.platform == "bookmyshow" for g in groups) else None
+    beside = _beside(running, at)
     clock = lru_cache(maxsize=1)(lambda: load_discovery())                    # read once, and only if needed
     for group in groups:
         if group.shared:
@@ -1675,7 +1685,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                               coverage=reads.coverage(group, record, listing.snapshot, at) if listing.ok and
                               group.movie.platform == "bookmyshow" else None,
                               unanswered=_unanswered(group, listing), versions=reads.details(group, record)
-                              if record is not None else [], listed_at=_listed_at(group, clock)):
+                              if record is not None else [], listed_at=_listed_at(group, clock),
+                              beside=beside.get(monitor.owner_uid)):
                     dirty = True
             except Exception as exc:  # noqa: BLE001 - isolate, report, move on
                 dirty = True
@@ -1715,7 +1726,8 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
                read: frozenset[str] = frozenset(), defer_validation: bool = False,
                whole: bool = True, venues: Iterable[str] = (), rests_on: datetime | None = None,
                coverage: tuple[int, int, int] | None = None, unanswered: float | None = None,
-               versions: list[list] | None = None, listed_at: datetime | None = None) -> bool:
+               versions: list[list] | None = None, listed_at: datetime | None = None,
+               beside: int | None = None) -> bool:
     """Evaluate one monitor against a listing already read, alert on what
     changed and record it. Returns True when its state record changed.
 
@@ -1732,7 +1744,7 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
                          and not (unread and set(unread) == {reads.UNREAD}))
     outcome = outcome_for(monitor, listing, at=at, **({"rests_on": rests_on} if rests_on is not None else {}))
     outcome.coverage, outcome.unanswered = coverage, unanswered
-    outcome.versions, outcome.listed_at = versions or [], listed_at
+    outcome.versions, outcome.listed_at, outcome.beside = versions or [], listed_at, beside
     metrics.add("partial", int(outcome.partial))
     if not whole:
         _keep_theatre_seen(outcome, ms, venues, monitor)

@@ -872,6 +872,8 @@ class CheckOutcome:
     #: ``reads.coverage``, and the share of what was asked that got no answer.
     coverage: tuple[int, int, int] | None = None
     unanswered: float | None = None
+    #: Requests an hour that other people's watches take (``reads.beside``).
+    beside: int | None = None
     #: ``reads.details``, and when BookMyShow's list of versions was last made.
     versions: list[list] = field(default_factory=list)
     listed_at: datetime | None = None

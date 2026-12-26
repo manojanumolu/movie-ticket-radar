@@ -265,6 +265,8 @@ def apply_outcome(outcome: CheckOutcome, state: MonitorState) -> MonitorState:
     if outcome.versions:
         state.versions = outcome.versions
     state.listed_at = outcome.listed_at or state.listed_at
+    if outcome.beside is not None:
+        state.beside = outcome.beside
     if outcome.unanswered is not None:
         state.unanswered = round(state.unanswered + (outcome.unanswered - state.unanswered) / 12, 2)
 

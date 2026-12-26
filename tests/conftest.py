@@ -556,6 +556,15 @@ ALLU_LIVE_EXTRA_SHOW = ALLU_LIVE + [
 ]
 
 
+def agree(app):
+    """Tick the "I understand what to expect" box if the page shows one."""
+    for box in [b for b in app.checkbox if (b.key or "").startswith("admit_")]:
+        box.check()
+        app.run()
+        break
+    return app
+
+
 class FakeResponse:
     def __init__(self, status_code: int, payload: dict | None = None, text: str = ""):
         self.status_code = status_code

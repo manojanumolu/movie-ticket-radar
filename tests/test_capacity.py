@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import replace
 from datetime import timedelta
 
@@ -12,7 +11,6 @@ from monitor import capacity
 from monitor.models import Monitor
 from tests.test_event_reads import ALLU, DAY, NEXT, film
 from tests.test_scheduling_benchmark import SCENARIOS, simulate
-from ui import flow
 
 LABELS = ("Dolby Cinema 3D", "4DX 3D", "EPIQ", "IMAX 3D", "HDR", "3D")
 
@@ -65,28 +63,6 @@ def test_it_holds_against_the_worker(make_monitor, monkeypatch, tmp_path, name):
     assert all(abs(a - b) <= 0.5 for a, b in zip(said["minutes"], got["average_gap"])), got
     assert abs(said["partial"] - 100 * got["without_full_answer"] / got["checks"]) <= 8, got
     assert got["requests"] / 6 <= capacity.PER_HOUR and said["sustainable"] == (name[0] == "2"), got
-
-
-def test_the_cost_is_said_before_a_watch_is_saved(at, monkeypatch):
-    said = []
-    monkeypatch.setattr(flow.st, "warning", lambda text: said.append(("warning", text)))
-    monkeypatch.setattr(flow.st, "caption", lambda text: said.append(("caption", text)))
-    titles = {f"m{i}": f"Film {i}" for i in range(9)}
-
-    def note(running, new):
-        said.clear()
-        flow.capacity_note(capacity.estimate(running, at, catalogue_parts=110),
-                           capacity.estimate([*running, new], at, catalogue_parts=110), new.id, titles)
-        return said[0]
-    kind, text = note([], one(at, 0))
-    assert kind == "caption" and re.search(r"about \d\d of the 72", text) and "not a guarantee" in text
-    kind, text = note([one(at, i) for i in range(5)], one(at, 7, dates=(DAY, NEXT)))
-    assert kind == "warning" and "can still be saved" in text and "estimate" in text
-    assert re.search(r"- Film 0: about every (5\.[5-9]|6)", text) and "(now 5)" in text and "No monitor is changed" in text
-    kind, text = note([one(at, i, events=3) for i in range(5)], one(at, 5, events=3))
-    assert "answered only in part" in text and "up to date" in text and "without a whole answer" in text
-    kind, text = note([one(at, i, every=2, events=6) for i in range(3)], one(at, 5, dates=[f"202609{d}" for d in range(10, 27)]))
-    assert kind == "warning" and ("hardly ever" in text or "Too much" in text)
 
 
 def test_others_watches_slow_one_s_own_in_the_estimate(at):

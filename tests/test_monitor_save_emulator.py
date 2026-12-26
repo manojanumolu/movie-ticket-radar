@@ -305,3 +305,45 @@ def _patient(method, url, token, body):
     reply = requests.request(method, f"http://{FIRESTORE}/v1{url.removeprefix(fs.BASE)}", json=body, timeout=50,
                              headers={"Authorization": f"Bearer {token}"}, allow_redirects=False)
     return reply.status_code, reply.json()
+
+
+# ── admission (``monitor.admission``) with the account's own token ─────────
+def _gate(running, new):
+    from monitor import admission, capacity
+
+    at = now_ist()
+    seen = admission.assess(running, new, at, lambda these: capacity.estimate(these, at, catalogue_parts=110))
+    return lambda stored: admission.admit(stored, new, seen, seen.key, at)
+
+
+def test_a_monitor_is_saved_changed_and_started_again_only_as_it_was_decided(signed_in_admin):
+    from monitor import admission
+
+    publish(repository_rules())
+    first, second = allu_dolby(5), allu_dolby(10)
+    gates = [_gate([], m) for m in (first, second)]                       # two tabs: neither knows of the other
+    state_mod.save_admitted(first, gates[0], mirror=False)
+    with pytest.raises(admission.Changed):
+        state_mod.save_admitted(second, gates[1], mirror=False)
+    assert stored(second.id) is None and stored(first.id)["interval_minutes"] == 5
+    before = stored(first.id)
+    assert state_mod.change_interval(first.id, 30, seen=5, admit=lambda _s: None, mirror=False) == "changed"
+    assert stored(first.id) == {**before, "interval_minutes": 30}         # that field and no other
+    assert state_mod.change_interval("0123456789ab", 30, seen=5, admit=lambda _s: None, mirror=False) == "missing"
+
+
+def test_what_another_process_saved_in_between_takes_ours_back(signed_in_admin, monkeypatch):
+    """The race that no lock of ours covers, against Firestore itself."""
+    from monitor import admission
+
+    publish(repository_rules())
+    ours, theirs = allu_dolby(5), allu_dolby(10)
+    real = state_mod.upsert_monitor
+
+    def meanwhile(monitor, **kw):
+        fs.FirestoreClient(PROJECT, lambda: "owner", transport=transport).set("monitors", theirs.id, theirs.to_dict())
+        return real(monitor, **kw)
+    monkeypatch.setattr(state_mod, "upsert_monitor", meanwhile)
+    with pytest.raises(admission.Changed):
+        state_mod.save_admitted(ours, _gate([], ours), mirror=False)
+    assert stored(ours.id) is None and stored(theirs.id) is not None

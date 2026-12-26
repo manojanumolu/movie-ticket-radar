@@ -15,7 +15,7 @@ from config.timezone import now_ist
 from monitor import catalogue
 from monitor.models import ANY_FORMAT, Availability, MonitorStatus, TheatreTarget
 from monitor.state import MonitorState, get_monitor, load_monitors, save_state, upsert_monitor
-from tests.conftest import APP_SCRIPT
+from tests.conftest import agree, APP_SCRIPT
 
 AppTest = pytest.importorskip("streamlit.testing.v1").AppTest
 APP = APP_SCRIPT
@@ -403,7 +403,7 @@ def test_expired_monitor_can_be_extended(make_monitor):
     app = run("My Monitors")
     app.button(key=f"m_ext_{monitor.id}").click().run()
     assert get_monitor(monitor.id).status is MonitorStatus.EXPIRED     # choosing is not confirming
-    app.button(key=f"m_extok_{monitor.id}").click().run()
+    agree(app).button(key=f"m_extok_{monitor.id}").click().run()
     assert get_monitor(monitor.id).status is MonitorStatus.ACTIVE
 
 

@@ -94,16 +94,49 @@ one that was set.
 
 ## The estimate (`monitor/capacity.py`)
 
-Before a watch is saved the page says what it can expect and who would get
-less: the pace of its checks, how many are answered only in part, how long a
-whole answer may take, how soon tickets and new versions are noticed, how much
-of the catalogue stays up to date, and the requests it takes. If it does not
-fit it suggests what would: a longer interval or one show date. It changes and
-refuses nothing. It is no formula: the next hours are played through with the
-worker's own functions, three times: as things are, with tickets found, and
-with new versions opening. It leaves out other people's watches, which are
-published nowhere, and says what it cannot know. How far off it was in each
-measured workload is in the pull request.
+No formula: the next hours are played through with the worker's own functions,
+three times: as things are, with tickets found, and with new versions opening.
+It gives the pace of each watch's checks, how many are answered only in part,
+how long a whole answer may take, how soon tickets and new versions are
+noticed, and how much of the catalogue stays up to date.
+
+## What may be saved (`monitor/admission.py`)
+
+Every new watch, every finished one that is started again and every other
+interval is estimated together with the account's running watches before it is
+saved. Nothing of it asks BookMyShow for anything.
+
+| What a supported watch can count on | Beyond this it is refused |
+| --- | --- |
+| checked within a tenth of its interval | checked less than half as often as set, and not every ten minutes |
+| at most 10 in 100 checks answered only in part | more than 50 in 100 |
+| never more than an hour without a whole answer (two intervals, for slow ones) | three hours |
+| 60 % of the catalogue up to date | less than 15 % |
+| a version BookMyShow adds is read within 45 minutes | |
+
+- **Supported**: all of it holds for every watch, with the estimate's known
+  error taken against it (5 more partial checks in 100, a wait half as long
+  again, 10 points of freshness, 15 minutes), and holds as well once all the
+  dates watched are on sale. A date not on sale yet costs next to nothing.
+- **Degraded**: anything between, a running watch that would get noticeably
+  less, or nothing known. Saved after the person ticked that they understand
+  exactly this outcome. The history says so.
+- **Unsupported**: refused by the plain numbers. The page offers a longer
+  interval, fewer dates or fewer formats, each tried out first.
+
+An edit that asks for less is never refused, and stopping or extending a
+running watch asks nothing. No watch is changed for another.
+
+A decision holds for the watches it was made for (`admission.fingerprint`).
+The store compares them when it writes (`state.save_admitted`), and looks
+again afterwards: of two saved at the same moment at most one stays.
+
+**What it cannot know.** Outages, and versions BookMyShow adds later: My
+Monitors judges everything that runs again at each visit and says when it no
+longer fits. Another account's watches: the worker leaves with each check the
+number of requests an hour that others take (`MonitorState.beside`), so an
+account with nothing running lately is judged as if it were alone. Overload is
+estimated too gloomily rather than too kindly.
 
 ## Measured
 
@@ -111,6 +144,8 @@ measured workload is in the pull request.
 runs the real worker, sync, gate and adapter for a simulated day against a
 synthetic BookMyShow, eighteen scenarios, for this and older revisions. The
 results are in the pull request. Offline, not production.
+`tests/test_admission_benchmark.py` holds each decision against what the same
+simulated worker then delivers.
 `SEED` draws other moments and versions for the tickets that go on sale.
 
 **Where it ends.** Five films at five minutes need 60 of the 72 requests an
