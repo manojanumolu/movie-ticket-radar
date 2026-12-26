@@ -14,7 +14,8 @@ the gate decides that (`monitor/ratelimit.py`).
    one date at a time**, the longest unread first across all films, as late as
    they can be read without any running out (`reads.due_again`). A read counts
    for an hour, and for up to 90 minutes when more is watched than there is
-   room for.
+   room for. A version nobody has read yet, or that is overdue by a tenth, gets
+   one request of the check even when nothing is to spare.
 3. **The catalogue's sync**, in a turn of at most 20 minutes per worker run.
    Its first two requests come before number 2. One that ended only for want
    of room goes on in the next run.
@@ -25,11 +26,34 @@ Under load only the one with tickets on sale is, and the other in its turn:
 with five films the second one took the last request, and no check of any film
 was whole again.
 
-**Under load a watch faster than five minutes gives way** (`reads.spacing`):
-just so much, and never beyond five minutes, that everybody gets whole
-answers. One watch at two minutes takes 15 of every 36 requests. Its interval
-stays as it was set and comes back when there is room; the card says what it
-gets. A watch at five or ten minutes never gives way.
+**When more is watched than there is room for** (`reads.spacing`), watches
+faster than five minutes give way first: just so much, and never beyond five
+minutes, that everybody gets whole answers. If the checks still leave no room
+to read the other versions while a read counts, every interval is stretched by
+the same factor, up to four times, and the films take turns at an even pace
+(`reads.turns`). The set intervals stay as they are and come back when there
+is room; the card says what each watch gets.
+
+**A version that does not answer** does not end the check: the others are
+still asked. After two in a row without an answer the rest waits for another
+check.
+
+## New versions
+
+Only the city's list of films shows a version BookMyShow has just opened.
+While a watched screen is not found it is listed at every check, or every
+quarter of an hour, by how much is watched (`reads.list_every`). It is listed
+every half hour at the latest, also when tickets were found already, for a
+later version may be the better one. One request serves all watches and the
+sync. A new version is read by the next check with room for one more request.
+
+## Dates
+
+Every answer carries that version's own list of dates on sale. A watched date
+the list leaves out needs no request of its own: with three dates of a film
+not released yet one request answers for all three. Which date is asked
+changes every five minutes. A date that appears on the list is asked for in
+the same check.
 
 ## One answer for everybody (`monitor/handoff.py`)
 
@@ -37,6 +61,8 @@ gets. A watch at five or ten minutes never gives way.
 | --- | --- | --- |
 | An event on a date, for one watch | other watches of the film, in the same tick | 2 minutes |
 | The same | the sync, once it would have to ask itself | 3 hours, with the time it was read |
+| A version's list of dates | the version's other dates, in the same check | 2 minutes |
+| An answer for another day (it says which) | the catalogue, once that part is due | as above |
 | The city's list of films | the sync, and the watches | an hour; for a watch, half its own limit |
 
 ## What an answer is worth (`monitor/evidence.py`)
@@ -44,13 +70,15 @@ gets. A watch at five or ten minutes never gives way.
 | State | Said when |
 | --- | --- |
 | live | BookMyShow answered for this screen at the last check |
-| empty | every known version of the film was read at that check, none lists the screen |
-| cached | the version that should hold it was read, others earlier: "not seen as of …, other versions read since …" |
+| empty | every known version of the film answered at that check, none lists the screen, and the list of versions is at most 20 minutes old |
+| cached | the version that should hold it was read, others earlier, or the list of versions is older: "not seen as of …, versions listed at …, a newer one may exist" |
 | partial, failed | the last check read only part, or got no answer; what is shown is older and says so |
 | stale | nothing recent stands behind it |
 | unknown | never answered |
 
-Only *empty* is called confirmed. An answer counts for the version **and the
+How old the list of versions is and how old a read is are two things, kept and
+shown apart. A version that did not answer keeps the time it was last read; it
+is not one read now. Only *empty* is called confirmed. An answer counts for the version **and the
 date** it was given for. Not answers at all:
 
 - another day's shows for a date that BookMyShow itself lists as on sale (it
@@ -58,24 +86,24 @@ date** it was given for. Not answers at all:
 - one HTTP 404 (it takes two);
 - a listing that was not read by this very check: no mail is sent for it.
 
-The page says what the last check read: so many listings read, so many known
+The details page lists every version and date with the time it was read, "not
+on sale yet" or "not read yet", and says when BookMyShow's list of versions was
+made. It also says what the last check read: so many listings read, so many known
 from earlier checks, so many not read; and the interval really kept beside the
 one that was set.
 
 ## The estimate (`monitor/capacity.py`)
 
 Before a watch is saved the page says what it can expect and who would get
-less. It changes and refuses nothing. It is no formula: the next hours are
-played through with the worker's own functions, twice, without and with
-tickets found. It says what it cannot know. It leaves out other people's
-watches, which are published nowhere.
-
-Mean error of its first number against the simulated worker over thirteen workloads (points of
-100; requests an hour): catalogue freshness 4.8 (before 9.2), checks without a
-whole answer 3.9 (7.6), requests 6.2 (13.3). The pace is right to within half
-a minute in all but one. It cannot foresee that BookMyShow adds versions, and
-is too gloomy about a crowd of watches that overlap (25 estimated, 9 measured)
-and about a very large catalogue (25 and 36).
+less: the pace of its checks, how many are answered only in part, how long a
+whole answer may take, how soon tickets and new versions are noticed, how much
+of the catalogue stays up to date, and the requests it takes. If it does not
+fit it suggests what would: a longer interval or one show date. It changes and
+refuses nothing. It is no formula: the next hours are played through with the
+worker's own functions, three times: as things are, with tickets found, and
+with new versions opening. It leaves out other people's watches, which are
+published nowhere, and says what it cannot know. How far off it was in each
+measured workload is in the pull request.
 
 ## Measured
 
@@ -83,6 +111,7 @@ and about a very large catalogue (25 and 36).
 runs the real worker, sync, gate and adapter for a simulated day against a
 synthetic BookMyShow, eighteen scenarios, for this and older revisions. The
 results are in the pull request. Offline, not production.
+`SEED` draws other moments and versions for the tickets that go on sale.
 
 **Where it ends.** Five films at five minutes need 60 of the 72 requests an
 hour for their checks alone, more once tickets are found. No order of requests

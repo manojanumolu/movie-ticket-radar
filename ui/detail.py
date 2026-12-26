@@ -25,12 +25,13 @@ Stop button does; Close and the X clear it.
 
 from __future__ import annotations
 
+from datetime import datetime
 from html import escape
 
 import streamlit as st
 
 from config.seat_sections import VERIFIED_VENUES
-from config.timezone import fmt_datetime, fmt_time, now_ist
+from config.timezone import fmt_datetime, fmt_time, now_ist, parse_iso
 from monitor import reads
 from monitor.allowance import CAP
 from monitor.ratelimit import is_rate_limited
@@ -105,6 +106,31 @@ def _read_now(state: MonitorState) -> tuple[str, str]:
     if unknown:
         parts.append(f"{unknown} not read yet")
     return " · ".join(parts), "amber" if unknown else ""
+
+
+def short_date(code: str) -> str:
+    try:
+        return f"{datetime.strptime(code, '%Y%m%d'):%a %d %b}"
+    except ValueError:
+        return code
+
+
+def versions_table(state: MonitorState) -> str:
+    """Which versions and dates were read, and when."""
+    if len(state.versions) < 2:
+        return ""
+    many_days = len({day for _, day, _, _ in state.versions}) > 1
+    rows = []
+    for label, day, read_at, shut in state.versions:
+        when = parse_iso(read_at) if read_at else None
+        name = (label or "Main version") + (f" · {short_date(day)}" if many_days and day else "")
+        text, css = (("not read yet", "amber") if when is None else
+                     (f"{'not on sale yet, ' if shut else ''}read {fmt_time(when)}", ""))
+        rows.append(f'<div class="tr-det-ver"><span>{C.e(name)}</span><b class="{css}">{C.e(text)}</b></div>')
+    listed = (f"BookMyShow's list of versions is from {fmt_time(state.listed_at)}. One added since is not in it yet."
+              if state.listed_at else "It is not known when BookMyShow's list of versions was made.")
+    return (f'<section class="tr-det-sec wide">{_eyebrow("search", "Versions checked")}'
+            f'<div class="tr-det-vers">{"".join(rows)}</div><div class="tr-det-nobook">{C.e(listed)}</div></section>')
 
 
 def _kept_pace(monitor: Monitor, state: MonitorState) -> tuple[str, str]:
@@ -302,6 +328,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None =
         <div class="tr-det-sec-head">{_eyebrow("theatre", "Theatres &amp; formats")}<em>{C.e(tgt_sub)}</em></div>
         {targets}
       </section>
+      {versions_table(state) if running and not too_large else ""}
     </div>"""
 
 
@@ -454,6 +481,10 @@ CSS = "<style>" + radar.CSS + """
 .tr-det .tr-chips .tr-chip { font-size:13px; padding:8px 13px; border-radius:10px; }
 .tr-det-book { margin-top:14px; padding:16px; font-size:15px; letter-spacing:.06em; border-radius:14px;
   box-shadow: inset 0 1px 0 rgba(255,255,255,.35), inset 0 -1px 0 rgba(0,0,0,.2), 0 22px 50px -22px rgba(62,213,152,.75); }
+.tr-det-vers { display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:4px 22px; }
+.tr-det-ver { display:flex; justify-content:space-between; gap:10px; min-width:0; padding:6px 0; border-bottom:1px solid rgba(255,255,255,.06); font-size:12.5px; color:var(--tr-text-2); }
+.tr-det-ver span { min-width:0; overflow-wrap:anywhere; }
+.tr-det-ver b { flex:none; font-weight:600; color:var(--tr-text-3); } .tr-det-ver b.amber { color:var(--tr-warning); }
 .tr-det-nobook { margin-top:11px; font-size:12.5px; color:var(--tr-text-3); line-height:1.5; }
 .tr-det-tgt-foot { display:flex; gap:18px; flex-wrap:wrap; margin-top:12px; font-family:var(--tr-mono); font-size:10px; letter-spacing:.1em; text-transform:uppercase; color:var(--tr-text-4); }
 /* the way out: a finished secondary, quiet next to a green BOOK */

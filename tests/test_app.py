@@ -758,7 +758,8 @@ def test_release_watch_monitor_is_saved_and_fires_when_the_theatre_appears(
     save_state({monitor.id: state}, mirror=False)
     assert monitor.is_running(at)
     body = text(run("My Monitors"))
-    assert "not listed in any version" in body
+    # No listing of the city was made for it: a version nobody knows of may have it.
+    assert "a newer version may exist" in body and "confirmed at" not in body
 
     # Check 2: Prasads lists it, PCX, bookable — the release we were waiting for.
     provider = provider_factory([build_payload(ALLU_LIVE + PRASADS_LIVE)] * 3)

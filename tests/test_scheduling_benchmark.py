@@ -51,30 +51,34 @@ SCREENS = [TheatreTarget("ALUC", "Allu Cinemas", "Kokapet", "Dolby Cinema"),
            TheatreTarget("AMBH", "AMB Cinemas", "Gachibowli", "HDR By Barco"),
            TheatreTarget("PVRX", "PVR X", "X", "2D")]
 #: (film, screen, minutes, first day, days, begins at, ends at) for each watch.
-#: ``release``: (watch, event of its film, hour) tickets really go on sale.
+#: ``tickets``: about every two hours tickets for a watch really go on sale, under
+#: a version and on a date drawn at random, and are gone 100 minutes later.
+#: ``open_dates``: films whose watched dates are on sale already (not the screen).
+#: ``grows``: (film, hour, how many) versions BookMyShow adds.
 FIVE = [(f, 0, 5, 0, 1) for f in (0, 3, 6, 8, 9)]
 MIXED = [(0, 2, 2, 0, 1), (3, 0, 5, 0, 1), (6, 1, 5, 0, 1), (8, 0, 10, 0, 1), (9, 0, 10, 0, 1)]
 SCENARIOS = {
-    "1 no watch": {},
-    "2 one small film": {"watches": [(0, 2, 5, 0, 1)]},
-    "3 one large film": {"watches": [(9, 0, 5, 0, 1)], "release": (0, 3, 13.4)},
-    "4 one large film, 3 dates": {"watches": [(9, 0, 5, 0, 3)], "release": (0, 3, 13.4)},
-    "5 three films": {"watches": [(0, 2, 5, 0, 1), (3, 0, 5, 0, 1), (6, 1, 5, 0, 1)], "release": (2, 2, 13.4)},
-    "6 five films": {"watches": FIVE, "release": (4, 3, 13.4)},
-    "7 five watches at 2, 5 and 10": {"watches": MIXED, "release": (4, 3, 13.4)},
-    "8 two people, overlapping": {"watches": [(9, 0, 5, 0, 1), (9, 1, 5, 0, 2), (0, 2, 5, 0, 1), (3, 0, 5, 0, 1)],
-                                  "release": (0, 3, 13.4)},
-    "9 a large catalogue, 100 films": {"films": 100, "watches": [(9, 0, 5, 0, 1)]},
-    "10 a quarter answered in part": {"watches": [(9, 0, 5, 0, 1)], "fail": 0.25, "release": (0, 3, 13.4)},
-    "11 the network fails for hours": {"watches": [(9, 0, 5, 0, 1)], "network": (13, 16)},
-    "12 store down for an hour": {"watches": [(9, 0, 5, 0, 1)], "down": (14, 15)},
-    "13 watch added": {"watches": [(0, 2, 5, 0, 1), (9, 0, 5, 0, 1, 12, None)]},
-    "14 watch removed": {"watches": [(0, 2, 5, 0, 1), (9, 0, 5, 0, 1, 0, 12)]},
-    "15 six more events at once": {"watches": [(0, 2, 5, 0, 1), (3, 0, 5, 0, 1)], "grows": (0, 12)},
-    "16 refused while overloaded": {"watches": FIVE, "refused": 14},
-    "17 nothing answered since hour 1": {"watches": [(9, 0, 5, 0, 1)], "network": (1, 99)},
-    "18 small and large mixed": {"watches": [(9, 0, 5, 0, 1), (19, 1, 5, 0, 1), (0, 2, 5, 0, 1), (1, 2, 10, 0, 1)],
-                                 "release": (1, 3, 13.4)},
+    "1 one small film": {"watches": [(0, 2, 5, 0, 1)]},
+    "2 one large film": {"watches": [(9, 0, 5, 0, 1)]},
+    "3 one large film, 3 dates": {"watches": [(9, 0, 5, 0, 3)]},
+    "4 five films": {"watches": FIVE},
+    "5 mixed 2, 5 and 10 minutes": {"watches": MIXED},
+    "6 two people, overlapping": {"watches": [(9, 0, 5, 0, 1), (9, 1, 5, 0, 2), (0, 2, 5, 0, 1), (3, 0, 5, 0, 1)]},
+    "7 versions appear one by one": {"watches": [(0, 2, 5, 0, 1), (3, 0, 5, 0, 1)],
+                                     "grows": [(0, h, 1) for h in (6, 9, 12, 15, 18)]},
+    "8 a new event": {"watches": [(9, 0, 5, 0, 1)], "grows": [(9, 12.2, 1)]},
+    "9 new versions under heavy load": {"watches": FIVE, "grows": [(0, 7.3, 1), (3, 12.6, 1), (8, 17.4, 1)]},
+    "10 one large, four small": {"watches": [(9, 0, 5, 0, 1), *((f, 2, 5, 0, 1) for f in (0, 1, 2, 4))]},
+    "11 a quarter of requests fail": {"watches": [(9, 0, 5, 0, 1)], "fail": 0.25},
+    "12 the network fails for 3 hours": {"watches": [(9, 0, 5, 0, 1)], "network": (13, 16)},
+    "13 store down for an hour": {"watches": [(9, 0, 5, 0, 1)], "down": (14, 15)},
+    "14 watch added": {"watches": [(0, 2, 5, 0, 1), (9, 0, 5, 0, 1, 12, None)]},
+    "15 watch removed": {"watches": [(0, 2, 5, 0, 1), (9, 0, 5, 0, 1, 0, 12)]},
+    "16 films, versions, dates on sale": {"watches": [(9, 0, 5, 0, 2), (6, 1, 5, 0, 2), (3, 0, 10, 0, 1)],
+                                          "open_dates": (9, 6)},
+    "17 six more versions at once": {"watches": [(0, 2, 5, 0, 1), (3, 0, 5, 0, 1)], "grows": [(0, 12.2, 6)]},
+    "18 more than there is room for": {"watches": [(f, 0, 5, 0, 2) for f in (9, 19, 6, 16, 8, 3)],
+                                       "open_dates": (9, 6, 8)},
 }
 
 
@@ -90,7 +94,9 @@ class City:
         self.last: dict = {}
         self.repeated = self.under_way = self.most = 0
         self.refuse = self.silent = False
-        self.released: tuple[str, str, TheatreTarget] | None = None
+        #: (version, date) -> the screen its tickets are for, while they are on sale
+        self.released: dict[tuple[str, str], TheatreTarget] = {}
+        self.first_asked: dict[str, datetime] = {}
         self.real = BookMyShowProvider(session=self, sleeper=lambda _s: None)
         self.base_dimensions: dict = {}
         self._sleep = lambda _s: None
@@ -120,6 +126,7 @@ class City:
                 return FakeResponse(403)
             if self.silent:
                 raise requests.ConnectionError("synthetic")
+            self.first_asked.setdefault(code, self.sent[-1])
             if self.rng.random() < self.fail:
                 return FakeResponse(200, None, text="{cut")
             dates = self.on_sale[code]
@@ -127,12 +134,18 @@ class City:
             shows = [{"venue_code": t.venue_code if n < 3 else f"V{n:02d}", "venue_name": t.venue_name if n < 3 else f"T{n}",
                       "area": "H", "time": "11:30 PM", "time_code": "2330", "date": day, "fmt": "2D", "status": "0",
                       "session_id": f"{code}{day}{n}"} for n, t in enumerate(SCREENS * 4) if day]
-            if self.released and self.released[0] == code and asked == self.released[1]:
-                day, screen = asked, self.released[2]
-                dates = sorted({*dates, day})
-                shows = [{"venue_code": screen.venue_code, "venue_name": screen.venue_name, "area": screen.area, "date": day,
-                          "time": "09:30 PM", "time_code": "2130", "fmt": screen.fmt, "status": "3", "session_id": "new"}]
-            return FakeResponse(200, build_payload(shows, bookable_dates=tuple(sorted(dates)), closed_dates=()))
+            # The list of dates is the version's own, the same whichever date is asked.
+            dates = sorted({*dates, *(d for c, d in self.released if c == code)})
+            if screen := self.released.get((code, asked)):
+                shows = [x for x in shows if x["date"] == asked] + [
+                    {"venue_code": screen.venue_code, "venue_name": screen.venue_name, "area": screen.area, "date": asked,
+                     "time": "09:30 PM", "time_code": "2130", "fmt": screen.fmt, "status": "3", "session_id": "new"}]
+            answer = build_payload(shows, bookable_dates=tuple(sorted(dates)), closed_dates=())
+            for widget in answer["data"]["topStickyWidgets"]:                   # the day it answers for is marked
+                for item in widget.get("data") or ():
+                    if item.get("id") == (asked if asked in dates else day):
+                        item["styleId"] = "date-selected"
+            return FakeResponse(200, answer)
         finally:
             self.under_way -= 1
 
@@ -232,7 +245,7 @@ def _dates(movie_index, now):
 
 
 def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films_=28, fail=0.0, down=None, refused=None,
-             network=None, grows=None, release=None):
+             network=None, grows=(), open_dates=(), tickets=True):
     base, start = films(make_monitor, 1)[0], suite.SUITE_NOW
     movies = [replace(base, event_code=f"ET0070{i:04d}", title=f"F{i}", variants=tuple(
         (f"ET8{i:03d}{k:04d}", LABELS[k]) for k in range(SIBLINGS[i % 10]))) for i in range(films_)]
@@ -282,7 +295,10 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films
     allowance.expect(lambda _seen: [], at(0))
     checks, full = defaultdict(list), defaultdict(list)
     tries = failed = wrong = confirmed = 0
-    noticed = None
+    sale_at = 0
+    draw, sale, sales, gone_at = random.Random(int(os.environ.get("SEED", "11"))), None, [], {}
+    late = 0                                        # checks that say "on sale" after a whole check of it said not
+    grows, appeared = list(grows), {}
     waited = defaultdict(float)
     rows, synced, cpu, beside, tried = [], 0, 0.0, None, False
     running: set[str] = set()
@@ -292,17 +308,34 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films
         store.down = bool(down and down[0] <= t < down[1])
         city.refuse = refused is not None and t >= refused
         city.silent = bool(network and network[0] <= t < network[1])
-        if grows and t >= grows[1]:                      # BookMyShow opens six more versions of the film
-            i, grows = grows[0], None
-            movies[i] = replace(movies[i], variants=tuple((f"ET8{i:03d}{k:04d}", LABELS[k]) for k in range(6)))
-            city.on_sale.update(dict.fromkeys(movies[i].variant_codes, _dates(i, now)))
-        if release and city.released is None and t >= release[2]:
-            of = monitors[f"m{release[0]}"]
-            event = (of.movie.event_code, *of.movie.variant_codes)[release[1]]
-            city.released = (event, of.date_codes[0], of.targets[0])
+        for i, _, more in [g for g in grows if t >= g[1]]:           # BookMyShow opens more versions of a film
+            grows = [g for g in grows if t < g[1]]
+            have = len(movies[i].variants)
+            movies[i] = replace(movies[i], variants=(*movies[i].variants, *(
+                (f"ET8{i:03d}{k:04d}", f"{LABELS[k % len(LABELS)]}") for k in range(have, have + more))))
+            fresh_codes = movies[i].variant_codes[have:]
+            city.on_sale.update(dict.fromkeys(fresh_codes, _dates(i, now)))
+            appeared.update(dict.fromkeys(fresh_codes, now))
+        if sale and (t >= sale["from"] + 100 / 60 or sale["watch"] not in running):
+            city.released.clear()
+            gone_at[sale["watch"]] = now
+            if t >= sale["from"] + 100 / 60:
+                sales.append(sale.get("noticed", 100))
+            sale = None
+        if minute % 120 == 0:
+            sale_at = minute + draw.randrange(2, 19)
+        if tickets and running and minute == sale_at and t < days * 24 - 2 and not city.silent and not store.down:
+            mid = draw.choice(sorted(running))
+            of = monitors[mid]
+            film_now = next(m for m in movies if m.event_code == of.movie.event_code)
+            code = draw.choice([film_now.event_code, *film_now.variant_codes])
+            day = draw.choice(of.date_codes)
+            city.released[(code, day)] = of.targets[0]
+            sale = {"watch": mid, "from": t}
         if minute % 60 == 0:
             for i, movie in enumerate(movies):
-                city.on_sale.update(dict.fromkeys((movie.event_code, *movie.variant_codes), _dates(i, now)))
+                city.on_sale.update(dict.fromkeys((movie.event_code, *movie.variant_codes), sorted({
+                    *_dates(i, now), *(last_days if i in open_dates else ())})))
         for mid, (begin, end) in lives.items():
             if begin <= t < end and mid not in running:
                 upsert_monitor(monitors[mid], mirror=False)
@@ -325,15 +358,19 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films
                 failed += mid in report.failed
                 if mid in report.checked:
                     full[mid].append(now)
-                if city.released and mid == f"m{release[0]}":
-                    said = report.state[mid].targets[monitors[mid].targets[0].key].availability
+                ts = report.state[mid].targets.get(monitors[mid].targets[0].key)
+                said = ts.availability if ts is not None else Availability.UNKNOWN
+                if sale and sale["watch"] == mid:
                     if said is Availability.AVAILABLE:
-                        noticed = noticed if noticed is not None else round((t - release[2]) * 60)
-                    elif mid in report.checked and said.is_answer:
+                        sale.setdefault("noticed", round((t - sale["from"]) * 60))
+                    elif "noticed" not in sale and mid in report.checked and said.is_answer:
                         wrong += 1                      # "not available", said as an answer, and it was
                         if evidence is None or evidence.answer(monitors[mid], report.state[mid],
                                                                monitors[mid].targets[0].key, now).kind is evidence.Answer.EMPTY:
-                            confirmed += 1              # ...and called confirmed (an older version knew no difference)
+                            confirmed += 1              # ...and called confirmed
+                elif said is Availability.AVAILABLE and mid in report.checked and evidence is not None and (
+                        evidence.answer(monitors[mid], report.state[mid], monitors[mid].targets[0].key, now).on_sale_now):
+                    late += 1
         # A runner lives for 50 minutes. The scheduled sync starts once on
         # each, if its slot is still due and it can end before the runner does.
         if minute % 50 == 0:
@@ -375,7 +412,9 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films
         missed = [getattr(states[i], "unanswered", 0.0) for i in monitors if i in states]
         guess = capacity.estimate([replace(m, status=type(m.status)("ACTIVE"), monitor_until=now + timedelta(days=9))
                                    for i, m in monitors.items() if lives[i][1] > t], now, catalogue_parts=parts, **(
-                                      {"fails": statistics.mean(missed)} if missed and hasattr(capacity, "play") else {}))
+                                      {"fails": statistics.mean(missed)} if missed and hasattr(capacity, "play") else {}), **(
+                                          {"shut": lambda code, day: day not in city.on_sale.get(code, ())}
+                                          if hasattr(capacity, "suggest") else {}))
         told = {"counted": metrics.total(), "estimate": {
             "per_hour": getattr(guess, "sent_per_hour", None) or guess.wanted_per_hour, "sustainable": guess.sustainable,
             "fresh": guess.fresh_percent(days * 18) if callable(guess.fresh_percent) else guess.fresh_percent,
@@ -384,7 +423,8 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films
             **{name: round(statistics.mean([getattr(w, field, 0) / w.asked for w in guess.watches.values()] or [0])
                            / statistics.mean([1 / w.asked for w in guess.watches.values()] or [1]))
                for name, field in (("partial", "partial_percent"), ("partial_later", "partial_later"))},
-            "whole": [getattr(w, "whole_every", None) for w in guess.watches.values()]}}
+            "whole": [getattr(w, "whole_every", None) for w in guess.watches.values()],
+            "noticed": getattr(guess, "noticed", None), "new_version": getattr(guess, "new_version", None)}}
     return {
         **told, "requests": len(city.sent), "watch": len(city.sent) - synced, "sync": synced,
         "in_10": burst(timedelta(minutes=10)), "in_30": burst(timedelta(minutes=30)), "at_once": city.most,
@@ -400,7 +440,12 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films
         "fresh_percent": round(statistics.mean(r["fresh"] for r in rows)),
         "films_without_today": round(statistics.mean(r["old"] for r in rows), 1),
         "films_never_read": round(statistics.mean(r["never"] for r in rows), 1),
-        "repeated": city.repeated, "wrong_not_available": wrong, "wrong_and_confirmed": confirmed, "noticed_after": noticed,
+        "repeated": city.repeated, "wrong_not_available": wrong, "wrong_and_confirmed": confirmed, "on_sale_when_gone": late,
+        # Minutes until tickets were noticed (100: not before they were gone), and until a new version was first read.
+        "noticed_mean": round(statistics.mean(sales), 1) if sales else None, "noticed_most": max(sales, default=None),
+        "sales": len(sales), "missed": sum(n >= 100 for n in sales),
+        "new_versions_read_after": [round((city.first_asked[c] - since).total_seconds() / 60) if c in city.first_asked
+                                    else None for c, since in appeared.items()],
         "reads": store.reads, "writes": store.writes, "cpu_s": round(cpu, 1),
     }
 
@@ -417,7 +462,7 @@ def _freshness(movies, city, now):
         def young(code, day):
             read = (parts.get(f"{code}|{day}") or {}).get("read_at")
             return bool(read) and now - datetime.fromisoformat(read) <= FRESH
-        days = [(c, d) for c in codes for d in city.on_sale[c]]
+        days = [(c, d) for c in codes for d in city.on_sale[c][:3]]               # what the catalogue covers
         total += len(days)
         fresh += sum(young(*p) for p in days)
         old += not all(young(c, now.strftime("%Y%m%d")) for c in codes)
@@ -443,14 +488,14 @@ def _held(result):
 
 def test_a_large_film_keeps_its_interval_and_the_catalogue_its_share(make_monitor, monkeypatch, tmp_path):
     """On the version before: a quarter of this."""
-    result = simulate(make_monitor, monkeypatch, tmp_path, days=.4, watches=SCENARIOS["3 one large film"]["watches"])
+    result = simulate(make_monitor, monkeypatch, tmp_path, days=.4, tickets=False, watches=SCENARIOS["2 one large film"]["watches"])
     _held(result)
     assert result["without_full_answer"] == 0 and result["repeated"] == 0, result
     assert result["fresh_percent"] >= 60 and result["sync"] >= 60, result
 
 
 def test_a_watch_added_and_one_removed_change_nothing_for_the_other(make_monitor, monkeypatch, tmp_path):
-    result = simulate(make_monitor, monkeypatch, tmp_path, days=.25,
+    result = simulate(make_monitor, monkeypatch, tmp_path, days=.25, tickets=False,
                       watches=[(0, 2, 5, 0, 1), (9, 0, 5, 0, 1, 2, 4), (3, 0, 5, 0, 1, 3, None)])
     _held(result)
     assert result["without_full_answer"] == 0, result
@@ -458,6 +503,6 @@ def test_a_watch_added_and_one_removed_change_nothing_for_the_other(make_monitor
 
 
 def test_overloaded_every_watch_still_has_its_turn(make_monitor, monkeypatch, tmp_path):
-    result = simulate(make_monitor, monkeypatch, tmp_path, days=.25, watches=SCENARIOS["6 five films"]["watches"])
+    result = simulate(make_monitor, monkeypatch, tmp_path, days=.25, tickets=False, watches=SCENARIOS["4 five films"]["watches"])
     _held(result)
     assert result["checks"] >= 5 * 71 and result["films_never_read"] < 28, result

@@ -2570,6 +2570,18 @@ def _three(raw: Any) -> tuple[int, int, int] | None:
     return tuple(raw) if ok else None
 
 
+def _versions(raw: Any) -> list[list]:
+    out = []
+    for text in raw if isinstance(raw, list) else ():
+        try:
+            label, day, read_at, shut = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        if all(isinstance(x, str) for x in (label, day, read_at)):
+            out.append([label, day, read_at, bool(shut)])
+    return out
+
+
 def _share(raw: Any, most: float) -> float:
     return float(raw) if type(raw) in (int, float) and 0 <= raw <= most else 0.0
 
@@ -2594,6 +2606,11 @@ class MonitorState:
     #: Of the film's versions on the dates watched, at the last check: read by
     #: it, known from earlier reads, not known (``reads.coverage``).
     coverage: tuple[int, int, int] | None = None
+    #: ``[version, date, read at, not on sale]`` of each of them
+    #: (``reads.details``), and when BookMyShow's list of the film's versions
+    #: was last made: one it opened since is not among them.
+    versions: list[list] = field(default_factory=list)
+    listed_at: datetime | None = None
     #: Minutes between checks as they really were, and the share of what the
     #: checks asked that got no answer: running averages of the last dozen or so.
     pace: float = 0.0
@@ -2676,6 +2693,9 @@ class MonitorState:
             "last_email_error": self.last_email_error,
             "targets": {k: v.to_dict() for k, v in self.targets.items()},
             **({"coverage": list(self.coverage)} if self.coverage else {}),
+            # A list in a list is nothing Firestore stores: one text each.
+            **({"versions": [json.dumps(v) for v in self.versions]} if self.versions else {}),
+            **({"listed_at": to_iso(self.listed_at)} if self.listed_at else {}),
             **({"pace": self.pace} if self.pace else {}),
             **({"unanswered": self.unanswered} if self.unanswered else {}),
             **({"prepared_alert": self.prepared_alert} if self.prepared_alert else {}),
@@ -2700,6 +2720,8 @@ class MonitorState:
             last_error_kind=str(raw.get("last_error_kind", "") or ""),
             last_email_error=str(raw.get("last_email_error", "") or ""),
             coverage=_three(raw.get("coverage")),
+            versions=_versions(raw.get("versions")),
+            listed_at=parse_iso(raw.get("listed_at")),
             pace=_share(raw.get("pace"), 1e4),
             unanswered=_share(raw.get("unanswered"), 1.0),
             prepared_alert=str(raw.get("prepared_alert", "") or ""),

@@ -58,13 +58,13 @@ def test_an_estimate_changes_no_watch(at):
     assert [w.to_dict() for w in watches] == before
 
 
-@pytest.mark.parametrize("name", ["3 one large film", "7 five watches at 2, 5 and 10"])
+@pytest.mark.parametrize("name", ["2 one large film", "5 mixed 2, 5 and 10 minutes"])
 def test_it_holds_against_the_worker(make_monitor, monkeypatch, tmp_path, name):
     got = simulate(make_monitor, monkeypatch, tmp_path, days=.25, watches=SCENARIOS[name]["watches"])
     said = got["estimate"]
     assert all(abs(a - b) <= 0.5 for a, b in zip(said["minutes"], got["average_gap"])), got
     assert abs(said["partial"] - 100 * got["without_full_answer"] / got["checks"]) <= 8, got
-    assert got["requests"] / 6 <= capacity.PER_HOUR and said["sustainable"] == (name[0] == "3"), got
+    assert got["requests"] / 6 <= capacity.PER_HOUR and said["sustainable"] == (name[0] == "2"), got
 
 
 def test_the_cost_is_said_before_a_watch_is_saved(at, monkeypatch):

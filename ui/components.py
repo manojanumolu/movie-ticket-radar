@@ -688,7 +688,10 @@ def answer_note(monitor: Monitor, state: MonitorState, key: str, at: datetime | 
     return {
         evidence.Answer.LIVE: f"as of {seen}",
         evidence.Answer.EMPTY: f"confirmed at {seen}: not listed in any version",
-        evidence.Answer.CACHED: f"not seen as of {seen}; the film's other versions were read since {read}",
+        evidence.Answer.CACHED: f"not seen as of {seen}" + (
+            f"; the film's other versions were read since {read}" if known.seen_at != known.read_at else "") + (
+            "" if not known.old_list else f"; versions listed at {_clock(known.listed_at, at)}, a newer one may exist"
+            if known.listed_at else "; a newer version may exist"),
         evidence.Answer.PARTIAL: f"last answer {seen}; the checks since were partial" if seen else
                                  "not known yet: only part was read",
         evidence.Answer.FAILED: f"last answer {seen}; the last check failed" if seen else

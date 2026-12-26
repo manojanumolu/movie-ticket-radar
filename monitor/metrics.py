@@ -18,6 +18,7 @@ from collections import Counter
 NAMES = {
     "sent": "requests sent to BookMyShow",
     "reused_by_watches": "not sent: another watch had just read the same",
+    "reused_dates": "not sent: a version's own list of dates said the date is not on sale",
     "reused_by_sync": "not sent: the catalogue used what a watch had read",
     "reused_listing": "not sent: the city had been listed already",
     "already_fresh": "not needed: read recently enough",

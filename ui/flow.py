@@ -1032,10 +1032,11 @@ def pace_note(interval: int, minutes: int | None, too_large: int = 0, others: in
                 "in one of those can be noticed that much later.")
 
 
-def capacity_note(before, after, new_id: str, titles: dict[str, str]) -> None:
+def capacity_note(before, after, new_id: str, titles: dict[str, str], instead: str = "") -> None:
     """Said before a watch is saved: what all of them would take of the
     request limits, what this one can expect, and who would get less for it.
-    Nothing is changed or refused here; the estimates are called that."""
+    Nothing is changed or refused here; the estimates are called that.
+    ``instead``: what would fit (``capacity.suggest``)."""
     from monitor import capacity
 
     mine = after.watches.get(new_id)
@@ -1043,9 +1044,18 @@ def capacity_note(before, after, new_id: str, titles: dict[str, str]) -> None:
         return
     less = capacity.affected(before, after)
     fresh, fresh_later = after.fresh_percent(), after.fresh_percent(later=True)
+
+    def soon() -> str:
+        """How long something new can go unseen."""
+        mean, most = after.noticed
+        text = f"Tickets are noticed after about {max(1, round(mean))} minutes"
+        text += f", up to {round(most)} under another version of the film." if most > mine.asked * 1.5 else "."
+        return text + (f" A version BookMyShow adds is read after about {round(after.new_version[0])}, up to "
+                       f"{round(after.new_version[1])}." if after.new_version[1] else "")
     if after.sustainable and not less:
         st.caption(f"With this monitor your watching takes about {round(after.watches_per_hour)} of the "
-                   f"{capacity.PER_HOUR} BookMyShow requests an hour there are. An estimate for your own monitors, not a guarantee.")
+                   f"{capacity.PER_HOUR} BookMyShow requests an hour there are. {soon()} An estimate for your own "
+                   "monitors, not a guarantee.")
         return
 
     def in_part(pace) -> str:
@@ -1063,6 +1073,7 @@ def capacity_note(before, after, new_id: str, titles: dict[str, str]) -> None:
         lines.append(f"- This monitor: a check about every {mine.minutes:g} minutes, set to {mine.asked}, up to "
                      f"{gap(mine.longest)}" + (f"; about {in_part(mine)} answered only in part, and up to "
                                                f"{gap(mine.whole_every)} without a whole answer" if mine.partial_later else ""))
+        lines.append(f"- {soon()}")
     for old, new in less:
         lines.append(f"- {titles.get(old.id, 'Another monitor')}: about every {new.minutes:g} minutes (now {old.minutes:g})"
                      + (f"; about {in_part(new)} answered only in part (now {in_part(old)})"
@@ -1073,6 +1084,8 @@ def capacity_note(before, after, new_id: str, titles: dict[str, str]) -> None:
                      + " up to date after a day")
     if after.unsure:
         lines.append(f"- Not certain: {'; '.join(after.unsure)}.")
+    if instead:
+        lines.append(f"**Suggestion:** {instead}, by this estimate.")
     lines.append("Fewer show dates, fewer films or a longer interval help. No monitor is changed or stopped for another.")
     st.warning("\n".join(lines))
 

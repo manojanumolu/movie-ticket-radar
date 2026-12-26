@@ -1045,7 +1045,12 @@ def _take_in(records: dict[str, Any], films: dict[str, MovieRef], region_slug: s
         if (at, event, date) in done:
             continue
         done.add((at, event, date))
-        if rec is None or date and date < now_ist().strftime("%Y%m%d"):
+        if rec is None or not any(e == event for e, _ in due[movie_id]):
+            continue
+        # A watch on a date not on sale yet was answered with another day's
+        # listing, whole, and that one the catalogue can use.
+        date = reader.answers_for(payload, date)
+        if date and date < now_ist().strftime("%Y%m%d"):
             continue
         part = rec["parts"].get(f"{event}{refresh.SEP}{date}") or {}
         seen = [parse_iso(part.get(k)) for k in ("read_at", "failed_at")]
@@ -1054,7 +1059,7 @@ def _take_in(records: dict[str, Any], films: dict[str, MovieRef], region_slug: s
             seen.append(parse_iso(about.get("at")))        # "not on sale" leaves no part behind
         if any(t is not None and t >= at for t in seen):
             continue
-        if not {(event, date), (event, "")} & due[movie_id] and (date or not any(e == event for e, _ in due[movie_id])):
+        if date and not {(event, date), (event, "")} & due[movie_id]:
             continue
         try:
             snapshot = refresh.named(reader.read_kept(payload, refresh.request_for(films[movie_id], event), at), label)
@@ -1074,11 +1079,13 @@ def absorb(region_slug: str, platform: str = "bookmyshow", *, mirror: bool = Fal
     for by now. Sends nothing, and is no sync: the time of the last one stays.
     Returns how many reads were taken in; 0 when there was none to write."""
     from explorer import snapshot as explorer_snapshot
+    from platforms.bookmyshow import BookMyShowProvider
 
-    data, now, news = explorer_snapshot.load(), now_ist(), False
+    data, now, news, reader = explorer_snapshot.load(), now_ist(), False, BookMyShowProvider(session=object())
     entries = list_entries(region_slug, platform)
     events = {code: movie_from_entry(e).id for e in entries for code, _ in refresh.events_of(movie_from_entry(e))}
-    for at, event, date, _payload in handoff.kept(region_slug):
+    for at, event, date, payload in handoff.kept(region_slug):
+        date = reader.answers_for(payload, date)
         rec = data["movies"].get(events.get(event, ""))
         parts = rec.get("parts") if isinstance(rec, dict) else None
         read = (parts.get(f"{event}{refresh.SEP}{date}") or {}).get("read_at") if isinstance(parts, dict) else None

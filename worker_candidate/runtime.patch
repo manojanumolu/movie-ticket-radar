@@ -145,7 +145,7 @@ index e782bb9..c16d68d 100644
          return _default_for(path)
      data.setdefault("movies", [])
 diff --git a/monitor/checker.py b/monitor/checker.py
-index 034674d..1ed0732 100644
+index 9594747..99becba 100644
 --- a/monitor/checker.py
 +++ b/monitor/checker.py
 @@ -36,6 +36,7 @@ from __future__ import annotations
@@ -155,8 +155,8 @@ index 034674d..1ed0732 100644
 +from copy import deepcopy
  from dataclasses import dataclass, field, replace
  from datetime import datetime, timedelta
- from typing import Callable, Iterable, Iterator
-@@ -66,6 +67,7 @@ from monitor.models import (
+ from functools import lru_cache
+@@ -68,6 +69,7 @@ from monitor.models import (
  from monitor import policy
  from monitor.sharing import SharingReport, describe, fetch_identity, select_for_fetch
  from monitor.state import (
@@ -164,7 +164,7 @@ index 034674d..1ed0732 100644
      MonitorState,
      backend_name,
      expire_due_monitors,
-@@ -1231,7 +1233,9 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
+@@ -1297,7 +1299,9 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
               known_state: dict[str, MonitorState] | None = None,
               carry: dict[str, MonitorState] | None = None,
               dry_run: bool = False, align_before: datetime | None = None,
@@ -175,7 +175,7 @@ index 034674d..1ed0732 100644
      """Check every monitor that is due (see :func:`_run_once`).
  
      A segment passes ``align_before`` to use exact due times and allow a
-@@ -1248,10 +1252,16 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
+@@ -1314,10 +1318,16 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
      reached anyway is refused rather than performed. A later real run sees
      the store exactly as it was, and alerts exactly as it would have.
      """
@@ -193,7 +193,7 @@ index 034674d..1ed0732 100644
      with readonly.read_only():
          return _run_once(at=at, force=force, monitor_id=monitor_id, mirror=False,
                           notifier=_no_mail_in_a_dry_run, known_state=known_state, carry=None,
-@@ -1262,7 +1272,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1328,7 +1338,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                known_state: dict[str, MonitorState] | None,
                carry: dict[str, MonitorState] | None, dry_run: bool,
                align_before: datetime | None = None,
@@ -203,7 +203,7 @@ index 034674d..1ed0732 100644
      """Check every monitor that is due. This is what the workflow calls.
  
      ``mirror`` is False by default because inside Actions the workflow makes
-@@ -1319,6 +1330,17 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1385,6 +1396,17 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
          # a monitor past its end time is not running either way.
          stored, newly_expired = load_monitors_for_checking(), []
          report.would_expire = [m.id for m in stored if m.status.is_running and m.is_expired(at)]
@@ -221,7 +221,7 @@ index 034674d..1ed0732 100644
      else:
          stored = None if force or monitor_id or carry else _unchanged_monitors(
              known_active, known_state, at, exact=align_before is not None)
-@@ -1337,6 +1359,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1403,6 +1425,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
      # owner's verified account address, enforces the intervals, the end-date
      # cap, admin-only features and the active-monitor limit, and refuses
      # anything malformed — whatever the document, the rules or the app said.
@@ -229,7 +229,7 @@ index 034674d..1ed0732 100644
      # Pin each watch's identity as stored *before* the policy normalizes it in
      # memory: the store is compared with what it held, never with the
      # normalized copy (which would look "changed" on every attempt).
-@@ -1348,7 +1371,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1414,7 +1437,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
          report.skipped.append(f"{short_id(monitor_ref.id)} (owner not verified yet)")
      for rejected_id in screened.rejected:
          report.skipped.append(f"{short_id(rejected_id)} (refused)")
@@ -238,7 +238,7 @@ index 034674d..1ed0732 100644
          # The whole list: the JSON store rewrites its file from what it is
          # given, so a subset would drop every other monitor.
          save_monitors(stored, mirror=mirror, changed=screened.clamped)
-@@ -1370,7 +1393,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1436,7 +1459,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
          state = known_state
          report.state_read_skipped = True
      else:
@@ -247,7 +247,7 @@ index 034674d..1ed0732 100644
          if sweeping or backend_name() != "firestore":
              state = load_state()
          else:
-@@ -1467,12 +1490,58 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1530,12 +1553,59 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
      # ``state.update_monitor_variants`` — so nothing here writes the tick's
      # stale copy of a monitor back over a stop, an expiry change or a
      # deletion made in the app since the tick began.
@@ -256,7 +256,7 @@ index 034674d..1ed0732 100644
          report.discovery = discover_siblings(monitors, due, state, at=at, mirror=mirror,
                                               naturally_due=naturally_due, decide=_decision_time,
                                               room=lambda: _room_for_listing(running, due, at),
-                                              every=lambda: reads.list_every(running, at,
+                                              every=lambda: reads.list_every(running, at, seen=allowance.events(at),
                                                                              resolve=with_current_variants))
 +    elif execution is not None and within_deadline():
 +        execution.verify()
@@ -289,7 +289,8 @@ index 034674d..1ed0732 100644
 +            naturally_due=naturally_due, persist=persist_fenced,
 +            load_pending=execution.discovery_pending, save_pending=execution.save_discovery_pending,
 +            decide=_decision_time, room=lambda: _room_for_listing(running, due, at),
-+            every=lambda: reads.list_every(running, at, resolve=with_current_variants),
++            every=lambda: reads.list_every(running, at, seen=allowance.events(at),
++                                           resolve=with_current_variants),
 +        )
 +        # Discovery stored its own changes (persist_fenced); only monitors the
 +        # screen clamped are written here.
@@ -307,9 +308,12 @@ index 034674d..1ed0732 100644
      if report.discovery.withdrawn:
          # Found deleted, stopped, expired or changed in the store while its
          # new events were being saved: not checked, emailed or recorded this
-@@ -1522,6 +1591,20 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1584,8 +1654,22 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+     read_before: list = []
      pace = _pace(running, at) if groups else (reads.REFRESH, reads.RELIED_ON)
-     tick = handoff.Tick() if not dry_run and any(g.movie.platform == "bookmyshow" for g in groups) else None
+     tick = handoff.Tick(pass_on=not dry_run) if any(g.movie.platform == "bookmyshow" for g in groups) else None
+-    clock = lru_cache(maxsize=1)(lambda: load_discovery())                    # read once, and only if needed
++    clock = lru_cache(maxsize=1)(load_discovery if execution is None else execution.discovery_clock)
      for group in groups:
 +        claims = {}
 +        if execution is not None:
@@ -328,7 +332,7 @@ index 034674d..1ed0732 100644
          if group.shared:
              print(f"[checker] one read for {len(group.monitors)} monitors "
                    f"({len(group.subscribers)} account(s)) — {group.key.label}")
-@@ -1601,6 +1684,18 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1667,6 +1751,18 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
              # bookkeeping — is this monitor's problem this tick, and the
              # next monitor is still checked.
              try:
@@ -347,7 +351,7 @@ index 034674d..1ed0732 100644
                  if _check_one(monitor, listing, state, report, at=at, mirror=mirror,
                                notifier=notifier, carry=carry, dry_run=dry_run, read=read,
                                defer_validation=defer_validation, whole=not group.narrowed,
-@@ -1614,7 +1709,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1684,7 +1780,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                  print(f"::warning::monitor {short_id(monitor.id)} could not be processed this tick "
                        f"({type(exc).__name__}); the others continue", flush=True)
  
@@ -357,10 +361,10 @@ index 034674d..1ed0732 100644
          try:
              save_state(state, mirror=mirror, missing=report.gone, rejected=refused)
 diff --git a/monitor/discovery.py b/monitor/discovery.py
-index 10c780e..eacdd9e 100644
+index 954170b..8f68f54 100644
 --- a/monitor/discovery.py
 +++ b/monitor/discovery.py
-@@ -86,7 +86,7 @@ import os
+@@ -85,7 +85,7 @@ import os
  from config.timezone import now_ist, parse_iso, to_iso
  from monitor import handoff, metrics, policy
  from monitor.models import Availability, Monitor, MovieRef, normalise_format
@@ -369,7 +373,7 @@ index 10c780e..eacdd9e 100644
  from platforms import get_provider, is_enabled
  from platforms.base import PlatformBlocked, PlatformError
  from platforms.request_gate import held_text
-@@ -481,6 +481,7 @@ def _save_clock(clock: dict, *, mirror: bool) -> None:
+@@ -483,6 +483,7 @@ def _save_clock(clock: dict, *, mirror: bool) -> None:
  def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[str, MonitorState],
                        *, at: datetime | None = None, mirror: bool = False,
                        provider_for: Callable[[str], Any] | None = None,
@@ -377,7 +381,7 @@ index 10c780e..eacdd9e 100644
                        naturally_due: Iterable[str] | None = None,
                        persist: "Persist | None" = None,
                        load_pending: Callable[[], dict[str, Any]] | None = None,
-@@ -545,7 +546,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
+@@ -547,7 +548,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
          return report
      natural = {m.id for m in due} if naturally_due is None else set(naturally_due)
  
@@ -386,7 +390,7 @@ index 10c780e..eacdd9e 100644
      clock.pop(PENDING_KEY, None)          # never kept in the (public) clock
      persist = persist or _persist_to_store(mirror)
      load_pending = load_pending or _load_pending
-@@ -616,6 +617,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
+@@ -623,6 +624,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
      #: cities whose listing's events were not all stored this tick
      unstored: set[str] = set()
      for region_key, why in reasons.items():
@@ -395,7 +399,7 @@ index 10c780e..eacdd9e 100644
          platform, _, slug = region_key.partition(":")
          ttl = DISCOVERY_TTL
          if region_key in fast:
-@@ -760,7 +763,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
+@@ -770,7 +773,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                      dirty = True
                  _RELIST.discard(region_key)
      if dirty:
@@ -447,7 +451,7 @@ index 275e381..10deedf 100644
  
  
 diff --git a/monitor/state.py b/monitor/state.py
-index 32c1949..93e08a4 100644
+index 3811cac..e2333c1 100644
 --- a/monitor/state.py
 +++ b/monitor/state.py
 @@ -118,6 +118,7 @@ ScopeProvider = Callable[[], "Scope | None"]
@@ -519,7 +523,7 @@ index 32c1949..93e08a4 100644
      """The worker's read: on Firestore, only ACTIVE monitors (see the store);
      on JSON, the file. Never cached — the worker has no session to cache in,
 diff --git a/notifications/email.py b/notifications/email.py
-index 73b32dc..f1f2960 100644
+index bae7046..0d3c9cb 100644
 --- a/notifications/email.py
 +++ b/notifications/email.py
 @@ -328,12 +328,7 @@ def send_email(to: str, subject: str, html: str, text: str, *,

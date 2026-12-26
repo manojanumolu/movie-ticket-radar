@@ -60,7 +60,7 @@ from config.store import (  # noqa: E402
     sync_from_github,
 )
 from datetime import datetime, timedelta  # noqa: E402
-from config.timezone import fmt_datetime, fmt_time, now_ist  # noqa: E402
+from config.timezone import fmt_datetime, fmt_time, now_ist, parse_iso  # noqa: E402
 from monitor import capacity  # noqa: E402
 from monitor import catalogue  # noqa: E402
 from monitor import dispatch as dispatcher  # noqa: E402
@@ -928,11 +928,38 @@ def _estimate(monitors, own):
     fails = round(sum(missed) / len(missed), 1) if missed else 0.0
     key = (parts, fails, *sorted((m.id, m.interval_minutes, tuple(m.date_codes), cv.current_film(m.movie),
                                   tuple((t.venue_code, t.fmt) for t in m.targets)) for m in monitors))
+    return _remember(key, lambda: capacity.estimate(monitors, at, resolve=cv.current_film, catalogue_parts=parts or None,
+                                                    fails=fails, shut=_not_on_sale(at)))
+
+
+def _remember(key, work):
     if key not in _estimates:
         while len(_estimates) >= 32:
             _estimates.pop(next(iter(_estimates)))
-        _estimates[key] = capacity.estimate(monitors, at, resolve=cv.current_film, catalogue_parts=parts or None, fails=fails)
+        _estimates[key] = work()
     return _estimates[key]
+
+
+def _not_on_sale(at: datetime):
+    """Which versions the catalogue saw without a date on sale, not long ago."""
+    from explorer import snapshot as saved
+
+    dates = {code: info.get("dates") or () for rec in saved.shared()["movies"].values() if isinstance(rec, dict)
+             for code, info in (rec.get("events") or {}).items() if isinstance(info, dict)
+             and (seen := parse_iso(info.get("at"))) is not None and at - seen < saved.MAX_AGE}
+    return lambda code, day: code in dates and day not in dates[code]
+
+
+def _would_fit(running, planned) -> str:
+    """``capacity.suggest`` for the watch being set up."""
+    at = now_ist()
+    intervals = policy.ADMIN_INTERVALS if auth_session.is_admin() else policy.MEMBER_INTERVALS
+
+    def spec(monitors):
+        return ("fits", *sorted((m.id, m.interval_minutes, tuple(m.date_codes), cv.current_film(m.movie),
+                                 tuple((t.venue_code, t.fmt) for t in m.targets)) for m in monitors))
+    return capacity.suggest(running, planned, lambda monitors: _remember(spec(monitors), lambda: capacity.fits(
+        monitors, at, resolve=cv.current_film, shut=_not_on_sale(at))), intervals)
 
 
 def overload_note(monitors) -> None:
@@ -959,8 +986,9 @@ def capacity_before_saving(monitors, interval: int, dates: list[str]) -> None:
         return
     running = [m for m in monitors if m.is_running()]
     try:
-        flow.capacity_note(_estimate(running, running), _estimate([*running, planned], running), planned.id, {
-            m.id: m.movie.title for m in running})
+        after = _estimate([*running, planned], running)
+        flow.capacity_note(_estimate(running, running), after, planned.id, {m.id: m.movie.title for m in running},
+                           "" if after.sustainable else _would_fit(running, planned))
     except Exception as exc:  # noqa: BLE001 - an estimate is never worth the page
         print(f"[app] no capacity estimate: {type(exc).__name__}", flush=True)
 

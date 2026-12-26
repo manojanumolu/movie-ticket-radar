@@ -20,12 +20,12 @@ one is, a check may report tickets but never "not available"
 from __future__ import annotations
 
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Callable, Iterable, Mapping, Sequence
 
 from monitor.allowance import CAP, HORIZON, KEPT_FOR_SYNC, LIMITS
-from monitor.discovery import DISCOVERY_TTL, EXPEDITED_TTL, RELIST_AT_LATEST, is_fast, needs_discovery
+from monitor.discovery import DISCOVERY_TTL, EXPEDITED_TTL, is_fast, needs_discovery
 from monitor.models import ANY_FORMAT, Monitor, MovieRef, ReadFailure, Snapshot, TheatreTarget
 from monitor.sharing import SharedFetch, fetch_identity, group_for_fetch
 
@@ -125,16 +125,30 @@ def _known(group: SharedFetch, record: Mapping, at: datetime, age: timedelta) ->
                                                      at - datetime.fromisoformat(when) < age)}
 
 
+def _shut(group: SharedFetch, record: Mapping, code: str) -> list[str]:
+    """The dates watched that this event's own list left out when last read."""
+    shut = record.get("shut", ())
+    return [d for d in _days(group) if f"{code}|{d}" in shut]
+
+
+def _asks(group: SharedFetch, record: Mapping, code: str) -> list[str]:
+    """The dates this event has to be asked for: those on sale, or that may
+    be; when none is, one, for the list of dates that comes with it."""
+    shut = _shut(group, record, code)
+    return [d for d in _days(group) if d not in shut] or shut[:1]
+
+
 def _others(group: SharedFetch, record: Mapping) -> list[tuple[str, str]]:
-    """The ``(event, date)`` that are not in :func:`home` and not gone."""
+    """The ``(event, date)`` to ask that are not in :func:`home` and not gone."""
     out = {*home(group, record), *record.get("gone", ())}
-    return [(c, d) for c in _labels(group.movie) if c not in out for d in _days(group)]
+    return [(c, d) for c in _labels(group.movie) if c not in out for d in _asks(group, record, c)]
 
 
 def choose(group: SharedFetch, seen: Mapping[str, Mapping] | None, at: datetime, *,
            extra: Callable[[int], int] = lambda _kept: CAP, refresh: timedelta = REFRESH,
            waiting: Sequence[tuple[str, int]] = (), everything: bool = False, have: Have = lambda _e, _d: False,
-           relied: timedelta = RELIED_ON, again: Iterable[tuple[str, str, str]] = ()) -> SharedFetch:
+           relied: timedelta = RELIED_ON, again: Iterable[tuple[str, str, str]] = (),
+           free_now: Callable[[], int] = lambda: 0) -> SharedFetch:
     """The group with what this check reads: its :func:`home` events on all
     its dates, and of the others as many as there is room for, one event on
     one date at a time. ``extra(kept)``: requests that may be sent now beyond
@@ -144,7 +158,11 @@ def choose(group: SharedFetch, seen: Mapping[str, Mapping] | None, at: datetime,
     room. ``everything``: a check somebody asked for reads the whole film, as
     far as it fits. ``have``: is this event on this date answered already in
     this tick, for another watch? Then it costs nothing, and is always taken.
-    ``again``: :func:`due_again`."""
+    ``again``: :func:`due_again`. ``free_now``: requests that may be sent at
+    this moment beyond the home events, whatever comes later. One of them goes
+    to a version nobody has read yet, or not for longer than a read counts:
+    with no room to spare one that BookMyShow had just opened waited longest,
+    and a known one could go unread for three hours."""
     if group.movie.platform != "bookmyshow" or group.whole is not None or (seen is None and everything):
         return group
     record = (seen or {}).get(film_key(group), {})
@@ -162,7 +180,7 @@ def choose(group: SharedFetch, seen: Mapping[str, Mapping] | None, at: datetime,
     unread = of(set(others) - _known(group, record, at, relied if loaded else relied - MARGIN / 2) | (turn if loaded else set()))
     soon = of(turn, unread)
     stale = of(others, unread, soon, set() if everything else _known(group, record, at, refresh))
-    most = CAP - sum(not have(c, d) for c in always for d in _days(group))
+    most = CAP - sum(not have(c, d) for c in always for d in _asks(group, record, c))
 
     def fitting(parts: list[tuple[str, str]], room: int, taken: int) -> list[tuple[str, str]]:
         out: list[tuple[str, str]] = []
@@ -175,17 +193,25 @@ def choose(group: SharedFetch, seen: Mapping[str, Mapping] | None, at: datetime,
         return out
 
     chosen = fitting(unread, extra(0), 0) if unread else []
+    # Never read, or overdue by a tenth: ``unread`` begins with the oldest.
+    late = (at - 1.1 * relied).isoformat()
+    if unread and not chosen and record.get("parts") and most > 0 and _read_at(record, *unread[0]) < late and free_now() > 0:
+        chosen = unread[:1]
     # Those that can wait leave the sync its turn (``allowance.extra``).
     chosen += fitting(soon, extra(1), len(chosen)) if soon else []
     chosen += fitting(stale, extra(KEPT_FOR_SYNC), len(chosen)) if stale else []
     parts = {*((c, d) for c in always for d in _days(group)), *free, *chosen}
-    if len(parts) == group.key.request_count:
-        return group
     asked = {c for c, _ in parts}
+    last = frozenset((c, d) for c in asked for d in _shut(group, record, c))
+    parts |= last                                      # they come with the others
+    if len(parts) == group.key.request_count:
+        film = replace(group.movie, variants=tuple(sorted(group.movie.variants, key=lambda v: v[0] not in always)))
+        return group if not last and film == group.movie else replace(group, movie=film, last=last)
     lead, *rest = [c for c in labels if c in asked]
+    rest.sort(key=lambda c: c not in always)           # what the watch needs before what it may
     small = replace(group.movie, event_code=lead, variants=tuple((c, labels[c]) for c in rest))
     return replace(group, movie=small, key=fetch_identity(small, group.date_codes), narrowed=True, whole=group,
-                   skip=frozenset((c, d) for c in asked for d in _days(group) if (c, d) not in parts))
+                   skip=frozenset((c, d) for c in asked for d in _days(group) if (c, d) not in parts), last=last)
 
 
 def due_again(running: Iterable[Monitor], seen: Mapping[str, Mapping] | None, at: datetime, relied: timedelta, *,
@@ -209,32 +235,110 @@ def due_again(running: Iterable[Monitor], seen: Mapping[str, Mapping] | None, at
     return queue[:max(0, math.ceil(late))]
 
 
-def spacing(running: Iterable[Monitor], at: datetime, *, resolve: Resolve | None = None) -> timedelta:
-    """The least time between two checks of a watch faster than :data:`FAST`.
-    Zero while everything fits. When it does not, one watch at two minutes
-    takes 15 of every 36 requests, and the others of all films get no whole
-    answer: then it is checked just so much less often that they do. Its
-    interval stays as set, and the pages say what it gets."""
+@dataclass(frozen=True)
+class Slower:
+    """How watches give way when more is watched than there is room for."""
+
+    #: No two checks of a watch are closer than this…
+    least: timedelta = timedelta(0)
+    #: …and every interval is this many times as long, everybody's the same.
+    times: float = 1.0
+
+    def step(self, minutes: float) -> timedelta:
+        return max(timedelta(minutes=max(1, minutes)) * self.times, self.least)
+
+    def __bool__(self) -> bool:
+        return self.least > timedelta(0) or self.times > 1
+
+
+#: The most every interval is stretched (:func:`spacing`).
+STRETCHED_AT_MOST = 4.0
+
+
+def spacing(running: Iterable[Monitor], at: datetime, *, resolve: Resolve | None = None,
+            seen: Mapping[str, Mapping] | None = None) -> Slower:
+    """Who gives way, and how much. Nobody while everything fits.
+
+    When it does not, first the watches faster than :data:`FAST`, down to that:
+    one at two minutes takes 15 of every 36 requests. When their checks still
+    leave no room to read the films' other versions while a read counts, all
+    watches do, by the same factor. They waited for room in any case; but every
+    request went to the versions known already, no answer was ever whole, and
+    more than half of all tickets under another version were never seen.
+    Intervals stay as set, and the pages say what each watch gets."""
     running = [replace(m, monitor_until=at + 2 * HORIZON) for m in running if m.movie.platform == "bookmyshow"]
+    if not running:
+        return Slower()
+    groups = [g for g in group_for_fetch(running, resolve=resolve) if least(g, seen) <= CAP]
+    fits = dict(LIMITS)[HORIZON] - _rest(groups, seen) * (HORIZON / (RELIED_ON_AT_MOST - MARGIN)) - 1
+    room = fits - CATALOGUE_SHARE
+
+    def sent(slower: Slower) -> float:
+        # Over two hours: a longer interval need not divide the half hour.
+        return _per_horizon(groups, seen, slower)
     fast = [m for m in running if timedelta(minutes=m.interval_minutes) < FAST]
-    if not fast:
-        return timedelta(0)
-    rest = _rest(group_for_fetch(running, resolve=resolve)) * (HORIZON / (RELIED_ON_AT_MOST - MARGIN))
-    room = dict(LIMITS)[HORIZON] - 1 - CATALOGUE_SHARE - rest
-    step = min(timedelta(minutes=m.interval_minutes) for m in fast)
-    slower = timedelta(0)
-    while sum(n for _, n in _checks(running, {}, at, None, resolve, set(), slower)[0]) > room:
-        slower = max(slower, step) + timedelta(seconds=30)
-        if slower >= FAST:
-            return FAST
+    slower = Slower()
+    if fast:
+        step = min(timedelta(minutes=m.interval_minutes) for m in fast)
+        while sent(slower) > room and slower.least < FAST:
+            slower = Slower(min(FAST, max(slower.least, step) + timedelta(seconds=30)))
+    # By a little, and for as long as some tickets are on sale: not worth it.
+    if sent(slower) > 1.1 * fits:
+        while sent(slower) > fits - CATALOGUE_SHARE / 2 and slower.times < STRETCHED_AT_MOST:
+            slower = Slower(slower.least, round(slower.times + 0.05, 2))
     return slower
 
 
-def _rest(groups: Iterable[SharedFetch]) -> int:
-    """How many other events, date by date, all these films have."""
+def turns(due: Sequence[Monitor], running: Sequence[Monitor], state: Mapping, at: datetime, slower: Slower, *,
+          tolerance: timedelta = timedelta(seconds=30)) -> list[Monitor]:
+    """Of the watches due by their own interval, those to check now.
+
+    Under :func:`spacing` each waits its longer step, and when all are
+    stretched the films take turns at an even pace: checked all at one moment
+    they used up ten minutes' requests at once, with nothing left for their
+    other versions, and then nothing was sent for minutes. The watches of one
+    film stay together, for they share their answers."""
+    def last(m: Monitor) -> datetime | None:
+        when = getattr(state.get(m.id), "last_check_at", None)
+        return when if when is not None and when <= at else None
+    others = [m for m in due if m.movie.platform != "bookmyshow"]
+    mine = [m for m in due if m.movie.platform == "bookmyshow"]
+    if not slower or not mine:
+        return list(due)
+    ready = [m for m in mine if last(m) is None or at - last(m) >= slower.step(m.interval_minutes) - (
+        tolerance if slower.step(m.interval_minutes) > timedelta(minutes=m.interval_minutes) else timedelta(0))]
+    if slower.times > 1 and ready:
+        def film(m: Monitor) -> tuple[str, str]:
+            return m.movie.region_slug, m.movie.event_code
+        watched = [m for m in running if m.movie.platform == "bookmyshow"]
+        films = {film(m) for m in watched}
+        first = min(ready, key=lambda m: (last(m) or at - 9 * HORIZON) + slower.step(m.interval_minutes))
+        before = [last(m) for m in watched if film(m) != film(first) and last(m) is not None]
+        gap = min(slower.step(m.interval_minutes) for m in watched) / len(films) * 0.9
+        if last(first) is not None and before and at - max(before) < gap:
+            ready = []
+        ready = [m for m in ready if film(m) == film(first)]
+    keep = {m.id for m in [*others, *ready]}
+    return [m for m in due if m.id in keep]
+
+
+def _per_horizon(groups: Iterable[SharedFetch], seen: Mapping[str, Mapping] | None, slower: Slower) -> float:
+    """Requests the checks take in :data:`allowance.HORIZON`, evenly spread:
+    of what several watches read, at the pace of the fastest."""
+    fastest: dict[tuple[str, str, str], timedelta] = {}
+    for g in groups:
+        step = min(slower.step(m.interval_minutes) for m in g.monitors)
+        for part in _home_parts(g, seen):
+            key = (g.key.region_slug, *part)
+            fastest[key] = min(step, fastest.get(key, step))
+    return sum(HORIZON / step for step in fastest.values())
+
+
+def _rest(groups: Iterable[SharedFetch], seen: Mapping[str, Mapping] | None = None) -> int:
+    """How many requests reading all other events of these films once takes."""
     groups = list(groups)
-    every = {(g.key.region_slug, c, d) for g in groups for c in _labels(g.movie) for d in g.key.date_codes or ("",)}
-    return len(every - {(g.key.region_slug, *part) for g in groups for part in _home_parts(g, None)})
+    every = {(g.key.region_slug, *part) for g in groups for part in _others(g, (seen or {}).get(film_key(g), {}))}
+    return len(every - {(g.key.region_slug, *part) for g in groups for part in _home_parts(g, seen)})
 
 
 def others_waiting(group: SharedFetch, running: Iterable[Monitor], seen: Mapping[str, Mapping] | None, at: datetime, *,
@@ -261,7 +365,7 @@ def least(group: SharedFetch, seen: Mapping[str, Mapping] | None, have: Have | N
 
 def _home_parts(group: SharedFetch, seen: Mapping[str, Mapping] | None) -> list[tuple[str, str]]:
     return [(code, date) for code in home(group, (seen or {}).get(film_key(group), {}))
-            for date in _days(group)]
+            for date in _asks(group, (seen or {}).get(film_key(group), {}), code)]
 
 
 def _own_labels(group: SharedFetch, snapshot: Snapshot) -> Snapshot:
@@ -340,7 +444,9 @@ def learn(group: SharedFetch, snapshot: Snapshot | None, seen: Mapping[str, Mapp
         parts = {}
     parts.update({f"{c}|{d}": at.isoformat() for c, d in answered})
     read = {c: min(times) for c in labels if all(times := [parts.get(f"{c}|{d}", "") for d in days])}
-    record = {"read": read, "parts": parts, "held": held, "shows": shows_of, "open": opened, "gone": record.get("gone", []),
+    shut = {k for k in record.get("shut", ()) if tuple(k.split("|")) not in answered} | {
+        f"{c}|{d}" for c, d in snapshot.not_on_sale if (c, d) in answered}
+    record = {"read": read, "parts": parts, "shut": sorted(shut), "held": held, "shows": shows_of, "open": opened, "gone": record.get("gone", []),
               "missing": sorted((set(record.get("missing", ())) | slips) - fresh),
               **({"tight": True} if relied > RELIED_ON else {}),
               "venues": sorted({*record.get("venues", ()), *(v.code for v in snapshot.venues)})}
@@ -356,48 +462,59 @@ def learn(group: SharedFetch, snapshot: Snapshot | None, seen: Mapping[str, Mapp
     return (replace(snapshot, failures=[*snapshot.failures, *failures]) if failures else snapshot), record
 
 
-def rests_on(group: SharedFetch, record: Mapping | None) -> datetime | None:
-    """The oldest read, of what this check did not ask, that a "not
-    available" of it rests on. None: the check asked it all."""
-    times = [when for part in _not_asked(group) if (when := _read_at(record or {}, *part))]
-    return min(map(datetime.fromisoformat, times), default=None)
-
-
-def coverage(group: SharedFetch, record: Mapping | None, snapshot: Snapshot | None) -> tuple[int, int, int]:
-    """Of the film's versions on the dates watched: how many this check read,
-    how many are known from earlier reads, and how many are not known."""
+def _alive(group: SharedFetch, record: Mapping | None) -> list[tuple[str, str]]:
     whole = group.whole or group
     gone = set((record or {}).get("gone", ()))
-    every = {(c, d) for c in _labels(whole.movie) if c not in gone for d in _days(whole)}
+    return [(c, d) for c in _labels(whole.movie) if c not in gone for d in _days(whole)]
+
+
+def rests_on(group: SharedFetch, record: Mapping | None, at: datetime) -> datetime | None:
+    """The oldest read that a "not available" of the check at ``at`` rests on,
+    whether another version was left out or did not answer. None: all of them
+    were answered at this check."""
+    times = [datetime.fromisoformat(when) for part in _alive(group, record) if (when := _read_at(record or {}, *part))]
+    oldest = min(times, default=at)
+    return oldest if oldest < at else None
+
+
+def coverage(group: SharedFetch, record: Mapping | None, snapshot: Snapshot | None,
+             at: datetime) -> tuple[int, int, int]:
+    """Of the film's versions on the dates watched: how many answered at the
+    check at ``at``, how many are known from earlier, how many are not known."""
+    every = set(_alive(group, record))
     unknown = {(f.event_code, f.date_code) for f in (snapshot.failures if snapshot is not None else ())} & every
-    earlier = (set(_not_asked(group)) & every) - unknown
-    return len(every - unknown - earlier), len(earlier), len(unknown)
+    if record is None:
+        return len(every - unknown), 0, len(unknown)
+    now = {part for part in every - unknown if _read_at(record, *part) == at.isoformat()}
+    return len(now), len(every - unknown - now), len(unknown)
 
 
-def _not_asked(group: SharedFetch) -> list[tuple[str, str]]:
-    asked = {(c, d) for c in _labels(group.movie) for d in _days(group)} - group.skip
-    whole = group.whole or group
-    return [(c, d) for c in _labels(whole.movie) for d in _days(whole) if (c, d) not in asked]
+def details(group: SharedFetch, record: Mapping | None) -> list[list]:
+    """``[version, date, read at, not on sale]`` of all the film's versions on
+    the dates watched, for the page; ``read at`` "": not read yet."""
+    whole, record = group.whole or group, record or {}
+    return [[label, day, _read_at(record, code, day), f"{code}|{day}" in record.get("shut", ())]
+            for code, label in _labels(whole.movie).items() if code not in record.get("gone", ()) for day in _days(whole)]
 
 
 # ── what the running monitors need ────────────────────────────────────────
 def ahead(monitors: Sequence[Monitor], state: Mapping, at: datetime, seen: Mapping[str, Mapping] | None = None, *,
           resolve: Resolve | None = None, begun: Iterable[str] = (),
-          slower: timedelta = timedelta(0)) -> list[tuple[datetime, int]]:
+          slower: Slower = Slower()) -> list[tuple[datetime, int]]:
     """``(when, requests)`` of the monitors' checks from ``at`` on, over
     ``allowance.HORIZON``. Monitors of one listing due at the same moment
     share a read. ``begun``: monitors whose check at ``at`` is being made.
     The city listings that go with the checks are in it (:func:`_listings`).
     ``slower``: :func:`spacing`."""
     out, looks = _checks(monitors, state, at, seen, resolve, set(begun), slower)
-    every = list_every(monitors, at, resolve=resolve) if looks else DISCOVERY_TTL
+    every = list_every(monitors, at, resolve=resolve, seen=seen) if looks else DISCOVERY_TTL
     for city in looks.values():
         out += _listings(city, at if begun else None, every)
     return sorted(out)
 
 
 def _checks(monitors: Sequence[Monitor], state: Mapping, at: datetime, seen: Mapping[str, Mapping] | None,
-            resolve: Resolve | None, begun: set[str], slower: timedelta = timedelta(0),
+            resolve: Resolve | None, begun: set[str], slower: Slower = Slower(),
             ) -> tuple[list[tuple[datetime, int]], dict]:
     out: list[tuple[datetime, int]] = []
     looks: dict[str, dict[datetime, bool]] = {}         # city -> {when: for a fast watch}
@@ -408,7 +525,7 @@ def _checks(monitors: Sequence[Monitor], state: Mapping, at: datetime, seen: Map
             continue                            # never begun: nothing is kept for it
         due = set()
         for m in group.monitors:
-            step = max(timedelta(minutes=max(1, m.interval_minutes)), slower)
+            step = slower.step(m.interval_minutes)
             last = getattr(state.get(m.id), "last_check_at", None)
             moment = at + step if m.id in begun else at if last is None else max(at, last + step)
             unresolved = needs_discovery(m, state.get(m.id))
@@ -427,7 +544,8 @@ def _checks(monitors: Sequence[Monitor], state: Mapping, at: datetime, seen: Map
     return out, looks
 
 
-def list_every(monitors: Iterable[Monitor], at: datetime, *, resolve: Resolve | None = None) -> timedelta:
+def list_every(monitors: Iterable[Monitor], at: datetime, *, resolve: Resolve | None = None,
+               seen: Mapping[str, Mapping] | None = None) -> timedelta:
     """How often a city may be listed again for new events. With few films at
     every five-minute check. A listing is a request, though, so with more films
     it comes less often: first the checks, then every event of every film once
@@ -435,16 +553,16 @@ def list_every(monitors: Iterable[Monitor], at: datetime, *, resolve: Resolve | 
     films had never been read whole.) The same for every film."""
     monitors = [m for m in monitors if m.movie.platform == "bookmyshow"]
     running = [replace(m, monitor_until=at + 2 * HORIZON) for m in monitors]
-    checks, _ = _checks(running, {}, at, None, resolve, set())
-    hourly = sum(g.key.request_count - least(g, None) for g in group_for_fetch(running, resolve=resolve)
-                 if least(g, None) <= CAP) * (HORIZON / RELIED_ON)
-    room = dict(LIMITS)[HORIZON] - sum(n for _, n in checks) - hourly
+    checks, _ = _checks(running, {}, at, seen, resolve, set())
+    others = _rest([g for g in group_for_fetch(running, resolve=resolve) if least(g, seen) <= CAP], seen)
+    room = dict(LIMITS)[HORIZON] - sum(n for _, n in checks) - others * (HORIZON / RELIED_ON)
     cities = len({m.movie.region_slug for m in monitors})
-    for every, listings, kept in ((EXPEDITED_TTL, 6, KEPT_FOR_SYNC), (DISCOVERY_TTL, 2, CATALOGUE_SHARE),
-                                  (HORIZON, 1, CATALOGUE_SHARE)):
+    for every, listings, kept in ((EXPEDITED_TTL, 6, KEPT_FOR_SYNC), (DISCOVERY_TTL, 2, CATALOGUE_SHARE)):
         if cities * listings + kept <= room:
             return every
-    return RELIST_AT_LATEST
+    # This one request shows the new versions of every film: every half hour
+    # however much is watched. Nothing else finds a version nobody knows of.
+    return HORIZON
 
 
 def _listings(looks: Mapping[datetime, bool], last: datetime | None, every: timedelta) -> list[tuple[datetime, int]]:
@@ -473,13 +591,13 @@ def _load(running: Iterable[Monitor], at: datetime, resolve: Resolve | None,
     checks go (1 or less: they fit), how often what is left lets the other
     events of all their films be read, and how long such a read is relied on."""
     running = [replace(m, monitor_until=at + 2 * HORIZON) for m in running if m.movie.platform == "bookmyshow"]
-    slower = spacing(running, at, resolve=resolve)
+    slower = spacing(running, at, resolve=resolve, seen=seen)
     # What the checks would take if there were room for all of :func:`home`;
     # by what they take without it there would seem to be room.
     seen = {key: {**record, "tight": False} for key, record in (seen or {}).items()}
     checks = ahead(running, {}, at, seen, resolve=resolve, slower=slower)
     over = max(sum(n for t, n in checks if t < at + window) / limit for window, limit in LIMITS)
-    rest = _rest(group_for_fetch(running, resolve=resolve))
+    rest = _rest(group_for_fetch(running, resolve=resolve), seen)
     free = dict(LIMITS)[HORIZON] - sum(n for _, n in checks)
 
     def round_trip(kept: int) -> timedelta:
@@ -517,10 +635,9 @@ def expected_minutes(monitor: Monitor, others: Iterable[Monitor], at: datetime, 
         return None
     beside = _beside(monitor, others, at)
     over, *_ = _load(beside, at, resolve)
-    given = max(monitor.interval_minutes, spacing(beside, at, resolve=resolve) / timedelta(minutes=1))
-    if over <= 1 and given <= monitor.interval_minutes:
-        return None
-    return max(monitor.interval_minutes + 1, round(given * max(1.0, over)))
+    slower = spacing(beside, at, resolve=resolve)
+    given = slower.step(monitor.interval_minutes) / timedelta(minutes=1) * (max(1.0, over) if slower.times == 1 else 1)
+    return max(monitor.interval_minutes + 1, round(given)) if given > monitor.interval_minutes * 1.02 else None
 
 
 def refresh_minutes(monitor: Monitor, others: Iterable[Monitor], at: datetime, *,
@@ -535,5 +652,5 @@ def refresh_minutes(monitor: Monitor, others: Iterable[Monitor], at: datetime, *
     return round(refresh_every(_beside(monitor, others, at), at, resolve=resolve).total_seconds() / 60)
 
 
-__all__ = ["Have", "REFRESH", "RELIED_ON", "RELIED_ON_AT_MOST", "UNREAD", "ahead", "choose", "coverage", "due_again", "expected_minutes", "film_key", "home", "learn",
-           "least", "list_every", "others_waiting", "pace", "refresh_every", "refresh_minutes", "rests_on", "spacing", "too_large"]
+__all__ = ["Have", "REFRESH", "RELIED_ON", "RELIED_ON_AT_MOST", "UNREAD", "ahead", "choose", "coverage", "details", "due_again", "expected_minutes", "film_key", "home", "learn",
+           "least", "list_every", "others_waiting", "pace", "refresh_every", "refresh_minutes", "Slower", "rests_on", "spacing", "too_large", "turns"]

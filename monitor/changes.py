@@ -262,6 +262,9 @@ def apply_outcome(outcome: CheckOutcome, state: MonitorState) -> MonitorState:
     state.check_count += 1
     state.last_check_at = outcome.checked_at
     state.coverage = outcome.coverage
+    if outcome.versions:
+        state.versions = outcome.versions
+    state.listed_at = outcome.listed_at or state.listed_at
     if outcome.unanswered is not None:
         state.unanswered = round(state.unanswered + (outcome.unanswered - state.unanswered) / 12, 2)
 

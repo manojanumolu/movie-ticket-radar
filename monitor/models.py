@@ -502,6 +502,8 @@ class Snapshot:
     #: (``refresh.verdict``): another day's shows for a date that is on sale, or
     #: nothing to go by at all. No evidence that the date holds no show.
     unsettled: list[ReadFailure] = field(default_factory=list)
+    #: ``(event, date)`` its version's own list of dates leaves out.
+    not_on_sale: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
@@ -870,6 +872,9 @@ class CheckOutcome:
     #: ``reads.coverage``, and the share of what was asked that got no answer.
     coverage: tuple[int, int, int] | None = None
     unanswered: float | None = None
+    #: ``reads.details``, and when BookMyShow's list of versions was last made.
+    versions: list[list] = field(default_factory=list)
+    listed_at: datetime | None = None
 
     @property
     def available_results(self) -> list[TargetResult]:

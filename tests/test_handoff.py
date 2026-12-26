@@ -411,12 +411,16 @@ def test_a_fast_watch_gives_way_only_when_the_others_would_get_no_whole_answer(a
             (f"ET0072{i}{k:03d}", label) for k, label in enumerate(names, 1))), targets=[ALLU], interval_minutes=every,
             monitor_until=at + timedelta(days=2), notify_email="w@example.com", owner_uid="u", date_codes=[DAY])
     many = ["Dolby Cinema 3D", "4DX 3D", "EPIQ", "IMAX 3D", "HDR", "3D"]
-    assert reads.spacing([one(0, 2)], at) == timedelta(0)
-    assert reads.spacing([one(0, 2), one(1, 5, many)], at) == timedelta(0)
+    assert not reads.spacing([one(0, 2)], at)
+    assert not reads.spacing([one(0, 2), one(1, 5, many)], at)
     crowded = [one(0, 2), one(1, 5, many[:1]), one(2, 5, many[:2]), one(3, 10, many[:1]), one(4, 10, many)]
-    assert timedelta(minutes=2) < reads.spacing(crowded, at) <= timedelta(minutes=3)
-    assert reads.spacing([one(i, 5, many) for i in range(9)], at) == timedelta(0)             # five minutes: never
-    assert reads.spacing([one(i, 2, many) for i in range(9)], at) == reads.FAST               # and never beyond them
+    slower = reads.spacing(crowded, at)
+    assert timedelta(minutes=2) < slower.least <= timedelta(minutes=3) and slower.times == 1
+    # Beyond that everybody does, by the same factor, and nobody for ever.
+    heavy = reads.spacing([one(i, 5, many) for i in range(6)], at)
+    assert heavy.least == timedelta(0) and 1 < heavy.times < reads.STRETCHED_AT_MOST
+    assert heavy.step(5) / heavy.step(10) == 0.5
+    assert reads.spacing([one(i, 2, many) for i in range(12)], at).times <= reads.STRETCHED_AT_MOST
     assert reads.expected_minutes(crowded[0], crowded, at) == 3 and reads.expected_minutes(crowded[1], crowded, at) is None
     assert [m.interval_minutes for m in crowded] == [2, 5, 5, 10, 10]
 

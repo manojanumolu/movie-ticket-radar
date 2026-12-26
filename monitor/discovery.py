@@ -22,9 +22,8 @@ So while something is being watched, the worker re-lists the city itself.
 * **Targeted.** One QUICKBOOK request per city — the very request the catalogue
   sync starts with — not a full catalogue sync. No per-movie detail reads.
 * **Only when it can matter.** It runs when a *due* monitor still has a target
-  it hasn't found (``UNRESOLVED``). A target that is already bookable, sold out
-  or waiting for booking to open has found its event; a new sibling changes
-  nothing for it.
+  it hasn't found (``UNRESOLVED``), and every half hour (:data:`RESOLVED_TTL`)
+  when all have been: the event found may be sold out, and a new one not.
 * **Shared and rate-limited.** Every monitor in the city shares the one
   listing, and a city is re-listed at most once per :data:`DISCOVERY_TTL`
   (a failed attempt retries after :data:`DISCOVERY_RETRY`). A catalogue sync
@@ -111,6 +110,9 @@ FAST_INTERVAL = timedelta(minutes=5)
 #: (``MonitorState.is_due`` accepts a check up to ``DUE_TOLERANCE_SECONDS``
 #: early), so a five-minute check that lands 30 s early still re-lists.
 EXPEDITED_TTL = FAST_INTERVAL - timedelta(seconds=DUE_TOLERANCE_SECONDS)
+#: ...and while everything watched has been found: a new version may still
+#: have seats where the known ones are sold out.
+RESOLVED_TTL = timedelta(minutes=30)
 #: A listing waits for the checks that are due when there is not room for
 #: both, but not once the last one is this old.
 RELIST_AT_LATEST = timedelta(hours=1)
@@ -291,12 +293,17 @@ def _region_key(monitor: Monitor) -> str:
 
 
 def last_listed_at(region_key: str, clock: dict[str, Any], *,
-                   own_only: bool = False) -> tuple[datetime | None, bool]:
+                   own_only: bool = False, sure: bool = False) -> tuple[datetime | None, bool]:
     """``(when, ok)`` for the most recent listing of a city, from either the
     worker's own clock or the catalogue sync — whichever is later.
     ``own_only``: the worker's own listing alone (a fast watch: a catalogue
     listing stores no sibling events on monitors, so it must not stand in
-    for the five-minute re-listing)."""
+    for the five-minute re-listing).
+
+    A sync may have used a list the watches made up to an hour before. Its
+    public record does not say so: that would tell that something is watched.
+    The runner's own copy has the time. Without it ``sure`` takes the oldest
+    it can have been, for an answer that is to be called confirmed."""
     raw = clock.get(region_key)
     raw = raw if isinstance(raw, dict) else {}
     when, ok = parse_iso(raw.get("at")), bool(raw.get("ok", False))
@@ -308,8 +315,11 @@ def last_listed_at(region_key: str, clock: dict[str, Any], *,
     _platform, _, slug = region_key.partition(":")
     sync = catalogue.sync_state(slug, platform=_platform)
     if sync["at"] is not None and not sync["status"].is_failure:
-        if when is None or sync["at"] > when:
-            when, ok = sync["at"], True
+        known = handoff.listing(slug, handoff.KEPT) if _platform == "bookmyshow" else None
+        made = min(known[0], sync["at"]) if known is not None else sync["at"] - (
+            handoff.LISTING_FOR if sure else timedelta(0))
+        if when is None or made > when:
+            when, ok = made, True
     return when, ok
 
 
@@ -596,14 +606,19 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
     # *and* unresolved this tick; any other reason keeps DISCOVERY_TTL.
     reasons: dict[str, str] = {}
     fast: dict[str, str] = {}
+    unresolved: set[str] = set()
     for monitor in due:
         if monitor.id in report.withdrawn or not is_enabled(monitor.movie.platform):
             continue                       # a disabled platform is never read, not even listed
         why = needs_discovery(monitor, state.get(monitor.id))
         if why:
             reasons.setdefault(_region_key(monitor), f"{monitor.movie.title}: {why}")
+            unresolved.add(_region_key(monitor))
             if is_fast(monitor) and monitor.id in natural:
                 fast.setdefault(_region_key(monitor), f"{monitor.movie.title}: {why}")
+        elif monitor.movie.platform == "bookmyshow":
+            # Found, but BookMyShow may open one more version all the same.
+            reasons.setdefault(_region_key(monitor), f"{monitor.movie.title}: other versions may have opened")
         # A durable recovery mark enqueues its city on its own: the events
         # its last listing named were never stored, and a watch that resolved
         # from the events it already knows is no reason to forget them.
@@ -623,6 +638,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             report.expedited.append(slug)
         if platform == "bookmyshow":
             ttl = max(ttl, pace)
+            if region_key not in unresolved and not _relist_marked(region_key, clock):
+                ttl = max(ttl, RESOLVED_TTL)
         fresh, age = is_fresh(region_key, clock, at, ttl=ttl, own_only=region_key in fast)
         if fresh and not pending_known and not age.startswith("last attempt failed"):
             fresh, age = False, f"{age}; re-listing anyway: pending work is unreadable"
@@ -644,7 +661,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                 print(f"[discover] {slug}: BookMyShow held {text}; not re-listing")
                 continue
             last = last_listed_at(region_key, clock)[0]
-            if last is not None and at - last < RELIST_AT_LATEST and not room():
+            if last is not None and at - last < min(RELIST_AT_LATEST, max(ttl * 1.5, DISCOVERY_TTL)) and not room():
                 report.skipped.append(f"{slug} (the checks due now come first)")
                 print(f"[discover] {slug}: {age}; not re-listing: the checks due now need the requests there are")
                 continue
@@ -728,7 +745,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
         # already stale, or this listing would not have been made — so a
         # lost pending record still leads to a fresh listing.
         if stored_all:
-            clock[region_key] = {"at": to_iso(at), "ok": True, "message": "", "movies": len(listed)}
+            clock[region_key] = {"at": to_iso(known[0] if known is not None else at), "ok": True, "message": "",
+                                 "movies": len(listed)}
             _RELIST.discard(region_key)
             dirty = True
         else:

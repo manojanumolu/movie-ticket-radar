@@ -276,9 +276,9 @@ def test_3_a_resolved_allu_dolby_watch_no_longer_expedites_and_others_keep_their
     # and is judged by the quarter hour, so 6 minutes is still fresh.
     report = discover_siblings([allu, prasads], [allu, prasads], resolved, at=at)
     assert report.expedited == [] and report.listed == [] and "next re-list in 9 min" in report.skipped[0]
-    # Only ALLU due and resolved: no reason to list at all.
+    # Only ALLU due and resolved: every half hour, for a version that may have opened since.
     report = discover_siblings([allu, prasads], [allu], resolved, at=at + timedelta(minutes=20))
-    assert not report.ran and not report.skipped
+    assert not report.ran and "next re-list in 4 min" in report.skipped[0]
 
 
 # ══════════════════════════════════════════════════════════════════════════

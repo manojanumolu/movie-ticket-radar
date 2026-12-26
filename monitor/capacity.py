@@ -20,11 +20,10 @@ import math
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import Iterable
+from typing import Callable, Iterable
 
 from monitor import reads
 from monitor.allowance import CAP, HORIZON, LIMITS, TURN_FLOOR, spare
-from monitor.discovery import RELIST_AT_LATEST
 from monitor.models import Monitor
 from monitor.sharing import SharedFetch, select_for_fetch
 
@@ -54,6 +53,7 @@ class WatchPace:
     longest: float              # ...and at worst, while nothing breaks
     partial_percent: int        # checks that cannot say "not available"
     whole_every: float          # the longest wait for a check that can
+    whole_minutes: float        # ...and how far apart those are, on average
     #: The same once tickets are found under another version of the film.
     partial_later: int = 0
 
@@ -75,6 +75,12 @@ class Estimate:
     put_off_per_hour: float     # requests that find no room when they are due
     sync_room_later: float      # ...and once tickets are found
     catalogue_parts: int | None
+    #: Listings of it that the checks read anyway (``catalogue.absorb``).
+    fed: int = 0
+    #: Minutes until a version BookMyShow opens is first read, on average and at
+    #: worst; and until tickets under any known version are noticed.
+    new_version: tuple[float, float] = (0.0, 0.0)
+    noticed: tuple[float, float] = (0.0, 0.0)
     unsure: tuple[str, ...] = ()
     watches: dict[str, WatchPace] = field(default_factory=dict)
 
@@ -93,13 +99,19 @@ class Estimate:
         if not self.catalogue_parts:
             return None
         reads_kept = (self.sync_room_later if later else self.sync_room_per_hour) * OF_USE * (1 - math.exp(-hours / OF_USE))
-        return min(FRESH_AT_BEST, round(100 * reads_kept / self.catalogue_parts))
+        return min(FRESH_AT_BEST, round(100 * (self.fed + reads_kept) / self.catalogue_parts))
+
+
+#: Is this version not on sale on this date? What the catalogue last saw.
+Shut = Callable[[str, str], bool]
 
 
 def play(running: list[Monitor], at: datetime, *, resolve: reads.Resolve | None = None, found: bool = False,
-         elsewhere_per_hour: float = 0.0, fails: float = 0.0) -> dict:
+         opens: bool = False, elsewhere_per_hour: float = 0.0, fails: float = 0.0,
+         shut: Shut = lambda _code, _day: False) -> dict:
     """The worker's decisions over the next hours. ``found``: each film's
-    screens are listed under one more of its versions."""
+    screens are listed under one more of its versions. ``opens``: BookMyShow
+    opens a new version every fifty minutes, of one film after another."""
     resolve = _remembered(resolve)
     end = at + WARM_UP + COUNTED
     running = [replace(m, monitor_until=end + 2 * HORIZON) for m in running]
@@ -107,11 +119,13 @@ def play(running: list[Monitor], at: datetime, *, resolve: reads.Resolve | None 
     state: dict[str, SimpleNamespace] = {}
     seen: dict[str, dict] = {}
     checks: dict[str, list[tuple[datetime, bool]]] = {m.id: [] for m in running}
-    slower = reads.spacing(running, at, resolve=resolve)
-    every = max(reads.list_every(running, at, resolve=resolve), timedelta(minutes=5)) if running else RELIST_AT_LATEST
+    slower, refresh, relied, every = reads.Slower(), reads.REFRESH, reads.RELIED_ON, timedelta(0)
     listed, turn_sent, sync_left, synced, put_off, failing, others = None, 0, 0, 0, 0, 0.0, 0.0
     first, counted = at + WARM_UP, 0
     began, ended = None, -SYNC_AGAIN
+    opened: dict[str, datetime] = {}                 # new versions, and when BookMyShow opened them
+    unlisted: list[tuple[str, str]] = []             # ...(film, version) not in a listing yet
+    read: dict[tuple[str, str, str], list[datetime]] = {}
 
     def send(now: datetime) -> bool:
         nonlocal failing, counted
@@ -130,26 +144,37 @@ def play(running: list[Monitor], at: datetime, *, resolve: reads.Resolve | None 
         while others >= 1 and spare(sent, [], now) > 0:
             others -= 1
             sent.append(now)                                 # somebody else's: only its place counts
+        if opens and running and now >= first and minute % 50 == 7:
+            film = running[(minute // 50) % len(running)].movie.event_code
+            unlisted.append((film, f"NEW{minute}"))
+            opened[f"NEW{minute}"] = now
         if began is None and minute % RUN <= SYNC_BEGINS and minute - ended >= SYNC_AGAIN:
             began, turn_sent, sync_left = minute, 0, SYNC_BUDGET
         elif began is not None and (minute - began >= TURN or sync_left < 1):
             # One that sent all it may has done its two-hour slot.
             began, ended = None, minute if sync_left else (minute // SLOT + 1) * SLOT - SYNC_AGAIN
         turning = began is not None
-
-        def step(m: Monitor) -> timedelta:
-            return max(timedelta(minutes=m.interval_minutes),
-                       slower if timedelta(minutes=m.interval_minutes) < reads.FAST else timedelta(0))
-        due = [m for m in running if m.id not in state or now - state[m.id].last_check_at >= step(m)]
-        if due and (listed is None or now - listed >= every) and spare(sent, [], now) > sum(
-                reads.least(g, seen) for g in select_for_fetch(running, [m.id for m in due], resolve=resolve)):
+        due = [m for m in running if m.id not in state or now - state[m.id].last_check_at >= timedelta(
+            minutes=m.interval_minutes)]
+        if due and (minute < 10 or minute % 30 < 5):          # it changes when something is found or opened
+            slower = reads.spacing(running, now, resolve=resolve, seen=seen)
+            refresh, relied = reads.pace(running, now, resolve=resolve, seen=seen)
+            every = reads.list_every(running, now, resolve=resolve, seen=seen)
+        due = reads.turns(due, running, state, now, slower)
+        if due and (listed is None or now - listed >= every) and (
+                listed is not None and now - listed >= 1.5 * every or spare(sent, [], now) > sum(
+                    reads.least(g, seen) for g in select_for_fetch(running, [m.id for m in due], resolve=resolve))) and (
+                spare(sent, [], now) > 0):
             listed = now
             send(now)
+            for film, code in unlisted:
+                running = [m if m.movie.event_code != film else replace(m, movie=replace(
+                    m.movie, variants=(*m.movie.variants, (code, "New")))) for m in running]
+            unlisted = []
+            due = [next(m for m in running if m.id == d.id) for d in due]
         groups = select_for_fetch(running, [m.id for m in due], resolve=resolve)
-        if groups and (minute < 10 or minute % 30 < 5):          # it changes when something is found
-            refresh, relied = reads.pace(running, now, resolve=resolve, seen=seen)
-        groups.sort(key=lambda g: (min(state[m.id].last_check_at + step(m) if m.id in state else at - HORIZON
-                                       for m in g.monitors),
+        groups.sort(key=lambda g: (min(state[m.id].last_check_at + slower.step(m.interval_minutes) if m.id in state
+                                       else at - HORIZON for m in g.monitors),
                                    min(len(checks[m.id]) for m in g.monitors), -len(g.key.date_codes)))
         told: set[tuple[str, str, str]] = set()
         read_now: list[SharedFetch] = []
@@ -158,12 +183,13 @@ def play(running: list[Monitor], at: datetime, *, resolve: reads.Resolve | None 
             region = group.key.region_slug
 
             def have(code: str, day: str, region=region) -> bool:
-                return (region, code, day) in told
+                return (region, code, day) in told or shut(code, day) and any(t[:2] == (region, code) for t in told)
             need, room = reads.least(group, seen, have), spare(sent, [], now)
             if room < need or blocked:
                 put_off += need * (now >= first)
                 blocked = blocked or need <= CAP and any(
-                    m.id not in state or now - state[m.id].last_check_at >= 2 * step(m) for m in group.monitors)
+                    m.id not in state or now - state[m.id].last_check_at >= 2 * slower.step(m.interval_minutes)
+                    for m in group.monitors)
                 continue
             covered = any(before.key.event_code == group.key.event_code and set(before.key.date_codes) >= set(
                 group.key.date_codes) for before in read_now)
@@ -175,10 +201,15 @@ def play(running: list[Monitor], at: datetime, *, resolve: reads.Resolve | None 
                 ahead = reads.ahead(running, state, now, seen, resolve=resolve, begun=begun, slower=slower)
                 return spare(sent, [(now, need), *ahead], now, kept=kept)
             small = reads.choose(group, seen, now, extra=extra, refresh=refresh, relied=relied, have=have,
-                                 waiting=reads.others_waiting(group, running, seen, now, refresh=refresh, resolve=resolve),
+                                 free_now=lambda room=room, need=need: room - need,
+                                 waiting=[] if slower.times > 1 else reads.others_waiting(
+                                     group, running, seen, now, refresh=refresh, resolve=resolve),
                                  again=reads.due_again(running, seen, now, relied, resolve=resolve))
             read_now.append(group)
-            whole = _record(group, small, seen, told, now, relied, send, found)
+            before = set(told)
+            whole = _record(group, small, seen, told, now, relied, send, found, shut)
+            for part in told - before:
+                read.setdefault(part, []).append(now)
             for m in group.monitors:
                 state[m.id] = SimpleNamespace(last_check_at=now, targets={})
                 checks[m.id].append((now, whole))
@@ -189,25 +220,31 @@ def play(running: list[Monitor], at: datetime, *, resolve: reads.Resolve | None 
                 turn_sent, sync_left = turn_sent + 1, sync_left - 1
                 synced += now >= first
     hours = COUNTED / timedelta(hours=1)
-    return {"checks": {i: [c for c in v if c[0] >= first] for i, v in checks.items()}, "sync": synced / hours,
-            "sent": counted / hours, "put_off": put_off / hours, "slower": slower}
+    first_read = {code: min((times[0] for (_, c, _), times in read.items() if c == code), default=end) for code in opened}
+    return {"parts": list(read), "checks": {i: [c for c in v if c[0] >= first] for i, v in checks.items()}, "sync": synced / hours,
+            "sent": counted / hours, "put_off": put_off / hours, "slower": slower, "every": every,
+            "new": [(first_read[c] - when) / timedelta(minutes=1) for c, when in opened.items() if end - when > timedelta(hours=1)],
+            # Between two reads of each version on each date, once things have settled.
+            "gaps": [_gaps([t for t in times if t >= first - timedelta(minutes=30)]) for part, times in read.items()]}
 
 
 def _record(group: SharedFetch, small: SharedFetch, seen: dict, told: set, now: datetime, relied: timedelta,
-            send, found: bool) -> bool:
+            send, found: bool, shut: Shut) -> bool:
     """Send what ``small`` asks, note it as the worker does; a whole answer?"""
     key, days = reads.film_key(group), group.key.date_codes or ("",)
-    record = seen.setdefault(key, {"parts": {}, "read": {}})
+    record = seen.setdefault(key, {"parts": {}, "read": {}, "shut": []})
     record["tight"] = relied > reads.RELIED_ON
     main, missed = set(reads.home(group, record)), False
     for code in reads._labels(small.movie):
-        for day in days:
-            if (code, day) in small.skip:
-                continue
+        for day in sorted((d for d in days if (code, d) not in small.skip), key=lambda d: shut(code, d)):
             part = (group.key.region_slug, code, day)
-            if part in told or send(now):
+            # A date not on sale is in the list that any answer of its version carries.
+            free = part in told or shut(code, day) and any(t[:2] == part[:2] for t in told)
+            if free or send(now):
                 told.add(part)
                 record["parts"][f"{code}|{day}"] = now.isoformat()
+                if shut(code, day) and f"{code}|{day}" not in record["shut"]:
+                    record["shut"].append(f"{code}|{day}")
             else:
                 missed = missed or code in main
     if found and "held" not in record:
@@ -231,26 +268,29 @@ def _remembered(resolve: reads.Resolve | None) -> reads.Resolve | None:
 
 
 def estimate(monitors: Iterable[Monitor], at: datetime, *, resolve: reads.Resolve | None = None,
-             catalogue_parts: int | None = None, elsewhere_per_hour: float = 0.0, fails: float = 0.0) -> Estimate:
+             catalogue_parts: int | None = None, elsewhere_per_hour: float = 0.0, fails: float = 0.0,
+             shut: Shut = lambda _code, _day: False) -> Estimate:
     """For ``monitors`` running together. ``elsewhere_per_hour``: what other
     accounts' watches take, where that is known. ``fails``: the share of
-    requests that got no answer of late (``monitor.metrics``)."""
+    requests that got no answer of late (``monitor.metrics``). ``shut``: which
+    versions are not on sale yet on which dates; unknown, all are counted."""
     running = [m for m in monitors if m.movie.platform == "bookmyshow" and m.is_running(at)]
-    now, later = (play(running, at, resolve=resolve, found=found, elsewhere_per_hour=elsewhere_per_hour, fails=fails)
-                  for found in (False, True))
+    now, later, more = (play(running, at, resolve=resolve, elsewhere_per_hour=elsewhere_per_hour, fails=fails, shut=shut,
+                             **how) for how in ({}, {"found": True}, {"opens": True}))
     paces, unsure = {}, []
     for m in running:
         times = now["checks"][m.id]
-        given = max(float(m.interval_minutes), now["slower"] / timedelta(minutes=1) if timedelta(
-            minutes=m.interval_minutes) < reads.FAST else 0.0)
+        given = now["slower"].step(m.interval_minutes) / timedelta(minutes=1)
         if len(times) < 2:
-            paces[m.id] = WatchPace(m.id, m.interval_minutes, 999.0, 999.0, 100, 999.0, 100)
+            paces[m.id] = WatchPace(m.id, m.interval_minutes, 999.0, 999.0, 100, 999.0, 999.0, 100)
             continue
         gaps = _gaps([t for t, _ in times])
         whole = [at + WARM_UP, *(t for t, ok in times if ok), at + WARM_UP + COUNTED]
+        good = _gaps([t for t, ok in times if ok])
         partial, partial_later = (_partial(p["checks"][m.id]) for p in (now, later))
         paces[m.id] = WatchPace(m.id, m.interval_minutes, round(max(given, sum(gaps) / len(gaps)), 1), round(max(gaps), 1),
-                                partial, round(max(_gaps(whole)), 1), max(partial, partial_later))
+                                partial, round(max(_gaps(whole)), 1),
+                                round(sum(good) / len(good), 1) if good else 999.0, max(partial, partial_later))
     if any(w.partial_later - w.partial_percent > SPREAD for w in paces.values()):
         unsure.append("more checks are partial once tickets are found under another version of a film")
     if elsewhere_per_hour > 0:
@@ -261,8 +301,16 @@ def estimate(monitors: Iterable[Monitor], at: datetime, *, resolve: reads.Resolv
         unsure.append("BookMyShow has not answered some requests of late")
     # The catalogue takes no more than it wants.
     sync = min(now["sync"], (catalogue_parts or PER_HOUR) / WANTED_AGAIN)
+    gaps = [g for part in now["gaps"] for g in part]
+    # Tickets come at any moment: a long gap is hit more often than a short one.
+    mean = sum(sum(g * g for g in part) / (2 * sum(part)) for part in now["gaps"] if part) / max(
+        1, sum(bool(part) for part in now["gaps"]))
     return Estimate(round(now["sent"] - now["sync"] + sync, 1), round(now["sent"] - now["sync"], 1), round(sync, 1),
-                    round(now["sync"], 1), round(now["put_off"], 1), round(min(now["sync"], later["sync"]), 1), catalogue_parts, tuple(unsure), paces)
+                    round(now["sync"], 1), round(now["put_off"], 1), round(min(now["sync"], later["sync"]), 1), catalogue_parts,
+                    # Asked for a date not on sale, a version answers for one that is.
+                    len({(region, code, "" if shut(code, day) else day) for region, code, day in now["parts"]}),
+                    (round(sum(more["new"]) / len(more["new"]), 1), round(max(more["new"]), 1)) if more["new"] else (0.0, 0.0),
+                    (round(mean, 1), round(max(gaps, default=0.0), 1)), tuple(unsure), paces)
 
 
 def _gaps(times: list[datetime]) -> list[float]:
@@ -273,10 +321,32 @@ def _partial(checks: list[tuple[datetime, bool]]) -> int:
     return round(100 * sum(not ok for _, ok in checks) / len(checks)) if checks else 100
 
 
+def fits(monitors: Iterable[Monitor], at: datetime, *, resolve: reads.Resolve | None = None,
+         shut: Shut = lambda _code, _day: False) -> bool:
+    """:attr:`Estimate.sustainable`, for a question and no more."""
+    running = [m for m in monitors if m.movie.platform == "bookmyshow" and m.is_running(at)]
+    got = play(running, at, resolve=resolve, shut=shut)
+    return got["slower"].times == 1 and all(
+        _partial(got["checks"][m.id]) <= 5 and got["slower"].step(m.interval_minutes) <= timedelta(
+            minutes=m.interval_minutes + 0.3) for m in running)
+
+
+def suggest(others: list[Monitor], new: Monitor, fits: Callable[[list[Monitor]], bool], intervals: Iterable[int]) -> str:
+    """What would fit beside ``others``: the shortest interval for the new
+    watch, or its first date alone. "" when neither would. Only said: nobody's
+    settings are changed."""
+    for minutes in sorted(i for i in intervals if i > new.interval_minutes)[:2]:
+        if fits([*others, replace(new, interval_minutes=minutes)]):
+            return f"every {minutes} minutes it would fit"
+    if len(new.date_codes) > 1 and fits([*others, replace(new, date_codes=new.date_codes[:1])]):
+        return "with one show date it would fit"
+    return ""
+
+
 def affected(before: Estimate, after: Estimate) -> list[tuple[WatchPace, WatchPace]]:
     """The watches running already that would get less than they do now."""
     return [(old, after.watches[i]) for i, old in before.watches.items() if i in after.watches and (
         after.watches[i].minutes > old.minutes + 0.4 or after.watches[i].partial_percent > old.partial_percent + 5)]
 
 
-__all__ = ["Estimate", "PER_HOUR", "WatchPace", "affected", "estimate", "play"]
+__all__ = ["Estimate", "PER_HOUR", "WatchPace", "affected", "estimate", "fits", "play", "suggest"]

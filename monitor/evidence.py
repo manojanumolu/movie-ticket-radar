@@ -6,8 +6,9 @@ place decides, and it never says more than was read.
 
 * ``LIVE``: BookMyShow's own answer at the last check. Tickets are, or a show
   is listed (sold out, not open yet).
-* ``EMPTY``: every version of the film was read at that check, and none lists
-  the screen. The only confirmed "not on sale".
+* ``EMPTY``: every version of the film was read at that check, none lists the
+  screen, and BookMyShow's list of versions is recent (:data:`LISTED_FOR`).
+  The only confirmed "not on sale".
 * ``CACHED``: the version that should hold it was read at that check, some of
   the film's others earlier (``read_at``: the oldest). "Not seen", as of then.
 * ``PARTIAL``: the last check read part of what it takes. What is shown is
@@ -31,6 +32,9 @@ from monitor.state import MonitorState, TargetState
 
 #: An event read this shortly before the check belongs to it.
 SAME_CHECK = timedelta(minutes=2)
+#: BookMyShow's list of a film's versions is good for "in none of them" for
+#: this long: it may have opened one since.
+LISTED_FOR = timedelta(minutes=20)
 #: Clocks differ a little; a time further ahead than this is no real time.
 AHEAD = timedelta(minutes=1)
 
@@ -51,6 +55,10 @@ class Evidence:
     #: When the answer shown was given, and the oldest read it rests on.
     seen_at: datetime | None = None
     read_at: datetime | None = None
+    #: When the list of the film's versions was made, if that is too long ago
+    #: (or not known) for "in none of them".
+    listed_at: datetime | None = None
+    old_list: bool = False
 
     def age(self, at: datetime) -> timedelta | None:
         """How old the oldest part of it is. None: there is no answer."""
@@ -81,6 +89,9 @@ def answer(monitor: Monitor, state: MonitorState, key: str, at: datetime) -> Evi
         return Evidence(kind)
     seen = min(seen, at)
     read = min(seen, target.rests_on) if target.rests_on is not None else seen
+    old_list = (monitor.movie.platform == "bookmyshow" and target.availability in (
+        Availability.SHOW_NOT_AVAILABLE, Availability.THEATRE_NOT_AVAILABLE)
+                and (state.listed_at is None or seen - state.listed_at > LISTED_FOR))
     if at - seen > stale_after(monitor.interval_minutes):
         kind = Answer.STALE
     elif state.consecutive_errors:
@@ -89,13 +100,13 @@ def answer(monitor: Monitor, state: MonitorState, key: str, at: datetime) -> Evi
         kind = Answer.PARTIAL                       # later checks answered for other screens only
     elif target.availability is Availability.AVAILABLE:
         kind = Answer.LIVE
-    elif seen - read > SAME_CHECK:
+    elif seen - read > SAME_CHECK or old_list:
         kind = Answer.CACHED
     elif target.availability in (Availability.SHOW_NOT_AVAILABLE, Availability.THEATRE_NOT_AVAILABLE):
         kind = Answer.EMPTY
     else:
         kind = Answer.LIVE
-    return Evidence(kind, seen, read)
+    return Evidence(kind, seen, read, state.listed_at, old_list)
 
 
 __all__ = ["Answer", "Evidence", "SAME_CHECK", "answer", "seen_at"]

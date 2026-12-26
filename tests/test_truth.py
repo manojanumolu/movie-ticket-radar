@@ -76,7 +76,8 @@ def test_a_large_film_on_several_dates_is_read_in_parts_and_never_called_whole_e
     state, availability = said()
     asked = {(code, day) for _, code, day in city.asked}
     assert 7 < len(asked) <= 18 and state.is_partial and not availability.is_answer
-    assert state.coverage == (len(asked), 0, 21 - len(asked))
+    # A version on sale on none of the dates says so in one answer.
+    assert state.coverage[0] >= len(asked) and state.coverage[2] == 21 - state.coverage[0] > 0
     run(city, 1, minutes=35)
     state, _ = said()
     assert state.consecutive_errors == 0 and state.coverage[2] == 0 and sum(state.coverage) == 21
@@ -93,7 +94,7 @@ def test_a_date_nobody_read_is_unread_although_the_version_was_read_for_another(
     read = Snapshot(movie=group.movie, venues=[], showtimes=[])
     judged, record = reads.learn(small, read, {}, city.start)
     assert [(f.event_code, f.date_code) for f in judged.failures] == [(FOURDX, NEXT)]
-    assert reads.coverage(small, record, judged) == (13, 0, 1) and FOURDX not in [
+    assert reads.coverage(small, record, judged, city.start) == (13, 0, 1) and FOURDX not in [
         c for c, when in record["read"].items() if when]
     # The next check asks for that one alone, beside its own version.
     later = reads.choose(group, {reads.film_key(group): record}, city.start + timedelta(minutes=5))

@@ -38,13 +38,15 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import lru_cache
 from typing import Callable, Iterable, Iterator
 
 from config import publiclog, readonly, timezone
 from config.firestore import FirestoreError
+from config.store import load_discovery
 from config.timezone import fmt_datetime, fmt_time, now_ist
 from monitor.changes import Change, apply_outcome, detect_changes, mark_notified
-from monitor.discovery import DiscoveryReport, discover_siblings, pin_stored_identity, watch_identity
+from monitor.discovery import DiscoveryReport, discover_siblings, last_listed_at, pin_stored_identity, watch_identity
 from monitor import allowance
 from monitor import failure_alerts
 from monitor import handoff
@@ -578,9 +580,10 @@ OWN_ANSWER = timedelta(minutes=5)
 
 
 def fetch_listing(movie: MovieRef, date_codes: list[str] | None = None, venue_codes: list[str] | None = None,
-                  skip: frozenset[tuple[str, str]] = frozenset()) -> Listing:
+                  skip: frozenset[tuple[str, str]] = frozenset(),
+                  last: frozenset[tuple[str, str]] = frozenset()) -> Listing:
     """Read one platform listing. Never raises. ``skip``: ``(event, date)``
-    left for a later check (``reads.choose``).
+    left for a later check (``reads.choose``); ``last``: asked last.
 
     ``movie`` is taken as given — already resolved through the catalogue by
     the caller — so a shared read is made once with one reference rather than
@@ -602,7 +605,8 @@ def fetch_listing(movie: MovieRef, date_codes: list[str] | None = None, venue_co
             if _tick is not None and hasattr(provider, "tick"):
                 provider.tick = _tick
             try:
-                snapshot = provider.fetch(movie, date_codes or None, **({"skip": skip} if skip else {}))
+                snapshot = provider.fetch(movie, date_codes or None, **({"skip": skip} if skip else {}),
+                                          **({"last": last} if last else {}))
             finally:
                 if _tick is not None and hasattr(provider, "tick"):
                     provider.tick = None
@@ -618,6 +622,13 @@ def fetch_listing(movie: MovieRef, date_codes: list[str] | None = None, venue_co
             error=f"Unexpected failure while reading the listing: {type(exc).__name__}: {exc}",
         )
     return Listing(snapshot=snapshot)
+
+
+def _in_turn(dates: list[str], at: datetime) -> list[str]:
+    """Beginning with another one at each check: of dates not on sale only the
+    first is really asked for, and each is to be, now and then."""
+    turn = int(at.timestamp() // 300) % len(dates) if dates else 0
+    return [*dates[turn:], *dates[:turn]]
 
 
 def _own(listing: Listing) -> Listing:
@@ -681,7 +692,7 @@ def outcome_for(monitor: Monitor, listing: Listing, *, at: datetime | None = Non
 
 def _choose(group, seen, running: list[Monitor], state: dict[str, MonitorState], at: datetime, everything: bool,
             have: reads.Have = lambda _e, _d: False, pace: tuple[timedelta, timedelta] | None = None,
-            slower: timedelta = timedelta(0), answered_for: bool = False):
+            slower: reads.Slower = reads.Slower(), answered_for: bool = False):
     """``reads.choose`` with the room there is now. It only saves requests: if
     it cannot decide, the whole family is read, when that fits."""
     def extra(kept: int) -> int:
@@ -693,8 +704,11 @@ def _choose(group, seen, running: list[Monitor], state: dict[str, MonitorState],
 
     try:
         refresh, relied = pace or (reads.REFRESH, reads.RELIED_ON)
-        waiting = reads.others_waiting(group, running, seen, at, refresh=refresh, resolve=with_current_variants)
+        # When the films take turns, what this one leaves is lost, not saved for another.
+        waiting = [] if slower.times > 1 else reads.others_waiting(group, running, seen, at, refresh=refresh,
+                                                                   resolve=with_current_variants)
         return reads.choose(group, seen, at, extra=extra, refresh=refresh, waiting=waiting, everything=everything,
+                            free_now=lambda: (allowance.left(at) or 0) - reads.least(group, seen, have),
                             have=have, relied=relied, again=reads.due_again(running, seen, at, relied,
                                                                                     resolve=with_current_variants))
     except Exception as exc:  # noqa: BLE001 - never worth a check
@@ -732,6 +746,18 @@ def _waited_long(group, state: dict[str, MonitorState], at: datetime) -> bool:
         if last is None or at - last >= 2 * timedelta(minutes=m.interval_minutes):
             return True
     return False
+
+
+def _listed_at(group, clock: Callable[[], dict]) -> datetime | None:
+    """When the city was last listed, and with it this film's versions.
+    ``clock``: reads the discovery clock."""
+    if group.movie.platform != "bookmyshow":
+        return None
+    try:
+        when, ok = last_listed_at(f"{group.movie.platform}:{group.movie.region_slug}", clock(), sure=True)
+    except Exception:  # noqa: BLE001 - then it is not known, and said so
+        return None
+    return when if ok else None
 
 
 def _unanswered(group, listing: Listing) -> float:
@@ -775,12 +801,12 @@ def _room_for_listing(running: list[Monitor], due: list[Monitor], at: datetime) 
 _LISTED = frozenset({Availability.SHOW_NOT_AVAILABLE, Availability.SOLD_OUT, Availability.NOT_BOOKABLE})
 
 
-def _spacing(running: list[Monitor], at: datetime) -> timedelta:
+def _spacing(running: list[Monitor], at: datetime) -> reads.Slower:
     try:
-        return reads.spacing(running, at, resolve=with_current_variants)
+        return reads.spacing(running, at, resolve=with_current_variants, seen=allowance.events(at))
     except Exception as exc:  # noqa: BLE001 - never worth a check
         print(f"::warning::the watches' spacing could not be worked out ({type(exc).__name__})", flush=True)
-        return timedelta(0)
+        return reads.Slower()
 
 
 def _pace(running: list[Monitor], at: datetime) -> tuple[timedelta, timedelta]:
@@ -1461,18 +1487,15 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         if report.alignment_wait:
             due.clear()
 
-    # Too much is watched for everybody's whole answer: a watch faster than
-    # five minutes gives way (``reads.spacing``). It stays due, as set.
+    # Too much is watched for everybody's whole answer: watches give way
+    # (``reads.spacing``). They stay due, as set.
     slower = _spacing(running, at)
     if slower and not force and not monitor_id:
-        for monitor in list(due):
-            last = state[monitor.id].last_check_at
-            if (monitor.movie.platform == "bookmyshow" and last is not None and last <= at
-                    and timedelta(minutes=monitor.interval_minutes) < slower
-                    and at - last < slower - timedelta(seconds=DUE_TOLERANCE_SECONDS)):
-                due.remove(monitor)
-                naturally_due.discard(monitor.id)
-                report.gave_way.append(monitor.id)
+        now_due = {m.id for m in reads.turns(due, running, state, at, slower,
+                                             tolerance=timedelta(seconds=DUE_TOLERANCE_SECONDS))}
+        report.gave_way = [m.id for m in due if m.id not in now_due]
+        due = [m for m in due if m.id in now_due]
+        naturally_due &= now_due
 
     # BookMyShow answered 429 recently (this worker or another): no request
     # to it at all until the shared pause ends (``monitor.ratelimit``) — not
@@ -1511,7 +1534,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         report.discovery = discover_siblings(monitors, due, state, at=at, mirror=mirror,
                                              naturally_due=naturally_due, decide=_decision_time,
                                              room=lambda: _room_for_listing(running, due, at),
-                                             every=lambda: reads.list_every(running, at,
+                                             every=lambda: reads.list_every(running, at, seen=allowance.events(at),
                                                                             resolve=with_current_variants))
     if report.discovery.withdrawn:
         # Found deleted, stopped, expired or changed in the store while its
@@ -1560,7 +1583,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     queued = False
     read_before: list = []
     pace = _pace(running, at) if groups else (reads.REFRESH, reads.RELIED_ON)
-    tick = handoff.Tick() if not dry_run and any(g.movie.platform == "bookmyshow" for g in groups) else None
+    tick = handoff.Tick(pass_on=not dry_run) if any(g.movie.platform == "bookmyshow" for g in groups) else None
+    clock = lru_cache(maxsize=1)(lambda: load_discovery())                    # read once, and only if needed
     for group in groups:
         if group.shared:
             print(f"[checker] one read for {len(group.monitors)} monitors "
@@ -1609,8 +1633,9 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                 listing = fetch_listing(group.movie, group.date_codes, venue_codes=group.venue_codes)
             else:
                 with _answers_shared(group.movie.platform, tick):
-                    listing = _own(fetch_listing(_aimed_movie(group), group.date_codes,
-                                                 **({"skip": group.skip} if group.skip else {})))
+                    listing = _own(fetch_listing(_aimed_movie(group), _in_turn(group.date_codes, at) if group.last else
+                                                 group.date_codes, **({"skip": group.skip} if group.skip else {}),
+                                                 **({"last": group.last} if group.last else {})))
         if group.movie.platform == "bookmyshow" and listing is not None and listing.refused:
             # The gate held the read before anything was sent: not a check.
             # Nothing is recorded for these monitors; they stay due.
@@ -1646,10 +1671,11 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                               notifier=notifier, carry=carry, dry_run=dry_run, read=read,
                               defer_validation=defer_validation, whole=not group.narrowed,
                               venues=(record or {}).get("venues", ()),
-                              rests_on=reads.rests_on(group, record),
-                              coverage=reads.coverage(group, record, listing.snapshot) if listing.ok and
+                              rests_on=reads.rests_on(group, record, at),
+                              coverage=reads.coverage(group, record, listing.snapshot, at) if listing.ok and
                               group.movie.platform == "bookmyshow" else None,
-                              unanswered=_unanswered(group, listing)):
+                              unanswered=_unanswered(group, listing), versions=reads.details(group, record)
+                              if record is not None else [], listed_at=_listed_at(group, clock)):
                     dirty = True
             except Exception as exc:  # noqa: BLE001 - isolate, report, move on
                 dirty = True
@@ -1688,7 +1714,8 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
                carry: dict[str, MonitorState] | None, dry_run: bool = False,
                read: frozenset[str] = frozenset(), defer_validation: bool = False,
                whole: bool = True, venues: Iterable[str] = (), rests_on: datetime | None = None,
-               coverage: tuple[int, int, int] | None = None, unanswered: float | None = None) -> bool:
+               coverage: tuple[int, int, int] | None = None, unanswered: float | None = None,
+               versions: list[list] | None = None, listed_at: datetime | None = None) -> bool:
     """Evaluate one monitor against a listing already read, alert on what
     changed and record it. Returns True when its state record changed.
 
@@ -1705,6 +1732,7 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
                          and not (unread and set(unread) == {reads.UNREAD}))
     outcome = outcome_for(monitor, listing, at=at, **({"rests_on": rests_on} if rests_on is not None else {}))
     outcome.coverage, outcome.unanswered = coverage, unanswered
+    outcome.versions, outcome.listed_at = versions or [], listed_at
     metrics.add("partial", int(outcome.partial))
     if not whole:
         _keep_theatre_seen(outcome, ms, venues, monitor)

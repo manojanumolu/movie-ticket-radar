@@ -57,28 +57,46 @@ def folder() -> Path | None:
 
 class Tick:
     """The answers of one worker tick. The adapter asks it before BookMyShow
-    and tells it what it was answered (``BookMyShowProvider.tick``)."""
+    and tells it what it was answered (``BookMyShowProvider.tick``).
 
-    def __init__(self) -> None:
-        self._held: dict[tuple[str, str, str], tuple[datetime, dict[str, Any]]] = {}
+    Every answer carries its version's own list of the dates on sale. A date
+    that list leaves out is not on sale, whichever date was asked: BookMyShow
+    would answer for another day, with the same list. So a watch on three
+    dates of an unreleased film needs one request, not three."""
+
+    def __init__(self, *, pass_on: bool = True) -> None:
+        self._held: dict[tuple[str, str], dict[str, tuple[datetime, dict[str, Any], frozenset[str] | None]]] = {}
+        self._pass_on = pass_on
         self.saved = 0
 
+    def _find(self, region: str, event: str, date: str) -> dict[str, Any] | None:
+        now, answers = now_ist(), self._held.get((region, event), {})
+        held = {d: a for d, a in answers.items() if timedelta(0) <= now - a[0] <= SAME_TICK}
+        if date in held:
+            return held[date][1]
+        for _, payload, on_sale in held.values():
+            if date and on_sale is not None and date not in on_sale:
+                # The list, without the other day's shows.
+                return {**payload, "data": {**payload["data"], "showtimeWidgets": []}}
+        return None
+
     def get(self, region: str, event: str, date: str) -> dict[str, Any] | None:
-        at, payload = self._held.get((region, event, date), (None, None))
-        if at is None or not timedelta(0) <= now_ist() - at <= SAME_TICK:
-            return None
-        self.saved += 1
-        metrics.add("reused_by_watches")
+        payload = self._find(region, event, date)
+        if payload is not None:
+            self.saved += 1
+            metrics.add("reused_by_watches" if date in self._held[(region, event)] else "reused_dates")
         return payload
 
     def has(self, region: str, event: str, date: str) -> bool:
-        at, _ = self._held.get((region, event, date), (None, None))
-        return at is not None and timedelta(0) <= now_ist() - at <= SAME_TICK
+        return self._find(region, event, date) is not None
 
-    def put(self, region: str, event: str, date: str, payload: dict[str, Any]) -> None:
+    def put(self, region: str, event: str, date: str, payload: dict[str, Any],
+            on_sale: frozenset[str] | None = None) -> None:
+        """``on_sale``: the dates its list names as on sale; None: it has no list."""
         at = now_ist()
-        self._held[(region, event, date)] = (at, payload)
-        keep(region, event, date, payload, at)
+        self._held.setdefault((region, event), {})[date] = (at, payload, on_sale)
+        if self._pass_on:
+            keep(region, event, date, payload, at)
 
 
 def _write(name: str, content: dict[str, Any], at: datetime) -> None:

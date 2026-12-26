@@ -70,6 +70,7 @@ def known(monitor, availability, *, at, seen=timedelta(minutes=3), rests=None, c
     if seen is not None:
         ts.seen_at = state.last_success_at = state.last_check_at = at - seen
         ts.rests_on = at - rests if rests is not None else None
+    state.listed_at = at - (seen or timedelta(0)) - timedelta(minutes=4)
     if checked is not None:
         state.last_check_at = at - checked
         if not errors:

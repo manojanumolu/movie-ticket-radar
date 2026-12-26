@@ -1030,8 +1030,20 @@ class BookMyShowProvider:
             return held
         payload = self._get(event_code, date_code, region)
         if self.tick is not None:
-            self.tick.put(region[1], event_code, date_code, payload)
+            on_sale, closed = self._parse_dates(payload.get("data") or {})
+            self.tick.put(region[1], event_code, date_code, payload,
+                          frozenset(on_sale) if on_sale or closed else None)
         return payload
+
+    def answers_for(self, payload: dict[str, Any], asked: str) -> str:
+        """The date an answer is for. Asked for one that is not on sale,
+        BookMyShow answers for another and marks that one in its list."""
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        on_sale, closed = self._parse_dates(data)
+        if not asked or asked in on_sale or not (on_sale or closed):
+            return asked
+        marked = self._answered_date(data)
+        return marked if marked in on_sale else asked
 
     def read_kept(self, payload: dict[str, Any], movie: MovieRef, at: Any) -> Snapshot:
         """An answer that was kept (``monitor.handoff``), read as :meth:`fetch`
@@ -1040,8 +1052,13 @@ class BookMyShowProvider:
         return replace(self._snapshot(payload, movie), fetched_at=at)
 
     def fetch(self, movie: MovieRef, date_codes: list[str] | None = None, *,
-              skip: frozenset[tuple[str, str]] = frozenset()) -> Snapshot:
-        """``skip``: ``(event, date)`` not to ask (``monitor.reads.choose``)."""
+              skip: frozenset[tuple[str, str]] = frozenset(),
+              last: frozenset[tuple[str, str]] = frozenset()) -> Snapshot:
+        """``skip``: ``(event, date)`` not to ask (``monitor.reads.choose``).
+        ``last``: those to ask after an event's other dates, whose answers
+        will most likely do for them (``monitor.handoff.Tick``). For a watch
+        (:attr:`tick`) the siblings are asked although the first event did not
+        answer: it may need only one of them."""
         region = region_for(movie.region_slug)
         wanted = [c for c in (date_codes or []) if c] or [""]
 
@@ -1057,13 +1074,16 @@ class BookMyShowProvider:
         failures: list[ReadFailure] = []
         missing: list[str] = []
         unsettled: list[ReadFailure] = []
+        shut: list[tuple[str, str]] = []
         named = False
         #: The first HTTP 429 or refusal of this read: nothing more is requested after it.
         #: Every request it leaves unsent is a failure of the read, so the
         #: snapshot can never pass for a complete answer.
         limited: PlatformRateLimited | PlatformBlocked | None = None
 
-        own = [d for d in wanted if (movie.event_code, d) not in skip]
+        def in_turn(code: str) -> list[str]:
+            return sorted((d for d in wanted if (code, d) not in skip), key=lambda d: (code, d) in last)
+        own = in_turn(movie.event_code)
         for idx, date_code in enumerate(own):
             if limited is not None:
                 failures.append(self._not_requested(movie.event_code, date_code, limited))
@@ -1098,13 +1118,16 @@ class BookMyShowProvider:
                 )
             snap = self._snapshot(payload, resolved)
             unsettled += self._unsettled(movie.event_code, date_code, snap)
+            shut += self._shut(movie.event_code, date_code, snap)
             for v in snap.venues:
                 venues.setdefault(v.code, v)
             showtimes.extend(snap.showtimes)
             bookable.extend(snap.bookable_dates)
             closed.extend(snap.closed_dates)
 
-        if errors and not showtimes and len(errors) == len(own):
+        go_on = self.tick is not None and bool(movie.variant_codes) and limited is None and not any(
+            isinstance(e, PlatformNotFound) for e in errors)
+        if errors and not showtimes and len(errors) == len(own) and not go_on:
             # Every date failed — we learned nothing. Say so, as what it was:
             # a refusal stays a refusal (``PlatformBlocked``).
             raise errors[0]
@@ -1115,15 +1138,20 @@ class BookMyShowProvider:
         # film. Best-effort per sibling: a refused 4DX event must not lose the
         # 2D answer we already have, and the checker treats what is returned
         # as the truth for the venues it contains.
+        silent = int(bool(errors) and len(errors) == len(own))        # events in a row that did not answer
         for code in resolved.variant_codes:
+            before = len(failures)
             sibling = replace(resolved, event_code=code, variants=(),
                               source_url=self._sibling_url(resolved, code))
             fallback = dict(resolved.variants).get(code, "")
-            for date_code in wanted:
-                if (code, date_code) in skip:
-                    continue
+            for date_code in in_turn(code):
                 if limited is not None:
                     failures.append(self._not_requested(code, date_code, limited, label=fallback))
+                    continue
+                if self.tick is not None and silent >= 2:
+                    # Nobody answers: the rest is asked at another check.
+                    failures.append(ReadFailure(event_code=code, date_code=date_code or "", label=fallback,
+                                                message="not asked: BookMyShow did not answer for two versions in a row"))
                     continue
                 self._sleep(1.0)
                 try:
@@ -1145,11 +1173,16 @@ class BookMyShowProvider:
                     failures.append(self._failure(code, date_code, exc, label=fallback))
                     continue
                 unsettled += self._unsettled(code, date_code, snap, label=fallback)
+                shut += self._shut(code, date_code, snap)
                 for v in snap.venues:
                     venues.setdefault(v.code, v)
                 showtimes.extend(snap.showtimes)
                 bookable.extend(snap.bookable_dates)
                 closed.extend(snap.closed_dates)
+            silent = silent + 1 if len(failures) > before else 0
+
+        if errors and not any((showtimes, venues, bookable, closed, shut, missing)):
+            raise errors[0]              # nobody answered
 
         for failure in failures:
             print(f"[bookmyshow] partial read: {failure.where}"
@@ -1166,7 +1199,14 @@ class BookMyShowProvider:
             failures=failures,
             missing=dedupe(missing),
             unsettled=unsettled,
+            not_on_sale=shut,
         )
+
+    @staticmethod
+    def _shut(event_code: str, date_code: str, snap: Snapshot) -> list[tuple[str, str]]:
+        from monitor.refresh import NOT_ON_SALE, verdict
+
+        return [(event_code, date_code)] if date_code and verdict(snap, date_code) == NOT_ON_SALE else []
 
     @staticmethod
     def _unsettled(event_code: str, date_code: str, snap: Snapshot, *, label: str = "") -> list[ReadFailure]:
