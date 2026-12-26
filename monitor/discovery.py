@@ -672,8 +672,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             continue
         except PlatformBlocked as exc:
             report.failed.append(f"{slug}: {exc}")
-            print(f"[discover] {slug}: listing refused ({exc}) — keeping known siblings, "
-                  f"retry in {int(DISCOVERY_RETRY.total_seconds() // 60)} min")
+            print(f"[discover] {slug}: listing refused ({exc}) — keeping known siblings; "
+                  "not asked again until the owner allows it")
             clock[region_key] = _carry_relist(clock, region_key,
                                               {"at": to_iso(at), "ok": False, "message": str(exc)[:300]})
             dirty = True

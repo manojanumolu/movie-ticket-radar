@@ -188,7 +188,10 @@ def unsaved(at, monkeypatch):
 
     monkeypatch.setattr(store, "update_worker_doc", update)
     clock, site = Clock(at), Site(403)
+    down[0] = False
     gate = process(clock)
+    gate.begin()                                  # the record could be written until now
+    down[0] = True
     with pytest.raises(PlatformBlocked):
         ask(site)
     return clock, site, gate, down

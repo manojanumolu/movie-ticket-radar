@@ -58,7 +58,11 @@ The rules (pure functions over :class:`Cooldown`)
 * After the ramp the episode closes. Strikes decay only with the window (a
   success on one endpoint does not prove another has recovered).
 * A success never touches a pause in force.
-* A refusal (HTTP 401 or 403) is no pause. It has no end of its own: no
+* A request to wait (HTTP 503 with ``Retry-After``) and an answer that is not
+  data are pauses like a 429. The :data:`NOT_DATA_STOPS`-th of the latter in a
+  row is a refusal: asking on would be asking for the same blocked page.
+* A refusal (``platforms.answers``), and a request whose outcome nobody
+  recorded, is no pause. It has no end of its own: no
   probe, no ramp, nothing is sent until the owner says so
   (``platforms.access.RESUME_REFUSALS_UNTIL``). Then the episode goes on with
   one probe, like after a pause.
@@ -144,7 +148,7 @@ def pause_for(strikes: int, retry_after: float | None) -> tuple[timedelta, str]:
         return timedelta(seconds=clamped), f"Retry-After {shown}s"
     n = max(1, min(int(strikes or 1), 8))
     pause = BASE_COOLDOWN * (2 ** (n - 1))
-    return min(pause, MAX_BACKOFF), f"backoff, 429 #{n}"
+    return min(pause, MAX_BACKOFF), f"backoff #{n}"
 
 
 # ── the state ──────────────────────────────────────────────────────────────
@@ -196,7 +200,7 @@ class Cooldown:
     #: again) moves ``last_429_at``, never this, so health checks can still
     #: tell a continuous pause from a gap that began before it.
     hold_started_at: datetime | None = None
-    #: BookMyShow refused a request (HTTP 401 or 403) then, and the owner has
+    #: BookMyShow refused a request (or none knows its answer) then, and the owner has
     #: not allowed requests again since. ``pause_s`` is then only the wait
     #: that applies once the owner has.
     refused_at: datetime | None = None
@@ -276,15 +280,27 @@ class Cooldown:
 RENEWAL_GAP = timedelta(hours=1)
 
 
+#: What stops requests is named by text, kept in ``Cooldown.reason``.
+#: "HTTP 403, …" (any but 429) is a refusal, and so are these two:
+UNKNOWN_ANSWER = "HTTP answer unknown: a worker ended during a request"
+LOST_RECORD = "HTTP answers unknown: the record of pauses and refusals is missing"
+#: These are pauses. Anything else is where an HTTP 429 was met.
+WAIT_503 = "a server error with a time to wait (503)"
+NOT_DATA = "an answer that is not data"
+NOT_DATA_STOPS = 3
+
+
 def is_refusal(text: str) -> bool:
     return text.startswith("HTTP ") and not text.startswith("HTTP 429")
 
 
 def after_429(cur: Cooldown, at: datetime, retry_after: float | None, where: str = "") -> Cooldown:
-    """After an HTTP 429 or, when ``where`` names it ("HTTP 403…"), a refusal."""
-    refused = _later(cur.refused_at, at if is_refusal(where) else None)
+    """After an HTTP 429 or, when ``where`` names it, another pause or a refusal."""
     same = cur.last_429_at is not None and abs(at - cur.last_429_at) <= STRIKE_WINDOW
     strikes = (cur.strikes if same else 0) + 1
+    if where.startswith(NOT_DATA) and strikes >= NOT_DATA_STOPS:
+        where = f"HTTP answers without data, again and again: {where}"
+    refused = _later(cur.refused_at, at if is_refusal(where) else None)
     pause, why = pause_for(strikes, retry_after)
     until = _later(cur.until if cur.refused_at is None else None, at + pause)
     # The episode continues (a renewal) while the previous one is still
@@ -302,7 +318,8 @@ def after_429(cur: Cooldown, at: datetime, retry_after: float | None, where: str
     return Cooldown(until=until, strikes=strikes, open=True, last_429_at=last,
                     pause_s=max(pause.total_seconds(), (until - at).total_seconds()),
                     permit_at=cur.permit_at, permit_owner=cur.permit_owner,
-                    reason=f"HTTP 429{f' ({where})' if where else ''}; {why}",
+                    reason=(f"{where}; {why}" if where.startswith((WAIT_503, NOT_DATA)) else
+                            f"HTTP 429{f' ({where})' if where else ''}; {why}"),
                     hold_started_at=min(started, at) if started is not None else at)
 
 
@@ -315,8 +332,13 @@ class Decision:
 
 
 def was_refused(cur: Cooldown) -> bool:
-    """Is this the pause after a refusal (HTTP 401 or 403), not after a 429?"""
+    """Is this the stop after a refusal, not a pause that ends?"""
     return cur.refused_at is not None
+
+
+def known_refusal(cur: Cooldown) -> bool:
+    """...and did BookMyShow really say no, or does nobody know?"""
+    return was_refused(cur) and not cur.reason.startswith((UNKNOWN_ANSWER, LOST_RECORD))
 
 
 #: How the reason of a hold that has no end by itself says so.
@@ -330,7 +352,9 @@ def held_text(until: datetime, reason: str, shown: Callable[[datetime], str]) ->
 
 def paused_text(cur: Cooldown) -> str:
     if was_refused(cur):
-        return f"stopped after a refusal ({cur.reason}) {NO_END}"
+        return f"stopped {'after a refusal ' if known_refusal(cur) else ''}({cur.reason}) {NO_END}"
+    if cur.reason.startswith((WAIT_503, NOT_DATA)):
+        return f"paused after {cur.reason}"
     return f"paused after HTTP 429 ({cur.reason or 'rate limited'})"
 
 
@@ -405,7 +429,11 @@ class RequestGate(Protocol):
     def rate_limited(self, platform: str, *, at: datetime, retry_after: float | None,
                      where: str = "") -> None: ...
 
-    def answered(self, platform: str) -> None: ...
+    def answered(self, platform: str) -> None:
+        """BookMyShow answered with something that can be read."""
+
+    def finished(self, platform: str) -> None:
+        """What became of the request is known: its record may be closed."""
 
 
 def _default_clock() -> datetime:
@@ -443,6 +471,9 @@ class DeniedGate:
         return None
 
     def answered(self, platform: str) -> None:
+        return None
+
+    def finished(self, platform: str) -> None:
         return None
 
     def hold(self, now: datetime | None = None) -> tuple[datetime, str]:

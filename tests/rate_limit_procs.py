@@ -16,6 +16,7 @@ session that answers 200 (or 429 when asked to), and records what was sent.
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime
 
 EMULATOR_PROJECT = "demo-ticketradar-ratelimit"
@@ -90,6 +91,9 @@ def read_once(kind: str, where: str, owner: str, at_iso: str, status: int, barri
 
     at = datetime.fromisoformat(at_iso)
     gate = ratelimit.SharedGate(owner=owner, clock=lambda: at, virtual_sleep=True)
+    skip = gate._wait
+    # Its clock jumps, but the others are real processes: give them a moment.
+    gate._wait = lambda seconds: (time.sleep(min(seconds, 0.1)), skip(seconds))
     rg.set_request_gate(gate)
     session = _Session(status)
     provider = BookMyShowProvider(session=session, sleeper=lambda _s: None)
@@ -124,6 +128,7 @@ def limited_without_store_writes(kind: str, where: str, at_iso: str, results) ->
 
     store = state_mod.worker_store()
 
+    ratelimit.SharedGate(clock=lambda: datetime.fromisoformat(at_iso)).begin()      # it could be written until now
     real = store.update_worker_doc
 
     def refuse(name, change):

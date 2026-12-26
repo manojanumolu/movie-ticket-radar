@@ -72,6 +72,7 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2, watches=(), refused
 
     def list_movies(slug):
         ratelimit.install().before_request("bookmyshow")        # a city listing is a request like any other
+        ratelimit.install().finished("bookmyshow")
         city.sent += 1
         sent.append(now_ist())
         return city.list_movies(slug)

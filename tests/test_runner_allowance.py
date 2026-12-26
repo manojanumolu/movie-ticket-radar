@@ -205,6 +205,7 @@ def send(gate, n=1):
         except PlatformRateLimited as exc:
             assert exc.refused and "request limit" in exc.reason
             return sent
+        gate.finished("bookmyshow")
     return n
 
 
@@ -283,6 +284,7 @@ def test_a_pause_that_begins_during_the_wait_holds_the_request(at, ledger):
 @pytest.mark.parametrize("doc", [{"sent": 3}, {"sent": [["x"]]}, {"other": 1},
                                  {"sent": [{"at": "2026-09-25T10:00:00", "for": "2026-09-25T10:00:00", "by": "x"}]}])
 def test_a_damaged_count_holds_every_request(at, ledger, doc):
+    gate_at(Clock(at)).begin()
     worker_store().save_worker_doc(allowance.REQUESTS_DOC, doc)
     with pytest.raises(PlatformRateLimited) as held:
         gate_at(Clock(at)).before_request("bookmyshow")
@@ -385,6 +387,7 @@ def test_a_spent_allowance_holds_at_the_gate_and_records_no_429(ledger, at):
     gate = ratelimit.install(clock=lambda: at)
     for _ in range(allowance.CAP):
         gate.before_request("bookmyshow")
+        gate.finished("bookmyshow")
     with pytest.raises(PlatformRateLimited) as held:
         gate.before_request("bookmyshow")
     assert held.value.refused and gate.sent == allowance.CAP
@@ -464,5 +467,6 @@ def test_a_redirect_is_not_followed(read):
             provider.list_movies("hyderabad")
         else:
             provider._get("ET00000001", "", region_for("hyderabad"))
-    assert len(sent) == gate.sent == (3 if read == "listing" else 1)
+    # Nor is the listing asked for in another form after it: that is held.
+    assert len(sent) == gate.sent == 1
     assert not any("elsewhere" in url for url in sent)

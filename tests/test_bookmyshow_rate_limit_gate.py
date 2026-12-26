@@ -304,6 +304,7 @@ def test_4b_firestore_down_holds_a_fresh_process_and_its_reads(flaky_firestore, 
 
 
 def test_5_a_cooldown_write_failure_degrades_the_gate_to_deny(monkeypatch, provider_factory, listing_url, clock):
+    ratelimit.install().begin(clock.at)                          # it could be written until now
     readable = ReadOnly(state_mod.worker_store())
     monkeypatch.setattr(state_mod, "worker_store", lambda: readable)
     provider = provider_factory([Limited(60)] + [build_payload([])] * 3)

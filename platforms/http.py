@@ -33,7 +33,16 @@ class _Session(requests.Session):
     site. It is an answer that cannot be used, never "no tickets"."""
 
     def request(self, method, url, *args, **kwargs):
-        return super().request(method, url, *args, **{**kwargs, "allow_redirects": False})
+        resp = super().request(method, url, *args, **{**kwargs, "allow_redirects": False, "stream": True})
+        try:
+            resp.content                                    # noqa: B018 - reads the body now
+        except requests.RequestException:
+            if resp.status_code == 200:
+                raise                                       # no answer without it
+            # The status is the answer: a 403 whose body breaks off is a 403,
+            # not a failed connection to be tried again.
+            resp._content = b""
+        return resp
 
 
 def build_session() -> HttpSession:

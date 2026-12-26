@@ -20,6 +20,12 @@ the time it is sent. A second worker, another branch or a new runner adds to
 the same count, and a runner that is killed leaves nothing to guess. When the
 count cannot be read or written, nothing is sent.
 
+An entry stays *open* until what became of the request is recorded too
+(:func:`settle`). While one is open nobody else sends (:class:`UnderWay`), so
+one request at a time is under way for all workers together. One left open
+for :data:`IN_FLIGHT` lost its process, perhaps with a refusal in hand: the
+shared gate then stops everything until the owner has looked.
+
 Beside it, each runner keeps a small file: the plan. Monitors come first, so
 the worker writes down when its next checks fall due (:func:`expect`), and the
 sync, like a monitor's extra reads, may only send what leaves room for them
@@ -34,6 +40,7 @@ import json
 import os
 import threading
 import time
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Sequence
@@ -63,6 +70,9 @@ REQUESTS_DOC = "bookmyshow_requests"
 #: A request reaches BookMyShow a moment after it is counted, not always the
 #: same moment: the shared count looks back this much further.
 MARGIN = timedelta(seconds=5)
+#: A request whose outcome is not recorded after this long has lost its
+#: process: connecting and reading take 20 seconds each at most.
+IN_FLIGHT = timedelta(minutes=3)
 
 MONITOR, SYNC, OTHER = "monitor", "sync", "other"
 #: Why a request waits when the limit is reached.
@@ -72,6 +82,14 @@ SPENT = "waiting for the request limit"
 Load = Sequence[tuple[datetime, int]]
 
 _local = threading.local()
+
+
+class UnderWay(Exception):
+    """Somebody's request (``token``, since ``since``) has no recorded outcome."""
+
+    def __init__(self, token: str, since: datetime):
+        super().__init__(f"another request is under way since {since.isoformat()}")
+        self.token, self.since = token, since
 
 
 def _path() -> Path | None:
@@ -214,6 +232,8 @@ def spend(role: str, now: datetime, take: Callable[[datetime], datetime | None] 
     try:
         if _update(at, change) is None:
             shared()                                # no plan here: the shared count alone
+    except UnderWay:
+        raise
     except Exception as exc:  # noqa: BLE001 - unknown spending is unsafe
         return now + RECHECK, f"the request allowance could not be read ({type(exc).__name__})"
     return held[0] if held else None
@@ -317,46 +337,79 @@ def note_events(key: str, record: dict, now: datetime) -> None:
 
 
 # ── the shared count ──────────────────────────────────────────────────────
-def _parse_requests(raw) -> list[tuple[datetime, datetime, str]]:
-    """``(sent at, planned for, whose)``; raises when damaged. Never written:
-    nothing was sent."""
+@dataclass(frozen=True)
+class Request:
+    at: datetime                # when it was sent
+    planned: datetime           # the time of the check it belongs to
+    by: str
+    open: str = ""              # its token, until its outcome is recorded
+
+
+def _parse_requests(raw) -> list[Request]:
+    """The requests of late; raises when damaged. Never written: none sent."""
     if raw is None:
         return []
     if not isinstance(raw, dict) or not isinstance(raw.get("sent"), list):
         raise ValueError("not a count of requests")
-    out = [(datetime.fromisoformat(r["at"]), datetime.fromisoformat(r["for"]), str(r["by"])) for r in raw["sent"]]
-    if any(t.tzinfo is None or planned.tzinfo is None for t, planned, _ in out):
+    out = [Request(datetime.fromisoformat(r["at"]), datetime.fromisoformat(r["for"]), str(r["by"]),
+                   r.get("open", "")) for r in raw["sent"]]
+    if any(r.at.tzinfo is None or r.planned.tzinfo is None for r in out):
         raise ValueError("a time has no zone")
+    if not all(isinstance(r.open, str) for r in out):
+        raise ValueError("a request is neither open nor closed")
     return out
 
 
-def take(store, role: str, now: datetime, planned: datetime) -> datetime | None:
+def _dump_requests(sent: Iterable[Request]) -> dict:
+    return {"sent": [{"at": r.at.isoformat(), "for": r.planned.isoformat(), "by": r.by,
+                      **({"open": r.open} if r.open else {})} for r in sent]}
+
+
+def take(store, role: str, now: datetime, planned: datetime, token: str = "") -> datetime | None:
     """Count one request sent ``now``, in the store's own transaction (None),
-    or say when one may be sent. Raises when the count cannot be read, is
-    damaged or cannot be written: the caller then sends nothing."""
+    or say when one may be sent. With a ``token`` it is open until
+    :func:`settle`. Raises :class:`UnderWay` while another is open, and
+    something else when the count cannot be read, is damaged or cannot be
+    written: the caller then sends nothing."""
     full: list[datetime] = []
 
     def change(raw):
         full.clear()                                # applied again when another process wrote first
         sent = _parse_requests(raw)
-        times = sorted(t for t, _, _ in sent)
+        for r in sent:
+            if r.open and r.open == token:
+                return None                         # this very entry: its answer was lost, not its write
+            if r.open:
+                raise UnderWay(r.open, r.at)
+        times = sorted(r.at for r in sent)
         for window, limit in LIMITS:
             close = [t for t in times if t > now - window - MARGIN]
             if len(close) >= limit:
                 full.append(close[len(close) - limit] + window + MARGIN)
         if full:
             return None
-        recent = [r for r in sent if r[0] > now - HORIZON - MARGIN]
-        return {"sent": [{"at": t.isoformat(), "for": p.isoformat(), "by": who}
-                         for t, p, who in [*recent, (now, planned, role)]]}
+        recent = [r for r in sent if r.at > now - HORIZON - MARGIN]
+        return _dump_requests([*recent, Request(now, planned, role, token)])
 
     store.update_worker_doc(REQUESTS_DOC, change)
     return max(full) if full else None
 
 
+def settle(store, token: str) -> None:
+    """The outcome of the request ``token`` is known, and recorded where it
+    matters. It stays counted. Raises when that cannot be written."""
+    def change(raw):
+        sent = _parse_requests(raw)
+        if not any(r.open == token for r in sent):
+            return None
+        return _dump_requests(replace(r, open="") if r.open == token else r for r in sent)
+
+    store.update_worker_doc(REQUESTS_DOC, change)
+
+
 def adopt(store, now: datetime) -> None:
     """Plan with what everybody really sent, not only this runner."""
-    sent = [(planned, who) for _, planned, who in _parse_requests(store.load_worker_doc_strict(REQUESTS_DOC))]
+    sent = [(r.planned, r.by) for r in _parse_requests(store.load_worker_doc_strict(REQUESTS_DOC))]
 
     def change(led: dict) -> bool:
         led["sent"] = sent

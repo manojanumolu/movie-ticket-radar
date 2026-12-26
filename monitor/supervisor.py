@@ -22,8 +22,9 @@ outlives the run it supervises, and:
 3. while no worker run is queued or running and none has checked, dispatches
    the monitor workflow itself — at most :data:`MAX_RECOVERIES` times, never
    while a run is queued or in progress (a delayed runner is waited for, not
-   raced), and never into a crash loop (:data:`CRASH_LOOP` failed worker runs
-   within an hour stop it);
+   raced), never into a crash loop (:data:`CRASH_LOOP` worker runs that ended
+   within an hour stop it), and never while the workflow is disabled: only
+   the owner enables it, nothing in this repository does;
 4. if no check arrives in time, raises an outage alert: one public GitHub
    issue (GitHub notifies the owner through its own email and app) and one
    email to the operator and the release watch's own address — not
@@ -95,10 +96,13 @@ RECOVERY_WAIT = timedelta(minutes=8)
 MAX_RECOVERIES = 2
 #: The supervisor never runs longer than this (the job's timeout is above it).
 MAX_SUPERVISE = timedelta(minutes=45)
-#: This many failed worker runs within :data:`CRASH_LOOP_WINDOW` means the
+#: This many worker runs that ended within :data:`CRASH_LOOP_WINDOW`, with
+#: no check to show for it, means the
 #: workflow itself is broken: alert, stop dispatching into it.
 CRASH_LOOP = 3
 CRASH_LOOP_WINDOW = timedelta(hours=1)
+#: A worker run shorter than this checked nothing worth the name.
+AT_ONCE = timedelta(minutes=10)
 
 OUTAGE_TITLE = "TicketRadar alert: monitoring has stopped — no BookMyShow checks are running"
 PAUSE_TITLE = "TicketRadar notice: BookMyShow checks are on hold"
@@ -201,8 +205,28 @@ def _describe(runs: list[dict], limit: int = 4) -> str:
 
 
 def _crash_loop(runs: list[dict], at: datetime) -> bool:
+    """Asked only while a check is missing. Then a run that "succeeded" at
+    once did not do its job either: a segment lasts 50 minutes. A cancelled
+    one never began (GitHub keeps only one waiting)."""
+    def useless(run: dict) -> bool:
+        if run.get("conclusion") == "success":
+            began, ended = _ts(run.get("created_at")), _ts(run.get("updated_at"))
+            return began is not None and ended is not None and ended - began < AT_ONCE
+        return run.get("conclusion") in FAILED
+
     recent = [r for r in runs if (_ts(r.get("created_at")) or at) >= at - CRASH_LOOP_WINDOW]
-    return sum(r.get("conclusion") in FAILED for r in recent) >= CRASH_LOOP
+    return sum(map(useless, recent)) >= CRASH_LOOP
+
+
+def _workflow_state(api: Api, say: Callable[[str], None]) -> str:
+    """"active", or why GitHub starts no run of the monitor workflow; "" when
+    it cannot say now."""
+    try:
+        state = api(f"/actions/workflows/{WORKER_WORKFLOW}").get("state")
+    except Exception as exc:  # noqa: BLE001 - asked again at the next look
+        say(f"::warning::[supervisor] could not read the monitor workflow's state ({_detail(exc)})")
+        return ""
+    return state if isinstance(state, str) else ""
 
 
 def _dispatch(api: Api, say: Callable[[str], None]) -> bool:
@@ -447,7 +471,7 @@ def _resolve(api: Api, notify, recipients: list[str], checked: datetime | None, 
 
 
 def _outage_body(*, baseline: datetime, after_run: dict | None, runs: list[dict] | None,
-                 recoveries: int, crash_loop: bool, store_known: bool) -> str:
+                 recoveries: int, crash_loop: bool, store_known: bool, state: str = "active") -> str:
     lines = [
         f"No running monitor has recorded a BookMyShow check since {fmt_datetime(baseline)} IST.",
         "",
@@ -461,7 +485,11 @@ def _outage_body(*, baseline: datetime, after_run: dict | None, runs: list[dict]
         f"- Recovery dispatches by this supervisor: {recoveries} of {MAX_RECOVERIES}",
     ]
     if crash_loop:
-        lines.append(f"- {CRASH_LOOP}+ worker runs failed within an hour: not dispatching into a broken workflow")
+        lines.append(f"- {CRASH_LOOP}+ worker runs ended within an hour without a check: not dispatching into a "
+                     "broken workflow")
+    if state not in ("", "active"):
+        lines.append(f"- The BookMyShow monitor workflow is switched off in GitHub ({state}): nothing is "
+                     "started, and nothing here switches it on")
     if not store_known:
         lines.append("- Monitor progress could not be read from Firestore")
     lines += ["", "Start a check from the app (or run the BookMyShow monitor workflow) and look at BookMyShow "
@@ -492,9 +520,13 @@ def _announce_pause(api: Api, notify, recipients: list[str], hold, say) -> None:
                f"{fmt_datetime(hold.last_429_at)} IST." if started < hold.last_429_at else "")
     text = "\n".join([
         (f"BookMyShow refused TicketRadar's requests at {fmt_datetime(hold.last_429_at)} IST ({hold.reason}). "
-         f"TicketRadar has stopped asking.{renewed}") if refused else
+         f"TicketRadar has stopped asking.{renewed}") if request_gate.known_refusal(hold) else
+        (f"TicketRadar stopped asking BookMyShow at {fmt_datetime(hold.last_429_at)} IST ({hold.reason}). "
+         f"BookMyShow may have refused, so TicketRadar treats it as a refusal.{renewed}") if refused else
         (f"BookMyShow answered HTTP 429 (rate limited) at {fmt_datetime(hold.last_429_at)} IST and asked "
-         f"TicketRadar to wait until {until}.{renewed}"),
+         f"TicketRadar to wait until {until}.{renewed}") if hold.reason.startswith("HTTP 429") else
+        (f"TicketRadar has paused its BookMyShow requests at {fmt_datetime(hold.last_429_at)} IST until {until}: "
+         f"{hold.reason}.{renewed}"),
         "",
         ("No monitor is checked, and nothing starts again by itself. If BookMyShow allows this use, the owner "
          "can allow requests again (RESUME_REFUSALS_UNTIL in platforms/access.py)." if refused else
@@ -529,7 +561,8 @@ def _announce_pause(api: Api, notify, recipients: list[str], hold, say) -> None:
     except Exception as exc:  # noqa: BLE001 - no record, no email: it could not be deduplicated
         say(f"::warning::[supervisor] could not record the pause notice ({_detail(exc)}); no email sent")
         return
-    _email(notify, recipients, "TicketRadar: BookMyShow refused a request, checks have stopped" if refused else
+    _email(notify, recipients, "TicketRadar: BookMyShow refused a request, checks have stopped" if request_gate.known_refusal(hold) else
+           "TicketRadar: BookMyShow checks have stopped until you allow them again" if refused else
            f"TicketRadar: BookMyShow has paused checks until {until}", text, say)
 
 
@@ -629,6 +662,7 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
     kicked_until = baseline                    # no outage while a recovery dispatch is given its chance
     runs: list[dict] | None = None
     looping = False
+    state = ""
     snapshot = None
     health: Health | None = None
     hold_read_at: datetime | None = None
@@ -666,13 +700,17 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
             active = [r for r in runs if r.get("status") in ACTIVE]
             looping = _crash_loop(runs, at)
             only_unknown = snapshot is not None and not _running(snapshot, at) and _unreadable(snapshot)
+            if not active and not only_unknown and at - last_kick >= GRACE and state in ("", "active"):
+                state = _workflow_state(api, say)
             if not active and at - last_kick >= GRACE and not only_unknown:
                 if looping:
                     if not any("crash loop" in n for n in outcome.notes):
                         outcome.notes.append("crash loop")
-                        say(f"::error::[supervisor] {CRASH_LOOP}+ worker runs failed within an hour "
+                        say(f"::error::[supervisor] {CRASH_LOOP}+ worker runs ended within an hour without a check "
                             f"({_describe(runs)}); not dispatching again")
-                elif outcome.recoveries < MAX_RECOVERIES:
+                elif state not in ("", "active"):
+                    break                           # nothing can start: say so now, try nothing
+                elif state and outcome.recoveries < MAX_RECOVERIES:
                     outcome.recoveries += 1
                     last_kick = at
                     say(f"::warning::[supervisor] no worker run queued or running and no successful check "
@@ -723,7 +761,7 @@ def supervise(*, after_run_id: int | None, api: Api, read: Callable[[], Snapshot
 
     outcome.verdict = "outage"
     body = _outage_body(baseline=baseline, after_run=after_run, runs=runs, recoveries=outcome.recoveries,
-                        crash_loop=looping, store_known=snapshot is not None)
+                        crash_loop=looping, store_known=snapshot is not None, state=state)
     _alert(api, notify, _recipients(snapshot, now(), operator), body, say)
     return outcome
 

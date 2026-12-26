@@ -106,6 +106,7 @@ def test_measure(name, monkeypatch, at, tmp_path, capsys):
         def list_movies(self, slug="hyderabad"):
             if hasattr(allowance, "take"):
                 ratelimit.install().before_request("bookmyshow")
+                ratelimit.install().finished("bookmyshow")
             city.listed.append(clock())
             return list(films.values())
 

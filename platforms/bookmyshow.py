@@ -63,7 +63,8 @@ from monitor.models import (
     merge_categories,
 )
 from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound, PlatformRateLimited
-from platforms.request_gate import PLATFORM as _GATED, parse_retry_after, report_429, request_gate
+from platforms import answers
+from platforms.request_gate import NOT_DATA, PLATFORM as _GATED, WAIT_503, parse_retry_after, report_429, request_gate
 
 API_URL = "https://in.bookmyshow.com/api/movies-data/v4/showtimes-by-event/primary-dynamic"
 #: The error of a request BookMyShow answered with HTTP 429. One attempt: a
@@ -71,7 +72,7 @@ API_URL = "https://in.bookmyshow.com/api/movies-data/v4/showtimes-by-event/prima
 RATE_LIMITED_TEXT = "BookMyShow rate-limited the request (HTTP 429 (rate limited))."
 #: A request of a read that was not sent because an earlier one met HTTP 429.
 NOT_REQUESTED_TEXT = "Not requested: BookMyShow rate-limited an earlier request of this read (HTTP 429)."
-#: The same after a refusal (HTTP 401 or 403).
+#: The same after a refusal (``platforms.answers``).
 REFUSED_TEXT = "Not requested: BookMyShow refused an earlier request of this read."
 SITE = "https://in.bookmyshow.com"
 
@@ -616,31 +617,57 @@ class BookMyShowProvider:
         ``refused=True``: nothing is sent). An HTTP 429 is reported to it
         with the server's ``Retry-After`` and the moment it arrived, then
         raised at once — never retried, never followed by another request of
-        the read. A refusal (HTTP 401 or 403) is taken at its word: every
-        process stops asking until the owner allows it again
+        the read. A refusal (``platforms.answers.refusal``: HTTP 401 or 403,
+        or a bot check under any status) is taken at its word: every process
+        stops asking until the owner allows it again
         (``platforms.access.RESUME_REFUSALS_UNTIL``).
+
+        ``before_request`` leaves a record that this request is under way.
+        ``finished`` closes it. A process that dies in between leaves it
+        open, and then nobody asks until the owner has looked (``SharedGate``).
+        So only what is known closes it: an answer, or that none came.
         """
         gate = request_gate()
         gate.before_request(_GATED)
-        resp = self._session.get(url, headers=headers, params=params, timeout=TIMEOUT)
+        try:
+            resp = self._session.get(url, headers=headers, params=params, timeout=TIMEOUT)
+        except REQUEST_ERRORS:
+            gate.finished(_GATED)
+            raise
         status = getattr(resp, "status_code", None)
         if status == 429:
             # Recorded, then raised — always, whatever the header holds.
             report_429(gate, resp, where=url.rsplit("/", 1)[-1][:40])
-        if status in (401, 403):
+        text = getattr(resp, "text", "") or ""
+
+        def stop(where: str) -> None:
             at = gate.now()
             asked = parse_retry_after((getattr(resp, "headers", None) or {}).get("Retry-After"), now=at)
-            gate.rate_limited(_GATED, at=at, retry_after=asked, where=f"HTTP {status}, refused by BookMyShow")
+            gate.rate_limited(_GATED, at=at, retry_after=asked, where=where)
+
+        if refused := answers.refusal(resp, text):
+            stop(refused)
+            raise PlatformBlocked(f"BookMyShow refused the request ({refused.removesuffix(', refused by BookMyShow')}). "
+                                  "This is not a 'no tickets' answer.")
+        if answers.asked_to_wait(resp):
+            stop(WAIT_503)
+            raise PlatformRateLimited("BookMyShow asked TicketRadar to wait (HTTP 503 with Retry-After).",
+                                      at=gate.now())
+        if "json" in headers.get("Accept", "json") and (got := answers.not_data(resp, text)):
+            stop(f"{NOT_DATA} ({got})")
+            raise PlatformError(f"BookMyShow answered with {got} instead of data (HTTP {status}). "
+                                "This is not a 'no tickets' answer.")
         if status == 200:
             gate.answered(_GATED)
+        gate.finished(_GATED)
         return resp
 
     def _get(self, event_code: str, date_code: str, region: tuple[str, str, str, str, str]) -> dict[str, Any]:
         """One API read, with bounded retries.
 
         Retries only what retrying can fix: timeouts, connection resets and
-        5xx. A 403 is a refusal: it fails immediately as :class:`PlatformBlocked`. A 429 is never
-        retried: :meth:`_send` raises :class:`PlatformRateLimited` at once.
+        5xx. A refusal, a 429 and a request to wait are never retried:
+        :meth:`_send` raises at once.
         """
         region_code, region_slug, lat, lon, geohash = region
         headers = self._headers(region)
@@ -678,11 +705,6 @@ class BookMyShowProvider:
                     validate_showtimes_payload(payload, event_code)
                     return payload
 
-                if resp.status_code in (401, 403):
-                    raise PlatformBlocked(
-                        f"BookMyShow refused the request (HTTP {resp.status_code}). "
-                        "This is not a 'no tickets' answer."
-                    )
                 if resp.status_code == 404:
                     raise PlatformNotFound(f"BookMyShow has no listing for {event_code} (HTTP 404).")
                 if 500 <= resp.status_code < 600:
@@ -773,12 +795,10 @@ class BookMyShowProvider:
             report.append(entry)
         return report
 
-    def _check_listing_response(self, resp, name: str) -> None:
-        if resp.status_code == 200:
-            return
-        if resp.status_code in (401, 403):
-            raise PlatformBlocked(f"refused (HTTP {resp.status_code})")
-        raise PlatformError(f"HTTP {resp.status_code}")
+    @staticmethod
+    def _check_listing_response(resp) -> None:
+        if resp.status_code != 200:
+            raise PlatformError(f"HTTP {resp.status_code}")
 
     def _listing_explore_api(self, region: tuple[str, str, str, str, str]) -> ListingResult:
         """The JSON the browse page's own client calls."""
@@ -788,7 +808,7 @@ class BookMyShowProvider:
             resp = self._raw_get(url, self._headers(region), {"regionCode": region_code})
         except REQUEST_ERRORS as exc:
             raise PlatformError(f"{type(exc).__name__}") from None
-        self._check_listing_response(resp, "explore-api")
+        self._check_listing_response(resp)
         try:
             payload = resp.json()
         except ValueError:
@@ -824,7 +844,7 @@ class BookMyShowProvider:
             )
         except REQUEST_ERRORS as exc:
             raise PlatformError(f"{type(exc).__name__}") from None
-        self._check_listing_response(resp, "quickbook")
+        self._check_listing_response(resp)
         try:
             payload = resp.json()
         except ValueError:
@@ -899,7 +919,7 @@ class BookMyShowProvider:
             resp = self._raw_get(url, headers)
         except REQUEST_ERRORS as exc:
             raise PlatformError(f"{type(exc).__name__}") from None
-        self._check_listing_response(resp, "browse-html")
+        self._check_listing_response(resp)
 
         html = resp.text or ""
         for payload in _embedded_json(html):

@@ -81,6 +81,8 @@ def checks_now(monitor: Monitor, state: MonitorState, at, pace: int | None = Non
         return "Waiting for the first check", "amber"
     if state.consecutive_errors and is_rate_limited(state.last_error):
         return "BookMyShow asked for a pause (HTTP 429) — availability unknown until it ends", "amber"
+    if state.is_blocked:
+        return "Stopped — BookMyShow refused a check and is not asked again until the owner allows it", "amber"
     if state.consecutive_errors:
         return "Availability unknown — the last check got no full answer", "amber"
     waited = (at - state.last_check_at).total_seconds() / 60
@@ -224,7 +226,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None =
     # is doing, which check it is on, when the next sweep is due.
     if running:
         doing = {"available": "TICKETS FOUND", "sold_out": "WATCHING FOR A REOPEN", "waiting": "WAITING FOR FIRST CHECK",
-                 "problem": "NEEDS ATTENTION", "blocked": "RETRYING", "error": "RETRYING",
+                 "problem": "NEEDS ATTENTION", "blocked": "CHECKS STOPPED", "error": "RETRYING",
                  "stale": "CHECKS DELAYED"}.get(phase.key, "SCANNING")
         marks = [f"LIVE MONITOR · {doing}"]
         if state.success_count:

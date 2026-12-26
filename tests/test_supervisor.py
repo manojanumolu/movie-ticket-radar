@@ -89,6 +89,8 @@ class World:
             event[1]()
 
     # GitHub
+    workflow_state = "active"
+
     def api(self, path, *, method="GET", data=None):
         if path.startswith("/actions/runs/"):
             run_id = int(path.rsplit("/", 1)[1])
@@ -96,6 +98,8 @@ class World:
         if path.startswith("/actions/workflows/") and method == "GET":
             if self.fail_runs_api:
                 raise OSError("fixture GitHub down")
+            if path.endswith(sup.WORKER_WORKFLOW):
+                return {"state": self.workflow_state}
             return {"workflow_runs": [dict(r) for r in self.runs]}
         if path.endswith("/dispatches"):
             assert data == {"ref": "main", "inputs": sup.DISPATCH_INPUTS}

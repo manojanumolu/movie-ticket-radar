@@ -10,16 +10,22 @@ To allow requests, with BookMyShow's permission or terms that allow this use,
 set :data:`BOOKMYSHOW_APPROVED` to True in a reviewed change. The request
 limits and the HTTP 429 pause then apply.
 
-After a refusal (HTTP 401 or 403) every request stops, in every process, and
+After a refusal (``platforms.answers``), or when a worker ended during a
+request and nobody knows its answer, every request stops, in every process, and
 stays stopped: no time that passes, no restart and no new release starts it
 again. To start again, the owner sets :data:`RESUME_REFUSALS_UNTIL`, in a
 reviewed change too, to a moment at or after that refusal. It covers what was
 refused up to then and nothing later: a new refusal stops everything again.
+
+Posters are BookMyShow's too. The server never asks for one, but a page or a
+mail that names one makes the reader's browser ask for it, so
+:func:`image_url` leaves them out while the switch is off.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 BOOKMYSHOW_APPROVED = False
 
@@ -34,6 +40,20 @@ NOTICE = ("BookMyShow checks are paused. TicketRadar is not asking BookMyShow fo
 
 def approved() -> bool:
     return BOOKMYSHOW_APPROVED
+
+
+def image_url(url: str) -> str:
+    """``url`` when a page or mail may show this image, else "" (then a drawn
+    placeholder stands there). Only BookMyShow's own image servers, over
+    https, and only with BookMyShow switched on: these are the only images
+    from elsewhere that TicketRadar shows."""
+    try:
+        parts = urlsplit((url or "").strip())
+        host = (parts.hostname or "").lower()
+        own = parts.scheme == "https" and parts.netloc.lower() == host and host.endswith(".bmscdn.com")
+    except (AttributeError, ValueError):
+        return ""
+    return url.strip() if own and approved() else ""
 
 
 def nothing_to_ask() -> bool:

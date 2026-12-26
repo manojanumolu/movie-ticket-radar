@@ -401,13 +401,6 @@ def test_page_needs_a_signed_in_account(monkeypatch, amb_page):
     assert "Welcome back." in html and "Showtime Explorer" not in html and "AMB Cinemas" not in html
 
 
-def test_posters_only_from_bookmyshows_cdn():
-    assert S.safe_poster("https://in.bmscdn.com/events/moviecard/x.jpg")
-    for bad in ("http://in.bmscdn.com/x.jpg", "https://evil.example/x.jpg", "javascript:alert(1)",
-                "https://in.bmscdn.com.evil.example/x.jpg", ""):
-        assert S.safe_poster(bad) == ""
-
-
 def test_the_shared_cache_holds_only_public_listings():
     """The process-wide cache is keyed by (event, date) and holds what BookMyShow
     published — nothing about who asked."""

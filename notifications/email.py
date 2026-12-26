@@ -30,6 +30,7 @@ from config.timezone import fmt_date_code, fmt_datetime, fmt_time, now_ist, pars
 from monitor.changes import Change, ChangeKind
 from monitor.models import Monitor, describe_date_codes
 from monitor.policy import InvalidRecipient, normalise_recipient
+from platforms import access
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
@@ -623,7 +624,7 @@ def _html(*, eyebrow: str, title: str, lede: str, venue: str, fmt: str, city: st
 
     Tables and inline styles only — Gmail strips <style> blocks and ignores
     flex/grid — and every colour is a plain hex so dark and light clients
-    both render it. The poster is shown when the catalogue has an https one;
+    both render it. The poster is shown when it may be (``access.image_url``);
     it is never a link, so the only anchors in the mail are the verified
     showtime chips and the BOOK button.
     """
@@ -633,13 +634,13 @@ def _html(*, eyebrow: str, title: str, lede: str, venue: str, fmt: str, city: st
     font = "'Manrope','Segoe UI',Helvetica,Arial,sans-serif"
     mono = "'DM Mono',Consolas,'Courier New',monospace"
 
-    poster = (monitor.movie.poster_url or "").strip()
+    poster = access.image_url(monitor.movie.poster_url)
     poster_cell = (
         f'<td width="112" valign="top" style="padding:0 18px 0 0;">'
         f'<img src="{escape(poster, quote=True)}" width="112" height="160" alt="" '
         f'style="display:block;width:112px;height:160px;border-radius:12px;border:1px solid {HAIRLINE};'
         f'object-fit:cover;background:#16161C;"></td>'
-        if poster.startswith("https://") else ""
+        if poster else ""
     )
 
     button = ""

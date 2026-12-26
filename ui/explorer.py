@@ -746,12 +746,12 @@ def _results(mode: str, result: dict, window: tuple[int, int], date_code: str,
     film = result.get("film")
     film_at: catalog.FilmAt | None = result.get("film_at")
     if film_at is not None:
-        poster = next((S.safe_poster(w.poster) for w in film_at.rows if S.safe_poster(w.poster)), "")
+        poster = next((w.poster for w in film_at.rows if w.poster), "")
         C.html(f'<div class="tr-sx-film">{C.thumb(poster)}<div class="b"><span class="tr-eyebrow">'
                f'At {C.e(shows_title(result))}</span><div class="n">{C.e(film_at.title)}</div>'
                f'<div class="s">{C.e(" · ".join(film_at.languages) or Q.NO_LANGUAGE)}</div></div></div>')
     if film is not None:
-        poster = next((S.safe_poster(w.poster) for w in film.rows if S.safe_poster(w.poster)), "")
+        poster = next((w.poster for w in film.rows if w.poster), "")
         C.html(f'<div class="tr-sx-film">{C.thumb(poster)}<div class="b"><span class="tr-eyebrow">Now showing</span>'
                f'<div class="n">{C.e(film.title)}</div>'
                f'<div class="s">{C.e(" · ".join(film.languages))}</div></div></div>')

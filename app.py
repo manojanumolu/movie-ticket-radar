@@ -778,7 +778,7 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
         # with this check inline in it, agrees with itself: never a loop.
         st.session_state[HOME_REFRESH_KEY] = True
         st.rerun(scope="app")
-    C.active_monitor_card(monitor, fresh)
+    C.active_monitor_card(monitor, fresh, pace=achieved_pace(monitor, snapshot[1][0] if isinstance(snapshot, tuple) else []))
     problem_panel(monitor, fresh)
 
     # The rest of what this monitor knows — the film row, the whole
@@ -908,6 +908,16 @@ def page_home(monitors, states, history, settings) -> None:
 
         with st.container(key="trfoot"):
             home.foot()
+
+
+def achieved_pace(monitor: Monitor, monitors) -> int | None:
+    """Minutes between checks when the request limit allows fewer than the
+    chosen interval; None when it does not, or is not known."""
+    try:
+        return reads.expected_minutes(monitor, monitors, now_ist(), resolve=cv.current_film)
+    except Exception as exc:  # noqa: BLE001 - an estimate; a card without it is still right
+        print(f"[app] no pace estimate: {type(exc).__name__}", flush=True)
+        return None
 
 
 def expected_pace(monitors, interval: int, dates: list[str]) -> tuple[int | None, int, int]:
@@ -1259,7 +1269,7 @@ def page_monitors(monitors, states) -> None:
     for monitor in active:
         state = states.get(monitor.id, MonitorState())
         with st.container(key=f"trcard_mon_{monitor.id}"):
-            C.monitor_card(monitor, state)
+            C.monitor_card(monitor, state, pace=achieved_pace(monitor, active))
             monitor_actions(monitor, state)
 
     if finished:

@@ -592,7 +592,7 @@ def test_a_dead_worker_outage_costs_a_bounded_number_of_reads(firestore_worker, 
                             "conclusion": "startup_failure", "created_at": clock.now.isoformat()})
             return None
         if path.startswith("/actions/workflows/"):
-            return {"workflow_runs": [dict(r) for r in runs]}
+            return {"state": "active", "workflow_runs": [dict(r) for r in runs]}
         if path.startswith("/issues?"):
             return []
         if path == "/issues" and method == "POST":

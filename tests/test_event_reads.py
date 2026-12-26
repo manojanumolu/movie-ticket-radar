@@ -81,6 +81,7 @@ def city(monkeypatch, at, tmp_path):
     class Provider(BookMyShowProvider):
         def list_movies(self, slug="hyderabad"):
             request_gate().before_request("bookmyshow")          # counted like any request
+            request_gate().finished("bookmyshow")
             bms.listed += 1
             bms.count()
             return [film(bms.family)]

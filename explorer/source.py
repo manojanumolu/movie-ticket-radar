@@ -63,6 +63,7 @@ from explorer.classify import classify
 from explorer.prices import SeatPrice, parse_amount
 from explorer.query import ExplorerShow, parse_minutes
 from monitor.models import Availability, MovieRef
+from platforms.access import image_url
 from platforms.base import PlatformBlocked, PlatformError
 from platforms.bookmyshow import BookMyShowProvider, is_bookmyshow_url, split_venue_name
 from urllib.parse import urlparse
@@ -206,18 +207,6 @@ def _formats(screen: str, event_format: str, base_format: str) -> tuple[str, ...
     return tuple(dict.fromkeys(f for f in (event_format or base_format, screen) if f))
 
 
-_POSTER_HOSTS = ("in.bmscdn.com", "assets-in.bmscdn.com")
-
-
-def safe_poster(url: str) -> str:
-    """Only BookMyShow's own image CDN, over https; anything else draws no image."""
-    try:
-        parsed = urlparse((url or "").strip())
-    except ValueError:
-        return ""
-    return url if parsed.scheme == "https" and (parsed.netloc or "").lower() in _POSTER_HOSTS else ""
-
-
 #: What a failure is called on the page. The provider's own messages can carry
 #: a network library's exception text (proxy hosts, addresses); none of that is
 #: shown — only which kind of failure it was. The full text stays server-side.
@@ -264,7 +253,7 @@ def shows_from_day(day, movie: MovieRef, movie_id: str, *, title: str = "", post
             formats=_formats(s.format_label, s.event_format, base_format),
             dimension=s.event_format or base_format,
             session_id=s.session_id, booking_url=_booking_url(provider, movie, s.venue_code, s.date_code, links),
-            sold_out=s.availability is Availability.SOLD_OUT, poster_url=safe_poster(poster),
+            sold_out=s.availability is Availability.SOLD_OUT, poster_url=image_url(poster),
             seats=seat_prices(s.categories),
         ))
     return out
@@ -300,7 +289,7 @@ def shows_from_snapshot(rec: dict[str, Any], movie: MovieRef, movie_id: str, *, 
             formats=_formats(str(fmt), str(event_fmt), base_format),
             dimension=str(event_fmt) or base_format,
             session_id=str(session), booking_url=_booking_url(provider, movie, str(code), str(date_code), links),
-            poster_url=safe_poster(poster),
+            poster_url=image_url(poster),
             # The snapshot is up to MAX_AGE old: whatever it holds, it is never
             # a source of prices, nor of "Sold out" — seats open again.
             seats=(),
@@ -545,6 +534,6 @@ def read_many(wanted: list[Wanted], date_code: str, *, force: bool = False, live
 __all__ = [
     "BLOCK_PAUSE", "BUDGET", "BudgetExhausted", "CACHED", "CACHE_TTL", "COOLDOWN", "FAILED", "FRESH_FOR",
     "GatedSession", "IN_FLIGHT", "LIVE", "LiveReader", "MAX_EVENTS", "MovieDay", "SNAPSHOT", "TokenBucket",
-    "UNSAVED", "Wanted", "can_read_live", "install", "public_reason", "read_many", "read_one", "reader", "safe_poster", "shows_from_day",
+    "UNSAVED", "Wanted", "can_read_live", "install", "public_reason", "read_many", "read_one", "reader", "shows_from_day",
     "shows_from_snapshot",
 ]
