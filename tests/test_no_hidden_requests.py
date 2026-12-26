@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-from monitor import supervisor as sup
 from tests.test_supervisor import T0, Monitor, World
 
 EXPLORER = "    return BookMyShowProvider(session=GatedSession(build_session(), bucket, slots))"

@@ -7,10 +7,9 @@ one stops instead of guessing. Everything here is offline."""
 from __future__ import annotations
 
 import multiprocessing
-import os
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 
@@ -22,6 +21,7 @@ from platforms import access
 from platforms import request_gate as rg
 from platforms.base import PlatformBlocked, PlatformError, PlatformRateLimited
 from platforms.bookmyshow import BookMyShowProvider
+from tests import rate_limit_procs
 from tests.conftest import FakeResponse, build_payload
 
 FILM = MovieRef("bookmyshow", "ET00700001", "Synthetic", "HYD", "hyderabad")
@@ -187,8 +187,7 @@ def test_no_answer_at_all_is_a_known_end(world, error):
 def test_an_entry_whose_write_was_not_confirmed_is_no_lost_request(world, monkeypatch):
     """The store wrote it, but its answer was lost: nothing is sent, and the
     entry is closed by the one who knows."""
-    real, store = allowance.take, worker_store()
-    del store
+    real = allowance.take
 
     def take(*a, **k):
         real(*a, **k)
@@ -203,23 +202,9 @@ def test_an_entry_whose_write_was_not_confirmed_is_no_lost_request(world, monkey
     assert site.asked == 1 and world.open() == [] and len(world.doc(allowance.REQUESTS_DOC)["sent"]) == 2
 
 
-def _lost(folder, at_iso, ledger) -> None:
-    from tests import rate_limit_procs
-
-    rate_limit_procs._use_store("json", folder)
-    os.environ[allowance.LEDGER_ENV] = ledger
-    at = datetime.fromisoformat(at_iso)
-    rg.set_request_gate(ratelimit.SharedGate(clock=lambda: at, virtual_sleep=True))
-
-    class Gone:
-        def get(self, *_a, **_k):
-            os._exit(9)                                       # no handler, no finally, no atexit
-    BookMyShowProvider(session=Gone()).fetch(FILM)
-
-
-def test_a_real_process_killed_during_its_request(world, tmp_path):
+def test_a_real_process_killed_during_its_request(world):
     child = multiprocessing.get_context("spawn").Process(
-        target=_lost, args=(str(config_store.DATA_DIR), world.at.isoformat(), str(tmp_path / "other.json")))
+        target=rate_limit_procs.lost_during_a_request, args=("json", str(config_store.DATA_DIR), world.at.isoformat()))
     child.start()
     child.join(timeout=60)
     assert child.exitcode == 9 and len(world.open()) == 1
@@ -358,3 +343,20 @@ def test_a_record_from_before_requests_had_an_end_is_read_as_closed(world):
     site = Site(200)
     world.read(site)
     assert site.asked == 1
+
+
+def test_a_request_early_by_less_than_the_clock_moves_is_sent(world, tmp_path):
+    """The clock goes on while the count is read. Room that opened in those
+    microseconds is room, not a reason to hold the check for minutes."""
+    for early in range(100, 6000, 200):
+        first = world.at - timedelta(minutes=10) - allowance.MARGIN + timedelta(microseconds=early)
+        rows = [{"at": t.isoformat(), "for": t.isoformat(), "by": "monitor"}
+                for t in (first + timedelta(seconds=i) for i in range(allowance.CAP))]
+        worker_store().save_worker_doc(allowance.REQUESTS_DOC, {"sent": rows})
+        (tmp_path / "ledger.json").unlink(missing_ok=True)                # another check each time
+        ticks = iter(range(10**6))
+        gate = ratelimit.SharedGate(clock=lambda t=ticks: world.at + timedelta(microseconds=300 * next(t)),
+                                    virtual_sleep=True)
+        gate.before_request(rg.PLATFORM)
+        gate.finished(rg.PLATFORM)
+        assert gate.sent == 1

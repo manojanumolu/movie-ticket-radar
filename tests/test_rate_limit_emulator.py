@@ -152,3 +152,24 @@ def test_processes_that_share_only_firestore_never_pass_the_request_limit(emulat
     assert sum(r[2] for r in out) == 2, out
     assert all("request limit" in r[4] for r in out if not r[2]), out
     assert len(emulator.get("worker_runtime", allowance.REQUESTS_DOC)["sent"]) == allowance.CAP
+
+
+def test_a_runner_killed_during_a_request_stops_the_machines_after_it(emulator):
+    """Real processes that share Firestore and nothing else."""
+    child = multiprocessing.get_context("spawn").Process(
+        target=rate_limit_procs.lost_during_a_request, args=("emulator", FIRESTORE, AT.isoformat()))
+    child.start()
+    child.join(timeout=60)
+    entry, = emulator.get("worker_runtime", allowance.REQUESTS_DOC)["sent"]
+    assert child.exitcode == 9 and entry["open"]
+    assert [r[2] for r in _spawn(4, AT + timedelta(minutes=4))] == [0, 0, 0, 0]
+    assert _stored(emulator).refused_at and _stored(emulator).reason.startswith(rg.UNKNOWN_ANSWER)
+    assert [r[2] for r in _spawn(2, AT + timedelta(days=400))] == [0, 0]
+    entry, = emulator.get("worker_runtime", allowance.REQUESTS_DOC)["sent"]
+    assert "open" not in entry
+
+
+def test_every_request_leaves_a_closed_entry(emulator):
+    out = _spawn(5, AT)
+    entries = emulator.get("worker_runtime", allowance.REQUESTS_DOC)["sent"]
+    assert sum(r[2] for r in out) == len(entries) >= 1 and not any("open" in e for e in entries), out

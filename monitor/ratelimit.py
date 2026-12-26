@@ -458,7 +458,9 @@ class SharedGate:
         now = self.now()
         if why == allowance.SPENT:
             wait = until - now
-            if timedelta(0) < wait <= max(COUNT_WAIT, self.hold_wait) and not self._waited:
+            if wait <= timedelta(0):
+                return False                    # there is room by now
+            if wait <= max(COUNT_WAIT, self.hold_wait) and not self._waited:
                 self._waited = True
                 self._wait(wait.total_seconds())
                 return False

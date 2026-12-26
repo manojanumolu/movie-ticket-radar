@@ -37,12 +37,14 @@ it was answered by posing as a browser.
 | `monitor/discovery.py` | New events of a film are looked for at every check of any five-minute watch, not of one Dolby watch only |
 | `monitor/checker.py` | Whoever has waited longest goes first. A check that lacks room stays due |
 | `platforms/http.py` | An ordinary client that names itself. Browser imitation and `curl_cffi` are gone. Redirects are not followed |
-| `platforms/bookmyshow.py`, `platforms/request_gate.py` | HTTP 401 or 403 stops BookMyShow until the owner allows it again. No second strategy, no automatic retry |
+| `platforms/bookmyshow.py`, `platforms/request_gate.py` | A refusal (HTTP 401, 403 or 451, or a bot-check page) stops BookMyShow until the owner allows it again. No second strategy, no automatic retry |
 | `platforms/access.py` | The switch, and the owner's word after a refusal |
 
 **The count.** Each request is entered in the worker document
 `bookmyshow_requests`, in a transaction, right before it is sent. If the
-document cannot be read, is damaged or cannot be written, nothing is sent. A
+document cannot be read, is damaged or cannot be written, nothing is sent. The
+entry stays open until the outcome is recorded, and while it is open nobody
+else sends. A
 request that is up to a minute early waits, others are held and stay due. A
 runner that is killed leaves nothing to guess, and two runs that overlap share
 the count. The workflow's concurrency group still lets only one run at a time.
@@ -117,7 +119,7 @@ Over two simulated days (`MONITOR_SHARE=1`, `tests/test_monitor_catalogue_share.
 | --- | --- | --- | --- |
 | None | – | 0.2 | 85 % |
 | One Dolby, 1 event | 5.0, 5.0 | 0.1 | 79 % |
-| One Dolby, 7 events | 5.0, 5.0 | 7.9 | 37 % |
+| One Dolby, 7 events | 5.0, 5.0 | 6.7 | 40 % |
 | Three films, 5/5/10 minutes | as set | 5.0 | 46 % |
 | One film, 7 events, three dates | 5.0, 15.0 | 11.8 | 30 % |
 | Five films, 15 events | 5.0, 6.0 | 28 | 0 % |
@@ -129,8 +131,8 @@ while they run. The list of films is still synced, and the pages show the true
 age. This is worse than an earlier version of this table, which did not count
 the city listings.
 
-**Firestore:** one more read and one more write for each request sent, so at most 1,728
-of each a day at the limit, and a few per worker run. No document or field
+**Firestore:** about four reads and two writes for each request sent, so at most 6,912
+and 3,456 a day at the limit of 1,728 requests (free: 50,000 and 20,000), and a few per worker run. No document or field
 that exists is changed or migrated.
 
 ## Access to BookMyShow
@@ -152,23 +154,8 @@ nothing, the supervisor and watchdog stay quiet, the page says checks are
 paused, and monitors, history and stored catalogue stay as they are. Saved
 showtimes are labelled with their age, and as old after 12 hours.
 
-### What the stop and the count do not cover
-
-- **Code from before this branch**, main included, knows neither. Its
-  workflows must stay disabled until this is merged.
-- **A refusal is lost** if Firestore cannot be written from the moment of the
-  refusal until the runner ends, or if the runner is killed in that instant.
-  The next run would then send one request, and stop if it is refused.
-- **A run on somebody's own computer** without the worker's credentials keeps
-  its count and its refusals in local files, apart from the shared ones. The
-  switch in the code holds it as well.
-- **Requests under way.** One that another process sent just before a refusal
-  arrived cannot be called back.
-- **Posters** are loaded by the visitor's browser from BookMyShow's public
-  image server, as on any page with pictures. The app's servers do not ask for
-  them, and the switch does not touch them.
-- Only HTTP 401 and 403 are refusals. A page with a bot check sent as HTTP 200,
-  or a redirect, is a failed check, and the next one is made at its time.
+What the stop and the count cover, and what they cannot, is in
+[PHASE_2_SAFETY_REPORT.md](PHASE_2_SAFETY_REPORT.md).
 
 ## Pause, switch on, roll back
 
@@ -224,21 +211,7 @@ stricter.
 
 ## Test results
 
-On the last commit of 26 December 2026 that changes code. Nothing left the machine: BookMyShow, Firestore
-and mail are synthetic or local emulators.
-
-| Suite | Passed | Failed | Skipped |
-| --- | --- | --- | --- |
-| Main (`python -m pytest`) | 4,195 | 0 | 164 |
-| Worker candidate | 4,245 | 0 | 167 |
-| Firebase emulators (`npm test`) | 97 | 0 | 0 |
-| Browser (`TR_BROWSER_TESTS=1`) | 55 | 0 | 2 |
-
-The browser row is from commit `9ada4a0`; no page has changed since.
-
-The main suite skips what the other two rows or the Windows job run, and the
-opt-in measurements. GitHub: every job of the Tests workflow and the worker's
-dependency audit are green; the app's dependency audit is red for Pillow only.
+They are in the pull request, with the commit they were run on.
 
 ## Risks
 

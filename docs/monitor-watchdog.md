@@ -32,7 +32,8 @@ so it is not being checked; the watchdog reports it only in the run log.
 
 After an HTTP 429 the shared request gate holds every BookMyShow request
 until the pause in `worker_runtime/bookmyshow_cooldown` ends — honouring a
-`Retry-After` of up to a year. After a refusal (HTTP 401 or 403) the hold has
+`Retry-After` of up to a year. After a refusal (HTTP 401, 403, 451, a bot-check
+page, or a request whose answer nobody recorded) the hold has
 no end until the owner lifts it. No check can run meanwhile, so check times
 stop moving. The watchdog and the supervisor (`monitor/supervisor.py`)
 therefore read that one document, only when a monitor already looks stale or
@@ -54,7 +55,11 @@ by BookMyShow**, not stale, only when all of these hold:
   worker time for a first check.
 
 Anything else keeps the ordinary behaviour: no running worker (the supervisor
-dispatches a recovery as usual; the watchdog sends its outage email), a
+dispatches a recovery, but only after GitHub has said that the monitor
+workflow is active; when it is switched off the supervisor starts nothing and
+says so once, in the outage notice; three runs in an hour that failed, or
+ended well within ten minutes without a check, count as a loop and get no
+further dispatch; the watchdog sends its outage email), a
 missing, corrupt, unreadable or implausible document, a pause that ended
 longer ago than the grace, an unreadable monitor record. Neither job writes to
 Firestore or contacts BookMyShow.

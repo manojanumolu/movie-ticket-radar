@@ -36,7 +36,7 @@ import pytest
 import run_monitor
 from config import firestore as fs
 from config import readonly, store
-from monitor import checker, worker
+from monitor import checker, ratelimit, worker
 from monitor import state as state_mod
 from monitor.checker import run_once
 from monitor.discovery import DiscoveryReport
@@ -189,6 +189,7 @@ def test_the_json_store_is_untouched_too(make_monitor, provider_factory, monkeyp
     state_mod.upsert_monitor(m, mirror=False)
     provider = provider_factory([build_payload(ALLU_LIVE)])
     monkeypatch.setattr("monitor.checker.get_provider", lambda slug: provider)
+    ratelimit.require("a test")                  # the shared pause record: written before the first request ever
     before = _data_files()
 
     report = run_once(at=at, force=True, dry_run=True, notifier=lambda *a: None)

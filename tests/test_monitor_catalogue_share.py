@@ -61,7 +61,7 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2, watches=(), refused
             refusal.headers = {"Retry-After": "86400"}
             return refusal
         before = dict(city.answered)
-        sent.append(now_ist())
+        sent.append(ratelimit.install().now())            # with the seconds the gate waited
         out = answer(url, headers, params, timeout)
         if ratelimit.install().role == allowance.SYNC:
             by_sync.update({k: v for k, v in city.answered.items() if before.get(k) != v})
@@ -74,7 +74,7 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2, watches=(), refused
         ratelimit.install().before_request("bookmyshow")        # a city listing is a request like any other
         ratelimit.install().finished("bookmyshow")
         city.sent += 1
-        sent.append(now_ist())
+        sent.append(ratelimit.install().now())            # with the seconds the gate waited
         return city.list_movies(slug)
 
     city.real.list_movies = list_movies

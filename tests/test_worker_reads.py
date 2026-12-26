@@ -46,6 +46,7 @@ OWNER = "uid-friend-1"
 
 #: When orphaned state was last looked for (once a day, across runners).
 SWEEP_DOC = "/worker_runtime/orphan_sweep"
+COUNT_DOC = "/worker_runtime/bookmyshow_requests"
 
 
 def _monitor(title: str, *, until: datetime, owner: str = OWNER, interval: int = 10) -> Monitor:
@@ -296,7 +297,9 @@ def test_one_tick_reads_each_collection_once(firestore_worker):
     # Never one per stored or finished monitor. The shared HTTP 429 pause
     # (monitor.ratelimit) is read inside transactions, never by a bare GET.
     # The other GET asks when orphaned state was last looked for.
-    assert w.get_paths() == [SWEEP_DOC, f"/monitors/{active.id}"]
+    # Nor does the last: whether requests were ever counted, asked once,
+    # while the shared pause has no record yet.
+    assert w.get_paths() == [SWEEP_DOC, COUNT_DOC, f"/monitors/{active.id}"]
     assert w.gate_reads() >= 1
 
 
@@ -344,7 +347,7 @@ def test_monitors_are_read_every_tick_and_state_only_when_something_can_be_due(f
     # The second checks nothing and reads no individual documents at all —
     # not even the shared HTTP 429 pause, which only a tick that reads
     # BookMyShow consults.
-    assert w.get_paths() == [SWEEP_DOC]          # once, on the first tick
+    assert w.get_paths() == [SWEEP_DOC, COUNT_DOC]          # once, on the first tick
     assert w.transaction_reads() == 2
 
 
@@ -587,7 +590,7 @@ def test_finished_monitors_state_keeps_its_owner_without_a_second_read(firestore
     # The one monitor GET is the checked monitor's re-read before its result
     # is accepted — never an owner lookup (the guarded save takes the owner
     # from the monitor document it reads in its own transaction).
-    assert w.get_paths() == [SWEEP_DOC, f"/monitors/{active.id}"]
+    assert w.get_paths() == [SWEEP_DOC, COUNT_DOC, f"/monitors/{active.id}"]
     # The checked monitor's record, the date of the orphan sweep, and the
     # shared HTTP 429 gate's own worker_runtime record — never a finished
     # monitor's state.

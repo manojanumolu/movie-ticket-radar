@@ -51,13 +51,15 @@ def run(w, clock, movies, responses, monkeypatch):
 
 
 @pytest.mark.parametrize("n", [1, 6])
-def test_an_open_sync_costs_one_read_per_request_and_no_writes(gate, make_monitor, monkeypatch, capsys, n):
+def test_an_open_sync_costs_two_reads_per_request(gate, make_monitor, monkeypatch, capsys, n):
     w, clock = gate
     result, p, r, wr = run(w, clock, films(make_monitor, n), [ok()] * n, monkeypatch)
     with capsys.disabled():
         print(f"CATALOGUE_CAPACITY open requests={len(p.session.calls)} reads={r} writes={wr}")
     assert result["detailed"] == n and len(p.session.calls) == n
-    assert (r, wr) == (n, 0)
+    # Before a request, and again once it is this one's turn. The first ever
+    # also finds no record of pauses and writes it.
+    assert (r, wr) == (2 * n + 3, 1)
 
 
 def test_a_sync_during_a_pause_costs_one_read_and_sends_nothing(gate, make_monitor, monkeypatch, capsys):
@@ -81,7 +83,7 @@ def test_a_recovering_sync_pays_for_the_probe_and_the_ramp(gate, make_monitor, m
     with capsys.disabled():
         print(f"CATALOGUE_CAPACITY recovery requests={len(p.session.calls)} reads={r} writes={wr}")
     assert result["detailed"] == 6 and len(p.session.calls) == 6
-    assert (r, wr) == (14, 7)              # probe + ramp-slot transactions on top of per-request reads
+    assert (r, wr) == (20, 7)              # probe + ramp-slot transactions on top of per-request reads
 
 
 def test_a_429_costs_its_transaction_and_stops(gate, make_monitor, monkeypatch, capsys):
@@ -90,4 +92,4 @@ def test_a_429_costs_its_transaction_and_stops(gate, make_monitor, monkeypatch, 
     with capsys.disabled():
         print(f"CATALOGUE_CAPACITY 429 requests={len(p.session.calls)} reads={r} writes={wr}")
     assert result.get("throttled") and len(p.session.calls) == 3
-    assert (r, wr) == (4, 1)
+    assert (r, wr) == (2 * 3 + 3 + 1, 1 + 1)      # the first record, and the pause

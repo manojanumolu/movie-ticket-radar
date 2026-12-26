@@ -66,7 +66,6 @@ from monitor.models import Availability, MovieRef
 from platforms.access import image_url
 from platforms.base import PlatformBlocked, PlatformError
 from platforms.bookmyshow import BookMyShowProvider, is_bookmyshow_url, split_venue_name
-from urllib.parse import urlparse
 
 #: A live read is served from cache for this long; after it, a new film/date
 #: selection reads again. Refresh can always read sooner (``COOLDOWN``).

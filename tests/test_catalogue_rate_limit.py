@@ -192,7 +192,7 @@ def test_an_extra_date_read_that_raises_429_stops_the_pass(make_monitor, monkeyp
     [requests.Timeout("read timed out")] * 3,
     [FakeResponse(404)],
     [FakeResponse(503)] * 3,
-    [FakeResponse(200, None, text="<html>not json</html>")],
+    [FakeResponse(200, None, text="{cut")],
 ], ids=["timeout", "404", "503", "malformed"])
 def test_ordinary_failures_skip_only_their_own_film(make_monitor, monkeypatch, answers):
     a, b = films(make_monitor, 2)

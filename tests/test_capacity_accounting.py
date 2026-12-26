@@ -153,7 +153,7 @@ def test_a_command_line_entry_points_permit(firestore_worker, capsys):  # noqa: 
     reads = sum(max(1, n) for _, n, _ in w.queries()) + w.gets() + w.transaction_reads()
     with capsys.disabled():
         print(f"ACCOUNTING cli_permit reads={reads} writes={w.writes()}")
-    assert (reads, w.writes()) == (1, 1)
+    assert (reads, w.writes()) == (2, 1)       # the very first: were requests ever counted?
 
 
 def test_discovery_worker_documents(firestore_worker, capsys):  # noqa: F811

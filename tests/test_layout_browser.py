@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import timedelta
 
 import pytest
@@ -40,7 +41,8 @@ def seed(folder) -> None:
         running = i == FINISHED
         target = TheatreTarget("ALUC", "Allu Cinemas: Kokapet, Hyderabad", fmt="Dolby Cinema 3D")
         monitor = Monitor(MovieRef("bookmyshow", f"ET009{i:05d}", f"Synthetic Film With A Long Title {i}",
-                                   "HYD", "hyderabad", language="English"),
+                                   "HYD", "hyderabad", language="English",
+                                   poster_url="https://in.bmscdn.com/events/moviecard/synthetic.jpg"),
                           [target], interval_minutes=5, id=f"syn{i:09d}", owner_uid="uid-ravi",
                           created_at=now - timedelta(days=2),
                           monitor_until=now + timedelta(hours=9) if running else now - timedelta(hours=1 + i))
@@ -111,6 +113,31 @@ def test_no_page_overflows_at_any_width(chromium, seeded):  # noqa: F811
                 tab.screenshot(path=os.path.join(shots, f"{name.replace(' ', '-').lower()}-{width}.png"))
     context.close()
     assert problems == []
+
+
+def test_no_page_asks_bookmyshow_for_anything(chromium, seeded):  # noqa: F811
+    """Every monitor has a poster on BookMyShow's servers, and access is off
+    (as in the repository). A request there would be stopped here, and seen."""
+    context = chromium.new_context(viewport={"width": 1280, "height": 900})
+    asked = []
+    context.route(re.compile(r"https?://[^/]*(bmscdn|bookmyshow)\."), lambda route: (asked.append(route.request.url),
+                                                                                    route.abort()))
+    tab = context.new_page()
+    tab.viewport_name = "posters"
+    sign_in(tab, seeded)
+    for name in PAGES:
+        go(tab, name)
+        tab.mouse.wheel(0, 20000)                            # lazy pictures too
+        tab.wait_for_timeout(500)
+        assert asked == [], name
+    go(tab, "My Monitors")
+    assert tab.locator(".tr-thumb svg").count() >= 1 and tab.locator('img[src*="bmscdn"]').count() == 0
+    go(tab, "Home")
+    tab.get_by_role("button", name="View details").first.click()
+    wait_for(tab, lambda t: t.get_by_role("dialog").count() == 1, 15, "the details")
+    settled(tab)
+    context.close()
+    assert asked == []
 
 
 @pytest.mark.parametrize("width", [390, 1280])

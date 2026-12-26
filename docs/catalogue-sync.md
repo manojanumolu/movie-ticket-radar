@@ -184,5 +184,5 @@ ones.
   pages show their true age.
 - The city listing is one of the counted requests.
 - The shared pause and `Retry-After` are obeyed as before. After a refusal
-  (HTTP 401 or 403) nothing is asked until the owner allows it again
+  (HTTP 401, 403, 451 or a bot-check page) nothing is asked until the owner allows it again
   (`RESUME_REFUSALS_UNTIL` in `platforms/access.py`).

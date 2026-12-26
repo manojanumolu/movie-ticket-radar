@@ -728,7 +728,8 @@ def test_firestore_discovery_writes_only_movie_variants_with_a_version_precondit
     firestore.calls.clear()
     report = _found_dolby(firestore, allu, at)
     assert report.updated == {allu.id: [(DOLBY, "Dolby Cinema")]}
-    commits = [body for call, body in firestore.calls if call == "POST :commit"]
+    commits = [body for call, body in firestore.calls if call == "POST :commit"
+               and "/worker_runtime/" not in str(body["writes"])]       # the shared pause record
     assert len(commits) == 1
     write = commits[0]["writes"][0]
     assert write["updateMask"] == {"fieldPaths": ["movie.variants"]}

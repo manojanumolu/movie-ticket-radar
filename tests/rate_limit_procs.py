@@ -148,3 +148,21 @@ def limited_without_store_writes(kind: str, where: str, at_iso: str, results) ->
     except PlatformRateLimited as exc:
         outcome = "held" if exc.refused else "limited"
     results.put((outcome, session.sent, len(gate._pending)))
+
+
+def lost_during_a_request(kind: str, where: str, at_iso: str) -> None:
+    """A runner that is gone while BookMyShow is still answering: no handler,
+    no ``finally``, nothing at exit runs."""
+    _use_store(kind, where)
+    from monitor import ratelimit
+    from monitor.models import MovieRef
+    from platforms import request_gate as rg
+    from platforms.bookmyshow import BookMyShowProvider
+
+    class Gone:
+        def get(self, *_a, **_k):
+            os._exit(9)
+
+    at = datetime.fromisoformat(at_iso)
+    rg.set_request_gate(ratelimit.SharedGate(owner="lost", clock=lambda: at, virtual_sleep=True))
+    BookMyShowProvider(session=Gone()).fetch(MovieRef("bookmyshow", "ET00439706", "Doomsday", "HYD", "hyderabad"))

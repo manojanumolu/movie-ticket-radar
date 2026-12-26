@@ -47,8 +47,6 @@ from dataclasses import dataclass, replace
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
-import requests
-
 from config.timezone import now_ist
 from platforms.http import REQUEST_ERRORS, USER_AGENT, build_session
 from monitor.models import (
