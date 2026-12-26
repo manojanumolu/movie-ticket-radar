@@ -170,7 +170,8 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool,
     elif availability in (Availability.ERROR, Availability.NOT_FOUND):
         hint = "The last check didn't get an answer for this theatre — it is retried automatically."
     else:
-        hint = "No booking link yet — you'll be emailed the moment tickets open here."
+        hint = (f"No tickets seen: {C.answer_note(monitor, state, target.key)}. "
+                "You'll be emailed when a check finds some.")
     others = () if finished else _other_languages(monitor, target.venue_code)
     note = (f'<div class="tr-det-nobook">Watching the {C.e(monitor.movie.language)} listing only. '
             f'{C.e(monitor.movie.title)} is also listed here in {C.e(", ".join(others))} — a separate '

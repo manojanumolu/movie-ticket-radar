@@ -61,8 +61,10 @@ from config.store import (  # noqa: E402
 )
 from datetime import datetime, timedelta  # noqa: E402
 from config.timezone import fmt_datetime, fmt_time, now_ist  # noqa: E402
+from monitor import capacity  # noqa: E402
 from monitor import catalogue  # noqa: E402
 from monitor import dispatch as dispatcher  # noqa: E402
+from monitor import metrics  # noqa: E402
 from monitor import policy  # noqa: E402
 from monitor import reads  # noqa: E402
 from monitor.models import ANY_FORMAT, Monitor, MonitorStatus, TheatreTarget  # noqa: E402
@@ -910,6 +912,51 @@ def page_home(monitors, states, history, settings) -> None:
             home.foot()
 
 
+def _estimate(monitors, own):
+    """``capacity.estimate`` for ``monitors`` beside everybody else's
+    (``own``: this account's running ones; the worker says what all take)."""
+    from explorer import snapshot as saved
+
+    at = now_ist()
+    parts = sum(len(r.get("parts") or {}) for r in saved.shared()["movies"].values() if isinstance(r, dict))
+    told = [r.get("watch_requests_per_hour") for r in (catalogue.load_catalogue().get("sync") or {}).values()
+            if isinstance(r, dict)]
+    everybody = max((n for n in told if isinstance(n, (int, float))), default=None)
+    return capacity.estimate(monitors, at, resolve=cv.current_film, catalogue_parts=parts or None,
+                             elsewhere_per_hour=capacity.elsewhere(everybody, own, at, resolve=cv.current_film))
+
+
+def overload_note(monitors) -> None:
+    """On My Monitors: too much is watched, and what each one gets for it."""
+    running = [m for m in monitors if m.is_running()]
+    try:
+        now = _estimate(running, running)
+        if running and not now.sustainable:
+            slow = [m.movie.title for m in running if not now.watches[m.id].kept]
+            part = [m.movie.title for m in running if now.watches[m.id].partial_percent > 5]
+            st.warning(
+                f"More is watched than the request limit has room for: about {round(now.wanted_per_hour)} requests an hour "
+                f"are wanted, {capacity.PER_HOUR} allowed."
+                + (f" Checked less often than set: {', '.join(dict.fromkeys(slow))}." if slow else "")
+                + (f" Often answered only in part: {', '.join(dict.fromkeys(part))}." if part else "")
+                + " These are estimates. Fewer dates, fewer films or a longer interval help; nothing is changed by itself.")
+    except Exception as exc:  # noqa: BLE001 - an estimate is never worth the page
+        print(f"[app] no capacity estimate: {type(exc).__name__}", flush=True)
+
+
+def capacity_before_saving(monitors, interval: int, dates: list[str]) -> None:
+    """What the watch being set up would cost the others (``flow.capacity_note``)."""
+    planned = _planned(interval, dates)
+    if planned is None:
+        return
+    running = [m for m in monitors if m.is_running()]
+    try:
+        flow.capacity_note(_estimate(running, running), _estimate([*running, planned], running), planned.id, {
+            m.id: m.movie.title for m in running})
+    except Exception as exc:  # noqa: BLE001 - an estimate is never worth the page
+        print(f"[app] no capacity estimate: {type(exc).__name__}", flush=True)
+
+
 def achieved_pace(monitor: Monitor, monitors) -> int | None:
     """Minutes between checks when the request limit allows fewer than the
     chosen interval; None when it does not, or is not known."""
@@ -920,19 +967,27 @@ def achieved_pace(monitor: Monitor, monitors) -> int | None:
         return None
 
 
+def _planned(interval: int, dates: list[str]) -> Monitor | None:
+    """The monitor being set up, as far as it bears on requests."""
+    movie = cv.movie(st.session_state.get("movie_id", ""), st.session_state.get("location", ""))
+    if movie is None:
+        return None
+    formats = st.session_state.get("formats", {})
+    targets = [TheatreTarget(venue_code=code, venue_name=code, area="", fmt=fmt)
+               for code in st.session_state.get("theatres", []) for fmt in formats.get(code) or [ANY_FORMAT]]
+    return Monitor(movie=movie, targets=targets, interval_minutes=interval, date_codes=list(dates), id="planned",
+                   monitor_until=now_ist() + timedelta(hours=2))
+
+
 def expected_pace(monitors, interval: int, dates: list[str]) -> tuple[int | None, int, int]:
     """How often the monitor being set up can really be checked beside this
     account's others, when less often than asked (``reads.expected_minutes``),
     what one check needs when that is more than may ever be sent
     (``reads.too_large``), and how often the film's other listings are read
     (``reads.refresh_minutes``)."""
-    movie = cv.movie(st.session_state.get("movie_id", ""), st.session_state.get("location", ""))
-    if movie is None:
+    planned = _planned(interval, dates)
+    if planned is None:
         return None, 0, 0
-    formats = st.session_state.get("formats", {})
-    targets = [TheatreTarget(venue_code=code, venue_name=code, area="", fmt=fmt)
-               for code in st.session_state.get("theatres", []) for fmt in formats.get(code) or [ANY_FORMAT]]
-    planned = Monitor(movie=movie, targets=targets, interval_minutes=interval, date_codes=list(dates), id="")
     return (reads.expected_minutes(planned, monitors, now_ist(), resolve=cv.current_film),
             reads.too_large(planned, resolve=cv.current_film),
             reads.refresh_minutes(planned, monitors, now_ist(), resolve=cv.current_film))
@@ -996,6 +1051,7 @@ def wizard(monitors, *, settings: dict) -> None:
             elif at_limit:
                 st.warning(state_store.LIMIT_MESSAGE.format(limit=state_store.ACTIVE_MONITOR_LIMIT))
             flow.pace_note(interval, *expected_pace(monitors, interval, dates))
+            capacity_before_saving(monitors, interval, dates)
             cta, helper = st.columns([2.2, 1], gap="medium")
             with cta:
                 if st.button("Start monitoring", type="primary", disabled=at_limit or not may_create,
@@ -1266,6 +1322,7 @@ def page_monitors(monitors, states) -> None:
     delete_all_panel(monitors)
     if not active:
         C.empty_card("Nothing is being watched right now. Set one up from Home.")
+    overload_note(active)
     for monitor in active:
         state = states.get(monitor.id, MonitorState())
         with st.container(key=f"trcard_mon_{monitor.id}"):
@@ -1372,6 +1429,12 @@ def page_settings(settings) -> None:
         if auth_session.is_admin():
             with st.expander("Catalogue diagnostics", icon=":material/monitoring:"):
                 record = (catalogue.load_catalogue().get("sync") or {}).get(slug)
+                counted = (record or {}).get("requests")
+                if isinstance(counted, dict):
+                    st.caption("The last worker run, by the time of its sync:")
+                    C.html('<div class="tr-diag">' + "".join(
+                        f"<div><span>{C.e(text)}</span><b>{C.e(counted.get(name, 0))}</b></div>"
+                        for name, text in metrics.NAMES.items()) + "</div>")
                 C.html('<div class="tr-diag">' + "".join(
                     f"<div><span>{C.e(k)}</span><b>{C.e(v)}</b></div>"
                     for k, v in catalogue_health.diagnostics(record if isinstance(record, dict) else {}, known))

@@ -2384,6 +2384,10 @@ class TargetState:
 
     availability: Availability = Availability.UNKNOWN
     since: datetime | None = None
+    #: When a check last answered for this screen, and the oldest read a "not
+    #: available" of it rests on (``monitor.evidence``).
+    seen_at: datetime | None = None
+    rests_on: datetime | None = None
     showtime_keys: list[str] = field(default_factory=list)
     time_labels: list[str] = field(default_factory=list)
     #: ``[[label, url], …]`` — the per-showtime links behind ``time_labels``.
@@ -2507,6 +2511,8 @@ class TargetState:
             **({"observations": [{"change": dict(o["change"]), "status": o["status"],
                                   "fallback": o.get("fallback", "")} for o in self.observations]}
                if self.observations else {}),
+            **({"seen_at": to_iso(self.seen_at)} if self.seen_at else {}),
+            **({"rests_on": to_iso(self.rests_on)} if self.rests_on else {}),
             "availability": self.availability.value,
             "since": to_iso(self.since),
             "showtime_keys": self.showtime_keys,
@@ -2532,6 +2538,8 @@ class TargetState:
         return cls(
             availability=avail("availability"),
             since=parse_iso(raw.get("since")),
+            seen_at=parse_iso(raw.get("seen_at")),
+            rests_on=parse_iso(raw.get("rests_on")),
             showtime_keys=list(raw.get("showtime_keys", [])),
             time_labels=list(raw.get("time_labels", [])),
             time_links=[

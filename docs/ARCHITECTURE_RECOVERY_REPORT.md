@@ -218,15 +218,9 @@ worker reads those with status ACTIVE and there are none; the watchdog also
 reports none running, stale or unreadable. It is no fault of schedule, filter,
 configuration or deployment: a watch started on 24 December was picked up at
 once. In these runs no monitor reached its end time (`expired=0` throughout)
-and the number stored never fell. The last six watches left the
-running ones between two ticks, which only "Stop" in the app does:
-
-| Watch | Stopped (UTC) | Before that |
-| --- | --- | --- |
-| Avengers: Doomsday, ALLU Dolby | 14 December, 09:57 | alert sent at 09:44 |
-| Avengers: Doomsday, three watches | 14 December, 10:20 | failed checks (HTTP 429) |
-| Avengers: Doomsday, ALLU Dolby | 15 December, 09:44 | paused after HTTP 429 |
-| Miss Kaalika Missing, INOX | 24 December, 20:11 | alert sent at 20:07 |
+and the number stored never fell. The last ones left the running ones between
+two ticks, which only "Stop" in the app does. (What was watched, and when, is
+no longer listed here: this repository is public.)
 
 Why each of the older ones ended (stopped or past its end time) is in the store
 only, which was not read.

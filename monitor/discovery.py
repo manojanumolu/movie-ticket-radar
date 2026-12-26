@@ -84,7 +84,7 @@ from typing import Any, Callable, Iterable
 from config.store import load_discovery, save_discovery
 import os
 from config.timezone import now_ist, parse_iso, to_iso
-from monitor import handoff, policy
+from monitor import handoff, metrics, policy
 from monitor.models import Availability, Monitor, MovieRef, normalise_format
 from monitor.state import DUE_TOLERANCE_SECONDS, MonitorState, update_monitor_variants
 from platforms import get_provider, is_enabled
@@ -656,7 +656,12 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
         from platforms.base import PlatformRateLimited
 
         try:
-            listed = provider_for(platform).list_movies(slug)
+            # The sync may just have listed it. Half the time this watch allows:
+            # its age is counted from now on.
+            known = handoff.listing(slug, ttl / 2) if platform == "bookmyshow" else None
+            if known is not None:
+                metrics.add("reused_listing")
+            listed = known[1] if known is not None else provider_for(platform).list_movies(slug)
         except PlatformRateLimited as exc:
             if exc.refused:
                 # Held by the gate before anything was sent: not an attempt.
@@ -696,7 +701,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
 
         report.listed.append(slug)
         print(f"[discover] {slug}: {len(listed)} movie(s) listed")
-        if platform == "bookmyshow":
+        if platform == "bookmyshow" and known is None:
             # The sync starts with this very list: it need not ask again.
             handoff.keep_listing(slug, listed, getattr(provider_for(platform), "base_dimensions", None), now_ist())
 

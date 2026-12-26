@@ -26,6 +26,7 @@ from email.utils import formataddr
 from html import escape
 from typing import Callable
 
+from config import publiclog
 from config.timezone import fmt_date_code, fmt_datetime, fmt_time, now_ist, parse_iso
 from monitor.changes import Change, ChangeKind
 from monitor.models import Monitor, describe_date_codes
@@ -335,7 +336,8 @@ def send_email(to: str, subject: str, html: str, text: str, *,
     msg.add_alternative(html, subtype="html")
 
     _over_either_port(msg, address, password, before_submit)
-    print(f"[email] sent '{subject}' to {_mask(to)}")
+    # Who it went to and what for is nobody's business in a public log.
+    print("[email] sent" if publiclog.public() else f"[email] sent '{subject}' to {_mask(to)}")
 
 
 def _usable_credentials() -> tuple[str, str]:

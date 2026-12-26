@@ -145,7 +145,7 @@ index e782bb9..c16d68d 100644
          return _default_for(path)
      data.setdefault("movies", [])
 diff --git a/monitor/checker.py b/monitor/checker.py
-index cc199c2..058bbcb 100644
+index 034674d..1ed0732 100644
 --- a/monitor/checker.py
 +++ b/monitor/checker.py
 @@ -36,6 +36,7 @@ from __future__ import annotations
@@ -156,7 +156,7 @@ index cc199c2..058bbcb 100644
  from dataclasses import dataclass, field, replace
  from datetime import datetime, timedelta
  from typing import Callable, Iterable, Iterator
-@@ -65,6 +66,7 @@ from monitor.models import (
+@@ -66,6 +67,7 @@ from monitor.models import (
  from monitor import policy
  from monitor.sharing import SharingReport, describe, fetch_identity, select_for_fetch
  from monitor.state import (
@@ -164,7 +164,7 @@ index cc199c2..058bbcb 100644
      MonitorState,
      backend_name,
      expire_due_monitors,
-@@ -1169,7 +1171,9 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
+@@ -1231,7 +1233,9 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
               known_state: dict[str, MonitorState] | None = None,
               carry: dict[str, MonitorState] | None = None,
               dry_run: bool = False, align_before: datetime | None = None,
@@ -175,7 +175,7 @@ index cc199c2..058bbcb 100644
      """Check every monitor that is due (see :func:`_run_once`).
  
      A segment passes ``align_before`` to use exact due times and allow a
-@@ -1186,10 +1190,16 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
+@@ -1248,10 +1252,16 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
      reached anyway is refused rather than performed. A later real run sees
      the store exactly as it was, and alerts exactly as it would have.
      """
@@ -193,7 +193,7 @@ index cc199c2..058bbcb 100644
      with readonly.read_only():
          return _run_once(at=at, force=force, monitor_id=monitor_id, mirror=False,
                           notifier=_no_mail_in_a_dry_run, known_state=known_state, carry=None,
-@@ -1200,7 +1210,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1262,7 +1272,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                known_state: dict[str, MonitorState] | None,
                carry: dict[str, MonitorState] | None, dry_run: bool,
                align_before: datetime | None = None,
@@ -203,7 +203,7 @@ index cc199c2..058bbcb 100644
      """Check every monitor that is due. This is what the workflow calls.
  
      ``mirror`` is False by default because inside Actions the workflow makes
-@@ -1257,6 +1268,17 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1319,6 +1330,17 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
          # a monitor past its end time is not running either way.
          stored, newly_expired = load_monitors_for_checking(), []
          report.would_expire = [m.id for m in stored if m.status.is_running and m.is_expired(at)]
@@ -221,7 +221,7 @@ index cc199c2..058bbcb 100644
      else:
          stored = None if force or monitor_id or carry else _unchanged_monitors(
              known_active, known_state, at, exact=align_before is not None)
-@@ -1272,6 +1294,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1337,6 +1359,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
      # owner's verified account address, enforces the intervals, the end-date
      # cap, admin-only features and the active-monitor limit, and refuses
      # anything malformed — whatever the document, the rules or the app said.
@@ -229,7 +229,7 @@ index cc199c2..058bbcb 100644
      # Pin each watch's identity as stored *before* the policy normalizes it in
      # memory: the store is compared with what it held, never with the
      # normalized copy (which would look "changed" on every attempt).
-@@ -1283,7 +1306,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1348,7 +1371,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
          report.skipped.append(f"{short_id(monitor_ref.id)} (owner not verified yet)")
      for rejected_id in screened.rejected:
          report.skipped.append(f"{short_id(rejected_id)} (refused)")
@@ -238,7 +238,7 @@ index cc199c2..058bbcb 100644
          # The whole list: the JSON store rewrites its file from what it is
          # given, so a subset would drop every other monitor.
          save_monitors(stored, mirror=mirror, changed=screened.clamped)
-@@ -1305,7 +1328,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1370,7 +1393,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
          state = known_state
          report.state_read_skipped = True
      else:
@@ -247,7 +247,7 @@ index cc199c2..058bbcb 100644
          if sweeping or backend_name() != "firestore":
              state = load_state()
          else:
-@@ -1388,12 +1411,58 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1467,12 +1490,58 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
      # ``state.update_monitor_variants`` — so nothing here writes the tick's
      # stale copy of a monitor back over a stop, an expiry change or a
      # deletion made in the app since the tick began.
@@ -307,7 +307,7 @@ index cc199c2..058bbcb 100644
      if report.discovery.withdrawn:
          # Found deleted, stopped, expired or changed in the store while its
          # new events were being saved: not checked, emailed or recorded this
-@@ -1440,6 +1509,20 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1522,6 +1591,20 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
      pace = _pace(running, at) if groups else (reads.REFRESH, reads.RELIED_ON)
      tick = handoff.Tick() if not dry_run and any(g.movie.platform == "bookmyshow" for g in groups) else None
      for group in groups:
@@ -328,7 +328,7 @@ index cc199c2..058bbcb 100644
          if group.shared:
              print(f"[checker] one read for {len(group.monitors)} monitors "
                    f"({len(group.subscribers)} account(s)) — {group.key.label}")
-@@ -1514,6 +1597,18 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1601,6 +1684,18 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
              # bookkeeping — is this monitor's problem this tick, and the
              # next monitor is still checked.
              try:
@@ -347,7 +347,7 @@ index cc199c2..058bbcb 100644
                  if _check_one(monitor, listing, state, report, at=at, mirror=mirror,
                                notifier=notifier, carry=carry, dry_run=dry_run, read=read,
                                defer_validation=defer_validation, whole=not group.narrowed,
-@@ -1526,7 +1621,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1614,7 +1709,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                  print(f"::warning::monitor {short_id(monitor.id)} could not be processed this tick "
                        f"({type(exc).__name__}); the others continue", flush=True)
  
@@ -357,12 +357,12 @@ index cc199c2..058bbcb 100644
          try:
              save_state(state, mirror=mirror, missing=report.gone, rejected=refused)
 diff --git a/monitor/discovery.py b/monitor/discovery.py
-index a32090f..096d8f5 100644
+index 10c780e..eacdd9e 100644
 --- a/monitor/discovery.py
 +++ b/monitor/discovery.py
 @@ -86,7 +86,7 @@ import os
  from config.timezone import now_ist, parse_iso, to_iso
- from monitor import handoff, policy
+ from monitor import handoff, metrics, policy
  from monitor.models import Availability, Monitor, MovieRef, normalise_format
 -from monitor.state import DUE_TOLERANCE_SECONDS, MonitorState, update_monitor_variants
 +from monitor.state import DUE_TOLERANCE_SECONDS, MonitorState, VariantUpdate, update_monitor_variants
@@ -395,7 +395,7 @@ index a32090f..096d8f5 100644
          platform, _, slug = region_key.partition(":")
          ttl = DISCOVERY_TTL
          if region_key in fast:
-@@ -755,7 +758,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
+@@ -760,7 +763,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                      dirty = True
                  _RELIST.discard(region_key)
      if dirty:
@@ -447,7 +447,7 @@ index 275e381..10deedf 100644
  
  
 diff --git a/monitor/state.py b/monitor/state.py
-index 7b9b6d7..75a0505 100644
+index 32c1949..93e08a4 100644
 --- a/monitor/state.py
 +++ b/monitor/state.py
 @@ -118,6 +118,7 @@ ScopeProvider = Callable[[], "Scope | None"]
@@ -519,10 +519,10 @@ index 7b9b6d7..75a0505 100644
      """The worker's read: on Firestore, only ACTIVE monitors (see the store);
      on JSON, the file. Never cached — the worker has no session to cache in,
 diff --git a/notifications/email.py b/notifications/email.py
-index 26eab12..0bb3fcd 100644
+index 73b32dc..f1f2960 100644
 --- a/notifications/email.py
 +++ b/notifications/email.py
-@@ -327,12 +327,7 @@ def send_email(to: str, subject: str, html: str, text: str, *,
+@@ -328,12 +328,7 @@ def send_email(to: str, subject: str, html: str, text: str, *,
          raise NotificationError(str(exc)) from None
  
      address, password = _usable_credentials()
@@ -535,8 +535,8 @@ index 26eab12..0bb3fcd 100644
 +    msg = _message(address, to, subject, html, text)
  
      _over_either_port(msg, address, password, before_submit)
-     print(f"[email] sent '{subject}' to {_mask(to)}")
-@@ -375,6 +370,64 @@ def verify_login() -> str:
+     # Who it went to and what for is nobody's business in a public log.
+@@ -377,6 +372,64 @@ def verify_login() -> str:
      return _over_either_port(None, address, password)
  
  

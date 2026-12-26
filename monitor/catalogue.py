@@ -28,7 +28,7 @@ from typing import Any, Callable
 
 from config.store import load_catalogue, save_catalogue
 from config.timezone import now_ist, parse_iso, to_iso
-from monitor import allowance, handoff, refresh
+from monitor import allowance, handoff, metrics, refresh
 from monitor.models import (
     Availability,
     MovieRef,
@@ -611,14 +611,18 @@ def _overdue(entry: dict[str, Any], at: datetime) -> bool:
 
 def _city(provider, region_slug: str, platform: str, say: Callable[[str], None]) -> tuple[list[MovieRef], dict[str, str]]:
     """The city's films and their dimensions: the list the watches asked for
-    some minutes ago when there is one, else BookMyShow's."""
+    within the hour when there is one, else BookMyShow's."""
     known = handoff.listing(region_slug) if platform == "bookmyshow" else None
     if known is not None:
         at, movies, dimensions = known
+        metrics.add("reused_listing")
         say(f"the city was listed for the watches at {to_iso(at)[11:16]}: not asked again")
         return movies, dimensions
     movies = _list_city(provider, region_slug)
-    return movies, dict(getattr(provider, "base_dimensions", None) or {})
+    dimensions = dict(getattr(provider, "base_dimensions", None) or {})
+    if platform == "bookmyshow":
+        handoff.keep_listing(region_slug, movies, dimensions, now_ist())
+    return movies, dimensions
 
 
 def _list_city(provider, region_slug: str) -> list[MovieRef]:
@@ -683,7 +687,10 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
 def _sync_region(region_slug: str, platform: str, provider, started: datetime, budget: int | None,
                  cooldown_until: datetime | None, turn: datetime | None, *, mirror: bool, detail_limit: int,
                  detail: bool, budgeted: bool, say: Callable[[str], None]) -> dict[str, Any]:
-    room = allowance.room_for_sync(started) if budget and platform == "bookmyshow" else None
+    # In its turn it takes room as it comes, one request at a time. Waiting for
+    # six at once spent most of the turn: beside many watches they never come.
+    room = (allowance.room_for_sync(started, **({"worth": 1} if turn is not None and allowance.TURN_S else {}))
+            if budget and platform == "bookmyshow" else None)
     if room:
         room -= 1                                    # the city listing is one of the requests
     reserved = allowance.CAP - room if room is not None else None
@@ -954,7 +961,10 @@ def _sync_region(region_slug: str, platform: str, provider, started: datetime, b
         f"deferred {deferred + waiting}, overdue {overdue}"
         + (", rate limited by BookMyShow" if throttled else "")
         + (", held by the shared gate" if held is not None and not throttled else ""))
-    extra = {**(extra or {}), "outcome": "complete" if complete else "incomplete"}
+    load = allowance.planned(finished) if platform == "bookmyshow" else None
+    extra = {**(extra or {}), "outcome": "complete" if complete else "incomplete",
+             **({"watch_requests_per_hour": load} if load is not None else {}),
+             **({"requests": metrics.total()} if budgeted and platform == "bookmyshow" else {})}
     _record_sync(region_slug, status, message, movie_count=len(entries), mirror=mirror, platform=platform,
                  extra=extra)
     return {
@@ -1016,21 +1026,20 @@ def _sound_row(entry: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-#: What the watches read is written for the pages between two syncs when it
-#: is so much newer than what they show, or names shows they do not know.
-WORTH_WRITING = timedelta(hours=1)
-
-
 def _take_in(records: dict[str, Any], films: dict[str, MovieRef], region_slug: str, fresh: dict[str, list[Venue]],
              say: Callable[[str], None], done: set[tuple], *, after: datetime | None = None) -> int:
     """Put what the watches were answered (``monitor.handoff``) into the
     films' records, exactly as an answer of the sync's own, each as old as it
-    is. ``done``: those looked at before, each only once. Returns how many
-    event-and-date reads that made newer."""
+    is, and only what the sync would have asked for itself by now. The file is
+    public: films whose times are always minutes old would tell which ones
+    somebody watches. ``done``: those looked at before, each only once.
+    Returns how many reads were taken in."""
     from platforms.bookmyshow import BookMyShowProvider
 
     owner = {code: (movie_id, label) for movie_id, movie in films.items() for code, label in refresh.events_of(movie)}
-    reader, taken = BookMyShowProvider(session=object()), 0
+    reader, taken, now = BookMyShowProvider(session=object()), 0, now_ist()
+    due = {movie_id: {(p.event, p.date) for p in refresh.due(records[movie_id], movie, now)}
+           for movie_id, movie in films.items() if movie_id in records}
     for at, event, date, payload in handoff.kept(region_slug, after):
         movie_id, label = owner.get(event, ("", ""))
         rec = records.get(movie_id)
@@ -1046,22 +1055,25 @@ def _take_in(records: dict[str, Any], films: dict[str, MovieRef], region_slug: s
             seen.append(parse_iso(about.get("at")))        # "not on sale" leaves no part behind
         if any(t is not None and t >= at for t in seen):
             continue
+        if not {(event, date), (event, "")} & due[movie_id] and (date or not any(e == event for e, _ in due[movie_id])):
+            continue
         try:
             snapshot = refresh.named(reader.read_kept(payload, refresh.request_for(films[movie_id], event), at), label)
             answered = refresh.merge(rec, event, date, snapshot, now_ist())
         except Exception as exc:  # noqa: BLE001 - then it is asked for as before
-            say(f"::warning::{event}: an answer the watches read could not be used ({type(exc).__name__})")
+            say(f"::warning::an answer the watches read could not be used ({type(exc).__name__})")
             continue
         fresh.setdefault(movie_id, []).extend(snapshot.venues)
         taken += answered is not None
+        metrics.add("reused_by_sync", int(answered is not None))
     return taken
 
 
 def absorb(region_slug: str, platform: str = "bookmyshow", *, mirror: bool = False,
            say: Callable[[str], None] = lambda text: print(f"[catalogue] {text}", flush=True)) -> int:
-    """Write what the watches read since the last sync for the pages. Sends
-    nothing, and is no sync: the time of the last one stays. Returns how many
-    reads were taken in; 0 when nothing was worth a write."""
+    """Write for the pages what the watches read and a sync would have to ask
+    for by now. Sends nothing, and is no sync: the time of the last one stays.
+    Returns how many reads were taken in; 0 when there was none to write."""
     from explorer import snapshot as explorer_snapshot
 
     data, now, news = explorer_snapshot.load(), now_ist(), False
@@ -1072,7 +1084,7 @@ def absorb(region_slug: str, platform: str = "bookmyshow", *, mirror: bool = Fal
         parts = rec.get("parts") if isinstance(rec, dict) else None
         read = (parts.get(f"{event}{refresh.SEP}{date}") or {}).get("read_at") if isinstance(parts, dict) else None
         known = parse_iso(read) if isinstance(read, str) else None
-        news = news or event in events and bool(date) and (known is None or at - known >= WORTH_WRITING)
+        news = news or event in events and bool(date) and (known is None or now - known >= min(refresh.NEAR))
     if not news:
         return 0
     counts = _RequestCounts(False)
@@ -1250,6 +1262,7 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
                 break
             bad.add(part.movie_id)
             refresh.failed(rec, part, now_ist())
+            metrics.add("failed")
             misses += 1
             if misses >= FAILURES_IN_A_ROW:
                 say(f"  {misses} requests in a row were not answered: the pass stops here instead of asking "
@@ -1287,6 +1300,8 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
     else:
         out.waiting = len(left)
     known = [refresh.coverage(records[m], movie, at) for m, movie in films.items()]
+    if budget:
+        metrics.add("already_fresh", sum(k["parts"] for k in known) - len(still_due) - out.answered)
     out.overdue = sum(bool(k["overdue"]) for k in known)
     out.totals = {
         "parts_total": sum(k["parts"] for k in known),

@@ -40,7 +40,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Callable, Iterable, Iterator
 
-from config import readonly
+from config import publiclog, readonly
 from config.firestore import FirestoreError
 from config.timezone import fmt_time, now_ist
 from monitor.changes import Change, apply_outcome, detect_changes, mark_notified
@@ -48,6 +48,7 @@ from monitor.discovery import DiscoveryReport, discover_siblings, pin_stored_ide
 from monitor import allowance
 from monitor import failure_alerts
 from monitor import handoff
+from monitor import metrics
 from monitor import ratelimit
 from monitor import reads
 from monitor.models import (
@@ -74,6 +75,8 @@ from monitor.state import (
     save_monitors,
     save_state,
 )
+from monitor.models import ANY_FORMAT
+from monitor.state import DUE_TOLERANCE_SECONDS
 from platforms import get_provider, is_enabled, platform_name
 from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound, PlatformRateLimited
 from platforms.request_gate import held_text
@@ -139,6 +142,9 @@ class RunReport:
     budget_deferred: list = field(default_factory=list)
     #: BookMyShow requests this tick's reads were expected to cost.
     budgeted_requests: int = 0
+    #: Fast watches not checked this tick so that the others get whole answers
+    #: (``reads.spacing``). Still due.
+    gave_way: list[str] = field(default_factory=list)
     #: One due monitor held until its matching watch is due. Valid for this tick only.
     alignment_wait: tuple[str, datetime] | None = None
     #: BookMyShow is paused after HTTP 429 until then (``monitor.ratelimit``);
@@ -191,6 +197,19 @@ class RunReport:
             text += (f" DRY-RUN would_email={len(self.would_send)}"
                      f" would_expire={len(self.would_expire)} (nothing sent or written)")
         return text
+
+
+def _watched_names(monitors: Iterable[Monitor]) -> list[tuple[str, str]]:
+    """Every name that would tell a reader of the log what is waited for:
+    film, events, theatres and the dates wanted."""
+    names: list[tuple[str, str]] = []
+    for m in monitors:
+        names += [("film", m.movie.title), *(("event", c) for c in (m.movie.event_code, *m.movie.variant_codes)),
+                  *(("day", d) for d in m.date_codes)]
+        for t in m.targets:
+            names += [("theatre", t.venue_name), ("theatre", t.venue_name.split(":")[0]), ("theatre", t.venue_code),
+                      *([("format", t.fmt)] if t.fmt and t.fmt != ANY_FORMAT else [])]
+    return names
 
 
 def short_id(monitor_id: str) -> str:
@@ -615,7 +634,8 @@ def reads_per_venue(platform: str) -> bool:
         return False
 
 
-def outcome_for(monitor: Monitor, listing: Listing, *, at: datetime | None = None) -> CheckOutcome:
+def outcome_for(monitor: Monitor, listing: Listing, *, at: datetime | None = None,
+                rests_on: datetime | None = None) -> CheckOutcome:
     """Evaluate one monitor's targets against a listing already read.
 
     Pure with respect to the network: every monitor sharing a listing is
@@ -635,22 +655,27 @@ def outcome_for(monitor: Monitor, listing: Listing, *, at: datetime | None = Non
         # as a successful check that learned nothing.
         return CheckOutcome(monitor.id, at, ok=False, error=describe_failures(missing),
                             blocked=all(f.blocked for f in missing), partial=True)
-    return CheckOutcome(monitor.id, at, ok=True, results=results, partial=bool(missing))
+    return CheckOutcome(monitor.id, at, ok=True, results=results, partial=bool(missing), rests_on=rests_on)
 
 
 def _choose(group, seen, running: list[Monitor], state: dict[str, MonitorState], at: datetime, everything: bool,
-            have: reads.Have = lambda _e, _d: False, pace: tuple[timedelta, timedelta] | None = None):
+            have: reads.Have = lambda _e, _d: False, pace: tuple[timedelta, timedelta] | None = None,
+            slower: timedelta = timedelta(0), answered_for: bool = False):
     """``reads.choose`` with the room there is now. It only saves requests: if
     it cannot decide, the whole family is read, when that fits."""
     def extra(kept: int) -> int:
-        ahead = reads.ahead(running, state, at, seen, resolve=with_current_variants, begun=[m.id for m in group.monitors])
+        if answered_for:
+            return 0
+        ahead = reads.ahead(running, state, at, seen, resolve=with_current_variants, begun=[m.id for m in group.monitors],
+                            slower=slower)
         return allowance.extra([(at, reads.least(group, seen, have)), *ahead], at, kept=kept)
 
     try:
         refresh, relied = pace or (reads.REFRESH, reads.RELIED_ON)
         waiting = reads.others_waiting(group, running, seen, at, refresh=refresh, resolve=with_current_variants)
         return reads.choose(group, seen, at, extra=extra, refresh=refresh, waiting=waiting, everything=everything,
-                            have=have, relied=relied)
+                            have=have, relied=relied, again=reads.due_again(running, seen, at, relied,
+                                                                                    resolve=with_current_variants))
     except Exception as exc:  # noqa: BLE001 - never worth a check
         print(f"::warning::{group.key.label}: reading every event ({type(exc).__name__})", flush=True)
         return group
@@ -677,6 +702,35 @@ def _answers_shared(platform: str, tick: handoff.Tick | None) -> Iterator[None]:
         _tick = None
 
 
+def _waited_long(group, state: dict[str, MonitorState], at: datetime) -> bool:
+    """Is a check of this group late by an interval of its own, or was it
+    never made? Before, small ones may pass: they take little, and a large
+    one would hold them all up for minutes although there is room for them."""
+    for m in group.monitors:
+        last = getattr(state.get(m.id), "last_check_at", None)
+        if last is None or at - last >= 2 * timedelta(minutes=m.interval_minutes):
+            return True
+    return False
+
+
+def _count_answers(group, listing: Listing) -> None:
+    """For the owner (``monitor.metrics``)."""
+    whole = (group.whole or group).key.request_count
+    metrics.add("already_fresh", whole - group.key.request_count)
+    if listing is None or listing.refused:
+        return
+    metrics.add("failed", len(listing.snapshot.failures) if listing.ok else 1)
+
+
+def _covers(before, group) -> bool:
+    """Was a read of the same film made in this tick for all these dates? It
+    chose which other events to add, and they are this group's as well
+    (``handoff.Tick``). Choosing others here would be paid for twice."""
+    a, b = (before.whole or before).key, (group.whole or group).key
+    return (a.region_slug, a.event_code) == (b.region_slug, b.event_code) and bool(b.date_codes) and (
+        set(a.date_codes) >= set(b.date_codes))
+
+
 def _room_for_listing(running: list[Monitor], due: list[Monitor], at: datetime) -> bool:
     """Does a city listing leave the checks due now the requests they cannot
     do without? They come first (``discovery.RELIST_AT_LATEST`` bounds that)."""
@@ -690,6 +744,14 @@ def _room_for_listing(running: list[Monitor], due: list[Monitor], at: datetime) 
 
 #: "Listed", whatever could be bought there.
 _LISTED = frozenset({Availability.SHOW_NOT_AVAILABLE, Availability.SOLD_OUT, Availability.NOT_BOOKABLE})
+
+
+def _spacing(running: list[Monitor], at: datetime) -> timedelta:
+    try:
+        return reads.spacing(running, at, resolve=with_current_variants)
+    except Exception as exc:  # noqa: BLE001 - never worth a check
+        print(f"::warning::the watches' spacing could not be worked out ({type(exc).__name__})", flush=True)
+        return timedelta(0)
 
 
 def _pace(running: list[Monitor], at: datetime) -> tuple[timedelta, timedelta]:
@@ -1267,6 +1329,9 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         stored, newly_expired = expire_due_monitors(stored, at=at, mirror=mirror)
     report.expired = [m.id for m in newly_expired]
 
+    # Nothing printed from here on names what is watched: the log is public.
+    publiclog.protect(_watched_names(stored))
+
     # The worker is a security boundary of its own: a stored monitor is
     # data, not an instruction. ``monitor.policy`` binds each alert to its
     # owner's verified account address, enforces the intervals, the end-date
@@ -1356,6 +1421,19 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         if report.alignment_wait:
             due.clear()
 
+    # Too much is watched for everybody's whole answer: a watch faster than
+    # five minutes gives way (``reads.spacing``). It stays due, as set.
+    slower = _spacing(running, at)
+    if slower and not force and not monitor_id:
+        for monitor in list(due):
+            last = state[monitor.id].last_check_at
+            if (monitor.movie.platform == "bookmyshow" and last is not None and last <= at
+                    and timedelta(minutes=monitor.interval_minutes) < slower
+                    and at - last < slower - timedelta(seconds=DUE_TOLERANCE_SECONDS)):
+                due.remove(monitor)
+                naturally_due.discard(monitor.id)
+                report.gave_way.append(monitor.id)
+
     # BookMyShow answered 429 recently (this worker or another): no request
     # to it at all until the shared pause ends (``monitor.ratelimit``) — not
     # the city listing (discovery) and not a showtimes read (below). The
@@ -1367,7 +1445,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     if not dry_run:
         # When these monitors' next checks fall due and what they take of the
         # shared request allowance; the catalogue sync may use only the rest.
-        allowance.expect(lambda seen: reads.ahead(watched, state, at, seen, resolve=with_current_variants), at)
+        allowance.expect(lambda seen: reads.ahead(watched, state, at, seen, resolve=with_current_variants,
+                                                  slower=slower), at)
     if any(m.movie.platform == "bookmyshow" for m in due):
         gate = ratelimit.install(clock=lambda: _decision_time(at))
         # The tick's permit: a write to the shared cooldown (a store that
@@ -1429,6 +1508,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             report.skipped.append(f"{short_id(monitor.id)} (waiting for the next tick: request budget)")
         elif report.alignment_wait and monitor.id == report.alignment_wait[0]:
             report.skipped.append(f"{short_id(monitor.id)} (waiting for a matching due check)")
+        elif monitor.id in report.gave_way:
+            report.skipped.append(f"{short_id(monitor.id)} (gives way: too much is watched)")
         elif monitor.id not in checked_ids and (not monitor_id or monitor.id == monitor_id):
             report.skipped.append(f"{short_id(monitor.id)} (not due)")
     report.sharing = describe(groups)
@@ -1437,6 +1518,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         print(f"[checker] sharing: {report.sharing.summary()}")
 
     queued = False
+    read_before: list = []
     pace = _pace(running, at) if groups else (reads.REFRESH, reads.RELIED_ON)
     tick = handoff.Tick() if not dry_run and any(g.movie.platform == "bookmyshow" for g in groups) else None
     for group in groups:
@@ -1463,13 +1545,15 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             have = _have(tick, group)
             room, need = allowance.left(at), reads.least(group, seen, have)
             if room is not None and (room < need or queued):
-                # No room for this check yet. It stays due, and those that
-                # have waited less do not overtake it. (One that needs more
+                # No room for this check yet. It stays due. A smaller one may go
+                # first, until this one is late by its whole interval: then
+                # nobody overtakes it. (One that needs more
                 # than may ever be sent at once can never be made:
                 # ``reads.too_large`` says so on the pages.)
                 possible = need <= allowance.CAP
-                queued = queued or possible
+                queued = queued or possible and _waited_long(group, state, at)
                 why = f"needs {need} requests, room for {room} now"
+                metrics.add("deferred", need)
                 print(f"[checker] {group.key.label}: {why}", flush=True)
                 if possible:
                     report.rate_limited_until = report.rate_limited_until or max(
@@ -1477,7 +1561,9 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                 for monitor in group.monitors:
                     report.skipped.append(f"{short_id(monitor.id)} ({why}; still due)")
                 continue
-            group = _choose(group, seen, running, state, at, force or bool(monitor_id), have, pace)
+            group = _choose(group, seen, running, state, at, force or bool(monitor_id), have, pace, slower,
+                            any(_covers(g, group) for g in read_before))
+            read_before.append(group)
         with allowance.counted_at(at):
             if reads_per_venue(group.movie.platform):
                 listing = fetch_listing(group.movie, group.date_codes, venue_codes=group.venue_codes)
@@ -1501,6 +1587,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             pause, pause_reason = held if held is not None else (
                 _decision_time(at) + ratelimit.BASE_COOLDOWN, "HTTP 429")
             report.rate_limited_until = pause
+        _count_answers(group, listing)
         report.fetches += 1
         report.budgeted_requests += group.key.request_count
         if not group.narrowed:
@@ -1517,7 +1604,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                 if _check_one(monitor, listing, state, report, at=at, mirror=mirror,
                               notifier=notifier, carry=carry, dry_run=dry_run, read=read,
                               defer_validation=defer_validation, whole=not group.narrowed,
-                              venues=(record or {}).get("venues", ())):
+                              venues=(record or {}).get("venues", ()),
+                              rests_on=reads.rests_on(group, record)):
                     dirty = True
             except Exception as exc:  # noqa: BLE001 - isolate, report, move on
                 dirty = True
@@ -1547,6 +1635,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     report.monitors = monitors
     report.state = state
     print(f"[checker] {report.summary()}")
+    metrics.flush()
     return report
 
 
@@ -1554,7 +1643,7 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
                report: RunReport, *, at: datetime, mirror: bool, notifier,
                carry: dict[str, MonitorState] | None, dry_run: bool = False,
                read: frozenset[str] = frozenset(), defer_validation: bool = False,
-               whole: bool = True, venues: Iterable[str] = ()) -> bool:
+               whole: bool = True, venues: Iterable[str] = (), rests_on: datetime | None = None) -> bool:
     """Evaluate one monitor against a listing already read, alert on what
     changed and record it. Returns True when its state record changed.
 
@@ -1569,7 +1658,8 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
     unread = [f.message for f in listing.snapshot.failures_for(monitor.date_codes)] if listing.ok else []
     alerting_failures = (not dry_run and failure_alerts.watched(monitor)
                          and not (unread and set(unread) == {reads.UNREAD}))
-    outcome = outcome_for(monitor, listing, at=at)
+    outcome = outcome_for(monitor, listing, at=at, **({"rests_on": rests_on} if rests_on is not None else {}))
+    metrics.add("partial", int(outcome.partial))
     if not whole:
         _keep_theatre_seen(outcome, ms, venues, monitor)
     # The app may have changed the watch or removed an event during the read.

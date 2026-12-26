@@ -81,7 +81,7 @@ def test_a_live_target_gets_the_emails_booking_link_and_nothing_else_does(make_m
     assert 'href="https://in.bookmyshow.com/buytickets/show-1"' in body
     assert body.count('class="tr-chip"') == 2
     # the not-yet-released theatre shows a state, never a broken button
-    assert "No booking link yet" in body
+    assert "No tickets seen: as of" in body and "emailed when a check finds some" in body
     assert body.count("BOOK ON BOOKMYSHOW") == 1
 
 

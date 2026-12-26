@@ -378,6 +378,17 @@ def live_ticketing_calls(no_live_ticketing):
 
 
 @pytest.fixture(autouse=True)
+def plain_output():
+    """What one test hides from its log (``config.publiclog``) ends with it."""
+    from config import publiclog
+    from monitor import metrics
+
+    metrics.reset()
+    yield
+    publiclog.reset()
+
+
+@pytest.fixture(autouse=True)
 def no_retry_waits(monkeypatch):
     """A retried Firestore call or handover waits between attempts. In the
     suite those waits are recorded, never slept: ``retry_waits`` is every

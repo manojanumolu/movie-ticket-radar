@@ -19,6 +19,7 @@ one is, a check may report tickets but never "not available"
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Callable, Iterable, Mapping, Sequence
@@ -36,13 +37,19 @@ RELIED_ON = timedelta(hours=1)
 #: With five films an hour took every request: the catalogue went blank, or
 #: checks could not be completed (:func:`pace`). The pages say how long it is.
 RELIED_ON_AT_MOST = timedelta(minutes=90)
-#: An event is read again this long before its last read stops counting. All
-#: of a film's events are read at once in the beginning; without this they ran
-#: out at once too, and the checks were incomplete until each had its turn.
-#: Shorter while there is room: then the catalogue makes better use of it.
-AHEAD_OF_TIME, AHEAD_UNDER_LOAD = timedelta(minutes=25), timedelta(minutes=30)
+#: The reads of all films' other events are spread over the time they count
+#: for, less this (:func:`due_again`). All are read at once in the beginning;
+#: they would run out at once too, and each would wait for its turn.
+MARGIN = timedelta(minutes=10)
+#: Room is kept for an older read of this many requests (an event on as many
+#: dates) although it is not there yet. Single ones took each request that
+#: came free, and a watch on two dates went for hours without a whole answer.
+WAITED_FOR = 3
 #: Requests of every 30 minutes the catalogue is to have even then.
 CATALOGUE_SHARE = 2
+#: Under load a watch faster than this gives way, down to this and no further
+#: (:func:`spacing`). Nobody's interval of five minutes or more ever does.
+FAST = timedelta(minutes=5)
 #: Why an event this check left out counts as unread (``ReadFailure.message``).
 UNREAD = "not read yet"
 
@@ -80,13 +87,19 @@ def _held(record: Mapping, targets: Iterable[TheatreTarget]) -> set[str]:
 
 
 def home(group: SharedFetch, record: Mapping) -> list[str]:
-    """The events every check of this group reads."""
+    """The events every check of this group reads: those that listed a watched
+    screen, and those named after one; else the film's own. When more is
+    watched than there is room for (``tight``, from :func:`learn`), one that is
+    only named is left to the others once the screen was listed elsewhere: the
+    two doubled what that watch cost, for as long as it ran."""
     labels = _labels(group.movie)
     alive = [c for c in labels if c not in record.get("gone", ())]
-    held = _held(record, _targets(group))
-    named = {c for c in alive for t in _targets(group)
-             if labels[c] and t.fmt.strip() and t.fmt != ANY_FORMAT and t.matches_format(labels[c])}
-    return [c for c in alive if c in held or c in named] or alive[:1] or list(labels)[:1]
+    wanted: set[str] = set()
+    for t in _targets(group):
+        held = _held(record, [t]).intersection(alive)
+        named = {c for c in alive if labels[c] and t.fmt.strip() and t.fmt != ANY_FORMAT and t.matches_format(labels[c])}
+        wanted |= held if held and record.get("tight") else held | named
+    return [c for c in alive if c in wanted] or alive[:1] or list(labels)[:1]
 
 
 def _read_since(record: Mapping, at: datetime, age: timedelta) -> set[str]:
@@ -101,7 +114,7 @@ def _unread(group: SharedFetch, record: Mapping, at: datetime, relied: timedelta
 def choose(group: SharedFetch, seen: Mapping[str, Mapping] | None, at: datetime, *,
            extra: Callable[[int], int] = lambda _kept: CAP, refresh: timedelta = REFRESH,
            waiting: Sequence[tuple[str, int]] = (), everything: bool = False, have: Have = lambda _e, _d: False,
-           relied: timedelta = RELIED_ON) -> SharedFetch:
+           relied: timedelta = RELIED_ON, again: Iterable[tuple[str, str, str]] = ()) -> SharedFetch:
     """The group with the events this check reads. ``extra(kept)``: requests
     that may be sent now beyond the :func:`home` events, leaving ``kept`` to
     the catalogue; events not read at all come before that. ``refresh``:
@@ -109,18 +122,22 @@ def choose(group: SharedFetch, seen: Mapping[str, Mapping] | None, at: datetime,
     those unread for longer keep their room. ``everything``: a check somebody
     asked for reads the whole film, as far as it fits. ``have``: is this event
     on this date answered already in this tick, for another watch? Then it
-    costs nothing, and is always taken."""
+    costs nothing, and is always taken. ``again``: :func:`due_again`."""
     if group.movie.platform != "bookmyshow" or group.whole is not None or (seen is None and everything):
         return group
     record = (seen or {}).get(film_key(group), {})
     labels, always = _labels(group.movie), home(group, record)
     read = record.get("read", {})
+
     def oldest(codes: Iterable[str], *but: Iterable[str]) -> list[str]:
-        out = {*always, *record.get("gone", ())}.union(*but)
-        return sorted((c for c in codes if c not in out), key=lambda c: read.get(c, ""))
-    unread = oldest(_unread(group, record, at, relied))
-    ahead_of = AHEAD_UNDER_LOAD if relied > RELIED_ON else AHEAD_OF_TIME
-    soon = oldest(_unread(group, record, at, relied - ahead_of), unread)
+        codes, out = set(codes), {*always, *record.get("gone", ())}.union(*but)
+        return sorted((c for c in labels if c in codes and c not in out), key=lambda c: read.get(c, ""))
+    # Whose turn it is comes no earlier than it must. While there is room it
+    # may still let the sync go first; under load nothing would be left later.
+    turn = {code for region, code, _date in again if region == group.key.region_slug}.intersection(labels)
+    unread = oldest({*_unread(group, record, at, relied if relied > RELIED_ON else relied - MARGIN / 2),
+                     *(turn if relied > RELIED_ON else ())})
+    soon = oldest(turn, unread)
     recent = set() if everything else _read_since(record, at, refresh)
     stale = oldest(labels, unread, soon, recent)
     price = {c: sum(not have(c, d) for d in group.key.date_codes or ("",)) for c in labels}
@@ -132,7 +149,7 @@ def choose(group: SharedFetch, seen: Mapping[str, Mapping] | None, at: datetime,
         for code in codes:
             if not price[code]:
                 continue
-            before = sum(n for when, n in waiting if when < read.get(code, "") and n <= room)
+            before = sum(n for when, n in waiting if when < read.get(code, "") and n <= max(room, WAITED_FOR))
             taken += price[code]
             if taken > most or before + taken > room:
                 break
@@ -149,6 +166,57 @@ def choose(group: SharedFetch, seen: Mapping[str, Mapping] | None, at: datetime,
     lead, *others = [c for c in labels if c in codes]
     small = replace(group.movie, event_code=lead, variants=tuple((c, labels[c]) for c in others))
     return replace(group, movie=small, key=fetch_identity(small, group.date_codes), narrowed=True, whole=group)
+
+
+def due_again(running: Iterable[Monitor], seen: Mapping[str, Mapping] | None, at: datetime, relied: timedelta, *,
+              resolve: Resolve | None = None) -> list[tuple[str, str, str]]:
+    """``(region, event, date)`` of the other events, of all running films,
+    whose turn to be read again it is: as many of the oldest as must be read
+    now for none to run out later, when they are read one by one at an even
+    pace. Reading them earlier only costs requests."""
+    last: dict[tuple[str, str, str], datetime] = {}
+    for group in group_for_fetch([m for m in running if m.movie.platform == "bookmyshow"], resolve=resolve):
+        record = (seen or {}).get(film_key(group), {})
+        done, always = record.get("read", {}), {*home(group, record), *record.get("gone", ())}
+        for code in _labels(group.movie):
+            if code not in always and code in done:
+                for date in group.key.date_codes or ("",):
+                    part = (group.key.region_slug, code, date)
+                    last[part] = min(last.get(part, at), datetime.fromisoformat(done[code]))
+    queue = sorted(last, key=lambda part: (last[part], part))
+    if not queue:
+        return []
+    each = (relied - MARGIN) / len(queue)
+    late = max((each * (i + 1) - (last[part] + relied - MARGIN / 2 - at)) / each for i, part in enumerate(queue))
+    return queue[:max(0, math.ceil(late))]
+
+
+def spacing(running: Iterable[Monitor], at: datetime, *, resolve: Resolve | None = None) -> timedelta:
+    """The least time between two checks of a watch faster than :data:`FAST`.
+    Zero while everything fits. When it does not, one watch at two minutes
+    takes 15 of every 36 requests, and the others of all films get no whole
+    answer: then it is checked just so much less often that they do. Its
+    interval stays as set, and the pages say what it gets."""
+    running = [replace(m, monitor_until=at + 2 * HORIZON) for m in running if m.movie.platform == "bookmyshow"]
+    fast = [m for m in running if timedelta(minutes=m.interval_minutes) < FAST]
+    if not fast:
+        return timedelta(0)
+    rest = _rest(group_for_fetch(running, resolve=resolve)) * (HORIZON / (RELIED_ON_AT_MOST - MARGIN))
+    room = dict(LIMITS)[HORIZON] - 1 - CATALOGUE_SHARE - rest
+    step = min(timedelta(minutes=m.interval_minutes) for m in fast)
+    slower = timedelta(0)
+    while sum(n for _, n in _checks(running, {}, at, None, resolve, set(), slower)[0]) > room:
+        slower = max(slower, step) + timedelta(seconds=30)
+        if slower >= FAST:
+            return FAST
+    return slower
+
+
+def _rest(groups: Iterable[SharedFetch]) -> int:
+    """How many other events, date by date, all these films have."""
+    groups = list(groups)
+    every = {(g.key.region_slug, c, d) for g in groups for c in _labels(g.movie) for d in g.key.date_codes or ("",)}
+    return len(every - {(g.key.region_slug, *part) for g in groups for part in _home_parts(g, None)})
 
 
 def others_waiting(group: SharedFetch, running: Iterable[Monitor], seen: Mapping[str, Mapping] | None, at: datetime, *,
@@ -203,7 +271,7 @@ def learn(group: SharedFetch, snapshot: Snapshot | None, seen: Mapping[str, Mapp
     whole = group.whole or group
     if whole.movie.platform != "bookmyshow" or (seen is None and group.whole is None):
         return snapshot, None
-    seen = seen or {}
+    seen_before, seen = seen is not None, seen or {}
     labels, record = _labels(whole.movie), seen.get(film_key(group), {})
     asked = set(_labels(group.movie))
     if snapshot is None:
@@ -219,7 +287,9 @@ def learn(group: SharedFetch, snapshot: Snapshot | None, seen: Mapping[str, Mapp
 
     from platforms.bookmyshow import clean_format
 
-    answered = asked - {f.event_code for f in snapshot.failures}
+    # Not found once: asked again, and until then not known. Twice: gone.
+    slips = {c for c in snapshot.missing if c not in record.get("missing", ())} if seen_before else set()
+    answered = asked - {f.event_code for f in snapshot.failures} - slips
     listed: dict[str, set] = {c: set() for c in answered}
     names = {c: clean_format(labels.get(c, "")) for c in answered}
     for s in snapshot.showtimes:
@@ -237,7 +307,8 @@ def learn(group: SharedFetch, snapshot: Snapshot | None, seen: Mapping[str, Mapp
         read = {}
     read.update(dict.fromkeys(answered, at.isoformat()))
     record = {"read": read, "held": held, "gone": record.get("gone", []),
-              "missing": sorted(set(record.get("missing", ())) - answered),
+              "missing": sorted((set(record.get("missing", ())) | slips) - answered),
+              **({"tight": True} if relied > RELIED_ON else {}),
               "venues": sorted({*record.get("venues", ()), *(v.code for v in snapshot.venues)})}
     # An event that was only looked at again, and did not answer, is still
     # known from its last read. (A 429 or a refusal stays: it stops everything.)
@@ -245,19 +316,30 @@ def learn(group: SharedFetch, snapshot: Snapshot | None, seen: Mapping[str, Mapp
             or f.event_code not in known]
     if len(kept) < len(snapshot.failures):
         snapshot = replace(snapshot, failures=kept)
-    failures = [ReadFailure(c, d, UNREAD, label=labels[c]) for c in _unread(whole, record, at, relied) if c not in asked
+    failures = [ReadFailure(c, d, UNREAD, label=labels[c]) for c in _unread(whole, record, at, relied)
+                if c not in asked or c in slips
                 for d in whole.date_codes or [""]]
     return (replace(snapshot, failures=[*snapshot.failures, *failures]) if failures else snapshot), record
 
 
+def rests_on(group: SharedFetch, record: Mapping | None) -> datetime | None:
+    """The oldest read, of a version this check did not ask, that a "not
+    available" of it rests on. None: the check asked them all."""
+    asked, read = set(_labels(group.movie)), (record or {}).get("read", {})
+    others = [read[c] for c in _labels((group.whole or group).movie) if c not in asked and c in read]
+    return min(map(datetime.fromisoformat, others), default=None)
+
+
 # ── what the running monitors need ────────────────────────────────────────
 def ahead(monitors: Sequence[Monitor], state: Mapping, at: datetime, seen: Mapping[str, Mapping] | None = None, *,
-          resolve: Resolve | None = None, begun: Iterable[str] = ()) -> list[tuple[datetime, int]]:
+          resolve: Resolve | None = None, begun: Iterable[str] = (),
+          slower: timedelta = timedelta(0)) -> list[tuple[datetime, int]]:
     """``(when, requests)`` of the monitors' checks from ``at`` on, over
     ``allowance.HORIZON``. Monitors of one listing due at the same moment
     share a read. ``begun``: monitors whose check at ``at`` is being made.
-    The city listings that go with the checks are in it (:func:`_listings`)."""
-    out, looks = _checks(monitors, state, at, seen, resolve, set(begun))
+    The city listings that go with the checks are in it (:func:`_listings`).
+    ``slower``: :func:`spacing`."""
+    out, looks = _checks(monitors, state, at, seen, resolve, set(begun), slower)
     every = list_every(monitors, at, resolve=resolve) if looks else DISCOVERY_TTL
     for city in looks.values():
         out += _listings(city, at if begun else None, every)
@@ -265,7 +347,8 @@ def ahead(monitors: Sequence[Monitor], state: Mapping, at: datetime, seen: Mappi
 
 
 def _checks(monitors: Sequence[Monitor], state: Mapping, at: datetime, seen: Mapping[str, Mapping] | None,
-            resolve: Resolve | None, begun: set[str]) -> tuple[list[tuple[datetime, int]], dict]:
+            resolve: Resolve | None, begun: set[str], slower: timedelta = timedelta(0),
+            ) -> tuple[list[tuple[datetime, int]], dict]:
     out: list[tuple[datetime, int]] = []
     looks: dict[str, dict[datetime, bool]] = {}         # city -> {when: for a fast watch}
     asked: dict[datetime, set] = {}                     # watches of one film share the dates they have in common
@@ -275,7 +358,7 @@ def _checks(monitors: Sequence[Monitor], state: Mapping, at: datetime, seen: Map
             continue                            # never begun: nothing is kept for it
         due = set()
         for m in group.monitors:
-            step = timedelta(minutes=max(1, m.interval_minutes))
+            step = max(timedelta(minutes=max(1, m.interval_minutes)), slower)
             last = getattr(state.get(m.id), "last_check_at", None)
             moment = at + step if m.id in begun else at if last is None else max(at, last + step)
             unresolved = needs_discovery(m, state.get(m.id))
@@ -307,7 +390,8 @@ def list_every(monitors: Iterable[Monitor], at: datetime, *, resolve: Resolve | 
                  if least(g, None) <= CAP) * (HORIZON / RELIED_ON)
     room = dict(LIMITS)[HORIZON] - sum(n for _, n in checks) - hourly
     cities = len({m.movie.region_slug for m in monitors})
-    for every, listings, kept in ((EXPEDITED_TTL, 6, KEPT_FOR_SYNC), (DISCOVERY_TTL, 2, 0), (HORIZON, 1, 0)):
+    for every, listings, kept in ((EXPEDITED_TTL, 6, KEPT_FOR_SYNC), (DISCOVERY_TTL, 2, CATALOGUE_SHARE),
+                                  (HORIZON, 1, CATALOGUE_SHARE)):
         if cities * listings + kept <= room:
             return every
     return RELIST_AT_LATEST
@@ -338,11 +422,9 @@ def _load(running: Iterable[Monitor], at: datetime, resolve: Resolve | None) -> 
     checks go (1 or less: they fit), how often what is left lets the other
     events of all their films be read, and how long such a read is relied on."""
     running = [replace(m, monitor_until=at + 2 * HORIZON) for m in running if m.movie.platform == "bookmyshow"]
-    checks = ahead(running, {}, at, resolve=resolve)
+    checks = ahead(running, {}, at, resolve=resolve, slower=spacing(running, at, resolve=resolve))
     over = max(sum(n for t, n in checks if t < at + window) / limit for window, limit in LIMITS)
-    groups = group_for_fetch(running, resolve=resolve)
-    every = {(g.key.region_slug, c, d) for g in groups for c in _labels(g.movie) for d in g.key.date_codes or ("",)}
-    rest = len(every - {(g.key.region_slug, *part) for g in groups for part in _home_parts(g, None)})
+    rest = _rest(group_for_fetch(running, resolve=resolve))
     free = dict(LIMITS)[HORIZON] - sum(n for _, n in checks)
 
     def round_trip(kept: int) -> timedelta:
@@ -375,8 +457,12 @@ def expected_minutes(monitor: Monitor, others: Iterable[Monitor], at: datetime, 
     from what the caller can see: another account's monitors make it longer."""
     if monitor.movie.platform != "bookmyshow":
         return None
-    over, *_ = _load(_beside(monitor, others, at), at, resolve)
-    return None if over <= 1 else max(monitor.interval_minutes + 1, round(monitor.interval_minutes * over))
+    beside = _beside(monitor, others, at)
+    over, *_ = _load(beside, at, resolve)
+    given = max(monitor.interval_minutes, spacing(beside, at, resolve=resolve) / timedelta(minutes=1))
+    if over <= 1 and given <= monitor.interval_minutes:
+        return None
+    return max(monitor.interval_minutes + 1, round(given * max(1.0, over)))
 
 
 def refresh_minutes(monitor: Monitor, others: Iterable[Monitor], at: datetime, *,
@@ -391,5 +477,5 @@ def refresh_minutes(monitor: Monitor, others: Iterable[Monitor], at: datetime, *
     return round(refresh_every(_beside(monitor, others, at), at, resolve=resolve).total_seconds() / 60)
 
 
-__all__ = ["Have", "REFRESH", "RELIED_ON", "RELIED_ON_AT_MOST", "UNREAD", "ahead", "choose", "expected_minutes", "film_key", "home", "learn",
-           "least", "list_every", "others_waiting", "pace", "refresh_every", "refresh_minutes", "too_large"]
+__all__ = ["Have", "REFRESH", "RELIED_ON", "RELIED_ON_AT_MOST", "UNREAD", "ahead", "choose", "due_again", "expected_minutes", "film_key", "home", "learn",
+           "least", "list_every", "others_waiting", "pace", "refresh_every", "refresh_minutes", "rests_on", "spacing", "too_large"]

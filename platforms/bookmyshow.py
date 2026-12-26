@@ -1053,6 +1053,7 @@ class BookMyShowProvider:
         #: would have carried are missing from this snapshot, and the checker
         #: must know that before it reads "not listed" out of what is left.
         failures: list[ReadFailure] = []
+        missing: list[str] = []
         named = False
         #: The first HTTP 429 or refusal of this read: nothing more is requested after it.
         #: Every request it leaves unsent is a failure of the read, so the
@@ -1128,10 +1129,10 @@ class BookMyShowProvider:
                     failures.append(self._failure(code, date_code, exc, label=fallback))
                     continue
                 except PlatformNotFound:
-                    # The one failure that is an answer: an event BookMyShow
-                    # no longer has holds no shows. The read stays complete.
-                    print(f"[bookmyshow] sibling event {code} no longer exists (HTTP 404); "
-                          "it holds no shows", flush=True)
+                    # An answer of a kind: an event BookMyShow does not have
+                    # holds no shows. Once may be a slip (``reads.learn``).
+                    print(f"[bookmyshow] sibling event {code} was not found (HTTP 404)", flush=True)
+                    missing.append(code)
                     continue
                 except PlatformError as exc:
                     failures.append(self._failure(code, date_code, exc, label=fallback))
@@ -1155,6 +1156,7 @@ class BookMyShowProvider:
             closed_dates=[d for d in dedupe(closed) if d not in set(bookable)],
             fetched_at=now_ist(),
             failures=failures,
+            missing=dedupe(missing),
         )
 
     @staticmethod

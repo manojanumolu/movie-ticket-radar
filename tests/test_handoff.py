@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -128,7 +128,7 @@ def world(make_monitor, monkeypatch):
 
         def get(self, _url, headers=None, params=None, timeout=None):
             self.asked.append((params["eventCode"], params["dateCode"]))
-            return FakeResponse(200, build_payload([show(date=params["dateCode"] or TODAY)],
+            return FakeResponse(200, build_payload([show("2330", date=params["dateCode"] or TODAY)],
                                                    bookable_dates=(TODAY, DAY), closed_dates=()))
 
         def fetch(self, movie, dates=None):
@@ -237,13 +237,16 @@ def test_a_partial_read_hands_on_only_what_was_answered(world):
 
 def test_the_city_is_listed_once_for_the_watches_and_the_sync(world, monkeypatch):
     handoff.keep_listing("hyderabad", [world.a, world.b], {world.a.event_code: "2D"}, now_ist())
-    later(monkeypatch, minutes=9)
+    later(monkeypatch, minutes=59)
     catalogue.sync_region("hyderabad", budgeted=True)
     assert world.listed == 0 and {catalogue.movie_from_entry(e) for e in catalogue.list_entries("hyderabad")} == {
         world.a, world.b}
     later(monkeypatch, minutes=2)
     catalogue.sync_region("hyderabad", budgeted=True)
     assert world.listed == 1
+    later(monkeypatch, minutes=2)                              # and the other way round
+    assert handoff.listing("hyderabad", timedelta(minutes=2, seconds=15)) and not handoff.listing(
+        "hyderabad", timedelta(minutes=1))
 
 
 def test_an_empty_listing_is_not_passed_on():
@@ -253,17 +256,21 @@ def test_an_empty_listing_is_not_passed_on():
 
 def test_the_pages_get_what_the_watches_read_without_a_request(world, monkeypatch):
     catalogue.sync_region("hyderabad", budgeted=True)
-    synced = json.loads((suite_data() / "catalogue.json").read_text())["sync"]
-    later(monkeypatch, minutes=30)
-    read_by_a_watch(world, world.a, [TODAY])
-    assert catalogue.absorb("hyderabad") == 0                  # half an hour: no news worth a commit
-    later(monkeypatch, minutes=45)
-    read_by_a_watch(world, world.a, [TODAY])
+    before = parts(world.a)
+    for _ in range(3):                                         # read every five minutes by a watch…
+        later(monkeypatch, minutes=40)
+        read_by_a_watch(world, world.a, [TODAY])
+        assert catalogue.absorb("hyderabad") == 0 and parts(world.a) == before       # …and the public file does not tell
+    catalogue.sync_region("hyderabad", budgeted=True)
+    assert parts(world.a).items() <= before.items()            # nor when the sync writes it (yesterday is dropped)
+    later(monkeypatch, hours=11)                               # next morning: due for a sync as well
+    read_by_a_watch(world, world.a, [DAY])
     seen = now_ist()
     later(monkeypatch, minutes=5)
     world.asked, world.listed = [], 0
+    synced = json.loads((suite_data() / "catalogue.json").read_text())["sync"]
     assert catalogue.absorb("hyderabad") == 1
-    assert parse_iso(parts(world.a)[f"{world.a.event_code}|{TODAY}"]) == seen
+    assert parse_iso(parts(world.a)[f"{world.a.event_code}|{DAY}"]) == seen
     assert world.asked == [] and world.listed == 0
     assert json.loads((suite_data() / "catalogue.json").read_text())["sync"] == synced       # it was no sync
 
@@ -369,22 +376,49 @@ def test_an_event_is_relied_on_an_hour_and_ninety_minutes_only_under_load(at):
     assert reads.pace([one(i) for i in range(5)], at)[1] == reads.RELIED_ON_AT_MOST == timedelta(minutes=90)
 
 
-def test_an_event_is_read_again_before_its_last_read_stops_counting(at):
+def _record(group, at, minutes):
+    """All of the film's events were last read ``minutes`` ago."""
+    return {reads.film_key(group): {"read": {c: (at - timedelta(minutes=minutes)).isoformat()
+                                             for c in (MAIN, *(c for c, _ in NAMES))}}}
+
+
+def test_other_events_are_read_again_one_by_one_before_they_run_out(at):
     """All were read at once in the beginning. They ran out at once, too, and
-    the checks were incomplete until each had had its turn."""
+    the checks were incomplete until each had had its turn. Not earlier than
+    needed either: each such read is one the catalogue does not get."""
     from monitor.sharing import group_for_fetch
 
     watch_ = Monitor(id="a", movie=film(), targets=[ALLU], interval_minutes=5, monitor_until=at + timedelta(days=2),
                      notify_email="w@example.com", owner_uid="u", date_codes=[DAY])
-    group = group_for_fetch([watch_])[0]
+    group, relied = group_for_fetch([watch_])[0], timedelta(minutes=60)
+    due = [len(reads.due_again([watch_], _record(group, at, m), at, relied)) for m in range(0, 61, 5)]
+    assert due[0] == 0 and due[-1] == 6 and due == sorted(due) and max(b - a for a, b in zip(due, due[1:])) == 1
+    # Read one by one as they come due, none ever runs out.
+    seen, oldest = _record(group, at, 0), []
+    record = seen[reads.film_key(group)]["read"]
+    for minute in range(0, 600, 5):
+        now = at + timedelta(minutes=minute)
+        for _region, code, _date in reads.due_again([watch_], seen, now, relied):
+            record[code] = now.isoformat()
+        oldest.append(max((now - datetime.fromisoformat(t)) for c, t in record.items()
+                          if c not in reads.home(group, {})))
+    assert timedelta(minutes=35) <= max(oldest) < relied
 
-    def asked(minutes, left):
-        read = {c: (at - timedelta(minutes=minutes)).isoformat() for c in (MAIN, *(c for c, _ in NAMES))}
-        chosen = reads.choose(group, {reads.film_key(group): {"read": read}}, at, refresh=timedelta(hours=1),
-                              extra=lambda kept: left if kept <= 1 else 0)
-        return len(chosen.movie.variant_codes) + 1
-    assert [asked(m, 2) for m in (30, 40, 59, 61)] == [1, 3, 3, 3]
-    assert asked(40, 0) == 1                                   # it can wait: the sync has its turn
+
+def test_a_fast_watch_gives_way_only_when_the_others_would_get_no_whole_answer(at):
+    def one(i, every, names=()):
+        return Monitor(id=f"m{i}", movie=replace(film((), f"ET0072{i}000"), variants=tuple(
+            (f"ET0072{i}{k:03d}", label) for k, label in enumerate(names, 1))), targets=[ALLU], interval_minutes=every,
+            monitor_until=at + timedelta(days=2), notify_email="w@example.com", owner_uid="u", date_codes=[DAY])
+    many = ["Dolby Cinema 3D", "4DX 3D", "EPIQ", "IMAX 3D", "HDR", "3D"]
+    assert reads.spacing([one(0, 2)], at) == timedelta(0)
+    assert reads.spacing([one(0, 2), one(1, 5, many)], at) == timedelta(0)
+    crowded = [one(0, 2), one(1, 5, many[:1]), one(2, 5, many[:2]), one(3, 10, many[:1]), one(4, 10, many)]
+    assert timedelta(minutes=2) < reads.spacing(crowded, at) <= timedelta(minutes=3)
+    assert reads.spacing([one(i, 5, many) for i in range(9)], at) == timedelta(0)             # five minutes: never
+    assert reads.spacing([one(i, 2, many) for i in range(9)], at) == reads.FAST               # and never beyond them
+    assert reads.expected_minutes(crowded[0], crowded, at) == 3 and reads.expected_minutes(crowded[1], crowded, at) is None
+    assert [m.interval_minutes for m in crowded] == [2, 5, 5, 10, 10]
 
 
 def test_the_catalogue_is_parsed_once_while_it_does_not_change(world, monkeypatch):

@@ -1032,6 +1032,34 @@ def pace_note(interval: int, minutes: int | None, too_large: int = 0, others: in
                 "in one of those can be noticed that much later.")
 
 
+def capacity_note(before, after, new_id: str, titles: dict[str, str]) -> None:
+    """Said before a watch is saved: what all of them would take of the
+    request limits, what this one can expect, and who would get less for it.
+    Nothing is changed or refused here; the estimates are called that."""
+    from monitor import capacity
+
+    mine = after.watches.get(new_id)
+    if mine is None:
+        return
+    less = capacity.affected(before, after)
+    if after.sustainable and not less:
+        st.caption(f"With this monitor your watching takes about {round(after.wanted_per_hour)} of the "
+                   f"{capacity.PER_HOUR} BookMyShow requests an hour there are. An estimate, not a guarantee.")
+        return
+    lines = [f"**Too much for the request limit.** With this monitor about {round(after.wanted_per_hour)} requests an hour "
+             f"are wanted and {capacity.PER_HOUR} allowed. It can still be saved; what to expect, as an estimate:"]
+    lines.append(f"- This monitor: a check about every {mine.minutes:g} minutes, up to {round(mine.longest)}"
+                 + (f"; about {mine.partial_percent} in 100 answered only in part" if mine.partial_percent else ""))
+    for old, new in less:
+        lines.append(f"- {titles.get(old.id, 'Another monitor')}: about every {new.minutes:g} minutes (now {old.minutes:g})"
+                     + (f"; about {new.partial_percent} in 100 answered only in part (now {old.partial_percent})"
+                        if new.partial_percent > old.partial_percent else ""))
+    if after.fresh_percent is not None and after.fresh_percent < 60:
+        lines.append(f"- The lists of theatres and showtimes: about {after.fresh_percent}% up to date")
+    lines.append("Fewer show dates, fewer films or a longer interval help. No monitor is changed or stopped for another.")
+    st.warning("\n".join(lines))
+
+
 def date_listing_note(show_dates: list[str]) -> None:
     """For the chosen show dates, which chosen theatre/format pairs BookMyShow
     does not list this movie in yet — from the catalogue's per-date

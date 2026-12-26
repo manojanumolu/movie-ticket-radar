@@ -77,7 +77,7 @@ from pathlib import Path
 from typing import Callable
 
 from config import readonly
-from monitor import allowance
+from monitor import allowance, metrics
 from platforms import access, request_gate as rg
 from platforms.base import PlatformRateLimited
 from platforms.request_gate import (  # noqa: F401 - re-exported: one vocabulary for callers
@@ -347,6 +347,7 @@ class SharedGate:
             self._known.pop(0)
 
     def _refuse(self, now: datetime, until: datetime | None, reason: str) -> PlatformRateLimited:
+        metrics.add("deferred" if reason in (allowance.SPENT, allowance.KEPT_FOR_CHECKS) else "blocked")
         return PlatformRateLimited(f"BookMyShow request held: {reason}.", refused=True, at=now,
                                    until=until, reason=reason)
 
@@ -539,6 +540,7 @@ class SharedGate:
                                        f"the shared cooldown)")
                 if self._spend(now) and self._admitted():
                     self.sent += 1
+                    metrics.add("sent")
                     return
                 # Something changed meanwhile: decide again on what is there now.
             raise self._refuse(self.now(), None, "the shared recovery pacing is busy")

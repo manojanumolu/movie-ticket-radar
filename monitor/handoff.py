@@ -30,13 +30,15 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from config.timezone import now_ist, parse_iso, to_iso
+from monitor import metrics
 
 #: ``TICKETRADAR_ANSWERS`` (or, in Actions, a folder in RUNNER_TEMP); "off" for none.
 FOLDER_ENV = "TICKETRADAR_ANSWERS"
 #: An answer is this tick's own for so long.
 SAME_TICK = timedelta(minutes=2)
-#: The city's films, listed for the watches this recently, are not listed again.
-LISTING_FOR = timedelta(minutes=10)
+#: The city's films, listed for the watches or by the sync this recently, are
+#: not listed again for the sync. The watches ask for a younger list.
+LISTING_FOR = timedelta(hours=1)
 #: What is older is no news to the catalogue, and is deleted.
 KEPT = timedelta(hours=3)
 
@@ -66,6 +68,7 @@ class Tick:
         if at is None or not timedelta(0) <= now_ist() - at <= SAME_TICK:
             return None
         self.saved += 1
+        metrics.add("reused_by_watches")
         return payload
 
     def has(self, region: str, event: str, date: str) -> bool:
@@ -140,13 +143,13 @@ def keep_listing(region: str, movies: list, dimensions: dict[str, str] | None, a
         _write(f"city-{region}", {"at": to_iso(at), "movies": [asdict(m) for m in movies], "dimensions": dimensions or {}}, at)
 
 
-def listing(region: str) -> tuple[datetime, list, dict[str, str]] | None:
-    """The city's films as listed for the watches within :data:`LISTING_FOR`."""
+def listing(region: str, within: timedelta = LISTING_FOR) -> tuple[datetime, list, dict[str, str]] | None:
+    """The city's films as somebody on this runner last listed them."""
     from monitor.models import MovieRef
 
     where = folder()
     read = _read(where / f"city-{region}.json") if where is not None and _NAME.fullmatch(region) else None
-    if read is None or now_ist() - read[0] > LISTING_FOR:
+    if read is None or now_ist() - read[0] > within:
         return None
     try:
         movies = [MovieRef(**m) for m in read[1]["movies"]]

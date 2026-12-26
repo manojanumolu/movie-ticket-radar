@@ -30,6 +30,7 @@ from config.timezone import (
     fmt_time,
     now_ist,
 )
+from monitor import evidence
 from monitor.models import Availability, Monitor, MonitorStatus, describe_date_codes
 from monitor.state import MonitorState
 from platforms import access, is_platform_url, platform_name
@@ -662,7 +663,39 @@ def live_target_keys(monitor: Monitor, state: MonitorState, at: datetime | None 
     # never "available", so nothing anywhere advertises their tickets.
     if phase_for(monitor, state, at=at).key != "available":
         return []
-    return [key for key, ts in state.targets.items() if ts.availability is Availability.AVAILABLE]
+    return [key for key, ts in state.targets.items() if _on_sale(monitor, state, ts, at)]
+
+
+def _on_sale(monitor: Monitor, state: MonitorState, ts, at: datetime) -> bool:
+    """Tickets, said by a check that is recent for this very screen: another
+    screen's answers do not keep this one's fresh."""
+    from monitor.watchdog import stale_after
+
+    seen = evidence.seen_at(state, ts) if ts.availability is Availability.AVAILABLE else None
+    return seen is not None and timedelta(0) <= at - seen + evidence.AHEAD and at - seen <= stale_after(
+        monitor.interval_minutes)
+
+
+def _clock(moment: datetime | None, at: datetime) -> str:
+    return "" if moment is None else fmt_time(moment) if at - moment < timedelta(hours=12) else fmt_datetime(moment)
+
+
+def answer_note(monitor: Monitor, state: MonitorState, key: str, at: datetime | None = None) -> str:
+    """What a screen's answer is worth, and how old it is, in a few words."""
+    at = at or now_ist()
+    known = evidence.answer(monitor, state, key, at)
+    seen, read = _clock(known.seen_at, at), _clock(known.read_at, at)
+    return {
+        evidence.Answer.LIVE: f"as of {seen}",
+        evidence.Answer.EMPTY: f"confirmed at {seen}: not listed in any version",
+        evidence.Answer.CACHED: f"not seen as of {seen}; the film's other versions were read since {read}",
+        evidence.Answer.PARTIAL: f"last answer {seen}; the checks since were partial" if seen else
+                                 "not known yet: only part was read",
+        evidence.Answer.FAILED: f"last answer {seen}; the last check failed" if seen else
+                                "not known: no check got an answer yet",
+        evidence.Answer.STALE: f"out of date: last answer {seen}",
+        evidence.Answer.UNKNOWN: "not known yet",
+    }[known.kind]
 
 
 def checks_overdue(monitor: Monitor, state: MonitorState, at: datetime) -> bool:
@@ -702,7 +735,7 @@ def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = No
         return Phase("stale", "CHECKS DELAYED", "warn", False)
     availabilities = [ts.availability for ts in state.targets.values()]
     fresh = results_fresh(monitor, state, at)
-    if fresh and any(a is Availability.AVAILABLE for a in availabilities):
+    if fresh and any(_on_sale(monitor, state, ts, at) for ts in state.targets.values()):
         return Phase("available", "TICKETS AVAILABLE", "ok", True)
     if state.consecutive_errors:
         if state.is_blocked:
@@ -907,7 +940,7 @@ def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> 
                 f'<div class="s">You\'ll be emailed if seats come back · {e(checks)}</div></div></div>')
     return ('<div class="tr-note"><span class="tr-spin"></span>'
             '<div><div class="t">Checking for tickets…</div>'
-            f'<div class="s">Not released yet · {e(checks)}</div></div></div>')
+            f'<div class="s">None seen so far · {e(checks)}</div></div></div>')
 
 
 def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None = None,
@@ -994,15 +1027,15 @@ def target_row_markup(monitor: Monitor, state: MonitorState, target, finished: s
         row_cls = " ok"
     elif availability is Availability.UNKNOWN:
         sub = f"{target.fmt} · waiting for first check" if state.last_check_at is None \
-            else f"{target.fmt} · not released yet"
+            else f"{target.fmt} · {answer_note(monitor, state, target.key)}"
         right = '<div class="r"><span class="tr-spin grey"></span>Watching</div>'
         row_cls = ""
     elif availability is Availability.THEATRE_NOT_AVAILABLE:
-        sub = f"{target.fmt} · waiting for this theatre to release"
+        sub = f"{target.fmt} · {answer_note(monitor, state, target.key)}"
         right = '<div class="r"><span class="tr-spin grey"></span>Watching</div>'
         row_cls = ""
     elif availability in (Availability.SHOW_NOT_AVAILABLE, Availability.NOT_BOOKABLE):
-        sub = f"{target.fmt} · {label.lower()}"
+        sub = f"{target.fmt} · {label.lower()} · {answer_note(monitor, state, target.key)}"
         right = '<div class="r"><span class="tr-spin grey"></span>Watching</div>'
         row_cls = ""
     else:

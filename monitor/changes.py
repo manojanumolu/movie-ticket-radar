@@ -273,6 +273,8 @@ def apply_outcome(outcome: CheckOutcome, state: MonitorState) -> MonitorState:
         if not result.availability.is_answer:
             continue
         ts = state.target(result.target_key)
+        ts.seen_at = outcome.checked_at
+        ts.rests_on = None if result.availability is Availability.AVAILABLE else outcome.rests_on
         if ts.availability is not result.availability:
             ts.since = outcome.checked_at
             ts.availability = result.availability

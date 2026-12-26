@@ -494,6 +494,9 @@ class Snapshot:
     #: Requests of this read that failed; the shows they would have carried
     #: are missing from ``showtimes`` (and their theatres from ``venues``).
     failures: list[ReadFailure] = field(default_factory=list)
+    #: Versions of the film BookMyShow said it does not know (HTTP 404).
+    #: That may be a slip: who reads this decides how often it takes.
+    missing: list[str] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
@@ -848,6 +851,9 @@ class CheckOutcome:
     #: requests did not answer. Targets the missing part could concern carry
     #: ``UNKNOWN`` and keep their last real observation.
     partial: bool = False
+    #: The oldest read a "not available" of this check rests on, when some of
+    #: the film's versions were read earlier (``monitor.reads``); None: all now.
+    rests_on: datetime | None = None
 
     @property
     def available_results(self) -> list[TargetResult]:

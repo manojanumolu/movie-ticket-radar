@@ -52,6 +52,7 @@ from typing import Callable
 from config.store import MONITOR_WORKFLOW, REPO_ROOT, dispatch_workflow, running_in_actions
 from config.timezone import fmt_datetime, now_ist, parse_iso
 from monitor import allowance
+from monitor import metrics
 from monitor.checker import ActiveSnapshot, RunReport, run_once
 from monitor.models import Monitor
 from monitor.state import (
@@ -1210,6 +1211,7 @@ def run_loop(
         print(f"::warning::{len(carry)} state record(s) were never saved this segment; "
               "an alert already sent for them may be sent again", flush=True)
     print(f"[worker] segment end · {loop.summary()}")
+    print(f"[worker] requests on this runner: {metrics.summary()}")
     return loop
 
 

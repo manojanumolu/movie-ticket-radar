@@ -608,6 +608,8 @@ def test_which_events_every_check_reads(city):
     assert reads.home(group(), {"gone": [DOLBY]}) == [MAIN]
     held = {"held": {IV2: [["ALUC", "Allu Cinemas", "DOLBY CINEMA"]], IV3: [["AMBH", "AMB Cinemas", "DOLBY CINEMA"]]}}
     assert reads.home(group(), held) == [DOLBY, IV2]                                 # the watched theatre's only
+    assert reads.home(group(), {**held, "tight": True}) == [IV2]                     # where it is, when there is no room
+    assert reads.home(group(), {"tight": True}) == [DOLBY]
     assert reads.choose(group(), None, city.start).key.request_count == 7            # nothing known: all of it
 
 

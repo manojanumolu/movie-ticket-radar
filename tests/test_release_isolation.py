@@ -137,6 +137,9 @@ DRY_RUN_COUNTS = ["config/readonly.py"]
 ANSWERS = ["platforms/answers.py"]
 #: One answer for the watches, the catalogue's sync and the pages.
 ANSWERS_SHARED = ["monitor/handoff.py"]
+#: What a set of watches costs, what an answer is worth, what became of
+#: requests, and names kept out of public logs.
+CAPACITY = ["config/publiclog.py", "monitor/capacity.py", "monitor/evidence.py", "monitor/metrics.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -150,7 +153,8 @@ def test_production_runtime_files_match_the_baseline():
                              + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD + TWO_MINUTE_INTERVAL
                              + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING
                              + RUNNER_ALLOWANCE + CATALOGUE_RECOVERY + WORKER_WITHOUT_PAGE_PACKAGES
-                             + ACCESS_SWITCH + DRY_RUN_COUNTS + ANSWERS + ANSWERS_SHARED), changed
+                             + ACCESS_SWITCH + DRY_RUN_COUNTS + ANSWERS + ANSWERS_SHARED
+                             + CAPACITY), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
