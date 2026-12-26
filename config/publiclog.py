@@ -24,6 +24,8 @@ from typing import Iterable
 _KEY_ENV = "FIREBASE_SERVICE_ACCOUNT"
 _random = os.urandom(16)
 
+#: Whoever's it is and whatever error it stands in.
+_ADDRESS = re.compile(r"[^\s@<>()`'\",;:=]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 _known: dict[str, str] = {}
 _pattern: re.Pattern | None = None
 
@@ -32,13 +34,21 @@ def public() -> bool:
     return os.environ.get("GITHUB_ACTIONS") == "true"
 
 
-def tag(kind: str, name: str) -> str:
+def digest(text: str) -> str:
+    """Of something that must not be read, for a place everybody can read: the
+    same for the same text, and nobody without the key can test a guess."""
     key = os.environ.get(_KEY_ENV, "").encode() or _random
-    return f"{kind}-{hmac.new(key, name.strip().lower().encode(), hashlib.sha256).hexdigest()[:6]}"
+    return hmac.new(key, text.encode(), hashlib.sha256).hexdigest()
 
 
-def protect(names: Iterable[tuple[str, str]]) -> None:
-    """``(kind, name)`` of what must not be read in this process's output."""
+def tag(kind: str, name: str) -> str:
+    return f"{kind}-{digest(name.strip().lower())[:6]}"
+
+
+def protect(names: Iterable[tuple[str, str]] = ()) -> None:
+    """``(kind, name)`` of what must not be read in this process's output.
+    Mail addresses never are, from the first call on: a process begins with
+    one, before it knows any name."""
     global _pattern
     if not public():
         return
@@ -55,6 +65,7 @@ def protect(names: Iterable[tuple[str, str]]) -> None:
 
 
 def hide(text: str) -> str:
+    text = _ADDRESS.sub("<address>", text)
     if _pattern is None:
         return text
     lower = {k.lower(): v for k, v in _known.items()}
@@ -86,4 +97,4 @@ def reset() -> None:
             setattr(sys, name, stream._stream)
 
 
-__all__ = ["hide", "protect", "public", "reset", "tag"]
+__all__ = ["digest", "hide", "protect", "public", "reset", "tag"]

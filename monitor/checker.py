@@ -40,9 +40,9 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Callable, Iterable, Iterator
 
-from config import publiclog, readonly
+from config import publiclog, readonly, timezone
 from config.firestore import FirestoreError
-from config.timezone import fmt_time, now_ist
+from config.timezone import fmt_datetime, fmt_time, now_ist
 from monitor.changes import Change, apply_outcome, detect_changes, mark_notified
 from monitor.discovery import DiscoveryReport, discover_siblings, pin_stored_identity, watch_identity
 from monitor import allowance
@@ -204,7 +204,7 @@ def _watched_names(monitors: Iterable[Monitor]) -> list[tuple[str, str]]:
     film, events, theatres and the dates wanted."""
     names: list[tuple[str, str]] = []
     for m in monitors:
-        names += [("film", m.movie.title), *(("event", c) for c in (m.movie.event_code, *m.movie.variant_codes)),
+        names += [("watch", m.id), ("watch", short_id(m.id)), ("film", m.movie.title), *(("event", c) for c in (m.movie.event_code, *m.movie.variant_codes)),
                   *(("day", d) for d in m.date_codes)]
         for t in m.targets:
             names += [("theatre", t.venue_name), ("theatre", t.venue_name.split(":")[0]), ("theatre", t.venue_code),
@@ -573,9 +573,14 @@ class Listing:
         return self.snapshot is not None
 
 
-def fetch_listing(movie: MovieRef, date_codes: list[str] | None = None,
-                  venue_codes: list[str] | None = None) -> Listing:
-    """Read one platform listing. Never raises.
+#: A listing read longer ago than this is not this check's own.
+OWN_ANSWER = timedelta(minutes=5)
+
+
+def fetch_listing(movie: MovieRef, date_codes: list[str] | None = None, venue_codes: list[str] | None = None,
+                  skip: frozenset[tuple[str, str]] = frozenset()) -> Listing:
+    """Read one platform listing. Never raises. ``skip``: ``(event, date)``
+    left for a later check (``reads.choose``).
 
     ``movie`` is taken as given — already resolved through the catalogue by
     the caller — so a shared read is made once with one reference rather than
@@ -597,7 +602,7 @@ def fetch_listing(movie: MovieRef, date_codes: list[str] | None = None,
             if _tick is not None and hasattr(provider, "tick"):
                 provider.tick = _tick
             try:
-                snapshot = provider.fetch(movie, date_codes or None)
+                snapshot = provider.fetch(movie, date_codes or None, **({"skip": skip} if skip else {}))
             finally:
                 if _tick is not None and hasattr(provider, "tick"):
                     provider.tick = None
@@ -613,6 +618,22 @@ def fetch_listing(movie: MovieRef, date_codes: list[str] | None = None,
             error=f"Unexpected failure while reading the listing: {type(exc).__name__}: {exc}",
         )
     return Listing(snapshot=snapshot)
+
+
+def _own(listing: Listing) -> Listing:
+    """The listing, if it was read for this check and says what was asked.
+
+    What was answered about something else (``Snapshot.unsettled``) counts as
+    not answered. A listing from some time ago is none at all: whatever hands
+    one over, no alert and no "not available" comes of it."""
+    snapshot = listing.snapshot if listing is not None else None
+    if snapshot is None:
+        return listing
+    if timezone.now_ist() - snapshot.fetched_at > OWN_ANSWER:         # by the clock the adapter reads
+        return Listing(error=f"The listing read is from {fmt_time(snapshot.fetched_at)}, not from this check.")
+    if snapshot.unsettled:
+        return replace(listing, snapshot=replace(snapshot, failures=[*snapshot.failures, *snapshot.unsettled]))
+    return listing
 
 
 def _rate_limited(listing: Listing) -> bool:
@@ -713,10 +734,18 @@ def _waited_long(group, state: dict[str, MonitorState], at: datetime) -> bool:
     return False
 
 
+def _unanswered(group, listing: Listing) -> float:
+    """Of the requests of this check, the share that got no answer."""
+    if not listing.ok:
+        return 1.0
+    asked = max(1, group.requests)
+    return min(1.0, sum(f.message != reads.UNREAD for f in listing.snapshot.failures) / asked)
+
+
 def _count_answers(group, listing: Listing) -> None:
     """For the owner (``monitor.metrics``)."""
     whole = (group.whole or group).key.request_count
-    metrics.add("already_fresh", whole - group.key.request_count)
+    metrics.add("already_fresh", whole - group.requests)
     if listing is None or listing.refused:
         return
     metrics.add("failed", len(listing.snapshot.failures) if listing.ok else 1)
@@ -757,7 +786,7 @@ def _spacing(running: list[Monitor], at: datetime) -> timedelta:
 def _pace(running: list[Monitor], at: datetime) -> tuple[timedelta, timedelta]:
     """``reads.pace``, worked out once for a tick: the same for every film."""
     try:
-        return reads.pace(running, at, resolve=with_current_variants)
+        return reads.pace(running, at, resolve=with_current_variants, seen=allowance.events(at))
     except Exception as exc:  # noqa: BLE001 - never worth a check
         print(f"::warning::the watches' pace could not be worked out ({type(exc).__name__})", flush=True)
         return reads.REFRESH, reads.RELIED_ON
@@ -968,6 +997,15 @@ class _LostRace(Exception):
     send, and must not write over what the other one recorded."""
 
 
+def _unconfirmed(monitor: Monitor, key: str, seen: dict, fallback) -> str:
+    """What the public issue leaves out, for the owner's own history."""
+    target = monitor.target(key)
+    where = f" at {target.venue_name} ({target.fmt})" if target else ""
+    times = [fmt_datetime(t) for t in map(timezone.parse_iso, (seen.get("detected_at"), *(seen.get("earlier") or ()))) if t]
+    return (f"The alert email{where} did not surely arrive. Seen {', '.join(times) or 'earlier'} IST. "
+            f"GitHub reference {fallback.reference(monitor, key, seen)}.")
+
+
 def _settle_fallbacks(monitor: Monitor, ms: MonitorState) -> None:
     """Publish every GitHub fallback a stored observation still owes. Each is
     cleared only once GitHub itself confirmed the issue (see
@@ -982,6 +1020,8 @@ def _settle_fallbacks(monitor: Monitor, ms: MonitorState) -> None:
         if group is not None and fallback.publish_alert_status(monitor, key, group[0], group[1],
                                                                ms.last_email_error):
             ts.fallback_published()
+            _record_history_safely(
+                monitor, "EMAIL", _unconfirmed(monitor, key, group[0], fallback), mirror=False, at=now_ist())
         # An uncertain observation whose fallback is out is never resent.
         ts.observations = [o for o in ts.observations
                            if not (o.get("status") == "uncertain" and not o.get("fallback"))]
@@ -1569,7 +1609,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                 listing = fetch_listing(group.movie, group.date_codes, venue_codes=group.venue_codes)
             else:
                 with _answers_shared(group.movie.platform, tick):
-                    listing = fetch_listing(_aimed_movie(group), group.date_codes)
+                    listing = _own(fetch_listing(_aimed_movie(group), group.date_codes,
+                                                 **({"skip": group.skip} if group.skip else {})))
         if group.movie.platform == "bookmyshow" and listing is not None and listing.refused:
             # The gate held the read before anything was sent: not a check.
             # Nothing is recorded for these monitors; they stay due.
@@ -1589,7 +1630,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             report.rate_limited_until = pause
         _count_answers(group, listing)
         report.fetches += 1
-        report.budgeted_requests += group.key.request_count
+        report.budgeted_requests += group.requests
         if not group.narrowed:
             _warn_if_listing_vanished(group, listing, state)
 
@@ -1605,7 +1646,10 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                               notifier=notifier, carry=carry, dry_run=dry_run, read=read,
                               defer_validation=defer_validation, whole=not group.narrowed,
                               venues=(record or {}).get("venues", ()),
-                              rests_on=reads.rests_on(group, record)):
+                              rests_on=reads.rests_on(group, record),
+                              coverage=reads.coverage(group, record, listing.snapshot) if listing.ok and
+                              group.movie.platform == "bookmyshow" else None,
+                              unanswered=_unanswered(group, listing)):
                     dirty = True
             except Exception as exc:  # noqa: BLE001 - isolate, report, move on
                 dirty = True
@@ -1643,7 +1687,8 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
                report: RunReport, *, at: datetime, mirror: bool, notifier,
                carry: dict[str, MonitorState] | None, dry_run: bool = False,
                read: frozenset[str] = frozenset(), defer_validation: bool = False,
-               whole: bool = True, venues: Iterable[str] = (), rests_on: datetime | None = None) -> bool:
+               whole: bool = True, venues: Iterable[str] = (), rests_on: datetime | None = None,
+               coverage: tuple[int, int, int] | None = None, unanswered: float | None = None) -> bool:
     """Evaluate one monitor against a listing already read, alert on what
     changed and record it. Returns True when its state record changed.
 
@@ -1659,6 +1704,7 @@ def _check_one(monitor: Monitor, listing: Listing, state: dict[str, MonitorState
     alerting_failures = (not dry_run and failure_alerts.watched(monitor)
                          and not (unread and set(unread) == {reads.UNREAD}))
     outcome = outcome_for(monitor, listing, at=at, **({"rests_on": rests_on} if rests_on is not None else {}))
+    outcome.coverage, outcome.unanswered = coverage, unanswered
     metrics.add("partial", int(outcome.partial))
     if not whole:
         _keep_theatre_seen(outcome, ms, venues, monitor)

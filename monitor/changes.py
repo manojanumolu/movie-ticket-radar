@@ -14,7 +14,7 @@ Everything else — including every failed check — is recorded and stays quiet
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any
 
@@ -254,8 +254,16 @@ def apply_outcome(outcome: CheckOutcome, state: MonitorState) -> MonitorState:
     leave every target's availability untouched: the last thing we actually
     observed stays the last thing we know.
     """
+    if state.last_check_at is not None and outcome.checked_at > state.last_check_at:
+        gap = (outcome.checked_at - state.last_check_at) / timedelta(minutes=1)
+        # A pause of hours is no pace; it is shown as what it was elsewhere.
+        if gap <= 180:
+            state.pace = round(gap if not state.pace else state.pace + (gap - state.pace) / 12, 1)
     state.check_count += 1
     state.last_check_at = outcome.checked_at
+    state.coverage = outcome.coverage
+    if outcome.unanswered is not None:
+        state.unanswered = round(state.unanswered + (outcome.unanswered - state.unanswered) / 12, 2)
 
     if not outcome.ok:
         state.consecutive_errors += 1

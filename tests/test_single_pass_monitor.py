@@ -260,7 +260,7 @@ RATE_LIMIT_FILES = ["platforms/access.py", "platforms/answers.py", "platforms/ba
 #: The only adapter methods they may touch: where a request is sent, its
 #: headers, and where a read stops after a 429 or a refusal. Everything that
 #: reads an answer (parsing, validation) is pinned.
-RATE_LIMIT_METHODS = {"_answer", "read_kept", "_check_listing_response", "_raw_get", "_send", "_get", "list_movies", "fetch", "read_day", "_not_requested",
+RATE_LIMIT_METHODS = {"_answer", "_unsettled", "read_kept", "_check_listing_response", "_raw_get", "_send", "_get", "list_movies", "fetch", "read_day", "_not_requested",
                       "__init__", "transport", "_headers", "_browse_headers", "_listing_quickbook",
                       "_listing_browse_html", "_listing_explore_api"}
 

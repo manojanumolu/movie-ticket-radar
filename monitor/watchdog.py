@@ -8,13 +8,12 @@ wait for mailbox reconciliation (``docs/monitor-watchdog.md``). Automatic
 retries apply to definite failures only.
 
 The repository is public, so the issue is too: it holds no monitor data, only
-a per-episode salt, salted hashes of monitor IDs, ISO times and delivery
+a per-episode salt, keyed hashes of monitor IDs, ISO times and delivery
 states. GitHub keeps every revision of the body in its public edit history.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -28,6 +27,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 from uuid import uuid4
 
+from config import publiclog
 from config.timezone import now_ist
 
 WORKER_WORKFLOW = "bookmyshow-monitor.yml"
@@ -108,7 +108,9 @@ class Episode:
         return cls(at.isoformat(), uuid4().hex, {}, reason)
 
     def fingerprint(self, monitor_id: str) -> str:
-        return hashlib.sha256(f"{self.salt}:{monitor_id}".encode()).hexdigest()
+        """What stands for a monitor in the public record. The salt is public
+        too, so without the key an ID could be found by trying them all."""
+        return publiclog.digest(f"{self.salt}:{monitor_id}")
 
     @property
     def code(self) -> str:
@@ -864,6 +866,8 @@ def _census() -> dict:
 
 def main() -> int:
     from platforms import access
+
+    publiclog.protect()
 
     if access.nothing_to_ask():
         print(f"::notice::[watchdog] {access.PAUSED}; there are no checks to watch over")

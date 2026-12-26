@@ -95,6 +95,25 @@ def checks_now(monitor: Monitor, state: MonitorState, at, pace: int | None = Non
     return "Normal", ""
 
 
+def _read_now(state: MonitorState) -> tuple[str, str]:
+    """What the last check read of the film, what it took from earlier reads,
+    and what nobody knows (``reads.coverage``)."""
+    now, earlier, unknown = state.coverage
+    parts = [f"{now} of {now + earlier + unknown} version and date listings read"]
+    if earlier:
+        parts.append(f"{earlier} known from earlier checks")
+    if unknown:
+        parts.append(f"{unknown} not read yet")
+    return " · ".join(parts), "amber" if unknown else ""
+
+
+def _kept_pace(monitor: Monitor, state: MonitorState) -> tuple[str, str]:
+    """The interval as it really was, beside the one that was set."""
+    slow = state.pace > monitor.interval_minutes * C.PACE_SLACK
+    return (f"About every {round(state.pace)} min" + (f" — set to {monitor.interval_minutes}: BookMyShow limits requests "
+                                                      "or did not answer" if slow else ""), "amber" if slow else "")
+
+
 def _eyebrow(icon: str, text: str) -> str:
     return f'<div class="tr-eyebrow">{C.icon(icon, 12, "currentColor", "1.9")}{text}</div>'
 
@@ -269,6 +288,8 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None =
             {_fact("Expected pace", f"About every {pace} min — BookMyShow limits requests", "amber", icon="clock") if pace and running and not too_large else ""}
             {_fact("This movie's other listings", f"Read about every {others} min{' or more' if others >= 90 else ''}", icon="clock") if others > monitor.interval_minutes and running and not too_large else ""}
             {_fact("Cannot be checked", f"One check needs {too_large} BookMyShow requests and at most {CAP} may be sent at once. Stop it and watch fewer show dates.", "amber", icon="clock") if too_large and running else ""}
+            {_fact("Kept so far", *_kept_pace(monitor, state), icon="clock") if state.pace and state.check_count > 3 else ""}
+            {_fact("Last check read", *_read_now(state), icon="check") if state.coverage and sum(state.coverage) > 1 else ""}
             {_fact("Checks completed", checks, icon="check")}
             {_fact("Last successful check", fmt_time(C.last_successful_check(state, at)), icon="clock")}
             {_fact("Last attempt", f"{fmt_time(state.last_check_at)} — {'answered in part' if state.is_partial else 'not successful'}", "amber", icon="clock") if state.consecutive_errors and state.last_check_at else ""}

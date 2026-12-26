@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from functools import lru_cache
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
@@ -497,6 +498,10 @@ class Snapshot:
     #: Versions of the film BookMyShow said it does not know (HTTP 404).
     #: That may be a slip: who reads this decides how often it takes.
     missing: list[str] = field(default_factory=list)
+    #: Requests that were answered, but not about the date asked
+    #: (``refresh.verdict``): another day's shows for a date that is on sale, or
+    #: nothing to go by at all. No evidence that the date holds no show.
+    unsettled: list[ReadFailure] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
@@ -545,14 +550,7 @@ class TheatreTarget:
         theatre (``config.theatre_capabilities``: AAA's EPIQ is sold as
         "Led Screen Dolby Atmos"). Ordinary formats match as they always
         have."""
-        if self.fmt == ANY_FORMAT or not self.fmt.strip():
-            return True
-        listed = normalise_format(showtime_format)
-        if normalise_format(self.fmt) in listed:
-            return True
-        from config.theatre_capabilities import format_aliases
-
-        return any(normalise_format(alias) in listed for alias in format_aliases(self.venue_code, self.fmt))
+        return _formats_match(self.venue_code, self.fmt, showtime_format)
 
     def matches_show(self, show: Showtime) -> bool:
         """The chosen format is any name the show is listed under
@@ -617,6 +615,7 @@ def is_monitor_id(value: object) -> bool:
     return isinstance(value, str) and len(value) == 12 and all(ch in _HEX for ch in value)
 
 
+@lru_cache(maxsize=4096)
 def normalise_format(value: str) -> str:
     """Loose comparison key for format strings.
 
@@ -625,6 +624,20 @@ def normalise_format(value: str) -> str:
     lowercase, alphanumeric-only key and use containment rather than equality.
     """
     return "".join(ch for ch in value.lower() if ch.isalnum())
+
+
+@lru_cache(maxsize=8192)
+def _formats_match(venue_code: str, fmt: str, showtime_format: str) -> bool:
+    """:meth:`TheatreTarget.matches_format`. Of three texts only, and asked
+    hundreds of thousands of times a day for the same few."""
+    if fmt == ANY_FORMAT or not fmt.strip():
+        return True
+    listed = normalise_format(showtime_format)
+    if normalise_format(fmt) in listed:
+        return True
+    from config.theatre_capabilities import format_aliases
+
+    return any(normalise_format(alias) in listed for alias in format_aliases(venue_code, fmt))
 
 
 @dataclass
@@ -854,6 +867,9 @@ class CheckOutcome:
     #: The oldest read a "not available" of this check rests on, when some of
     #: the film's versions were read earlier (``monitor.reads``); None: all now.
     rests_on: datetime | None = None
+    #: ``reads.coverage``, and the share of what was asked that got no answer.
+    coverage: tuple[int, int, int] | None = None
+    unanswered: float | None = None
 
     @property
     def available_results(self) -> list[TargetResult]:

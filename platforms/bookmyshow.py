@@ -1039,7 +1039,9 @@ class BookMyShowProvider:
         validate_showtimes_payload(payload, movie.event_code)
         return replace(self._snapshot(payload, movie), fetched_at=at)
 
-    def fetch(self, movie: MovieRef, date_codes: list[str] | None = None) -> Snapshot:
+    def fetch(self, movie: MovieRef, date_codes: list[str] | None = None, *,
+              skip: frozenset[tuple[str, str]] = frozenset()) -> Snapshot:
+        """``skip``: ``(event, date)`` not to ask (``monitor.reads.choose``)."""
         region = region_for(movie.region_slug)
         wanted = [c for c in (date_codes or []) if c] or [""]
 
@@ -1054,13 +1056,15 @@ class BookMyShowProvider:
         #: must know that before it reads "not listed" out of what is left.
         failures: list[ReadFailure] = []
         missing: list[str] = []
+        unsettled: list[ReadFailure] = []
         named = False
         #: The first HTTP 429 or refusal of this read: nothing more is requested after it.
         #: Every request it leaves unsent is a failure of the read, so the
         #: snapshot can never pass for a complete answer.
         limited: PlatformRateLimited | PlatformBlocked | None = None
 
-        for idx, date_code in enumerate(wanted):
+        own = [d for d in wanted if (movie.event_code, d) not in skip]
+        for idx, date_code in enumerate(own):
             if limited is not None:
                 failures.append(self._not_requested(movie.event_code, date_code, limited))
                 continue
@@ -1093,13 +1097,14 @@ class BookMyShowProvider:
                     variants=movie.variants,
                 )
             snap = self._snapshot(payload, resolved)
+            unsettled += self._unsettled(movie.event_code, date_code, snap)
             for v in snap.venues:
                 venues.setdefault(v.code, v)
             showtimes.extend(snap.showtimes)
             bookable.extend(snap.bookable_dates)
             closed.extend(snap.closed_dates)
 
-        if errors and not showtimes and len(errors) == len(wanted):
+        if errors and not showtimes and len(errors) == len(own):
             # Every date failed — we learned nothing. Say so, as what it was:
             # a refusal stays a refusal (``PlatformBlocked``).
             raise errors[0]
@@ -1115,6 +1120,8 @@ class BookMyShowProvider:
                               source_url=self._sibling_url(resolved, code))
             fallback = dict(resolved.variants).get(code, "")
             for date_code in wanted:
+                if (code, date_code) in skip:
+                    continue
                 if limited is not None:
                     failures.append(self._not_requested(code, date_code, limited, label=fallback))
                     continue
@@ -1137,6 +1144,7 @@ class BookMyShowProvider:
                 except PlatformError as exc:
                     failures.append(self._failure(code, date_code, exc, label=fallback))
                     continue
+                unsettled += self._unsettled(code, date_code, snap, label=fallback)
                 for v in snap.venues:
                     venues.setdefault(v.code, v)
                 showtimes.extend(snap.showtimes)
@@ -1157,7 +1165,19 @@ class BookMyShowProvider:
             fetched_at=now_ist(),
             failures=failures,
             missing=dedupe(missing),
+            unsettled=unsettled,
         )
+
+    @staticmethod
+    def _unsettled(event_code: str, date_code: str, snap: Snapshot, *, label: str = "") -> list[ReadFailure]:
+        """The request as one that did not answer, when it says nothing about
+        the date asked. (The catalogue decides that for itself.)"""
+        from monitor.refresh import NOTHING, OTHER_DAY, verdict
+
+        said = verdict(snap, date_code) if date_code else NOTHING if not (
+            snap.showtimes or snap.venues or snap.bookable_dates or snap.closed_dates) else ""
+        why = {OTHER_DAY: "answered with another day's shows", NOTHING: "answered with neither shows nor dates"}.get(said)
+        return [ReadFailure(event_code=event_code, date_code=date_code, message=why, label=label)] if why else []
 
     @staticmethod
     def _failure(event_code: str, date_code: str, exc: PlatformError, *, label: str = "") -> ReadFailure:

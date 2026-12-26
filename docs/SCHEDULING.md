@@ -6,16 +6,24 @@ the gate decides that (`monitor/ratelimit.py`).
 
 ## In this order
 
-1. **Checks of the watches.** The event that holds the watched screen, on the
-   dates watched, at the watch's own interval. Who is most overdue goes first.
-   A small check may pass a large one that has no room yet, until that one is
-   late by its whole interval.
-2. **A film's other events, one by one** (`reads.due_again`), as late as they
-   can be read without any running out. A read counts for an hour, and for up
-   to 90 minutes when more is watched than there is room for.
+1. **Checks of the watches.** The version of the film that holds the watched
+   screen, on the dates watched, at the watch's own interval. Who is most
+   overdue goes first. A small check may pass a large one that has no room
+   yet, until that one is late by its whole interval.
+2. **What a whole answer needs**: the film's other versions, **one version on
+   one date at a time**, the longest unread first across all films, as late as
+   they can be read without any running out (`reads.due_again`). A read counts
+   for an hour, and for up to 90 minutes when more is watched than there is
+   room for.
 3. **The catalogue's sync**, in a turn of at most 20 minutes per worker run.
-   It takes room as it comes. Its first two requests come before number 2.
-4. **Reads that can wait**: other events, at most every ten minutes.
+   Its first two requests come before number 2. One that ended only for want
+   of room goes on in the next run.
+4. **Reads that can wait**: other versions again, at most every ten minutes.
+
+**When a screen is listed under two versions**, both are read at every check.
+Under load only the one with tickets on sale is, and the other in its turn:
+with five films the second one took the last request, and no check of any film
+was whole again.
 
 **Under load a watch faster than five minutes gives way** (`reads.spacing`):
 just so much, and never beyond five minutes, that everybody gets whole
@@ -36,34 +44,38 @@ gets. A watch at five or ten minutes never gives way.
 | State | Said when |
 | --- | --- |
 | live | BookMyShow answered for this screen at the last check |
-| empty | every version of the film was read at that check, none lists the screen |
+| empty | every known version of the film was read at that check, none lists the screen |
 | cached | the version that should hold it was read, others earlier: "not seen as of …, other versions read since …" |
 | partial, failed | the last check read only part, or got no answer; what is shown is older and says so |
 | stale | nothing recent stands behind it |
 | unknown | never answered |
 
-Only *empty* is called confirmed. In every simulated day a "not available"
-that was wrong at that moment (tickets under a version not read yet) was
-*cached*, never *empty*.
+Only *empty* is called confirmed. An answer counts for the version **and the
+date** it was given for. Not answers at all:
+
+- another day's shows for a date that BookMyShow itself lists as on sale (it
+  fell back), or neither shows nor dates;
+- one HTTP 404 (it takes two);
+- a listing that was not read by this very check: no mail is sent for it.
+
+The page says what the last check read: so many listings read, so many known
+from earlier checks, so many not read; and the interval really kept beside the
+one that was set.
 
 ## The estimate (`monitor/capacity.py`)
 
-Before a watch is saved the page says what all of them would take, what this
-one can expect and who would get less. It changes and refuses nothing. Against
-the simulated worker:
+Before a watch is saved the page says what it can expect and who would get
+less. It changes and refuses nothing. It is no formula: the next hours are
+played through with the worker's own functions, twice, without and with
+tickets found. It says what it cannot know. It leaves out other people's
+watches, which are published nowhere.
 
-| Running watches | Minutes between checks, estimated / measured | Partly answered, % | Catalogue fresh, % |
-| --- | --- | --- | --- |
-| One large film | 5 / 5 | 0 / 0 | 85 / 85 |
-| Three films | 5 / 5 | 0 / 0 | 85 / 80 |
-| One film, three dates | 5 / 5 | 0 / 3 | 85 / 64 |
-| Five films | 5 / 5 | 6 / 16 | 31 / 21 |
-| Five watches at 2, 5 and 10 | 3, 5, 10 / 3, 5, 10 | 3 / 10 | 31 / 33 |
-| 100 films in the city | 5 / 5 | 0 / 0 | 62 / 36 |
-
-It knows the pace well. It is too hopeful about partial answers under load
-(it does not foresee that found tickets add a second event to read) and about
-a large catalogue in its first day.
+Mean error of its first number against the simulated worker over thirteen workloads (points of
+100; requests an hour): catalogue freshness 4.8 (before 9.2), checks without a
+whole answer 3.9 (7.6), requests 6.2 (13.3). The pace is right to within half
+a minute in all but one. It cannot foresee that BookMyShow adds versions, and
+is too gloomy about a crowd of watches that overlap (25 estimated, 9 measured)
+and about a very large catalogue (25 and 36).
 
 ## Measured
 

@@ -1091,6 +1091,10 @@ def category_pill(monitor: Monitor) -> str:
             f'opens up">{e(label.upper())}</span>')
 
 
+#: Checks this much further apart than the interval are said to be.
+PACE_SLACK = 1.2
+
+
 def pace_pill(monitor: Monitor, pace: int | None = None) -> str:
     """How often it is checked: the chosen interval, or ``pace``
     (``reads.expected_minutes``) when the request limit allows less."""
@@ -1362,6 +1366,7 @@ def history_rows(history: list[dict], limit: int = 3,
         "EXPIRED": ("warn", "Expired"),
         "ERROR": ("bad", "Check failed"),
         "CREATED": ("neutral", "Monitor created"),
+        "EMAIL": ("warn", "Email not confirmed"),
     }
     for item in history[:limit]:
         css, label = kind_style.get(item.get("kind", ""), ("neutral", item.get("kind", "")))
@@ -1371,7 +1376,8 @@ def history_rows(history: list[dict], limit: int = 3,
             stamp = datetime.fromisoformat(when).strftime("%d %b · %I:%M %p").lstrip("0") if when else ""
         except ValueError:
             stamp = ""
-        targets = " · ".join(item.get("targets", [])[:2]) or item.get("message", "")
+        targets = (item.get("message", "") if item.get("kind") == "EMAIL" else
+                   " · ".join(item.get("targets", [])[:2]) or item.get("message", ""))
         language = item.get("language") or (languages or {}).get(item.get("monitor_id", ""), "")
         title = e(item.get("movie", "Monitor")) + (f' <span class="lang">· {e(language)}</span>' if language else "")
         html(

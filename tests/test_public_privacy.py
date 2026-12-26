@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -25,13 +24,13 @@ def in_actions(monkeypatch):
 
 
 def test_a_worker_s_log_names_nothing_that_is_watched(city, in_actions, capsys):  # noqa: F811
-    watch(city)
+    watch(city, "0123456789ab")
     city.shows[DOLBY] = [show()]
     city.answers = {MAIN: FakeResponse(503)}
     run(city, 1, minutes=31)
     out = "".join(capsys.readouterr())
     assert "[checker]" in out and "film-" in out and "theatre-" in out             # still a log one can follow
-    for name in ("Seven Versions", ALLU.venue_name, "ALUC", "Dolby Cinema", DAY, "w@example.com", MAIN,
+    for name in ("Seven Versions", ALLU.venue_name, "ALUC", "Dolby Cinema", DAY, "w@example.com", MAIN, "01234567",
                  *(code for code, _ in NAMES)):
         assert name.lower() not in out.lower(), name
 
@@ -81,9 +80,91 @@ def test_no_personal_record_is_in_the_repository():
     assert found == []
 
 
-def test_the_public_catalogue_says_how_busy_and_not_with_what(monkeypatch, tmp_path, at):
-    from monitor import allowance
+def test_the_public_files_do_not_tell_that_anybody_watches(monkeypatch, make_monitor):
+    """Neither how much is watched nor that answers came from a watch."""
+    from monitor import catalogue
+    from tests.test_catalogue import _patch_provider
+    from tests.test_catalogue_rate_limit import films
+    from tests.test_catalogue_capacity_table import City
 
-    monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "ledger.json"))
-    allowance.expect(lambda _seen: [(at + timedelta(minutes=m), 3) for m in range(0, 60, 5)], at)
-    assert allowance.planned(at) == 36.0
+    city = City(films(make_monitor, 2), 20, 0.0)
+    city.on_sale = {m.event_code: ["20260925"] for m in city.movies}
+    _patch_provider(monkeypatch, city)
+    catalogue.sync_region("hyderabad", budgeted=True)
+    record = json.dumps(catalogue.load_catalogue()["sync"])
+    assert "parts_total" in record and "watch" not in record and '"requests":' not in record
+
+
+# ── when Gmail fails ───────────────────────────────────────────────────────
+class GitHub:
+    def __init__(self):
+        self.issues = []
+
+    def __call__(self, path, *, method="GET", data=None):
+        if method == "POST":
+            self.issues.append({"number": len(self.issues) + 1, "state": "open", "user": {"login": "github-actions[bot]"},
+                                **data})
+            return self.issues[-1]
+        if method == "PATCH":
+            self.issues[int(path.rsplit("/", 1)[1]) - 1].update(data)
+        tail = path.split("?")[0].rsplit("/", 1)[1]
+        return self.issues[int(tail) - 1] if tail.isdigit() else list(self.issues)
+
+
+@pytest.mark.parametrize("why", ["(535, b'5.7.8 not accepted for w@example.com')", "timed out for Seven Versions"])
+def test_a_failed_mail_tells_the_public_nothing_and_the_owner_everything(city, in_actions, monkeypatch, capsys, why):  # noqa: F811
+    from monitor import worker
+    from monitor.state import load_history
+    from notifications import fallback
+    from notifications.email import NotificationError
+
+    api = GitHub()
+    fallback._announced.clear()
+    monkeypatch.setattr(fallback, "_default_api", lambda: api)
+    monkeypatch.setattr(fallback, "enabled", lambda: True)
+    monkeypatch.setattr(fallback, "check_login_in_background", lambda: None)
+    real = worker.run_loop
+
+    def failing(*a, **k):
+        def refuse(*_a, **_k):
+            raise NotificationError(why)
+        return real(*a, **{**k, "notifier": refuse})
+    monkeypatch.setattr(worker, "run_loop", failing)
+    watch(city)
+    city.shows[DOLBY] = [show()]
+    run(city, 1, minutes=12)
+    fallback.login_failed(why, api=api)
+    public = json.dumps([[i["title"], i["body"]] for i in api.issues]) + "".join(capsys.readouterr())
+    assert len(api.issues) == 2 and "My Monitors" in public
+    secrets = ["Seven Versions", ALLU.venue_name, "ALUC", "Kokapet", "Dolby Cinema", DAY, "25 Sep 2026, 10:20", "09:30",
+               "w@example.com", "uid-a", "bookmyshow.com/movies", MAIN, DOLBY]
+    issues = json.dumps([[i["title"], i["body"]] for i in api.issues])
+    assert [x for x in secrets if x.lower() in issues.lower()] == []
+    assert [x for x in secrets if x not in ("25 Sep 2026, 10:20", "Kokapet") and x.lower() in public.lower()] == []
+    # The reference leads the owner, and only the owner, to it.
+    ref = re.search(r"reference ([0-9A-F]{10})", api.issues[0]["title"]).group(1)
+    told = [h["message"] for h in load_history() if ref in h["message"]]
+    assert told and ALLU.venue_name in told[0] and "Seen 25 Sep 2026" in told[0]
+
+
+def test_a_reference_cannot_be_traced_back(monkeypatch, make_monitor):
+    from notifications import fallback
+
+    monitor, seen = make_monitor(), {"detected_at": "2026-09-25T22:20:00+05:30"}
+    monkeypatch.setenv("FIREBASE_SERVICE_ACCOUNT", "synthetic key one")
+    first = fallback.reference(monitor, "k", seen)
+    assert first == fallback.reference(monitor, "k", seen) != fallback.reference(monitor, "other", seen)
+    monkeypatch.setenv("FIREBASE_SERVICE_ACCOUNT", "synthetic key two")
+    assert fallback.reference(monitor, "k", seen) != first
+
+
+def test_the_watchdog_s_public_record_cannot_be_tried_out(monkeypatch, at):
+    import hashlib
+
+    from monitor.watchdog import Episode
+
+    episode = Episode.start(at, "stale")
+    monkeypatch.setenv("FIREBASE_SERVICE_ACCOUNT", "synthetic key one")
+    shown = episode.fingerprint("0123456789ab")
+    assert shown == episode.fingerprint("0123456789ab") and re.fullmatch(r"[0-9a-f]{64}", shown)
+    assert shown != hashlib.sha256(f"{episode.salt}:0123456789ab".encode()).hexdigest()

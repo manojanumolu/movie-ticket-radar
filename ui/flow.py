@@ -1042,20 +1042,37 @@ def capacity_note(before, after, new_id: str, titles: dict[str, str]) -> None:
     if mine is None:
         return
     less = capacity.affected(before, after)
+    fresh, fresh_later = after.fresh_percent(), after.fresh_percent(later=True)
     if after.sustainable and not less:
-        st.caption(f"With this monitor your watching takes about {round(after.wanted_per_hour)} of the "
-                   f"{capacity.PER_HOUR} BookMyShow requests an hour there are. An estimate, not a guarantee.")
+        st.caption(f"With this monitor your watching takes about {round(after.watches_per_hour)} of the "
+                   f"{capacity.PER_HOUR} BookMyShow requests an hour there are. An estimate for your own monitors, not a guarantee.")
         return
-    lines = [f"**Too much for the request limit.** With this monitor about {round(after.wanted_per_hour)} requests an hour "
-             f"are wanted and {capacity.PER_HOUR} allowed. It can still be saved; what to expect, as an estimate:"]
-    lines.append(f"- This monitor: a check about every {mine.minutes:g} minutes, up to {round(mine.longest)}"
-                 + (f"; about {mine.partial_percent} in 100 answered only in part" if mine.partial_percent else ""))
+
+    def in_part(pace) -> str:
+        low, high = pace.partial_percent, pace.partial_later
+        return f"{low} in 100" if high - low <= capacity.SPREAD else f"between {low} and {high} in 100"
+
+    def gap(minutes: float) -> str:
+        return "hours" if minutes > 180 else f"{round(minutes)} minutes"
+    if mine.minutes > 180:
+        lines = ["**This monitor would hardly ever be checked.** What runs already takes all the requests there are.",
+                 "What to expect, as an estimate:"]
+    else:
+        lines = [f"**Too much for the request limit** of {capacity.PER_HOUR} an hour, for everything together. It can still "
+                 "be saved. What to expect, as an estimate for your own monitors:"]
+        lines.append(f"- This monitor: a check about every {mine.minutes:g} minutes, set to {mine.asked}, up to "
+                     f"{gap(mine.longest)}" + (f"; about {in_part(mine)} answered only in part, and up to "
+                                               f"{gap(mine.whole_every)} without a whole answer" if mine.partial_later else ""))
     for old, new in less:
         lines.append(f"- {titles.get(old.id, 'Another monitor')}: about every {new.minutes:g} minutes (now {old.minutes:g})"
-                     + (f"; about {new.partial_percent} in 100 answered only in part (now {old.partial_percent})"
+                     + (f"; about {in_part(new)} answered only in part (now {in_part(old)})"
                         if new.partial_percent > old.partial_percent else ""))
-    if after.fresh_percent is not None and after.fresh_percent < 60:
-        lines.append(f"- The lists of theatres and showtimes: about {after.fresh_percent}% up to date")
+    if fresh is not None and fresh < 60:
+        lines.append("- The lists of theatres and showtimes: about "
+                     + (f"{fresh}%" if fresh - fresh_later <= capacity.SPREAD else f"{fresh_later} to {fresh}%")
+                     + " up to date after a day")
+    if after.unsure:
+        lines.append(f"- Not certain: {'; '.join(after.unsure)}.")
     lines.append("Fewer show dates, fewer films or a longer interval help. No monitor is changed or stopped for another.")
     st.warning("\n".join(lines))
 

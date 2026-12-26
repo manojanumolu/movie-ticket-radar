@@ -516,6 +516,8 @@ def render_change(monitor: Monitor, change: Change) -> tuple[str, str, str]:
         if live
         else "A showtime that wasn't there on the last check has appeared."
     )
+    if not change.historical:
+        lede += f" This is {_pname(monitor)}'s own answer at this check, not an earlier one."
     if change.earlier:
         # Earlier observations of this target whose own alerts never went out:
         # each kept and named, with the time it was seen.

@@ -311,18 +311,6 @@ def expect(ahead: Callable[[dict], Load], now: datetime) -> None:
         print(f"::warning::the request allowance could not be written ({type(exc).__name__})", flush=True)
 
 
-def planned(now: datetime) -> float | None:
-    """Requests an hour the running watches' checks take, everybody's
-    together, as the worker last said. A number, and nobody's."""
-    try:
-        led = _read(now)
-    except Exception:  # noqa: BLE001 - it is only told
-        return None
-    if led is None or led["ahead"] is None:
-        return None
-    return sum(n for t, n in led["ahead"] if now <= t < now + HORIZON) * (timedelta(hours=1) / HORIZON)
-
-
 def begin_turn(now: datetime) -> datetime | None:
     """The sync has something to read. Beside large films the watches' extra
     reads, every ten minutes, took nearly all that their checks left, and the

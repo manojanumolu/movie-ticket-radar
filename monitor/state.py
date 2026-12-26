@@ -2565,6 +2565,15 @@ class TargetState:
         return at - self.new_showtime_notice_at >= NEW_SHOWTIME_COOLDOWN
 
 
+def _three(raw: Any) -> tuple[int, int, int] | None:
+    ok = isinstance(raw, (list, tuple)) and len(raw) == 3 and all(type(n) is int and n >= 0 for n in raw)
+    return tuple(raw) if ok else None
+
+
+def _share(raw: Any, most: float) -> float:
+    return float(raw) if type(raw) in (int, float) and 0 <= raw <= most else 0.0
+
+
 #: In every reason of a check that got part of its answer.
 PARTLY = "can't say what is or isn't listed"
 
@@ -2582,6 +2591,13 @@ class MonitorState:
     #: "BLOCKED" when the platform refused us, "ERROR" for anything else, ""
     #: when the last check succeeded. Lets the UI say which one happened.
     last_error_kind: str = ""
+    #: Of the film's versions on the dates watched, at the last check: read by
+    #: it, known from earlier reads, not known (``reads.coverage``).
+    coverage: tuple[int, int, int] | None = None
+    #: Minutes between checks as they really were, and the share of what the
+    #: checks asked that got no answer: running averages of the last dozen or so.
+    pace: float = 0.0
+    unanswered: float = 0.0
     #: The last email delivery failure, until a send succeeds. Retried
     #: automatically; surfaced as a problem so it is never silent.
     last_email_error: str = ""
@@ -2659,6 +2675,9 @@ class MonitorState:
             "last_error_kind": self.last_error_kind,
             "last_email_error": self.last_email_error,
             "targets": {k: v.to_dict() for k, v in self.targets.items()},
+            **({"coverage": list(self.coverage)} if self.coverage else {}),
+            **({"pace": self.pace} if self.pace else {}),
+            **({"unanswered": self.unanswered} if self.unanswered else {}),
             **({"prepared_alert": self.prepared_alert} if self.prepared_alert else {}),
             **({"failing_since": to_iso(self.failing_since)} if self.failing_since else {}),
             **({"episode_failures": self.episode_failures} if self.episode_failures else {}),
@@ -2680,6 +2699,9 @@ class MonitorState:
             last_error=raw.get("last_error", "") or "",
             last_error_kind=str(raw.get("last_error_kind", "") or ""),
             last_email_error=str(raw.get("last_email_error", "") or ""),
+            coverage=_three(raw.get("coverage")),
+            pace=_share(raw.get("pace"), 1e4),
+            unanswered=_share(raw.get("unanswered"), 1.0),
             prepared_alert=str(raw.get("prepared_alert", "") or ""),
             failing_since=parse_iso(raw.get("failing_since")),
             episode_failures=int(raw.get("episode_failures", 0) or 0),

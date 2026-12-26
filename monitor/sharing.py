@@ -204,6 +204,12 @@ class SharedFetch:
     narrowed: bool = False
     #: The read this one was cut down from (``monitor.reads.aimed``).
     whole: "SharedFetch | None" = None
+    #: ``(event, date)`` of it that are not asked either.
+    skip: frozenset[tuple[str, str]] = frozenset()
+
+    @property
+    def requests(self) -> int:
+        return self.key.request_count - len(self.skip)
 
     @property
     def subscribers(self) -> tuple[str, ...]:

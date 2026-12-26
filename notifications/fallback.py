@@ -23,20 +23,14 @@ import os
 import re
 from typing import Any, Callable
 
+from config import publiclog
+
 ENABLE = "TICKETRADAR_EMAIL_SAFEGUARDS"
 TITLE_PREFIX = "TicketRadar alert:"
 #: Titles already opened or found open by this process — one issue per alert.
 _announced: set[str] = set()
 
 Api = Callable[..., Any]
-#: The issue is public. Whatever an error says, no address leaves in it.
-_ADDRESS = re.compile(r"[^\s@<>()`'\"]+@[^\s@<>()`'\"]+")
-
-
-def _public(reason: str) -> str:
-    return _ADDRESS.sub("<address>", " ".join(str(reason).split()))[:300]
-
-
 #: Actions sets GITHUB_WORKFLOW_REF to "<owner>/<repo>/<path>@<ref>": the
 #: production worker is that workflow on main, never a run of another branch.
 WORKER_WORKFLOW = "/.github/workflows/bookmyshow-monitor.yml@refs/heads/main"
@@ -98,59 +92,41 @@ def open_issue(title: str, body: str, *, api: Api | None = None) -> str:
 _published: dict[str, str] = {}
 
 STATUS_TEXT = {
-    "failed": ("The alert email could not be sent. The worker retries it at every check while "
-               "the seats stay available, and sends a dated record of what was seen if they go."),
+    "failed": ("The email could not be sent. The worker tries again at its next checks, and sends a "
+               "dated record if what it found is gone by then."),
     "uncertain": ("The alert email may or may not have reached you: the connection to Gmail dropped "
                   "after the message was handed over (or the worker stopped then), so it is not sent "
                   "again — that could duplicate it. Check your inbox (and spam)."),
 }
 
 
-def _public_links(snapshot: dict, platform: str) -> list[str]:
-    from notifications.email import _safe_url
-
-    links = [url for _, url in snapshot.get("time_links", []) or [] if _safe_url(url, platform)]
-    booking = snapshot.get("booking_url", "")
-    if _safe_url(booking, platform):
-        links.insert(0, booking)
-    return list(dict.fromkeys(links))[:8]
+def reference(monitor, target_key: str, snapshot: dict | None) -> str:
+    """Names one alert in public without saying anything about it: the app
+    shows the same reference beside the alert, to its owner only."""
+    seen = (snapshot or {}).get("detected_at") or ""
+    return publiclog.digest(f"{monitor.id}|{target_key}|{seen}")[:10].upper()
 
 
 def _alert_issue(monitor, target_key: str, snapshot: dict, status: str, reason: str) -> tuple[str, str]:
-    """(title, body) of the one issue for this alert. Public: the film,
-    theatre, format, show dates, times and BookMyShow links only — never a
-    recipient, a monitor ID or anything from the credential."""
-    from config.timezone import fmt_date_code, fmt_datetime, parse_iso
-    from monitor.changes import Change
-
-    change = Change.from_dict(snapshot) if snapshot else None
-    target = monitor.target(target_key)
-    venue = (change.venue_name if change else "") or (target.venue_name if target else "a watched theatre")
-    fmt = (change.fmt if change else "") or (target.fmt if target else "")
-    headline = change.headline if change and change.movie_title else f"TICKETS ARE LIVE — {monitor.movie.title}"
-    seen = parse_iso(snapshot.get("detected_at")) if snapshot else None
-    # One issue per observation: the time it was seen keeps two observations
-    # of one target apart, while a status change of the same one updates it.
-    when = f" — seen {fmt_datetime(seen)} IST" if seen else ""
-    title = f"{TITLE_PREFIX} {headline} at {venue} ({fmt}){when}"
-    lines = [f"**{headline}**", "", f"- Theatre: {venue}", f"- Format: {fmt}"]
-    if seen:
-        lines.append(f"- Tickets seen: {fmt_datetime(seen)} IST")
-    also = [t for t in (parse_iso(x) for x in (snapshot or {}).get("earlier", []) or []) if t]
-    if also:
-        lines.append(f"- Also seen: {', '.join(f'{fmt_datetime(t)} IST' for t in also)}")
-    dates = list(change.date_codes) or ([change.date_code] if change and change.date_code else []) if change else []
-    if dates:
-        lines.append(f"- Date: {', '.join(fmt_date_code(d) for d in dates)}")
-    if change and change.time_labels:
-        lines.append(f"- Showtimes: {', '.join(change.time_labels[:12])}")
-    links = _public_links(snapshot or {}, monitor.movie.platform or "bookmyshow")
-    if links:
-        lines += ["", "Book:"] + [f"- {url}" for url in links]
-    lines += ["", "---", f"**Email status: {status}.** {STATUS_TEXT.get(status, '')}"]
-    if reason:
-        lines += ["", f"Email error: `{_public(reason)}`"]
+    """(title, body) of the one issue for this alert. Public, so it says that
+    an alert email failed and where to look, and nothing of what was watched,
+    where, for when, by whom, or when it was seen."""
+    ref = reference(monitor, target_key, snapshot)
+    title = f"{TITLE_PREFIX} an alert email needs your attention (reference {ref})"
+    lines = ["TicketRadar found something for one of its watches and its email about it did not surely arrive.", "",
+             f"**Open TicketRadar → My Monitors now.** The alert is there under reference `{ref}`, with everything "
+             "about it. This issue is public, so nothing more is said here.",
+             "", "---", f"**Email status: {status}.** {STATUS_TEXT.get(status, '')}"]
+    code = _smtp_code(reason)
+    if code:
+        lines += ["", f"Gmail's answer: SMTP {code}"]
     return title, "\n".join(lines)
+
+
+def _smtp_code(reason: str) -> str:
+    """Of an error only its number: its words may carry anything."""
+    found = re.search(r"(?<!\d)([245]\d\d)(?!\d)", str(reason or ""))
+    return found.group(1) if found else ""
 
 
 def _confirmed(issue, body: str, title: str) -> bool:
@@ -236,7 +212,7 @@ def login_failed(reason: str, *, api: Api | None = None) -> str:
         "The production worker's Gmail login check failed, so a ticket alert email would fail too.",
         "No message was sent by the check.",
         "",
-        f"Error: `{_public(reason)}`",
+        f"Gmail's answer: {f'SMTP {_smtp_code(reason)}' if _smtp_code(reason) else 'none'}",
         "",
         "Fix: create a Gmail app password for the sending account (the one in `GMAIL_ADDRESS`) at "
         "Google Account → Security → 2-Step Verification → App passwords, then store its 16 letters as "

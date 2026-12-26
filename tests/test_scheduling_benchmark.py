@@ -31,7 +31,7 @@ from config import store as config_store
 from config.timezone import now_ist
 from monitor import allowance, catalogue, checker, discovery, ratelimit
 from monitor.models import Availability, TheatreTarget
-from monitor.state import upsert_monitor, worker_store
+from monitor.state import load_state, upsert_monitor, worker_store
 from platforms import request_gate
 from platforms.bookmyshow import BookMyShowProvider
 from tests.conftest import FakeResponse, build_payload
@@ -252,6 +252,16 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films
     monkeypatch.setattr(allowance, "room_for_sync", lambda now, **k: room_for_sync(now, sleeper=nap, **k))
     monkeypatch.setattr(catalogue, "_sleep", nap, raising=False)
 
+    unread, learned = [0, 0], checker._learned
+
+    def count_unread(group, *a, **k):
+        out = learned(group, *a, **k)
+        for m in group.monitors:
+            unread[0] += 1
+            unread[1] += bool(out[0].snapshot is None or out[0].snapshot.failures_for(m.date_codes))
+        return out
+    monkeypatch.setattr(checker, "_learned", count_unread)
+
     def at(hours):
         monkeypatch.setattr(suite, "SUITE_NOW", start + timedelta(hours=hours))
         return now_ist()
@@ -361,17 +371,26 @@ def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films
     told = {}
     if metrics is not None:
         parts = sum(len(city.on_sale[c]) for m in movies for c in (m.event_code, *m.variant_codes))
+        states = load_state()
+        missed = [getattr(states[i], "unanswered", 0.0) for i in monitors if i in states]
         guess = capacity.estimate([replace(m, status=type(m.status)("ACTIVE"), monitor_until=now + timedelta(days=9))
-                                   for i, m in monitors.items() if lives[i][1] > t], now, catalogue_parts=parts)
+                                   for i, m in monitors.items() if lives[i][1] > t], now, catalogue_parts=parts, **(
+                                      {"fails": statistics.mean(missed)} if missed and hasattr(capacity, "play") else {}))
         told = {"counted": metrics.total(), "estimate": {
-            "per_hour": guess.wanted_per_hour, "sustainable": guess.sustainable, "fresh": guess.fresh_percent,
+            "per_hour": getattr(guess, "sent_per_hour", None) or guess.wanted_per_hour, "sustainable": guess.sustainable,
+            "fresh": guess.fresh_percent(days * 18) if callable(guess.fresh_percent) else guess.fresh_percent,
+            "fresh_later": guess.fresh_percent(days * 18, later=True) if callable(guess.fresh_percent) else None,
             "minutes": [w.minutes for w in guess.watches.values()], "longest": [w.longest for w in guess.watches.values()],
-            "partial": round(statistics.mean([w.partial_percent * w.asked ** -1 for w in guess.watches.values()] or [0])
-                             / statistics.mean([w.asked ** -1 for w in guess.watches.values()] or [1]))}}
+            **{name: round(statistics.mean([getattr(w, field, 0) / w.asked for w in guess.watches.values()] or [0])
+                           / statistics.mean([1 / w.asked for w in guess.watches.values()] or [1]))
+               for name, field in (("partial", "partial_percent"), ("partial_later", "partial_later"))},
+            "whole": [getattr(w, "whole_every", None) for w in guess.watches.values()]}}
     return {
         **told, "requests": len(city.sent), "watch": len(city.sent) - synced, "sync": synced,
         "in_10": burst(timedelta(minutes=10)), "in_30": burst(timedelta(minutes=30)), "at_once": city.most,
         "checks": tries, "without_full_answer": failed,
+        # Stricter: a check that left anything unread, whatever it found.
+        "not_all_read": unread[1],
         "asked_every": [monitors[i].interval_minutes for i in sorted(gaps)],
         "average_gap": [round(statistics.mean(gaps[i]), 1) for i in sorted(gaps)],
         "longest_gap": [round(max(gaps[i])) for i in sorted(gaps)],

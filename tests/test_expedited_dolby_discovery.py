@@ -2364,9 +2364,10 @@ def test_a_tickets_live_alert_gmail_refuses_reaches_github_once_and_email_later(
     checker.run_once(at=at, mirror=False)
     checker.run_once(at=at + timedelta(minutes=5), mirror=False)
     [issue] = github_issues.posts                                        # one issue, not one per check
-    assert "TICKETS ARE LIVE" in issue["title"] and ALLU_DOLBY.venue_name in issue["title"]
-    assert "https://in.bookmyshow.com/" in issue["body"]
-    assert "retries it at every check" in issue["body"]
+    assert "needs your attention (reference " in issue["title"]
+    public = issue["title"] + issue["body"]
+    assert not any(x in public for x in (ALLU_DOLBY.venue_name, allu.movie.title, "bookmyshow.com", "Dolby"))
+    assert "tries again at its next checks" in issue["body"]
     assert allu.id not in issue["title"] + issue["body"]                 # the repository is public:
     assert "watcher@example.com" not in issue["title"] + issue["body"]   # no monitor ID, no recipient
     assert smtp.accepted == 0

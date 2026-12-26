@@ -207,7 +207,7 @@ neither recovered nor ended.
 The repository is public, so the issue and its edit history are too. They
 show: that an outage episode happened and when (the `started`/affected times
 and every edit's timestamp), whether it was stale checks or Firestore, how
-many monitors were affected (one salted hash each), and the delivery state of
+many monitors were affected (one keyed hash each), and the delivery state of
 each email. They never show monitor IDs, titles, theatres, formats, owners,
 emails or provider errors. Private issues do not exist in public
 repositories, and every private alternative (Firestore, repository variables)

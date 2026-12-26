@@ -961,10 +961,9 @@ def _sync_region(region_slug: str, platform: str, provider, started: datetime, b
         f"deferred {deferred + waiting}, overdue {overdue}"
         + (", rate limited by BookMyShow" if throttled else "")
         + (", held by the shared gate" if held is not None and not throttled else ""))
-    load = allowance.planned(finished) if platform == "bookmyshow" else None
     extra = {**(extra or {}), "outcome": "complete" if complete else "incomplete",
-             **({"watch_requests_per_hour": load} if load is not None else {}),
-             **({"requests": metrics.total()} if budgeted and platform == "bookmyshow" else {})}
+             **({"outcome_why": "no room"} if not complete and not (throttled or failed or partial)
+                and getattr(held, "reason", "") in (allowance.SPENT, allowance.KEPT_FOR_CHECKS) else {})}
     _record_sync(region_slug, status, message, movie_count=len(entries), mirror=mirror, platform=platform,
                  extra=extra)
     return {
@@ -1309,7 +1308,6 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
         "parts_expired": sum(k["expired"] for k in known),
         "films_never_read": sum(bool(k["never"]) for k in known),
         "parts_waiting": len(still_due),
-        "parts_from_watches": out.taken,
         "requests_turn": (turn + out.used) % refresh.FURTHER_EVERY,
     }
     if not saved[0]:

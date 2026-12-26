@@ -64,7 +64,6 @@ from config.timezone import fmt_datetime, fmt_time, now_ist  # noqa: E402
 from monitor import capacity  # noqa: E402
 from monitor import catalogue  # noqa: E402
 from monitor import dispatch as dispatcher  # noqa: E402
-from monitor import metrics  # noqa: E402
 from monitor import policy  # noqa: E402
 from monitor import reads  # noqa: E402
 from monitor.models import ANY_FORMAT, Monitor, MonitorStatus, TheatreTarget  # noqa: E402
@@ -912,18 +911,28 @@ def page_home(monitors, states, history, settings) -> None:
             home.foot()
 
 
+_estimates: dict = {}
+
+
 def _estimate(monitors, own):
-    """``capacity.estimate`` for ``monitors`` beside everybody else's
-    (``own``: this account's running ones; the worker says what all take)."""
+    """``capacity.estimate`` for ``monitors``, this account's: how many others
+    have is nowhere published. ``own``: those running now, whose checks say how
+    often BookMyShow has not answered of late."""
     from explorer import snapshot as saved
 
     at = now_ist()
     parts = sum(len(r.get("parts") or {}) for r in saved.shared()["movies"].values() if isinstance(r, dict))
-    told = [r.get("watch_requests_per_hour") for r in (catalogue.load_catalogue().get("sync") or {}).values()
-            if isinstance(r, dict)]
-    everybody = max((n for n in told if isinstance(n, (int, float))), default=None)
-    return capacity.estimate(monitors, at, resolve=cv.current_film, catalogue_parts=parts or None,
-                             elsewhere_per_hour=capacity.elsewhere(everybody, own, at, resolve=cv.current_film))
+    # Played through anew only when something in it changed: a page is drawn
+    # again at every click.
+    missed = [ms.unanswered for m in own if (ms := state_store.get_monitor_state(m.id)).check_count] if own else []
+    fails = round(sum(missed) / len(missed), 1) if missed else 0.0
+    key = (parts, fails, *sorted((m.id, m.interval_minutes, tuple(m.date_codes), cv.current_film(m.movie),
+                                  tuple((t.venue_code, t.fmt) for t in m.targets)) for m in monitors))
+    if key not in _estimates:
+        while len(_estimates) >= 32:
+            _estimates.pop(next(iter(_estimates)))
+        _estimates[key] = capacity.estimate(monitors, at, resolve=cv.current_film, catalogue_parts=parts or None, fails=fails)
+    return _estimates[key]
 
 
 def overload_note(monitors) -> None:
@@ -935,8 +944,7 @@ def overload_note(monitors) -> None:
             slow = [m.movie.title for m in running if not now.watches[m.id].kept]
             part = [m.movie.title for m in running if now.watches[m.id].partial_percent > 5]
             st.warning(
-                f"More is watched than the request limit has room for: about {round(now.wanted_per_hour)} requests an hour "
-                f"are wanted, {capacity.PER_HOUR} allowed."
+                f"More is watched than the {capacity.PER_HOUR} BookMyShow requests an hour have room for."
                 + (f" Checked less often than set: {', '.join(dict.fromkeys(slow))}." if slow else "")
                 + (f" Often answered only in part: {', '.join(dict.fromkeys(part))}." if part else "")
                 + " These are estimates. Fewer dates, fewer films or a longer interval help; nothing is changed by itself.")
@@ -958,9 +966,13 @@ def capacity_before_saving(monitors, interval: int, dates: list[str]) -> None:
 
 
 def achieved_pace(monitor: Monitor, monitors) -> int | None:
-    """Minutes between checks when the request limit allows fewer than the
-    chosen interval; None when it does not, or is not known."""
+    """Minutes between checks when that is more than the chosen interval: as
+    they were, once there have been a dozen, else as the request limit is
+    expected to allow. None when the interval is kept, or it is not known."""
     try:
+        state = state_store.get_monitor_state(monitor.id)
+        if state.pace and state.check_count >= 12:
+            return round(state.pace) if state.pace > monitor.interval_minutes * C.PACE_SLACK else None
         return reads.expected_minutes(monitor, monitors, now_ist(), resolve=cv.current_film)
     except Exception as exc:  # noqa: BLE001 - an estimate; a card without it is still right
         print(f"[app] no pace estimate: {type(exc).__name__}", flush=True)
@@ -1429,12 +1441,6 @@ def page_settings(settings) -> None:
         if auth_session.is_admin():
             with st.expander("Catalogue diagnostics", icon=":material/monitoring:"):
                 record = (catalogue.load_catalogue().get("sync") or {}).get(slug)
-                counted = (record or {}).get("requests")
-                if isinstance(counted, dict):
-                    st.caption("The last worker run, by the time of its sync:")
-                    C.html('<div class="tr-diag">' + "".join(
-                        f"<div><span>{C.e(text)}</span><b>{C.e(counted.get(name, 0))}</b></div>"
-                        for name, text in metrics.NAMES.items()) + "</div>")
                 C.html('<div class="tr-diag">' + "".join(
                     f"<div><span>{C.e(k)}</span><b>{C.e(v)}</b></div>"
                     for k, v in catalogue_health.diagnostics(record if isinstance(record, dict) else {}, known))
