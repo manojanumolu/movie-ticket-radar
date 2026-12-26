@@ -49,6 +49,11 @@ def test_supported(at):
         assert seen.mine.whole_minutes > seen.mine.minutes - 0.01 and seen.mine.whole_longest >= 30
 
 
+def test_a_new_version_is_never_promised_sooner_than_the_half_hour_list(at):
+    """The page said 18 minutes; with tickets found the worker took 28."""
+    assert judged(at, [], one(at, 1)).new_version >= 35
+
+
 def test_degraded_needs_a_yes(at):
     seen = judged(at, [one(at, i, events=2) for i in range(4)], one(at, 5, events=6))
     assert seen.verdict is Verdict.DEGRADED and seen.allowed and seen.asks and seen.why

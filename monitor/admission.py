@@ -75,6 +75,9 @@ HARDLY_MINUTES = 10
 ERROR = Targets(slower=1.0, partial=5, whole=1.5, fresh=10, new_version=15)
 #: The longest wait is never put lower than this: it is one bad moment in a day.
 WAIT_AT_LEAST = 30.0
+#: Nor a new version's: once tickets were found the list of versions is read
+#: only every half hour (``reads.list_every``), and then a check has to come.
+NEW_AT_LEAST = 35
 
 
 @dataclass(frozen=True)
@@ -167,6 +170,12 @@ def expected(pace: WatchPace) -> Expected:
                     round(longest), partial)
 
 
+def _until_read(estimate: Estimate) -> int:
+    """Minutes until a version BookMyShow adds is read; 0: not known."""
+    worst = estimate.new_version[1]
+    return max(NEW_AT_LEAST, round(worst + ERROR.new_version)) if worst else 0
+
+
 def _hardly(p: WatchPace) -> bool:
     return (p.minutes > max(HARDLY.slower * p.asked, HARDLY_MINUTES) or p.partial_percent > HARDLY.partial
             or p.whole_every > HARDLY.whole + p.asked)
@@ -187,7 +196,7 @@ def judge(estimate: Estimate, *, name: Callable[[str], str] = lambda _id: "a mon
           mine: str = "") -> tuple[Verdict, tuple[str, ...]]:
     """The set of watches as a whole, and why, in words."""
     plain, fresh = _freshness(estimate)
-    new = round(estimate.new_version[1] + ERROR.new_version) if estimate.new_version[1] else 0
+    new = _until_read(estimate)
 
     def who(ids: list[str]) -> str:
         names = list(dict.fromkeys("this monitor" if i == mine else name(i) for i in ids))
@@ -258,7 +267,7 @@ def assess(running: Iterable[Monitor], proposed: Monitor, at: datetime, estimate
         then = opened([*others, proposed]) if opened is not None and verdict is not Verdict.UNSUPPORTED else after
         later, more = judge(then, name=name, mine=proposed.id)
         fresh = min((f for f in (_freshness(after)[1], _freshness(then)[1]) if f is not None), default=None)
-        new = max(after.new_version[1], then.new_version[1])
+        new = max(_until_read(after), _until_read(then))
     except Exception as exc:  # noqa: BLE001 - whatever it is: nothing is known then
         print(f"[admission] no estimate: {type(exc).__name__}", flush=True)
         return Assessment(Verdict.DEGRADED, ("what it would take could not be estimated just now",), beside=beside,
@@ -273,7 +282,7 @@ def assess(running: Iterable[Monitor], proposed: Monitor, at: datetime, estimate
         why = (*why, "once all the show dates are on sale, " + " and ".join(more))
     careful, once = (expected(e.watches[proposed.id]) if proposed.id in e.watches else None for e in (after, then))
     return Assessment(verdict, why, careful, once if once != careful else None, fresh,
-                      round(new + ERROR.new_version) if new else 0, less, after.unsure, beside, what)
+                      new, less, after.unsure, beside, what)
 
 
 def _asks_less(was: Monitor, now: Monitor) -> bool:
