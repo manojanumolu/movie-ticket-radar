@@ -338,7 +338,7 @@ def was_refused(cur: Cooldown) -> bool:
 
 def known_refusal(cur: Cooldown) -> bool:
     """...and did BookMyShow really say no, or does nobody know?"""
-    return was_refused(cur) and not cur.reason.startswith((UNKNOWN_ANSWER, LOST_RECORD))
+    return was_refused(cur) and not cur.reason.startswith((UNKNOWN_ANSWER, LOST_RECORD, NOT_DATA))
 
 
 #: How the reason of a hold that has no end by itself says so.

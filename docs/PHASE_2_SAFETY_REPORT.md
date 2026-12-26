@@ -170,6 +170,8 @@ the account's own watches; it cannot see other accounts'.
 | 14 | "Every 5 min" on a card that cannot keep it | shown | "about every N min" |
 
 | 15 | A shared document that was damaged left its Firestore transaction open, and with it a lock | the next writer waits | released at once |
+| 16 | A missing record of refusals was held, but not always written down: each look gave it a new time, so the owner's word could never cover it | no way back by the setting | written once |
+| 17 | After three web pages in place of data the mail said that BookMyShow had refused | said as a fact | "may have refused" |
 
 Two more were made while fixing these, and found before the end:
 

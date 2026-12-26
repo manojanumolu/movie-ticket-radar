@@ -512,8 +512,10 @@ class SharedGate:
                 try:
                     self._flush()
                     view = self._read()
-                    if view == Cooldown():
-                        # Never written: it is, before the first request (``_parse``).
+                    if view == Cooldown() or view.reason.startswith(rg.LOST_RECORD):
+                        # Never written: it is, before the first request. Or
+                        # lost: put on record once (``_transact``), with the
+                        # one time that the owner's word can then cover.
                         with readonly.requests_sent():
                             view = self._transact(lambda cur: Cooldown(permit_at=now, permit_owner=self.owner)
                                                   if cur == Cooldown() else None)
