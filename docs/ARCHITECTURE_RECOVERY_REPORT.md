@@ -224,15 +224,17 @@ stricter.
 
 ## Test results
 
-On the last commit of 25 December 2026 that changes code. Nothing left the machine: BookMyShow, Firestore
+On the last commit of 26 December 2026 that changes code. Nothing left the machine: BookMyShow, Firestore
 and mail are synthetic or local emulators.
 
 | Suite | Passed | Failed | Skipped |
 | --- | --- | --- | --- |
-| Main (`python -m pytest`) | 4,147 | 0 | 164 |
-| Worker candidate | 4,197 | 0 | 167 |
+| Main (`python -m pytest`) | 4,195 | 0 | 164 |
+| Worker candidate | 4,245 | 0 | 167 |
 | Firebase emulators (`npm test`) | 97 | 0 | 0 |
 | Browser (`TR_BROWSER_TESTS=1`) | 55 | 0 | 2 |
+
+The browser row is from commit `9ada4a0`; no page has changed since.
 
 The main suite skips what the other two rows or the Windows job run, and the
 opt-in measurements. GitHub: every job of the Tests workflow and the worker's
