@@ -119,17 +119,33 @@ def _spool_path() -> Path | None:
     return Path(runner) / "ticketradar-gate-spool.json" if runner else None
 
 
+#: What a damaged spool held cannot be known, so it counts as the worst it
+#: may have been: a refusal (``rg.is_refusal``), which only the owner ends.
+DAMAGED = "HTTP 401, 403 or 429, not known which: the record of it is damaged"
+
+
+def _spool_entry(raw) -> bool:
+    try:
+        return (all(isinstance(raw[k], str) for k in ("id", "at", "where"))
+                and datetime.fromisoformat(raw["at"]).tzinfo is not None)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def _spool_read(path: Path) -> list[dict]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return []
     except (OSError, ValueError):
-        # Unreadable: unsafe to read as "nothing pending". One entry that
-        # holds every process until the store takes it.
-        return [{"id": "unreadable-spool", "at": datetime.now().astimezone().isoformat(),
-                 "retry_after": None, "where": "unreadable spool"}]
-    return [e for e in raw if isinstance(e, dict) and isinstance(e.get("id"), str)] if isinstance(raw, list) else []
+        raw = None
+    whole = isinstance(raw, list)
+    good = [e for e in raw if _spool_entry(e)] if whole else []
+    if whole and len(good) == len(raw):
+        return good
+    # Unsafe to read as "nothing pending", or as a pause that ends.
+    return [{"id": "unreadable-spool", "at": datetime.now().astimezone().isoformat(),
+             "retry_after": None, "where": DAMAGED}, *good]
 
 
 def _spool_write(path: Path, entries: list[dict]) -> None:
@@ -230,6 +246,11 @@ class SharedGate:
         self.last_view = view
         return view
 
+    def _unsaved(self) -> str:
+        """What this process met and could not write yet, by its own name."""
+        return ("a BookMyShow refusal (HTTP 401 or 403)" if any(rg.is_refusal(w) for *_, w in self._pending)
+                else "a BookMyShow HTTP 429")
+
     def _merge_spool(self) -> None:
         """Take in 429s other processes on this runner could not publish."""
         path = _spool_path()
@@ -239,15 +260,10 @@ class SharedGate:
         for entry in _spool_read(path):
             if entry["id"] in known:
                 continue
-            try:
-                at = datetime.fromisoformat(str(entry.get("at")))
-                if at.tzinfo is None:
-                    raise ValueError
-            except ValueError:
-                at = self.now()
+            at = datetime.fromisoformat(entry["at"])
             retry = entry.get("retry_after")
             retry = float(retry) if isinstance(retry, (int, float)) and not isinstance(retry, bool) else None
-            self._pending.append((at, retry, str(entry.get("where") or "")[:80]))
+            self._pending.append((at, retry, entry["where"][:80]))
             self._pending_ids.append(entry["id"])
 
     def _spool(self, at: datetime, retry_after: float | None, where: str) -> str | None:
@@ -262,7 +278,7 @@ class SharedGate:
             with filelock.locked(path):
                 _spool_write(path, [*_spool_read(path), entry])
         except Exception as exc:  # noqa: BLE001 - this process still holds; reported
-            print(f"::error::a BookMyShow HTTP 429 could not be written to the shared cooldown or to this "
+            print(f"::error::{self._unsaved()} could not be written to the shared cooldown or to this "
                   f"runner's spool ({type(exc).__name__}); only this process holds", flush=True)
             return None
         return entry["id"]
@@ -288,9 +304,10 @@ class SharedGate:
             at, retry_after, where = self._pending[0]
             with readonly.requests_sent():
                 self._transact(lambda cur: after_429(cur, at, retry_after, where))
+            what = self._unsaved()
             self._pending.pop(0)
             self._unspool(self._pending_ids.pop(0))
-            print("[ratelimit] an earlier HTTP 429 is now in the shared cooldown", flush=True)
+            print(f"[ratelimit] {what} is now in the shared cooldown", flush=True)
 
     def _refuse(self, now: datetime, until: datetime | None, reason: str) -> PlatformRateLimited:
         return PlatformRateLimited(f"BookMyShow request held: {reason}.", refused=True, at=now,
@@ -299,7 +316,7 @@ class SharedGate:
     def _unverified(self, now: datetime, exc: Exception) -> PlatformRateLimited:
         reason = (f"the shared BookMyShow rate-limit state could not be verified ({exc}); failing closed"
                   if not self._pending else
-                  f"a BookMyShow HTTP 429 could not be recorded in the shared cooldown ({exc}); failing closed")
+                  f"{self._unsaved()} could not be recorded in the shared cooldown ({exc}); failing closed")
         print(f"::warning::BookMyShow request held: {reason}", flush=True)
         return self._refuse(now, now + UNVERIFIED_RETRY, reason)
 
@@ -339,7 +356,7 @@ class SharedGate:
         if self._switched_off(now):
             return self._switched_off(now)
         if self._pending:
-            return now + UNVERIFIED_RETRY, "a BookMyShow HTTP 429 is not yet in the shared cooldown"
+            return now + UNVERIFIED_RETRY, f"{self._unsaved()} is not yet in the shared cooldown"
         if force or self.last_view is None:
             try:
                 view = self._read()
@@ -436,7 +453,7 @@ class SharedGate:
                 raise self._refuse(now, *self._switched_off(now))
             if self._pending:
                 raise self._refuse(now, now + UNVERIFIED_RETRY,
-                                   "a BookMyShow HTTP 429 is not yet in the shared cooldown")
+                                   f"{self._unsaved()} is not yet in the shared cooldown")
             try:
                 view = self._read()
             except GateUnverified as exc:
@@ -460,7 +477,7 @@ class SharedGate:
                 index = len(self._pending) - 1
                 if self._pending_ids[index] is None:
                     self._pending_ids[index] = self._spool(at, retry_after, where)
-                print(f"::warning::BookMyShow answered HTTP 429 but the shared cooldown could not be "
+                print(f"::warning::{self._unsaved()} was met, but the shared cooldown could not be "
                       f"written ({exc}); this process sends nothing until it is"
                       + ("; every process on this runner holds too" if self._pending_ids[index] else ""),
                       flush=True)

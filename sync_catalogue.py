@@ -110,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
                       f"{result['waiting']} refresh(es) waiting their turn, {result['overdue']} overdue")
             if result.get("held"):
                 print(f"::warning::{city.name} catalogue refresh was held by the shared BookMyShow rate-limit "
-                      f"gate; {deferred} movie refresh(es) wait for the next sync (no BookMyShow refusal).")
+                      f"gate; {deferred} movie refresh(es) wait for the next sync.")
             if result.get("overdue"):
                 print(f"::warning::{city.name}: {result['overdue']} movie(s) have theatre/format details "
                       "older than 30 h or none yet; the app may show out-of-date theatres or formats for them.")

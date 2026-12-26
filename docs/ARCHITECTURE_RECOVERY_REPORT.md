@@ -152,6 +152,24 @@ nothing, the supervisor and watchdog stay quiet, the page says checks are
 paused, and monitors, history and stored catalogue stay as they are. Saved
 showtimes are labelled with their age, and as old after 12 hours.
 
+### What the stop and the count do not cover
+
+- **Code from before this branch**, main included, knows neither. Its
+  workflows must stay disabled until this is merged.
+- **A refusal is lost** if Firestore cannot be written from the moment of the
+  refusal until the runner ends, or if the runner is killed in that instant.
+  The next run would then send one request, and stop if it is refused.
+- **A run on somebody's own computer** without the worker's credentials keeps
+  its count and its refusals in local files, apart from the shared ones. The
+  switch in the code holds it as well.
+- **Requests under way.** One that another process sent just before a refusal
+  arrived cannot be called back.
+- **Posters** are loaded by the visitor's browser from BookMyShow's public
+  image server, as on any page with pictures. The app's servers do not ask for
+  them, and the switch does not touch them.
+- Only HTTP 401 and 403 are refusals. A page with a bot check sent as HTTP 200,
+  or a redirect, is a failed check, and the next one is made at its time.
+
 ## Pause, switch on, roll back
 
 - **Paused today:** the owner had the four BookMyShow workflows disabled on 25
@@ -187,6 +205,12 @@ showtimes are labelled with their age, and as old after 12 hours.
   films. That one request no longer waits for them; it is counted.
 - A refusal ended by itself after seven days. A refusal met in a dry run was
   not recorded for the others.
+- A refusal that could not be saved, because Firestore was down at that moment,
+  waits in a file on the runner. Damaged, that file was read as a 429, or as
+  nothing. It now counts as a refusal. Such a refusal was also called a 429 in
+  the messages.
+- A 429 followed by a refusal looked like one pause to the supervisor: no new
+  mail, and a public notice titled "HTTP 429". The refusal now has its own.
 - With BookMyShow off, the worker also ended when another site was enabled.
 - The Explorer promised a live refresh that did not happen, and showed old
   saved showtimes without calling them old.

@@ -243,7 +243,7 @@ class Cooldown:
                    permit_at=_when(raw, "permit_at"), permit_owner=raw.get("permit_owner", ""),
                    reason=raw.get("reason", "")[:200], hold_started_at=_when(raw, "hold_started_at"),
                    refused_at=_when(raw, "refused_at"))
-        if view.refused_at is None and view.open and _refusal(view.reason):
+        if view.refused_at is None and view.open and is_refusal(view.reason):
             view = replace(view, refused_at=view.last_429_at)       # written before the field was
         if view.open:
             # An open episode is one ``after_429`` wrote: it always records
@@ -276,13 +276,13 @@ class Cooldown:
 RENEWAL_GAP = timedelta(hours=1)
 
 
-def _refusal(text: str) -> bool:
+def is_refusal(text: str) -> bool:
     return text.startswith("HTTP ") and not text.startswith("HTTP 429")
 
 
 def after_429(cur: Cooldown, at: datetime, retry_after: float | None, where: str = "") -> Cooldown:
     """After an HTTP 429 or, when ``where`` names it ("HTTP 403…"), a refusal."""
-    refused = _later(cur.refused_at, at if _refusal(where) else None)
+    refused = _later(cur.refused_at, at if is_refusal(where) else None)
     same = cur.last_429_at is not None and abs(at - cur.last_429_at) <= STRIKE_WINDOW
     strikes = (cur.strikes if same else 0) + 1
     pause, why = pause_for(strikes, retry_after)
@@ -297,7 +297,7 @@ def after_429(cur: Cooldown, at: datetime, retry_after: float | None, where: str
         wait = max((until - last).total_seconds(), cur.pause_s if cur.refused_at is not None else 0.0)
         return Cooldown(until=last + REFUSED_FOR, strikes=strikes, open=True, last_429_at=last, pause_s=wait,
                         permit_at=cur.permit_at, permit_owner=cur.permit_owner,
-                        reason=where if _refusal(where) else cur.reason,
+                        reason=where if is_refusal(where) else cur.reason,
                         hold_started_at=min(started, at) if started is not None else at, refused_at=refused)
     return Cooldown(until=until, strikes=strikes, open=True, last_429_at=last,
                     pause_s=max(pause.total_seconds(), (until - at).total_seconds()),

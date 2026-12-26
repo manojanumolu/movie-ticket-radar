@@ -4,6 +4,8 @@ and whoever starts next. No request leaves the test."""
 
 from __future__ import annotations
 
+import json
+import random
 import re
 from dataclasses import replace
 from datetime import timedelta
@@ -13,14 +15,15 @@ import pytest
 import yaml
 
 from config import readonly
-from monitor import checker, dispatch, ratelimit, worker
+from monitor import allowance, checker, dispatch, ratelimit, worker
 from monitor.models import Snapshot
 from monitor.state import Scope, load_state, set_scope_provider, upsert_monitor, worker_store
 from platforms import PLATFORMS, access
 from platforms import request_gate as rg
-from platforms.base import PlatformBlocked, PlatformRateLimited
+from platforms.base import PlatformBlocked, PlatformError, PlatformRateLimited
 from platforms.bookmyshow import BookMyShowProvider
 from tests.conftest import QUICKBOOK_HYD, FakeResponse
+from tests.test_bookmyshow_rate_limit_gate import ENTRY_POINTS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -169,6 +172,118 @@ def test_a_refusal_recorded_by_the_earlier_version_is_one_too(at, doc):
     with pytest.raises(PlatformRateLimited) as held:
         ask(site)
     assert rg.NO_END in held.value.reason and site.asked == 0
+
+
+# ── when the refusal could not be saved ───────────────────────────────────
+@pytest.fixture
+def unsaved(at, monkeypatch):
+    """Refused while the shared record could not be written."""
+    store = type(worker_store())
+    real, down = store.update_worker_doc, [True]
+
+    def update(self, name, change):
+        if down[0] and name == ratelimit.COOLDOWN_DOC:
+            raise OSError("down")
+        return real(self, name, change)
+
+    monkeypatch.setattr(store, "update_worker_doc", update)
+    clock, site = Clock(at), Site(403)
+    gate = process(clock)
+    with pytest.raises(PlatformBlocked):
+        ask(site)
+    return clock, site, gate, down
+
+
+def test_an_unsaved_refusal_is_not_called_a_429(unsaved, capsys):
+    _clock, site, gate, _down = unsaved
+    with pytest.raises(PlatformRateLimited) as held:
+        ask(site)
+    with pytest.raises(PlatformRateLimited) as queued:
+        gate.recheck("bookmyshow")
+    for text in (str(held.value), str(queued.value), gate.hold()[1], capsys.readouterr().out):
+        assert "429" not in text and "refusal" in text
+    assert site.asked == 1
+
+
+@pytest.mark.parametrize("damage", [None, "", "{", "{}", "null", "[1]", '[{"id": "a"}]',
+                                    '[{"id": "a", "at": "x", "where": "HTTP 403"}]',
+                                    '[{"id": "a", "at": "2026-09-25T10:00:00+05:30"}]', "cut short"])
+def test_an_unsaved_refusal_is_kept_for_the_next_process_even_when_its_record_is_damaged(unsaved, damage):
+    clock, site, _gate, down = unsaved
+    path = ratelimit._spool_path()
+    if damage is not None:
+        path.write_text(path.read_text()[:-20] if damage == "cut short" else damage)
+    down[0], site.status = False, 200
+    for _ in range(3):
+        clock.at += timedelta(days=200)
+        process(clock, "next")
+        with pytest.raises(PlatformRateLimited):
+            ask(site)
+    assert worker_store().load_worker_doc(ratelimit.COOLDOWN_DOC)["refused_at"]
+    assert site.asked == 1 and ratelimit._spool_read(path) == []
+
+
+# ── every way of asking ───────────────────────────────────────────────────
+@pytest.mark.parametrize("name", list(ENTRY_POINTS))
+@pytest.mark.parametrize("status, switch, sent", [(401, True, 1), (403, True, 1), (403, False, 0), (200, False, 0)])
+def test_every_way_of_asking_is_counted_stopped_and_switched(at, monkeypatch, tmp_path, listing_url, name, status,
+                                                             switch, sent):
+    monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "ledger.json"))       # the real count
+    monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", switch)
+    clock, site = Clock(at), Site(status)
+    provider = BookMyShowProvider(session=site, sleeper=lambda _s: None)
+    monkeypatch.setattr(checker, "get_provider", lambda _p: provider)
+    for _ in range(3):
+        process(clock)
+        try:
+            ENTRY_POINTS[name](provider, listing_url)
+        except PlatformError:
+            pass
+        clock.at += timedelta(days=20)
+    counted = (worker_store().load_worker_doc(allowance.REQUESTS_DOC) or {"sent": []})["sent"]
+    assert site.asked == len(counted) == sent
+    stopped = worker_store().load_worker_doc(ratelimit.COOLDOWN_DOC)
+    assert bool(stopped and stopped["refused_at"]) == switch
+
+
+@pytest.mark.parametrize("name", list(ENTRY_POINTS))
+def test_every_way_of_asking_counts_what_it_sends(at, monkeypatch, tmp_path, listing_url, name):
+    """Retries too: a server error is asked again."""
+    monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "ledger.json"))
+    site = Site(503)
+    process(Clock(at))
+    provider = BookMyShowProvider(session=site, sleeper=lambda _s: None)
+    monkeypatch.setattr(checker, "get_provider", lambda _p: provider)
+    try:
+        ENTRY_POINTS[name](provider, listing_url)
+    except PlatformError:
+        pass
+    assert site.asked > 1
+    assert site.asked == len(worker_store().load_worker_doc(allowance.REQUESTS_DOC)["sent"])
+
+
+def test_whatever_happens_in_any_order_a_refusal_stays_and_a_429_never_becomes_one(at):
+    rnd = random.Random(5)
+    for _ in range(1500):
+        cur, now, refused = rg.Cooldown(), at, False
+        for _ in range(12):
+            now += timedelta(seconds=rnd.choice([0, 1, 61, 200, 4000, 90000, 9e6, 4e8]))
+            who, met = rnd.choice("abc"), now - timedelta(seconds=rnd.choice([0, 0, 5, 5000]))
+            what, wait = rnd.choice(["429", "401", "403", "answered", "asks", "older version"]), rnd.choice([None, 5, 1e9])
+            if what == "429":
+                cur = rg.after_429(cur, met, wait, "a read")
+            elif what in ("401", "403"):
+                cur, refused = rg.after_429(cur, met, wait, f"HTTP {what}, refused by BookMyShow"), True
+            elif what == "answered":
+                cur = rg.after_answer(cur, now, who) or cur
+            elif what == "asks":
+                cur = rg.decide(cur, now, who).new or cur
+            else:                                               # written by a version without the field
+                cur = rg.Cooldown.parse({k: v for k, v in cur.to_dict().items() if k != "refused_at"})
+            cur = rg.Cooldown.parse(json.loads(json.dumps(cur.to_dict())))
+            assert (cur.refused_at is not None) == refused
+            if refused:
+                assert rg.decide(cur, now + timedelta(days=9999), who).action == "hold"
 
 
 # ── another ticket site is not BookMyShow ─────────────────────────────────

@@ -133,6 +133,25 @@ def test_the_pause_notice_is_sent_once_per_pause():
     assert world.cooldown_doc["last_429_at"] in world.issues[0]["body"]
 
 
+def test_a_refusal_that_ends_a_pause_is_news_and_is_not_called_a_429():
+    """The 429's notice said that checks resume by themselves."""
+    from platforms.request_gate import after_429
+
+    world = HeldWorld()
+    world.running_worker()
+    world.supervise(after_run_id=None)
+    met = world.now + timedelta(minutes=1)
+    refused = after_429(Cooldown.parse(pause()), met, None, "HTTP 403, refused by BookMyShow")
+    assert refused.hold_started_at == HIT                            # one unbroken hold
+    world.cooldown_doc = refused.to_dict()
+    for _ in range(3):
+        world.sleep(30 * 60)
+        assert world.supervise(after_run_id=None).verdict == "paused"
+    [notice] = world.issues
+    assert len(world.mail) == 2 and "refused" in world.mail[1][0 if "refused" in world.mail[1][0] else 1]
+    assert "429" not in notice["title"] + notice["body"] and "nothing starts again by itself" in notice["body"]
+
+
 def test_no_pause_email_when_the_notice_cannot_be_recorded():
     """Without the issue nothing could stop the next run repeating the email."""
     world = HeldWorld()

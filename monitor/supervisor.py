@@ -101,8 +101,8 @@ CRASH_LOOP = 3
 CRASH_LOOP_WINDOW = timedelta(hours=1)
 
 OUTAGE_TITLE = "TicketRadar alert: monitoring has stopped — no BookMyShow checks are running"
-PAUSE_TITLE = "TicketRadar notice: BookMyShow has paused checks (HTTP 429 rate limit)"
-#: Identifies the 429 a pause notice announces: one notice per pause.
+PAUSE_TITLE = "TicketRadar notice: BookMyShow checks are on hold"
+#: Identifies the 429 or the refusal a pause notice announces: one notice each.
 PAUSE_MARKER = "<!-- ticketradar-bookmyshow-pause:{} -->"
 #: While monitors are overdue without an explaining pause, the shared pause
 #: is read again at most this often (a 429 may arrive mid-supervision).
@@ -483,9 +483,10 @@ def _announce_pause(api: Api, notify, recipients: list[str], hold, say) -> None:
     lets the next run open a new one with one more email."""
     started = hold.hold_started_at or hold.last_429_at
     # Keyed on the continuous hold's start: a 429 that renews the same pause
-    # (the recovery probe refused again) is the same pause, not a new one.
-    marker = PAUSE_MARKER.format(started.isoformat())
+    # (the recovery probe met it again) is the same pause, not a new one. A
+    # refusal is always news: a pause before it was to end by itself.
     refused = request_gate.was_refused(hold)
+    marker = PAUSE_MARKER.format((hold.refused_at if refused else started).isoformat())
     until = f"{fmt_datetime(hold.until)} IST"
     renewed = (f" BookMyShow has held requests since {fmt_datetime(started)} IST; it renewed the pause at "
                f"{fmt_datetime(hold.last_429_at)} IST." if started < hold.last_429_at else "")
