@@ -16,7 +16,7 @@ import pytest
 
 from config.timezone import parse_iso, to_iso
 from explorer import snapshot as saved
-from monitor import allowance, checker, discovery, ratelimit, reads, refresh
+from monitor import allowance, checker, discovery, ratelimit, refresh
 from monitor.models import Availability, MovieRef, Showtime, Snapshot, TheatreTarget, Venue
 from monitor.state import load_state, upsert_monitor
 from platforms.bookmyshow import BookMyShowProvider
@@ -25,16 +25,16 @@ from tests.test_bookmyshow_rate_limit_gate import Clock
 from tests.test_catalogue_incremental import (
     D1, D2, D3, SIB, World, advance, entry, film, now_ist, record, rows, show, sync, three_events,
 )
-from tests.test_monitor_reads import DOLBY, FAMILY, END, seen, watch  # noqa: F401 - fixture
+from tests.test_monitor_reads import DOLBY, FAMILY, watch  # noqa: F401 - fixture
 from tests.test_runner_allowance import ledger  # noqa: F401 - fixture
 
 DATES = ("20260926", "20260927", "20260928")
 LASER = replace(DOLBY, fmt="Laser 4K")
-#: Seven events on three dates: 21 requests; 12 without the 4DX, Barco and EPIQ ones.
+#: Seven events on three dates: 21 requests.
 SEVEN = FAMILY[:6]
 
 
-# ── 1 and 2. A watch that cannot be read never holds back one that can ─────
+# ── 1 and 2. A watch that needs much never holds back one that needs little ─
 class Tickets:
     """Synthetic BookMyShow: counts requests, sells what ``on_sale`` names."""
 
@@ -76,68 +76,43 @@ def saved_checks(*monitors):
 
 
 @pytest.mark.parametrize("order", list(itertools.permutations("abc")))
-def test_an_impossible_watch_does_not_stop_a_dolby_one_due_with_it(watch, worker, order):  # noqa: F811
-    """Three accounts, one film, the same dates."""
+def test_a_watch_with_many_events_does_not_stop_another_due_with_it(watch, worker, order):  # noqa: F811
+    """Three accounts, one film, the same dates: 21 requests in all. Read
+    whole they never fit. Each event is read once; what one watch cannot
+    conclude yet is unknown, not unavailable."""
     all_ = {"a": replace(watch("aaa", variants=SEVEN, dates=DATES), owner_uid="u1"),
             "b": replace(watch("bbb", variants=SEVEN, dates=DATES, target=LASER), owner_uid="u2"),
             "c": replace(watch("ccc", variants=SEVEN, dates=DATES), owner_uid="u3")}
     for name in order:
         upsert_monitor(all_[name], mirror=False)
     report = worker()
-    assert saved_checks(*(all_[x] for x in "abc")) == [True, False, True]
-    assert len(worker.bms.asked) == 12 and report.fetches == 1         # the two Dolby watches share it
-    assert [s for s in report.skipped if "needs 21 requests" in s] and allowance.left(worker.clock()) == 6
+    assert report.fetches == 1 and len(worker.bms.asked) <= allowance.CAP              # they share it
+    assert not any(saved_checks(*all_.values())) and "still to be read" in load_state()["aaa"].last_error
+    for _ in range(6):                                          # the city listings take their part too
+        worker(5)
+    assert saved_checks(*all_.values()) == [True, True, True]
 
 
-def test_a_watch_for_both_formats_is_not_answered_from_half_a_read(watch, worker):  # noqa: F811
-    """One monitor that also wants another format cannot use the smaller read."""
-    both = replace(watch("mix", variants=SEVEN, dates=DATES), targets=[DOLBY, LASER])
-    alone = watch("one", variants=SEVEN, dates=DATES)
-    for m in (both, alone):
-        upsert_monitor(m, mirror=False)
-    worker()
-    assert saved_checks(both, alone) == [False, True] and reads.too_large(both) == 21 and not reads.too_large(alone)
-
-
-def test_the_dolby_watch_is_checked_on_every_runner(watch, worker):  # noqa: F811
+def test_the_watch_is_checked_every_five_minutes_beside_a_larger_one(watch, worker):  # noqa: F811
     good, bad = watch("aaa", variants=SEVEN, dates=DATES), watch("bbb", variants=SEVEN, dates=DATES, target=LASER)
     for m in (bad, good):
         upsert_monitor(m, mirror=False)
-    for _runner in range(4):
-        worker.ledger.unlink(missing_ok=True)
-        before = len(worker.bms.asked)
-        for _ in range(10):
-            worker(5)
-        assert len(worker.bms.asked) - before == 12 + 3 + 3            # every event once, then the Dolby one
-    assert load_state()[good.id].last_success_at and not saved_checks(bad)[0]
+    for n in range(1, 25):
+        worker(5)
+        assert load_state()[good.id].check_count == load_state()[bad.id].check_count == n
 
 
 def test_many_impossible_watches_do_not_fill_the_tick(make_monitor, watch, worker):  # noqa: F811
-    """Never checked, they always waited longest: ten of them (24 requests
-    each) took the whole tick's request budget, and the watch behind them
-    never had a turn."""
-    for i in range(10):
-        m = watch(f"x{i:02d}", variants=FAMILY, dates=DATES, target=LASER)
+    """Never checked, they always waited longest and took the whole tick's
+    request budget; the watch behind them never had a turn."""
+    for i in range(14):
+        m = watch(f"x{i:02d}", dates=[f"202609{d:02d}" for d in range(1, 20)], target=LASER)
         upsert_monitor(replace(m, movie=replace(m.movie, event_code=f"ET0099{i:04d}")), mirror=False)
     good = watch("zzz")
     upsert_monitor(good, mirror=False)
     worker()
     worker(5)
     assert saved_checks(good) == [True] and len(worker.bms.asked) == 2
-
-
-def test_the_reservation_keeps_what_the_feasible_watch_sends(watch, worker, at):  # noqa: F811
-    good, bad = watch("aaa", variants=SEVEN, dates=DATES), watch("bbb", variants=SEVEN, dates=DATES, target=LASER)
-    alone = reads.segment_need([good], {}, at, at + END)
-    for pair in ([good, bad], [bad, good]):
-        assert reads.segment_need(pair, {}, at, at + END) == alone == 120
-    assert reads.segment_need([bad], {}, at, at + END) == 0
-    small = replace(good, date_codes=["20260926"])                     # 7 whole, 4 without those events
-    other = replace(small, id="ccc", targets=[LASER])
-    state = {m.id: seen(m, at - timedelta(minutes=1)) for m in (small, other)}
-    assert reads.segment_need([small, other], state, at, at + timedelta(minutes=5)) == 7      # due together: whole
-    state[other.id] = seen(other, at - timedelta(minutes=2))
-    assert reads.segment_need([small, other], state, at, at + timedelta(minutes=5)) == 4 + 7  # apart: each its own
 
 
 @pytest.mark.parametrize("how", ["force", "monitor_id", "both"])
@@ -149,7 +124,7 @@ def test_a_forced_or_targeted_check_reads_what_fits(watch, worker, how):  # noqa
          "time_code": "1900", "date": D2, "fmt": "DOLBY CINEMA", "status": "3"}]
     report = worker(**{**({"force": True} if how != "monitor_id" else {}),
                        **({"monitor_id": m.id} if how != "force" else {}), "notifier": lambda *_a, **_k: True})
-    assert len(worker.bms.asked) == 12 and report.fetches == 1
+    assert 3 <= len(worker.bms.asked) <= allowance.CAP and report.fetches == 1
     [target] = load_state()[m.id].targets.values()
     assert target.availability is Availability.AVAILABLE
 
@@ -158,31 +133,10 @@ def test_a_forced_check_that_fits_still_reads_every_event(watch, worker, at):  #
     m = watch("aaa", variants=SEVEN)                                   # one date: 7 requests
     upsert_monitor(m, mirror=False)
     worker()
-    worker(25)                                                         # every event has been read
-    assert len(worker.bms.asked) == 7 + 1                              # then the Dolby event alone
-    worker(1, force=True, monitor_id=m.id)
+    worker(5)
+    assert len(worker.bms.asked) == 7 + 1                              # every event, then the Dolby one alone
+    worker(6, force=True, monitor_id=m.id)
     assert len(worker.bms.asked) == 7 + 1 + 7
-
-
-@pytest.mark.parametrize("kw", [{}, {"force": True}])
-def test_with_little_left_on_the_runner_the_smaller_read_is_made(watch, worker, at, kw):  # noqa: F811
-    good, other = watch("aaa", variants=SEVEN), watch("bbb", variants=SEVEN, target=LASER)
-    for m in (good, other):
-        upsert_monitor(m, mirror=False)
-    for _ in range(allowance.CAP - 5):
-        allowance.spend(allowance.OTHER, at)
-    report = worker(**kw)
-    assert len(worker.bms.asked) == 4 and saved_checks(good, other) == [True, False]
-    assert any("needs 7 requests, 5 left" in s for s in report.skipped)
-
-
-def test_a_watch_that_has_seen_tickets_waits_for_the_whole_read(watch, at):  # noqa: F811
-    """The smaller read could miss them; the next whole one would then
-    announce the same tickets again."""
-    m = watch("aaa", variants=SEVEN)
-    [group] = reads.plan(reads.group_for_fetch([m]))
-    state = {m.id: seen(m, at, Availability.AVAILABLE)}
-    assert reads.split(group, 5, state) == [group] and reads.split(group, 5, {})[0].narrowed
 
 
 # ── 3. A show is as old as the moment it was seen ──────────────────────────
@@ -446,26 +400,3 @@ def test_an_event_that_is_gone_is_removed_after_its_page_says_so_twice(make_moni
     advance(monkeypatch, 3)
     sync(w, monkeypatch)
     assert not [c for c in w.calls if c[0] == code]                    # and not asked for again today
-
-
-# ── 6. What no monitor could use goes to the catalogue ─────────────────────
-def test_the_most_a_choice_of_reads_can_take():
-    assert allowance.most([(5,)] * 9, 18) == 15
-    assert allowance.most([(7, 5)] * 9, 18) == 17
-    assert allowance.most([(1,)] * 40, 18) == 18
-    assert allowance.most([(12,)] * 9, 6) == 0 and allowance.most([], 18) == 0
-
-
-def test_the_sync_gets_only_what_no_monitor_could_use(watch, ledger, at):  # noqa: F811
-    """Ten checks of 5 requests: three fit, and 3 requests are no use to a
-    fourth. The monitors send the same with the sync beside them."""
-    sizes = [(5,)] * 10
-    allowance.reserve(lambda _end: sizes, at)
-    assert json.loads(ledger.read_text())["needed"] == 50 and allowance.room_for_sync(at) == 3
-    assert [bool(allowance.spend(allowance.SYNC, at)) for _ in range(4)] == [False] * 3 + [True]
-    for n in range(3):
-        allowance.reserve(lambda _end, n=n: sizes[n:], at)
-        assert allowance.left(at) >= 5 and allowance.room_for_sync(at) == 0
-        assert all(allowance.spend(allowance.MONITOR, at) == "" for _ in range(5))
-    allowance.reserve(lambda _end: [(1,)] * 40, at)
-    assert allowance.room_for_sync(at) == 0

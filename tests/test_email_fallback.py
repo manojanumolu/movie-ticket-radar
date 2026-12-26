@@ -97,8 +97,11 @@ def test_the_login_check_is_off_unless_the_workflow_turns_it_on(monkeypatch):
     assert [t.name for t in started] == ["gmail-login-check"]
 
 
-def test_reasons_lose_any_address_before_going_public():
-    assert "@" not in fallback._public("Gmail refused someone@example.com and <x@y.z>")
+@pytest.mark.parametrize("reason, code", [
+    ("(535, b'5.7.8 Username and Password not accepted someone@example.com - gsmtp')", "535"),
+    ("Gmail refused someone@example.com and <x@y.z>", ""), ("", ""), (None, ""), ("in 2026 at 12345", "")])
+def test_of_an_error_only_its_number_goes_public(reason, code):
+    assert fallback._smtp_code(reason) == code
 
 
 # ── Login check ──────────────────────────────────────────────────────────

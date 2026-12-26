@@ -73,6 +73,21 @@ def test_other_events_are_due_only_when_this_slot_has_not_synced(tmp_path, event
     assert due.is_due(f, event, NOW)[0] is expected
 
 
+@pytest.mark.parametrize("record, minutes, expected", [
+    ({"outcome": "incomplete", "outcome_why": "no room"}, 26, True),       # goes on in the next worker run
+    ({"outcome": "incomplete", "outcome_why": "no room"}, 24, False),
+    ({"outcome": "incomplete"}, 26, False),                                # failed: the longer gap
+    ({"outcome": "incomplete", "outcome_why": "no room", "rate_limited_at": "RECENT"}, 26, False),
+    ({"outcome": "complete"}, 26, False)])
+def test_a_sync_that_only_ran_out_of_room_goes_on_in_the_next_run(tmp_path, record, minutes, expected):
+    f = tmp_path / "catalogue.json"
+    if record.get("rate_limited_at"):
+        record = {**record, "rate_limited_at": (NOW - timedelta(minutes=minutes)).isoformat()}
+    write_sync(f, NOW - timedelta(hours=9), hyderabad={"at": (NOW - timedelta(minutes=minutes)).isoformat(), **record},
+               mumbai={"at": (NOW - timedelta(hours=9)).isoformat(), "outcome": "complete"})
+    assert due.is_due(f, "worker", NOW)[0] is expected
+
+
 def test_the_newest_city_sync_counts_and_unreadable_ones_are_ignored(tmp_path):
     f = tmp_path / "catalogue.json"
     write_sync(f, NOW - timedelta(hours=9), mumbai={"at": (NOW - timedelta(minutes=4)).isoformat()},

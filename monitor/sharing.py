@@ -204,6 +204,21 @@ class SharedFetch:
     narrowed: bool = False
     #: The read this one was cut down from (``monitor.reads.aimed``).
     whole: "SharedFetch | None" = None
+    #: ``(event, date)`` of it that are not asked either.
+    skip: frozenset[tuple[str, str]] = frozenset()
+    #: ``(event, date)`` of it that were not on sale: its version's answer for
+    #: another date will say whether they are now (``monitor.handoff.Tick``).
+    last: frozenset[tuple[str, str]] = frozenset()
+
+    @property
+    def requests(self) -> int:
+        """What it is expected to cost."""
+        asked: dict[str, list[bool]] = {}
+        for code in (self.movie.event_code, *self.movie.variant_codes):
+            for day in self.key.date_codes or ("",):
+                if (code, day) not in self.skip:
+                    asked.setdefault(code, []).append((code, day) in self.last)
+        return sum(max(1, shut.count(False)) for shut in asked.values())
 
     @property
     def subscribers(self) -> tuple[str, ...]:

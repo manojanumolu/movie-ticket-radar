@@ -17,6 +17,8 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from urllib.parse import urlsplit
+
 import pytest
 
 from config.timezone import IST
@@ -42,6 +44,10 @@ def isolated_marker_state(tmp_path, monkeypatch):
     # The runner's request allowance: off unless a test turns it on, also when
     # the suite itself runs in Actions.
     monkeypatch.setenv("TICKETRADAR_ALLOWANCE_LEDGER", "off")
+    from monitor import allowance
+
+    monkeypatch.setattr(allowance, "SYNC_WAIT_S", 0.0)          # never sleep for the monitors' leave
+    monkeypatch.setattr(allowance, "TURN_S", 0.0)               # nor for more of it
 
 
 @pytest.fixture(autouse=True)
@@ -68,15 +74,25 @@ def fresh_orphan_sweep_clock():
 
 
 @pytest.fixture(autouse=True)
-def fresh_bookmyshow_cooldown():
+def fresh_bookmyshow_cooldown(monkeypatch):
     """Each test starts as a new worker process would: no HTTP 429 pause in
     memory (the shared document lives in the test's own data directory)."""
     from monitor import ratelimit
+    from platforms import access
 
+    # Requests are off in the code itself until the owner approves access
+    # (platforms/access.py; tests/test_bookmyshow_access.py).
+    monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", True)
     # Each test is a fresh process that may talk to BookMyShow: the shared
     # gate over the test's own isolated store, sleeping virtually (its
     # pacing waits advance its clock instead of the test's wall time).
     ratelimit.reset_memory()
+    # The shared count of requests (18 in ten minutes) is always on in the
+    # code. A test about something else may send more: it counts only where
+    # the test also turns the runner's ledger on.
+    real = ratelimit.SharedGate._count
+    monkeypatch.setattr(ratelimit.SharedGate, "_count", lambda self, now, planned: (
+        real(self, now, planned) if os.environ.get("TICKETRADAR_ALLOWANCE_LEDGER") != "off" else None))
     ratelimit.install().virtual_sleep = True
     yield
     ratelimit.reset_memory()                     # back to the fail-closed default
@@ -327,7 +343,7 @@ def no_live_ticketing(monkeypatch, request):
     """No test reaches a ticketing site over the network (audit follow-up).
 
     ``platforms`` builds its providers once, at import, each with a live
-    session (``curl_cffi`` for BookMyShow), and ``get_provider`` hands those
+    session, and ``get_provider`` hands those
     out. A test that called the checker before installing its fake — as
     ``test_a_blocked_check_does_not_report_unavailability`` did — made real
     requests to BookMyShow on every suite run. Here every such session, and
@@ -362,6 +378,17 @@ def live_ticketing_calls(no_live_ticketing):
 
 
 @pytest.fixture(autouse=True)
+def plain_output():
+    """What one test hides from its log (``config.publiclog``) ends with it."""
+    from config import publiclog
+    from monitor import metrics
+
+    metrics.reset()
+    yield
+    publiclog.reset()
+
+
+@pytest.fixture(autouse=True)
 def no_retry_waits(monkeypatch):
     """A retried Firestore call or handover waits between attempts. In the
     suite those waits are recorded, never slept: ``retry_waits`` is every
@@ -378,6 +405,22 @@ def no_retry_waits(monkeypatch):
 @pytest.fixture
 def retry_waits(no_retry_waits):
     return no_retry_waits
+
+
+@pytest.fixture(autouse=True)
+def no_bookmyshow(monkeypatch):
+    """Nothing in the suite may reach BookMyShow itself, whatever it forgets
+    to replace: a real request is stopped where ``requests`` would send it."""
+    from requests.adapters import HTTPAdapter
+
+    real = HTTPAdapter.send
+
+    def send(self, request, *args, **kwargs):
+        host = (urlsplit(request.url).hostname or "").lower()
+        assert not host.endswith(("bookmyshow.com", "bmscdn.com")), f"a test tried to reach {host}"
+        return real(self, request, *args, **kwargs)
+
+    monkeypatch.setattr(HTTPAdapter, "send", send)
 
 
 @pytest.fixture(autouse=True)
@@ -511,6 +554,15 @@ ALLU_LIVE_EXTRA_SHOW = ALLU_LIVE + [
     {"venue_code": "ALLU", "venue_name": "Allu Cinemas", "area": "Attapur, Hyderabad",
      "time": "09:45 PM", "time_code": "2145", "fmt": "DOLBY CINEMA", "status": "3"},
 ]
+
+
+def agree(app):
+    """Tick the "I understand what to expect" box if the page shows one."""
+    for box in [b for b in app.checkbox if (b.key or "").startswith("admit_")]:
+        box.check()
+        app.run()
+        break
+    return app
 
 
 class FakeResponse:

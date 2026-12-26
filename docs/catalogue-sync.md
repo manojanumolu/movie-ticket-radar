@@ -159,34 +159,30 @@ This change adds no IP, account or identity rotation and no concurrency
 to get round the limit. Reads stay sequential, on one runner, at a slower
 pace.
 
-## One allowance per runner
+## One request allowance, shared with the monitors
 
-BookMyShow answers about 20 showtime requests from one runner and refuses the
-next with a one-day `Retry-After`, which pauses every monitor. (Worker logs,
-14–23 December 2026. City listings were not part of that count.) The sync and
-the monitoring segment share a runner, so `monitor/allowance.py` keeps one
-ledger for both, capped at 18:
+BookMyShow refused runs that sent about 21 showtime requests close together,
+with a one-day `Retry-After` that pauses every monitor, and answered 50-minute
+runs that sent about 61 spread out. (Worker logs, October to December 2026.
+City listings were not part of those counts.) So `monitor/allowance.py` keeps
+one count for everybody, in Firestore: 18 requests in any 10 minutes and 36 in
+any 30, city listings and retries included. A new runner, a second run or
+another branch adds to the same count. These are our own limits, not published
+ones.
 
-- Monitors come first. The sync uses only what the running monitors' own
-  intervals leave, and refreshes the city listing even when that is nothing.
-- Monitors that fit keep their exact interval: one request per check fits at
-  5 and 10 minutes.
-- What the monitors need is counted from when each is really due: a read two
-  monitors share is one request, a monitor stops at its end time, and the
-  count is made again on every tick (`monitor/reads.py`).
-- A watch for exactly Dolby Cinema, of a film with an event BookMyShow names
-  "Dolby Cinema …", reads that event at every check and the others once per
-  runner (`reads.aimed`); see `DOLBY_FIVE_MINUTE_REPORT.md`.
-- Without such an event, a watch for exactly Dolby Cinema leaves out the events that sell only
-  another screen (4DX, EPIQ, HDR By Barco), except on the first check of each
-  clock hour and whenever the last answer was missing, failed or on sale.
-- When the whole family needs more than a run may send, or more than the
-  runner has left, such a watch still reads the smaller set, in a forced or
-  targeted check too. Watches due with it that need the whole family wait on
-  their own; they do not hold it back (`reads.split`).
-- When monitors need more than the cap, the sync may use only what no
-  combination of their whole reads could: three reads of 5 leave 3.
-- Monitors that need more are spread over the 50-minute segment. A 2-minute
-  watch at one request per check runs about every 3 minutes.
-- A segment is never cut short to reach a new runner, and the shared pause
-  and `Retry-After` are obeyed as before.
+- Monitors come first. The worker writes down when its next checks fall due,
+  and the sync may send only what leaves room for them. It waits up to 12
+  minutes for such a moment, and refreshes the city listing even without one.
+- Every check reads the events that hold what the monitors wait for; the
+  film's other events are read when there is room, the longest unread first
+  across all films (`monitor/reads.py`). A monitor's repeated reads leave 6
+  requests of every window to the sync.
+- An event not read for an hour counts as unread. Until it is read again a
+  check can report tickets, but not that there are none.
+- With three or more films of seven events each, or five films, the monitors
+  use nearly all of the allowance and the catalogue's details age. The
+  pages show their true age.
+- The city listing is one of the counted requests.
+- The shared pause and `Retry-After` are obeyed as before. After a refusal
+  (HTTP 401, 403, 451 or a bot-check page) nothing is asked until the owner allows it again
+  (`RESUME_REFUSALS_UNTIL` in `platforms/access.py`).

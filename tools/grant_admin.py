@@ -97,7 +97,7 @@ def lookup(project: str, token: str, email: str = "", *, uid: str = "") -> dict[
     body = {"localId": [uid]} if uid else {"email": [email]}
     users = call(project, token, "lookup", body).get("users") or []
     if not users:
-        what = f"the UID {mask_uid(uid)}" if uid else f"the address {mask_email(email)}"
+        what = "the UID given" if uid else "the address given"          # the log is public
         raise SystemExit(f"error: no Firebase account has {what}")
     return users[0]
 
@@ -126,20 +126,6 @@ def account_from_event(path: str | None = None) -> str:
     if not value:
         raise SystemExit("error: the workflow was run without an account")
     return value
-
-
-def mask_email(address: str) -> str:
-    """'someone@gmail.com' -> 's***@gmail.com' — the same mask the worker
-    uses for recipients, safe in a public log."""
-    if "@" not in address:
-        return "***"
-    local, _, domain = address.partition("@")
-    return f"{local[:1]}***@{domain}"
-
-
-def mask_uid(uid: str) -> str:
-    """Enough to tell two accounts apart when reading a log; never the UID."""
-    return f"{uid[:4]}…" if len(uid) > 4 else "…"
 
 
 def claims_of(user: dict[str, Any]) -> dict[str, Any]:
@@ -187,7 +173,8 @@ def main(argv: list[str] | None = None) -> int:
     address = str(user.get("email") or email_in)
     mask_in_log(address)
     mask_in_log(uid)
-    print(f"account: {mask_email(address)} ({mask_uid(uid)})")
+    # The log is public. Whoever ran this knows whose account it is.
+    print("account: found")
     print(f"admin:   {'true' if before.get(CLAIM) is True else 'false'}")
 
     if not (args.grant or args.revoke):

@@ -185,7 +185,7 @@ def test_a_tick_with_room_for_everything_is_unchanged(firestore_worker, monkeypa
 
 def test_a_single_read_over_budget_is_still_made_so_nothing_starves(monkeypatch):
     monkeypatch.setattr(policy, "TICK_REQUEST_BUDGET", 5)
-    group = types.SimpleNamespace(key=types.SimpleNamespace(request_count=50), monitors=[])
+    group = types.SimpleNamespace(key=types.SimpleNamespace(request_count=50, region_slug="", event_code="", date_codes=()), monitors=[])
     taken, left = checker._within_budget([group], {})
     assert taken == [group] and left == []
 
@@ -431,7 +431,7 @@ def test_every_locked_package_is_pinned_and_hashed(name):
     # The worker's holds only what the worker imports (test_worker_dependencies.py).
     assert len(packages) > {"worker": 10, "dev": 30}[name]
     for block in packages:
-        assert re.match(r"^[A-Za-z0-9_.\-\[\],]+==[^\s]+ \\", block), block.splitlines()[0]
+        assert re.match(r"^[A-Za-z0-9_.\-\[\],]+==[^\s]+( ; [^\\]+)? \\", block), block.splitlines()[0]
         assert "--hash=sha256:" in block, block.splitlines()[0]
 
 

@@ -3,17 +3,17 @@ name: Monitor maintenance
 # Manual only. Narrows ONE existing monitor to a subset of its own targets, or
 # resumes it WITHOUT changing its end time (tools/narrow_monitor_targets.py).
 # Dry run unless "confirm" is exactly APPLY. Never recreates a document, never
-# touches monitor_state or history, never extends. The log prints an ID
-# prefix, status, timestamps, interval and target labels — never an address
-# or a UID.
+# touches monitor_state or history, never extends. The log is public: which
+# monitor, theatre and format it was has a tag in its place, and the inputs
+# are read from the event file, never through a step's environment.
 
 on:
   workflow_dispatch:
     inputs:
       monitor:
-        description: "Monitor ID or its first 8+ characters"
+        description: "The whole monitor ID"
         type: string
-        default: "af1711d4"
+        default: ""
       action:
         description: "narrow: keep only the listed targets · resume: ACTIVE, same end time"
         type: choice
@@ -22,7 +22,7 @@ on:
       keep:
         description: "narrow: targets to keep, separated by ;"
         type: string
-        default: "ALLU Cinemas · Dolby Cinema;Prasads Multiplex · PCX"
+        default: ""
       confirm:
         description: "Type APPLY to write. Anything else is a dry run."
         type: string
@@ -52,17 +52,4 @@ jobs:
         env:
           FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          INPUT_MONITOR: ${{ inputs.monitor }}
-          INPUT_ACTION: ${{ inputs.action }}
-          INPUT_KEEP: ${{ inputs.keep }}
-          INPUT_CONFIRM: ${{ inputs.confirm }}
-        run: |
-          args=(--monitor "$INPUT_MONITOR")
-          if [ "$INPUT_ACTION" = "resume" ]; then
-            args+=(--resume)
-          else
-            IFS=';' read -ra keep <<< "$INPUT_KEEP"
-            for k in "${keep[@]}"; do args+=(--keep "$k"); done
-          fi
-          [ "$INPUT_CONFIRM" = "APPLY" ] && args+=(--apply)
-          python tools/narrow_monitor_targets.py "${args[@]}"
+        run: python tools/narrow_monitor_targets.py --from-event

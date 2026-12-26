@@ -9,7 +9,7 @@ from datetime import timedelta
 import pytest
 
 from monitor import checker, state, supervisor, watchdog, worker
-from monitor.discovery import EXPEDITED_WATCH, is_expedited_watch
+from monitor.discovery import is_release_watch
 from monitor.ratelimit import COOLDOWN_DOC, reset_memory
 from platforms.request_gate import Cooldown
 from tests.test_scheduling import Clock
@@ -48,7 +48,7 @@ def _supervise(clock, *, after_run_id=1):
 
 def _capacity_monitor(title, *, until, interval, index):
     monitor = _monitor(title, until=until, interval=interval)
-    monitor.movie = replace(monitor.movie, event_code=EXPEDITED_WATCH.event_code)
+    monitor.movie = replace(monitor.movie, event_code="ET00439706")
     targets = [
         TheatreTarget("AMB", "AMB Cinemas", "Gachibowli", ANY_FORMAT),
         TheatreTarget("ALUC", "ALLU Cinemas", "Kokapet", normalise_format("Dolby Cinema")),
@@ -67,7 +67,7 @@ def _assert_allu_dolby_is_five_minutes(monitors):
                for target in monitor.targets)
     ]
     assert len(watched) == 1
-    assert watched[0].interval_minutes == 5 and is_expedited_watch(watched[0])
+    assert watched[0].interval_minutes == 5 and is_release_watch(watched[0])
 
 
 def _fake_bms_provider(transient_failures=0):
@@ -96,11 +96,11 @@ def _fake_bms_provider(transient_failures=0):
 
 
 @pytest.mark.parametrize(("intervals", "expected"), [
-    ([5], (133, 21, 10, 90, 10, 2)),
-    ([5, 5], (253, 31, 10, 90, 20, 4)),
-    ([5, 5, 5], (283, 41, 10, 90, 30, 6)),
-    ([5] * 5, (343, 61, 10, 90, 50, 10)),
-    ([2, 5, 5, 10, 10], (413, 86, 30, 70, 55, 10)),
+    ([5], (144, 21, 10, 90, 10, 2)),
+    ([5, 5], (264, 31, 10, 90, 20, 4)),
+    ([5, 5, 5], (294, 41, 10, 90, 30, 6)),
+    ([5] * 5, (354, 61, 10, 90, 50, 10)),
+    ([2, 5, 5, 10, 10], (444, 86, 30, 70, 55, 10)),
 ])
 def test_segment_capacity_counts(firestore_worker, intervals, expected, monkeypatch, capsys):
     w = firestore_worker
@@ -129,7 +129,7 @@ def test_segment_capacity_counts(firestore_worker, intervals, expected, monkeypa
     monitor_checks = sum(len(report.checked) for report in result.reports)
     state_gets = sum(path.startswith("/monitor_state/") for path in w.get_paths())
     gate_reads = sum(path == f"/worker_runtime/{COOLDOWN_DOC}" for path in w.get_paths())
-    assert gate_reads == len(session.calls)
+    assert gate_reads == 2 * len(session.calls)      # before a request and again once it is this one's turn
 
     # A worker handover starts the supervisor, whose first health snapshot
     # reads the ACTIVE query plus one state document for each active monitor.
@@ -148,7 +148,7 @@ def test_segment_capacity_counts(firestore_worker, intervals, expected, monkeypa
     expected_reads, expected_writes, expected_fetches, expected_wakes, expected_checks, expected_handover = expected
     assert (reads, w.writes(), fetches, result.ticks, monitor_checks, handover_reads) == (
         expected_reads, expected_writes, expected_fetches, expected_wakes, expected_checks, expected_handover)
-    assert gate_reads == len(session.calls) == fetches
+    assert gate_reads == 2 * len(session.calls) == 2 * fetches
     if intervals == [2, 5, 5, 10, 10]:
         before = _read_total(w)
         assert _supervise(clock, after_run_id=None).verdict == "healthy"
@@ -160,13 +160,13 @@ def test_segment_capacity_counts(firestore_worker, intervals, expected, monkeypa
         before = _read_total(w)
         assert len(state.load_states_for([monitor.id for monitor in monitors])) == 5
         assert _read_total(w) - before == 5
-        assert round((reads + handover_reads) * 28.8 + 14_400 + 61 + 960) == 27_603
+        assert round((reads + handover_reads) * 28.8 + 14_400 + 61 + 960) == 28_496
 
 
 @pytest.mark.parametrize(("retries", "expected_reads", "expected_total"), [
-    (0, 438, 28323),
-    (1, 493, 29907),
-    (2, 548, 31491),
+    (0, 494, 29936),
+    (1, 604, 33104),
+    (2, 714, 36272),
 ])
 def test_incompatible_mixed_keys_capacity_counts(firestore_worker, retries, expected_reads,
                                                  expected_total, monkeypatch, capsys):
@@ -194,7 +194,7 @@ def test_incompatible_mixed_keys_capacity_counts(firestore_worker, retries, expe
     monitor_checks = sum(len(report.checked) for report in result.reports)
     gate_reads = sum(path == f"/worker_runtime/{COOLDOWN_DOC}" for path in w.get_paths())
     assert fetches == 55
-    assert gate_reads == len(session.calls) == fetches * (retries + 1)
+    assert gate_reads == 2 * len(session.calls) == 2 * fetches * (retries + 1)
     assert result.failed_ticks == 0
 
     before_handover = _read_total(w)
@@ -209,13 +209,16 @@ def test_incompatible_mixed_keys_capacity_counts(firestore_worker, retries, expe
         expected_reads, 86, 55, 70, 55, 10)
     assert outcome.verdict == "healthy"
     assert round((reads + handover_reads) * 28.8 + 14_400 + 61 + 960) == expected_total
-    assert expected_total < 35_000
+    # With the shared count of these requests (two reads each) still inside the
+    # free 50,000. Two retries of every request are 165 in 50 minutes, nearly
+    # three times what may be sent at all.
+    assert expected_total + 2 * len(session.calls) * 28.8 < 50_000
     assert round(w.writes() * 28.8) == 2_477
 
 
 @pytest.mark.parametrize(("retries", "expected_reads", "expected_http", "expected_total"), [
-    (1, 443, 60, 28_467),
-    (2, 473, 90, 29_331),
+    (1, 504, 60, 30_224),
+    (2, 564, 90, 31_952),
 ])
 def test_mixed_retry_stress_capacity_counts(firestore_worker, retries, expected_reads,
                                              expected_http, expected_total, monkeypatch, capsys):
@@ -241,7 +244,7 @@ def test_mixed_retry_stress_capacity_counts(firestore_worker, retries, expected_
     monitor_checks = sum(len(report.checked) for report in result.reports)
     gate_reads = sum(path == f"/worker_runtime/{COOLDOWN_DOC}" for path in w.get_paths())
     assert result.failed_ticks == 0
-    assert (reads, w.writes(), fetches, len(session.calls), gate_reads, monitor_checks) == (
+    assert (reads, w.writes(), fetches, len(session.calls), gate_reads / 2, monitor_checks) == (
         expected_reads, 86, 30, expected_http, expected_http, 55)
 
     before_handover = _read_total(w)
@@ -316,4 +319,4 @@ def test_mixed_segment_with_real_discovery_capacity_counts(firestore_worker, mon
         print(f"CAPACITY mixed+discovery reads={reads} writes={w.writes()} ticks={result.ticks} "
               f"bms_http_requests={len(session.calls)} discovery_doc_gets={worker_docs}")
     assert result.failed_ticks == 0
-    assert (reads, w.writes()) == (483, 86)       # +70 reads a segment over the stubbed 413
+    assert (reads, w.writes()) == (534, 86)       # +90 reads a segment over the stubbed 444

@@ -30,9 +30,10 @@ from config.timezone import (
     fmt_time,
     now_ist,
 )
+from monitor import evidence
 from monitor.models import Availability, Monitor, MonitorStatus, describe_date_codes
 from monitor.state import MonitorState
-from platforms import is_platform_url, platform_name
+from platforms import access, is_platform_url, platform_name
 
 ASSETS = Path(__file__).parent / "assets"
 
@@ -535,13 +536,17 @@ def interval_tile(minutes: int, selected: bool) -> None:
     )
 
 
+def _poster(url: str, glyph: int, lazy: bool = True) -> str:
+    """A film's poster, or the drawn placeholder when there is none or it may
+    not be asked for (``platforms.access.image_url``)."""
+    if not (url := access.image_url(url)):
+        return FILM_GLYPH.format(size=glyph)
+    return f'<img src="{escape(url, quote=True)}" alt=""{" loading=\"lazy\" decoding=\"async\"" if lazy else ""}>'
+
+
 def selected_movie_card(title: str, meta: str, poster_url: str = "") -> None:
     """A prominent card for the selected movie showing complete unclipped title."""
-    art = (
-        f'<img src="{escape(poster_url, quote=True)}" alt="" loading="lazy" decoding="async">'
-        if poster_url
-        else FILM_GLYPH.format(size=28)
-    )
+    art = _poster(poster_url, 28)
     meta_parts = meta.split(" · ") if meta else []
     chips = "".join(f'<span class="tr-badge">{e(m)}</span>' for m in meta_parts)
     html(
@@ -558,11 +563,7 @@ def selected_movie_card(title: str, meta: str, poster_url: str = "") -> None:
 
 def poster_tile(title: str, meta: str, selected: bool, poster_url: str = "",
                 compact: bool = False) -> None:
-    art = (
-        f'<img src="{escape(poster_url, quote=True)}" alt="" loading="lazy" decoding="async">'
-        if poster_url
-        else FILM_GLYPH.format(size=22)
-    )
+    art = _poster(poster_url, 22)
     check = f'<div class="tr-check">{icon("check", 12, "#fff", "2.4")}</div>' if selected else ""
     html(
         f"""<div class="tr-poster{' selected' if selected else ''}{' compact' if compact else ''}">
@@ -662,7 +663,42 @@ def live_target_keys(monitor: Monitor, state: MonitorState, at: datetime | None 
     # never "available", so nothing anywhere advertises their tickets.
     if phase_for(monitor, state, at=at).key != "available":
         return []
-    return [key for key, ts in state.targets.items() if ts.availability is Availability.AVAILABLE]
+    return [key for key, ts in state.targets.items() if _on_sale(monitor, state, ts, at)]
+
+
+def _on_sale(monitor: Monitor, state: MonitorState, ts, at: datetime) -> bool:
+    """Tickets, said for this very screen by the last check, and recently.
+    When a later check failed or could not say, they were on sale and may be
+    gone: that is shown as last seen, not as on sale."""
+    key = next((k for k, held in state.targets.items() if held is ts), "")
+    return ts.availability is Availability.AVAILABLE and evidence.answer(monitor, state, key, at).on_sale_now
+
+
+def _clock(moment: datetime | None, at: datetime) -> str:
+    return "" if moment is None else fmt_time(moment) if at - moment < timedelta(hours=12) else fmt_datetime(moment)
+
+
+def answer_note(monitor: Monitor, state: MonitorState, key: str, at: datetime | None = None) -> str:
+    """What a screen's answer is worth, and how old it is, in a few words."""
+    at = at or now_ist()
+    known = evidence.answer(monitor, state, key, at)
+    held = state.targets.get(key)
+    listed = held is not None and held.availability in (Availability.SOLD_OUT, Availability.NOT_BOOKABLE)
+    seen, read = _clock(known.seen_at, at), _clock(known.read_at, at)
+    return {
+        evidence.Answer.LIVE: f"as of {seen}",
+        evidence.Answer.EMPTY: f"confirmed at {seen}: not listed in any version",
+        evidence.Answer.CACHED: f"{'as' if listed else 'not seen as'} of {seen}" + (
+            f"; the film's other versions were read since {read}" if known.seen_at != known.read_at else "") + (
+            "" if not known.old_list else f"; versions listed at {_clock(known.listed_at, at)}, a newer one may exist"
+            if known.listed_at else "; a newer version may exist"),
+        evidence.Answer.PARTIAL: f"last answer {seen}; the checks since were partial" if seen else
+                                 "not known yet: only part was read",
+        evidence.Answer.FAILED: f"last answer {seen}; the last check failed" if seen else
+                                "not known: no check got an answer yet",
+        evidence.Answer.STALE: f"out of date: last answer {seen}",
+        evidence.Answer.UNKNOWN: "not known yet",
+    }[known.kind]
 
 
 def checks_overdue(monitor: Monitor, state: MonitorState, at: datetime) -> bool:
@@ -702,11 +738,13 @@ def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = No
         return Phase("stale", "CHECKS DELAYED", "warn", False)
     availabilities = [ts.availability for ts in state.targets.values()]
     fresh = results_fresh(monitor, state, at)
-    if fresh and any(a is Availability.AVAILABLE for a in availabilities):
+    if fresh and any(_on_sale(monitor, state, ts, at) for ts in state.targets.values()):
         return Phase("available", "TICKETS AVAILABLE", "ok", True)
     if state.consecutive_errors:
         if state.is_blocked:
             return Phase("blocked", "BLOCKED", "bad", True)
+        if state.is_partial:
+            return Phase("partial", "PARTLY CHECKED", "warn", True)
         return Phase("error", "ERROR", "bad", True)
     if state.last_check_at is None:
         if monitor.problem:
@@ -758,7 +796,7 @@ def problems_for(monitor: Monitor, state: MonitorState, *, at: datetime | None =
                     f"A check was requested at {fmt_time(monitor.first_check_requested_at)} but no run "
                     "has reported back. GitHub may be queueing the run; if this persists, the "
                     "workflow itself failed — open the repository's Actions tab."))
-    if state.consecutive_errors:
+    if state.consecutive_errors and not state.is_partial:            # read in part: the card says so itself
         if state.is_blocked:
             out.append((f"{_pname(monitor)} blocked the request",
                         f"{state.last_error or 'Bot check refused the request.'} — "
@@ -801,8 +839,17 @@ def problem_card(problems: list[tuple[str, str]]) -> None:
     )
 
 
+def checks_paused(monitor: Monitor) -> bool:
+    """Is nothing of this monitor checked, for BookMyShow access is not approved?"""
+    return monitor.movie.platform == "bookmyshow" and not access.approved()
+
+
 def next_check_text(monitor: Monitor, state: MonitorState, at: datetime) -> tuple[str, str]:
     """(value, css) for the "Next check" metric. Never pretends to be exact."""
+    if checks_paused(monitor):
+        return "paused", "amber"
+    if state.is_blocked:
+        return "stopped", "bad"
     next_at = state.next_check_at(monitor.interval_minutes)
     if next_at is None:
         requested = monitor.first_check_requested_at
@@ -827,12 +874,7 @@ def next_check_text(monitor: Monitor, state: MonitorState, at: datetime) -> tupl
 # Monitor cards
 # ──────────────────────────────────────────────────────────────────────────
 def thumb(poster_url: str, small: bool = False) -> str:
-    inner = (
-        f'<img src="{escape(poster_url, quote=True)}" alt="">'
-        if poster_url
-        else FILM_GLYPH.format(size=13)
-    )
-    return f'<div class="tr-thumb{" sm" if small else ""}">{inner}</div>'
+    return f'<div class="tr-thumb{" sm" if small else ""}">{_poster(poster_url, 13, lazy=False)}</div>'
 
 
 def still_watching(monitor: Monitor, state: MonitorState) -> str:
@@ -858,7 +900,9 @@ def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> 
                 '<div class="s">Open PROBLEM OCCURRED below for the reason, then Retry.</div></div></div>')
     if phase.key == "waiting":
         requested = monitor.first_check_requested_at
-        if requested is None:
+        if checks_paused(monitor):
+            sub = access.PAUSED + "."
+        elif requested is None:
             sub = "It'll be picked up on the next scheduled run."
         elif at - requested > FIRST_CHECK_GRACE:
             sub = (f"Requested at {fmt_time(requested)} — not picked up yet; the scheduled "
@@ -877,7 +921,13 @@ def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> 
         return ('<div class="tr-note bad"><span style="color:#FF6B85;font-size:14px;">!</span>'
                 f'<div><div class="t">{e(_pname(monitor))} refused the check</div>'
                 f'<div class="s">Bot check, not a "no tickets" answer · last good check '
-                f"{e(fmt_time(last_successful_check(state, at)))} · retrying automatically</div></div></div>")
+                f"{e(fmt_time(last_successful_check(state, at)))} · not asked again until the owner allows it</div></div></div>")
+    if phase.key == "partial":
+        return ('<div class="tr-note warn"><span class="tr-spin amber"></span>'
+                f'<div><div class="t">{e(_pname(monitor))} answered in part</div>'
+                f'<div class="s">No tickets in the part that was read; the film\'s other listings are read as the request '
+                f'limit allows, so this is not a "no tickets" answer · last complete check '
+                f"{e(fmt_time(last_successful_check(state, at)))}</div></div></div>")
     if phase.key == "error":
         return ('<div class="tr-note bad"><span style="color:#FF6B85;font-size:14px;">!</span>'
                 f'<div><div class="t">Couldn\'t check {e(_pname(monitor))}</div>'
@@ -893,10 +943,11 @@ def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> 
                 f'<div class="s">You\'ll be emailed if seats come back · {e(checks)}</div></div></div>')
     return ('<div class="tr-note"><span class="tr-spin"></span>'
             '<div><div class="t">Checking for tickets…</div>'
-            f'<div class="s">Not released yet · {e(checks)}</div></div></div>')
+            f'<div class="s">None seen so far · {e(checks)}</div></div></div>')
 
 
-def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None = None) -> None:
+def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None = None,
+                        pace: int | None = None) -> None:
     """The rail's status card.
 
     Shows the configured interval, the last *successful* check, the next
@@ -935,8 +986,8 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
               <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state, at)))}</div></div>
             <div class="tr-metric"><div class="k">Next check</div>
               <div class="v {next_class}">{e(next_value)}</div></div>
-            <div class="tr-metric"><div class="k">Every</div>
-              <div class="v">{monitor.interval_minutes} minutes</div></div>
+            <div class="tr-metric"{f' title="You chose every {monitor.interval_minutes} minutes. BookMyShow limits requests."' if pace else ""}><div class="k">{"About every" if pace else "Every"}</div>
+              <div class="v{" amber" if pace else ""}">{pace or monitor.interval_minutes} minutes</div></div>
             <div class="tr-metric"><div class="k">Checks run</div>
               <div class="v">{e(checked)}</div></div>
             <div class="tr-metric wide"><div class="k">Monitoring until</div>
@@ -968,7 +1019,7 @@ def target_row_markup(monitor: Monitor, state: MonitorState, target, finished: s
         row_cls = ""
     elif stale_live:
         # Tickets were seen, but not by a check recent enough to stand now.
-        last = last_successful_check(state)
+        last = evidence.seen_at(state, ts)
         sub = f"{target.fmt} · last seen available {fmt_time(last) if last else '—'} · not current"
         right = '<div class="r warn">◷ Not current</div>'
         row_cls = ""
@@ -979,19 +1030,19 @@ def target_row_markup(monitor: Monitor, state: MonitorState, target, finished: s
         row_cls = " ok"
     elif availability is Availability.UNKNOWN:
         sub = f"{target.fmt} · waiting for first check" if state.last_check_at is None \
-            else f"{target.fmt} · not released yet"
+            else f"{target.fmt} · {answer_note(monitor, state, target.key)}"
         right = '<div class="r"><span class="tr-spin grey"></span>Watching</div>'
         row_cls = ""
     elif availability is Availability.THEATRE_NOT_AVAILABLE:
-        sub = f"{target.fmt} · waiting for this theatre to release"
+        sub = f"{target.fmt} · {answer_note(monitor, state, target.key)}"
         right = '<div class="r"><span class="tr-spin grey"></span>Watching</div>'
         row_cls = ""
     elif availability in (Availability.SHOW_NOT_AVAILABLE, Availability.NOT_BOOKABLE):
-        sub = f"{target.fmt} · {label.lower()}"
+        sub = f"{target.fmt} · {label.lower()} · {answer_note(monitor, state, target.key)}"
         right = '<div class="r"><span class="tr-spin grey"></span>Watching</div>'
         row_cls = ""
     else:
-        sub = f"{target.fmt} · {label.lower()}"
+        sub = f"{target.fmt} · {label.lower()} · {answer_note(monitor, state, target.key)}"
         right = f'<div class="r {cls}">{e(glyph)} {e(label)}</div>'
         row_cls = f" {cls}" if cls else ""
 
@@ -1014,7 +1065,7 @@ def target_rows(monitor: Monitor, state: MonitorState) -> None:
 PILL_LABEL = {
     "available": "AVAILABLE", "sold_out": "SOLD OUT", "stopped": "STOPPED", "expired": "EXPIRED",
     "problem": "PROBLEM", "blocked": "BLOCKED", "error": "ERROR", "waiting": "WAITING",
-    "not_released": "ACTIVE", "stale": "DELAYED",
+    "not_released": "ACTIVE", "stale": "DELAYED", "partial": "PARTLY CHECKED",
 }
 #: One plain sentence per status, shown on hover of the pill and the Status
 #: cell. Beginner-friendly; nothing about how the check is made.
@@ -1024,8 +1075,9 @@ PILL_HELP = {
     "stopped": "You stopped this monitor. Extend it to start checking again.",
     "expired": "The end time you set has passed. Extend it to keep watching.",
     "problem": "Something needs your attention — open PROBLEM OCCURRED on the card.",
-    "blocked": "BookMyShow refused the last check. We retry automatically.",
+    "blocked": "BookMyShow refused the last check. TicketRadar asks again only once its owner allows it.",
     "error": "The last check failed. We retry automatically.",
+    "partial": "The last check read part of this film's listings. The rest follows as the request limit allows.",
     "waiting": "Saved. The first check runs within a minute or two.",
     "not_released": "Being checked on schedule. You are emailed the moment tickets open.",
     "stale": "No check has reported in on schedule. The last result may be out of date.",
@@ -1042,7 +1094,21 @@ def category_pill(monitor: Monitor) -> str:
             f'opens up">{e(label.upper())}</span>')
 
 
-def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None = None) -> None:
+#: Checks this much further apart than the interval are said to be.
+PACE_SLACK = 1.2
+
+
+def pace_pill(monitor: Monitor, pace: int | None = None) -> str:
+    """How often it is checked: the chosen interval, or ``pace``
+    (``reads.expected_minutes``) when the request limit allows less."""
+    if pace:
+        return (f'<span class="tr-pill warn" title="You chose every {monitor.interval_minutes} minutes. BookMyShow limits '
+                f'requests, so expect about every {pace}.">ABOUT EVERY {pace} MIN</span>')
+    return (f'<span class="tr-pill neutral" title="How often this monitor checks {e(_pname(monitor))}, '
+            f'as long as BookMyShow answers">EVERY {monitor.interval_minutes} MIN</span>')
+
+
+def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None = None, pace: int | None = None) -> None:
     """One monitor as a single scannable card, for My Monitors.
 
     Everything the user asked to know is here as a labelled fact, and every
@@ -1053,7 +1119,7 @@ def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None =
     phase = phase_for(monitor, state, at=at)
     finished = phase.key if not monitor.is_running(at) else ""
     tone = {"available": "ok", "sold_out": "warn", "waiting": "warn", "expired": "warn",
-            "problem": "bad", "blocked": "bad", "error": "bad", "stopped": "muted"}.get(phase.key, "ok")
+            "problem": "bad", "blocked": "bad", "error": "bad", "partial": "warn", "stopped": "muted"}.get(phase.key, "ok")
     next_value, next_class = next_check_text(monitor, state, at) if not finished else ("—", "soft")
 
     venues = dedupe_names([t.venue_name for t in monitor.targets])
@@ -1082,7 +1148,7 @@ def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None =
             {thumb(monitor.movie.poster_url)}
             <div class="info">
               <div class="pills"><span class="tr-pill {phase.css} lg" title="{e(PILL_HELP.get(phase.key, ''))}">{'<span class="tr-dot ok live"></span>' if phase.key == 'available' else ''}{e(PILL_LABEL.get(phase.key, phase.label))}</span>
-                <span class="tr-pill neutral" title="How often this monitor checks {e(_pname(monitor))}">EVERY {monitor.interval_minutes} MIN</span>
+                {pace_pill(monitor, None if finished else pace)}
                 <span class="tr-pill neutral" title="Each theatre × format is watched on its own">{len(monitor.targets)} TARGET{'S' if len(monitor.targets) != 1 else ''}</span>{category_pill(monitor)}</div>
               <div class="title">{e(monitor.movie.title)}</div>
               {language_line(monitor.movie.language)}
@@ -1217,7 +1283,7 @@ def live_card(monitor: Monitor, state: MonitorState, target_key: str) -> None:
           <div class="actions">{booked}{keep}</div>
           <div class="foot">
             <span>Found on check #{state.success_count}</span>
-            <span>Checked every {monitor.interval_minutes} min</span>
+            <span>Chosen interval: {monitor.interval_minutes} min</span>
             <span>Monitor live until {e(fmt_datetime(monitor.monitor_until))}</span>
           </div>
         </div>"""
@@ -1258,6 +1324,9 @@ def error_card(state: MonitorState, interval_minutes: int) -> None:
     """The one card that must never read as 'no tickets'."""
     next_at = state.next_check_at(interval_minutes)
     attempts = state.consecutive_errors
+    again = e(fmt_time(next_at)) if next_at else "the next scheduled run"
+    after = ("The monitor is kept. BookMyShow is asked again only once TicketRadar's owner allows it."
+             if state.is_blocked else "The monitor keeps running. We retry automatically.")
     title = "BookMyShow refused the check" if state.is_blocked else "Couldn't check BookMyShow"
     why = (
         "BookMyShow's bot check turned the request away — not a “no tickets” answer."
@@ -1272,10 +1341,9 @@ def error_card(state: MonitorState, interval_minutes: int) -> None:
           <div class="box">Last successful check<br>
             <span style="color:#fff;font-weight:600;font-size:13px;">
               {e(fmt_time(last_successful_check(state))) if last_successful_check(state) else 'none yet'}</span><br>
-            {attempts} failed attempt{'s' if attempts != 1 else ''} ·
-            retrying around {e(fmt_time(next_at)) if next_at else 'the next scheduled run'}</div>
+            {attempts} failed attempt{'s' if attempts != 1 else ''}{'' if state.is_blocked else f" · retrying around {again}"}</div>
           <div style="font-size:11.5px;color:#8E8E98;margin-top:14px;">
-            The monitor keeps running. We retry automatically.</div>
+            {after}</div>
         </div>"""
     )
 
@@ -1301,6 +1369,7 @@ def history_rows(history: list[dict], limit: int = 3,
         "EXPIRED": ("warn", "Expired"),
         "ERROR": ("bad", "Check failed"),
         "CREATED": ("neutral", "Monitor created"),
+        "EMAIL": ("warn", "Email not confirmed"),
     }
     for item in history[:limit]:
         css, label = kind_style.get(item.get("kind", ""), ("neutral", item.get("kind", "")))
@@ -1310,7 +1379,8 @@ def history_rows(history: list[dict], limit: int = 3,
             stamp = datetime.fromisoformat(when).strftime("%d %b · %I:%M %p").lstrip("0") if when else ""
         except ValueError:
             stamp = ""
-        targets = " · ".join(item.get("targets", [])[:2]) or item.get("message", "")
+        targets = (item.get("message", "") if item.get("kind") == "EMAIL" else
+                   " · ".join(item.get("targets", [])[:2]) or item.get("message", ""))
         language = item.get("language") or (languages or {}).get(item.get("monitor_id", ""), "")
         title = e(item.get("movie", "Monitor")) + (f' <span class="lang">· {e(language)}</span>' if language else "")
         html(

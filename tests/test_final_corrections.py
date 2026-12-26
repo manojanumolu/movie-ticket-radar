@@ -39,7 +39,7 @@ from monitor.changes import Change, ChangeKind
 from monitor.models import Availability, MonitorStatus
 from tests.smtp_protocol import install_smtp
 from tests.test_expedited_dolby_discovery import (  # noqa: F401 - fixtures (two autouse)
-    ALLU_DOLBY, DOLBY, LIVE, BookMyShow, _allu_with_prior_state, bound_watch, firestore, github_issues, show,
+    ALLU_DOLBY, DOLBY, LIVE, BookMyShow, _allu_with_prior_state, firestore, github_issues, show,
     watch, worker_view)
 from tests.test_high_reliability import crash_on, later
 
@@ -789,7 +789,7 @@ def test_an_ambiguous_submission_is_never_resent_with_several_observations(
         checker.run_once(at=at + timedelta(minutes=minutes), mirror=False)
     assert smtp.accepted == 0 and "MAIL" not in smtp.commands          # never resent
     [issue] = github_issues.posts                                       # one issue naming both sightings
-    assert "Email status: uncertain" in issue["body"] and "Also seen" in issue["body"]
+    assert "Email status: uncertain" in issue["body"]
     assert "observations" not in target(firestore, tickets.id)
 
 

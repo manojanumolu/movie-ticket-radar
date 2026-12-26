@@ -24,9 +24,25 @@ Consistency guarantees
   probe lease, and ramp slots are handed out one at a time — each slot
   names its owner, so two processes deciding at the same instant cannot
   both read the one slot as theirs.
-* **Dry runs** (``config.readonly``) read the pause and obey it but write
-  nothing: no permit, no probe, no slot (a dry run meeting recovery is
-  held), and a 429 met in a dry run blocks that process only.
+* **Dry runs** (``config.readonly``) read the pause and obey it but take no
+  permit, no probe and no slot (a dry run meeting recovery is held). What
+  they really sent, and a 429 or refusal they met, is recorded like anyone's
+  (``readonly.requests_sent``): otherwise the next worker would send too much
+  or ask again after a refusal.
+* **One count.** Every request, retries and city listings included, is
+  entered in one shared document before it is sent (``allowance.take``): at
+  most 18 in any ten minutes and 36 in any thirty, whoever sends them. A
+  request that is at most :data:`COUNT_WAIT` early waits; others are held.
+* **One at a time, and none unaccounted for.** A request's entry in that
+  document is open until its answer is dealt with: a pause or a refusal is
+  written to the shared document first, only then is the entry closed. While
+  it is open nobody else sends. A runner that dies during a request, or that
+  meets a refusal while the store takes no writes, therefore leaves an open
+  entry, and whoever comes next records that as a refusal
+  (``rg.UNKNOWN_ANSWER``): it may have been one.
+* **A refusal has no end.** After a refusal every request is held
+  until the owner allows it again (``platforms.access``). No clock, probe,
+  restart or new runner does.
 * **Fail closed.** If the document cannot be read, is corrupt
   (``CorruptState``), or cannot be written, no BookMyShow request is sent.
   A 429 blocks this process at once — before it is even written — and
@@ -40,10 +56,11 @@ Tested across real OS processes over the local file store and the
 Firestore emulator (``tests/test_bookmyshow_rate_limit_gate.py``,
 ``tests/test_rate_limit_emulator.py``).
 
-What cannot be guaranteed: a 429 this process met but could not record
-(the store refusing writes to it alone) is invisible to a process whose
-writes still succeed until it is recorded; this process retries it before
-every request and every tick.
+What this costs: a runner lost at the wrong second stops monitoring until the
+owner allows it again, although BookMyShow may have answered normally. What
+it cannot see: someone deleting both worker documents by hand. If only the
+one with the pauses and refusals is gone, that counts as a refusal
+(``rg.LOST_RECORD``).
 """
 
 from __future__ import annotations
@@ -60,8 +77,8 @@ from pathlib import Path
 from typing import Callable
 
 from config import readonly
-from monitor import allowance
-from platforms import request_gate as rg
+from monitor import allowance, metrics
+from platforms import access, request_gate as rg
 from platforms.base import PlatformRateLimited
 from platforms.request_gate import (  # noqa: F401 - re-exported: one vocabulary for callers
     BASE_COOLDOWN,
@@ -90,6 +107,10 @@ from platforms.request_gate import (  # noqa: F401 - re-exported: one vocabulary
 COOLDOWN_DOC = "bookmyshow_cooldown"
 #: When the shared state cannot be verified: hold, and look again after this.
 UNVERIFIED_RETRY = timedelta(seconds=60)
+#: A request this much too early for the shared count is waited for.
+COUNT_WAIT = timedelta(seconds=60)
+#: How long to wait for somebody else's request to end, looking every second.
+TURN_LOOKS = 60
 #: Rounds of "wait for my slot / someone else took it" before giving up.
 DECIDE_ROUNDS = 6
 #: ``TICKETRADAR_GATE_SPOOL`` (or, in GitHub Actions, a file in RUNNER_TEMP):
@@ -108,17 +129,33 @@ def _spool_path() -> Path | None:
     return Path(runner) / "ticketradar-gate-spool.json" if runner else None
 
 
+#: What a damaged spool held cannot be known, so it counts as the worst it
+#: may have been: a refusal (``rg.is_refusal``), which only the owner ends.
+DAMAGED = "HTTP 401, 403 or 429, not known which: the record of it is damaged"
+
+
+def _spool_entry(raw) -> bool:
+    try:
+        return (all(isinstance(raw[k], str) for k in ("id", "at", "where"))
+                and datetime.fromisoformat(raw["at"]).tzinfo is not None)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def _spool_read(path: Path) -> list[dict]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return []
     except (OSError, ValueError):
-        # Unreadable: unsafe to read as "nothing pending". One entry that
-        # holds every process until the store takes it.
-        return [{"id": "unreadable-spool", "at": datetime.now().astimezone().isoformat(),
-                 "retry_after": None, "where": "unreadable spool"}]
-    return [e for e in raw if isinstance(e, dict) and isinstance(e.get("id"), str)] if isinstance(raw, list) else []
+        raw = None
+    whole = isinstance(raw, list)
+    good = [e for e in raw if _spool_entry(e)] if whole else []
+    if whole and len(good) == len(raw):
+        return good
+    # Unsafe to read as "nothing pending", or as a pause that ends.
+    return [{"id": "unreadable-spool", "at": datetime.now().astimezone().isoformat(),
+             "retry_after": None, "where": DAMAGED}, *good]
 
 
 def _spool_write(path: Path, entries: list[dict]) -> None:
@@ -145,6 +182,8 @@ class SharedGate:
         self.virtual_sleep = virtual_sleep
         self._skew = timedelta(0)
         self._lock = threading.RLock()
+        #: Has the request being decided already waited for the shared count?
+        self._waited = False
         #: 429s this process (or, through the spool, another process on this
         #: runner) met that are not in the shared document yet. While any is
         #: pending, this process sends nothing.
@@ -152,6 +191,10 @@ class SharedGate:
         #: Spool ids of the pending entries above (None: this process's own,
         #: not spooled).
         self._pending_ids: list[str | None] = []
+        #: The entry of the request this process has under way, and those
+        #: whose outcome is known but not yet written there.
+        self._open = ""
+        self._known: list[str] = []
         #: A hold that ends within this long is waited for at the request
         #: that met it, then decided again (the catalogue sync sets it; the
         #: worker keeps 0: a held tick simply ends). Only ever waits.
@@ -195,10 +238,16 @@ class SharedGate:
                                  "are this runner's alone)")
         return store
 
+    def _parse(self, store, raw) -> Cooldown:
+        if raw is None and store.load_worker_doc_strict(allowance.REQUESTS_DOC) is not None:
+            # Requests were sent, and this document is written before the first.
+            return after_429(Cooldown(), self.now(), None, rg.LOST_RECORD)
+        return Cooldown.parse(raw)
+
     def _read(self) -> Cooldown:
         try:
-            raw = self._store().load_worker_doc_strict(COOLDOWN_DOC)
-            view = Cooldown.parse(raw)
+            store = self._store()
+            view = self._parse(store, store.load_worker_doc_strict(COOLDOWN_DOC))
         except Exception as exc:  # noqa: BLE001 - unreadable or corrupt is unsafe
             raise GateUnverified(f"{type(exc).__name__}: {exc}"[:160]) from exc
         self.last_view = view
@@ -206,16 +255,27 @@ class SharedGate:
 
     def _transact(self, change: Callable[[Cooldown], Cooldown | None]) -> Cooldown:
         def apply(raw):
-            new = change(Cooldown.parse(raw))
+            cur = self._parse(store, raw)
+            new = change(cur)
+            if new is None and raw is None and cur.refused_at is not None:
+                new = cur                                   # the loss itself is put on record
             return None if new is None else new.to_dict()
 
         try:
-            stored = self._store().update_worker_doc(COOLDOWN_DOC, apply)
-            view = Cooldown.parse(stored)
+            store = self._store()
+            view = self._parse(store, store.update_worker_doc(COOLDOWN_DOC, apply))
         except Exception as exc:  # noqa: BLE001
             raise GateUnverified(f"{type(exc).__name__}: {exc}"[:160]) from exc
         self.last_view = view
         return view
+
+    def _unsaved(self) -> str:
+        """What this process met and could not write yet, by its own name."""
+        if not self._pending:
+            return "the end of a BookMyShow request"
+        if any(rg.is_refusal(w) for *_, w in self._pending):
+            return "a BookMyShow refusal"
+        return "a BookMyShow HTTP 429 or request to wait"
 
     def _merge_spool(self) -> None:
         """Take in 429s other processes on this runner could not publish."""
@@ -226,16 +286,13 @@ class SharedGate:
         for entry in _spool_read(path):
             if entry["id"] in known:
                 continue
-            try:
-                at = datetime.fromisoformat(str(entry.get("at")))
-                if at.tzinfo is None:
-                    raise ValueError
-            except ValueError:
-                at = self.now()
+            at = datetime.fromisoformat(entry["at"])
             retry = entry.get("retry_after")
             retry = float(retry) if isinstance(retry, (int, float)) and not isinstance(retry, bool) else None
-            self._pending.append((at, retry, str(entry.get("where") or "")[:80]))
+            self._pending.append((at, retry, entry["where"][:80]))
             self._pending_ids.append(entry["id"])
+            if isinstance(entry.get("request"), str) and entry["request"]:
+                self._known.append(entry["request"])
 
     def _spool(self, at: datetime, retry_after: float | None, where: str) -> str | None:
         """Record an unpublished 429 for the other processes on this runner."""
@@ -244,12 +301,13 @@ class SharedGate:
             return None
         from config import filelock
 
-        entry = {"id": uuid.uuid4().hex, "at": at.isoformat(), "retry_after": retry_after, "where": where[:80]}
+        entry = {"id": uuid.uuid4().hex, "at": at.isoformat(), "retry_after": retry_after, "where": where[:80],
+                 "request": self._known[-1] if self._known else ""}
         try:
             with filelock.locked(path):
                 _spool_write(path, [*_spool_read(path), entry])
         except Exception as exc:  # noqa: BLE001 - this process still holds; reported
-            print(f"::error::a BookMyShow HTTP 429 could not be written to the shared cooldown or to this "
+            print(f"::error::{self._unsaved()} could not be written to the shared cooldown or to this "
                   f"runner's spool ({type(exc).__name__}); only this process holds", flush=True)
             return None
         return entry["id"]
@@ -267,31 +325,43 @@ class SharedGate:
             pass
 
     def _flush(self) -> None:
-        """Write every pending 429 to the shared document, or raise."""
+        """Write every pending 429 or refusal to the shared document, then
+        close the requests whose outcome is known, or raise."""
         self._merge_spool()
         while len(self._pending_ids) < len(self._pending):
             self._pending_ids.append(None)
-        if self._pending and readonly.active():
-            raise GateUnverified("a dry run may not write the shared cooldown")
         while self._pending:
             at, retry_after, where = self._pending[0]
-            self._transact(lambda cur: after_429(cur, at, retry_after, where))
+            with readonly.requests_sent():
+                self._transact(lambda cur: after_429(cur, at, retry_after, where))
+            what = self._unsaved()
             self._pending.pop(0)
             self._unspool(self._pending_ids.pop(0))
-            print("[ratelimit] an earlier HTTP 429 is now in the shared cooldown", flush=True)
+            print(f"[ratelimit] {what} is now in the shared cooldown", flush=True)
+        while self._known:
+            try:
+                with readonly.requests_sent():
+                    allowance.settle(self._store(), self._known[0])
+            except Exception as exc:  # noqa: BLE001
+                raise GateUnverified(f"{type(exc).__name__}: {exc}"[:160]) from exc
+            self._known.pop(0)
 
     def _refuse(self, now: datetime, until: datetime | None, reason: str) -> PlatformRateLimited:
+        metrics.add("deferred" if reason in (allowance.SPENT, allowance.KEPT_FOR_CHECKS) else "blocked")
         return PlatformRateLimited(f"BookMyShow request held: {reason}.", refused=True, at=now,
                                    until=until, reason=reason)
 
     def _unverified(self, now: datetime, exc: Exception) -> PlatformRateLimited:
         reason = (f"the shared BookMyShow rate-limit state could not be verified ({exc}); failing closed"
-                  if not self._pending else
-                  f"a BookMyShow HTTP 429 could not be recorded in the shared cooldown ({exc}); failing closed")
+                  if not self._pending and not self._known else
+                  f"{self._unsaved()} could not be recorded in the shared cooldown ({exc}); failing closed")
         print(f"::warning::BookMyShow request held: {reason}", flush=True)
         return self._refuse(now, now + UNVERIFIED_RETRY, reason)
 
     # -- per tick ----------------------------------------------------------
+    def _switched_off(self, now: datetime) -> tuple[datetime, str] | None:
+        return None if access.approved() else (now + rg.RETRY_AFTER_MAX, access.PAUSED)
+
     def begin(self, now: datetime | None = None) -> tuple[datetime, str] | None:
         """Start a tick that may read BookMyShow: flush any pending 429, and
         prove the shared document can be written (a permit) — a store that
@@ -299,6 +369,8 @@ class SharedGate:
         reason)`` when requests are held, else None."""
         with self._lock:
             now = now or self.now()
+            if self._switched_off(now):
+                return self._switched_off(now)
             try:
                 self._flush()
                 if readonly.active():
@@ -319,8 +391,10 @@ class SharedGate:
         ``force`` it reads the store; without, it uses the last view (safe:
         a hold check never authorises anything)."""
         now = now or self.now()
+        if self._switched_off(now):
+            return self._switched_off(now)
         if self._pending:
-            return now + UNVERIFIED_RETRY, "a BookMyShow HTTP 429 is not yet in the shared cooldown"
+            return now + UNVERIFIED_RETRY, f"{self._unsaved()} is not yet in the shared cooldown"
         if force or self.last_view is None:
             try:
                 view = self._read()
@@ -330,30 +404,125 @@ class SharedGate:
             view = self.last_view
         return hold_of(view, now, self.owner)
 
-    def _spend(self, now: datetime) -> None:
-        """One request from this runner's allowance, or held: BookMyShow
-        would refuse the one after it and pause everyone for a day."""
-        held = allowance.spend(self.role, now)
-        if held:
-            raise self._refuse(now, now + allowance.RECHECK, held)
+    def _count(self, now: datetime, planned: datetime) -> datetime | None:
+        """Enter one request, open. ``_open`` names it from before the write:
+        should the store's answer be lost, the entry may be there all the same."""
+        self._open = uuid.uuid4().hex
+        try:
+            with readonly.requests_sent():
+                held = allowance.take(self._store(), self.role, now, planned, self._open)
+        except allowance.UnderWay:
+            self._open = ""
+            raise
+        except Exception:
+            self._let_go()
+            raise
+        if held is not None:
+            self._open = ""
+        return held
+
+    def _let_go(self) -> None:
+        """What became of the request under way is known (or it is not sent).
+        It stays counted; ``_flush`` closes its entry."""
+        if self._open:
+            self._known.append(self._open)
+            self._open = ""
+
+    def _turn(self, now: datetime) -> tuple[datetime, str] | None:
+        """``allowance.spend``, once nobody else's request is under way. One
+        that lost its process is put on record as a refusal."""
+        for _ in range(TURN_LOOKS):
+            now = self.now()
+            try:
+                return allowance.spend(self.role, now, lambda planned: self._count(now, planned))
+            except allowance.UnderWay as exc:
+                if abs(now - exc.since) > allowance.IN_FLIGHT:
+                    self._pending.append((now, None, rg.UNKNOWN_ANSWER))
+                    self._known.append(exc.token)
+                    print(f"::error::a BookMyShow request of {exc.since.isoformat()} has no recorded answer: its "
+                          "worker ended. It may have been refused, so nothing is asked until the owner allows it",
+                          flush=True)
+                    return now, ""                          # decide again: the refusal is written first
+                held = exc.since + allowance.IN_FLIGHT, "another BookMyShow request is still under way"
+            self._wait(1.0)
+        return held
+
+    def _spend(self, now: datetime) -> bool:
+        """Count one request (True), or wait a little for room (False: decide
+        again, a pause may have begun meanwhile), or raise: held."""
+        held = self._turn(now)
+        if held is None:
+            return True
+        if held[1] == "":
+            return False
+        until, why = held
+        now = self.now()
+        if why == allowance.SPENT:
+            wait = until - now
+            if wait <= timedelta(0):
+                return False                    # there is room by now
+            if wait <= max(COUNT_WAIT, self.hold_wait) and not self._waited:
+                self._waited = True
+                self._wait(wait.total_seconds())
+                return False
+            try:
+                allowance.adopt(self._store(), now)     # somebody else sent too: plan with that
+            except Exception:  # noqa: BLE001 - only the plan; this request is held anyway
+                pass
+        raise self._refuse(now, until, why)
+
+    def _admitted(self) -> bool:
+        """Decide once more with our own entry open, and claim the probe, a
+        ramp slot or the close. Whoever sent last wrote what it met before it
+        let go and nobody else sends now, so this look misses no pause and no
+        refusal. False: held after all, and the entry is given back."""
+        try:
+            for _ in range(DECIDE_ROUNDS):
+                now = self.now()
+                decision = decide(self._read(), now, self.owner)
+                if decision.action == "allow":
+                    return True
+                if decision.action == "hold" or (decision.action == "take" and readonly.active()):
+                    break
+                if decision.action == "wait":
+                    self._wait(max(0.0, (decision.until - now).total_seconds()))
+                    continue
+                stored = self._transact(lambda cur: decide(cur, now, self.owner).new
+                                        if decide(cur, now, self.owner).action == "take" else None)
+                if granted(stored, decision):
+                    if decision.reason == "recovery probe":
+                        print(f"[ratelimit] recovery probe by {self.owner}: one BookMyShow request "
+                              f"after the pause ({stored.reason})", flush=True)
+                    return True
+        except GateUnverified as exc:
+            self._let_go()
+            raise self._unverified(self.now(), exc) from None
+        self._let_go()
+        return False
 
     # -- the RequestGate protocol -------------------------------------------
     def before_request(self, platform: str) -> None:
         if platform != rg.PLATFORM:
             return
         with self._lock:
+            self._waited = False
             for _ in range(DECIDE_ROUNDS):
                 now = self.now()
+                if self._switched_off(now):
+                    raise self._refuse(now, *self._switched_off(now))
                 try:
                     self._flush()
-                    view = self._read()             # immediately before the request
+                    view = self._read()
+                    if view == Cooldown() or view.reason.startswith(rg.LOST_RECORD):
+                        # Never written: it is, before the first request. Or
+                        # lost: put on record once (``_transact``), with the
+                        # one time that the owner's word can then cover.
+                        with readonly.requests_sent():
+                            view = self._transact(lambda cur: Cooldown(permit_at=now, permit_owner=self.owner)
+                                                  if cur == Cooldown() else None)
                 except GateUnverified as exc:
                     raise self._unverified(now, exc) from None
                 decision = decide(view, now, self.owner)
-                if decision.action == "allow":
-                    self._spend(now)
-                    self.sent += 1
-                    return
                 if decision.action == "hold":
                     if (decision.until is not None and self.hold_wait
                             and timedelta(0) < decision.until - now <= self.hold_wait):
@@ -365,24 +534,15 @@ class SharedGate:
                 if decision.action == "wait":
                     self._wait(max(0.0, (decision.until - now).total_seconds()))
                     continue
-                # "take": claim the probe, a ramp slot or the close, atomically.
-                if readonly.active():
+                if decision.action == "take" and readonly.active():
                     raise self._refuse(now, decision.until or now + UNVERIFIED_RETRY,
                                        f"a dry run takes no {decision.reason} (it may not write "
                                        f"the shared cooldown)")
-                try:
-                    stored = self._transact(lambda cur: decide(cur, now, self.owner).new
-                                            if decide(cur, now, self.owner).action == "take" else None)
-                except GateUnverified as exc:
-                    raise self._unverified(now, exc) from None
-                if granted(stored, decision):
-                    self._spend(now)
+                if self._spend(now) and self._admitted():
                     self.sent += 1
-                    if decision.reason == "recovery probe":
-                        print(f"[ratelimit] recovery probe by {self.owner}: one BookMyShow request "
-                              f"after the pause ({stored.reason})", flush=True)
+                    metrics.add("sent")
                     return
-                # Someone else took it: decide again on what they wrote.
+                # Something changed meanwhile: decide again on what is there now.
             raise self._refuse(self.now(), None, "the shared recovery pacing is busy")
 
     def recheck(self, platform: str) -> None:
@@ -392,15 +552,17 @@ class SharedGate:
             return
         with self._lock:
             now = self.now()
+            if self._switched_off(now):
+                raise self._refuse(now, *self._switched_off(now))
             if self._pending:
                 raise self._refuse(now, now + UNVERIFIED_RETRY,
-                                   "a BookMyShow HTTP 429 is not yet in the shared cooldown")
+                                   f"{self._unsaved()} is not yet in the shared cooldown")
             try:
                 view = self._read()
             except GateUnverified as exc:
                 raise self._unverified(now, exc) from None
-            if view.until is not None and now < view.until:
-                raise self._refuse(now, view.until, f"paused after HTTP 429 ({view.reason})")
+            if view.refused_at is not None or view.until is not None and now < view.until:
+                raise self._refuse(now, view.until, rg.paused_text(view))
 
     def rate_limited(self, platform: str, *, at: datetime, retry_after: float | None,
                      where: str = "") -> None:
@@ -410,23 +572,28 @@ class SharedGate:
             # Block this process first: nothing leaves it until this 429 is shared.
             self._pending.append((at, retry_after, where))
             self._pending_ids.append(None)
+            self._let_go()                        # sent and answered: its entry closes after this is written
             try:
                 self._flush()
             except GateUnverified as exc:
                 # Not shared: spool it so every process on this runner holds
                 # too (and publishes it), not only this one.
                 index = len(self._pending) - 1
-                if self._pending_ids[index] is None:
+                if index >= 0 and self._pending_ids[index] is None:
                     self._pending_ids[index] = self._spool(at, retry_after, where)
-                print(f"::warning::BookMyShow answered HTTP 429 but the shared cooldown could not be "
+                print(f"::warning::{self._unsaved()} was met, but the shared cooldown could not be "
                       f"written ({exc}); this process sends nothing until it is"
-                      + ("; every process on this runner holds too" if self._pending_ids[index] else ""),
+                      + ("; every process on this runner holds too"
+                         if index >= 0 and self._pending_ids[index] else ""),
                       flush=True)
                 return
             view = self.last_view
-            print(f"::warning::BookMyShow answered HTTP 429 ({where or 'a read'}): no BookMyShow request "
-                  f"until {view.until.isoformat() if view and view.until else '?'} "
-                  f"({view.reason if view else ''}). Monitors stay due; nothing is recorded as sold out.",
+            answered = (where if where.startswith(("HTTP ", rg.WAIT_503, rg.NOT_DATA)) else
+                        f"HTTP 429 ({where or 'a read'})")
+            end = ("until the owner allows it again (platforms/access.py)" if view and view.refused_at else
+                   f"until {view.until.isoformat() if view and view.until else '?'} ({view.reason if view else ''})")
+            print(f"::warning::BookMyShow answered {answered}: no BookMyShow request {end}. "
+                  "Monitors stay due; nothing is recorded as sold out.",
                   flush=True)
 
     def answered(self, platform: str) -> None:
@@ -446,6 +613,18 @@ class SharedGate:
                 return                       # the episode stays as it is: more caution, never less
             print(f"[ratelimit] {new.reason}; paced reads from "
                   f"{new.next_slot_at.isoformat() if new.next_slot_at else '?'}", flush=True)
+
+
+    def finished(self, platform: str) -> None:
+        if platform != rg.PLATFORM:
+            return
+        with self._lock:
+            self._let_go()
+            try:
+                self._flush()
+            except GateUnverified as exc:           # retried before anything else is sent
+                print(f"::warning::the end of a BookMyShow request could not be recorded ({exc}); "
+                      "nothing is sent until it is", flush=True)
 
 
 _shared: SharedGate | None = None
@@ -475,7 +654,7 @@ def current_hold(at: datetime) -> tuple[datetime, str] | None:
     read): used to *skip* work early, never to authorise a request."""
     gate = rg.request_gate()
     if isinstance(gate, SharedGate):
-        if gate.last_view is None and not gate._pending:
+        if gate.last_view is None and not gate._pending and access.approved():
             return None
         return gate.hold(at)
     hold = getattr(gate, "hold", None)
@@ -492,9 +671,10 @@ def require(name: str) -> SharedGate:
     held = gate.begin()
     if held is not None:
         until, reason = held
-        verified = gate.last_view is not None and not gate._pending
-        print(f"::{'notice' if verified else 'error'}::{name}: BookMyShow is not being asked now — {reason} "
-              f"(until {until.isoformat()}). Nothing was requested.", flush=True)
+        verified = not access.approved() or (gate.last_view is not None and not gate._pending)
+        end = f" (until {until.isoformat()})" if gate_ends(gate) else ""
+        print(f"::{'notice' if verified else 'error'}::{name}: BookMyShow is not being asked now — {reason}"
+              f"{end}. Nothing was requested.", flush=True)
         # A pause in force is a normal skip; an unreachable shared state is
         # a failure the run must show (it fails closed). The worker's request
         # runner (tools/bms_requests.py) asks for a distinct code for a pause,
@@ -509,6 +689,12 @@ def require(name: str) -> SharedGate:
         except ValueError:
             raise SystemExit(0) from None
     return gate
+
+
+def gate_ends(gate: SharedGate) -> bool:
+    """Does what holds this gate end by itself? Not without approval, and not
+    after a refusal: only the owner ends those."""
+    return access.approved() and not (gate.last_view is not None and gate.last_view.refused_at is not None)
 
 
 def reset_memory() -> None:

@@ -25,12 +25,13 @@ Stop button does; Close and the X clear it.
 
 from __future__ import annotations
 
+from datetime import datetime
 from html import escape
 
 import streamlit as st
 
 from config.seat_sections import VERIFIED_VENUES
-from config.timezone import fmt_datetime, fmt_time, now_ist
+from config.timezone import fmt_datetime, fmt_time, now_ist, parse_iso
 from monitor import reads
 from monitor.allowance import CAP
 from monitor.ratelimit import is_rate_limited
@@ -75,10 +76,16 @@ def checks_now(monitor: Monitor, state: MonitorState, at, pace: int | None = Non
     """(text, css): what the checks are doing, from the record the page has
     already read. A wait for the request limit is not stored anywhere; it is
     concluded from ``pace`` (``reads.expected_minutes``) and worded so."""
+    if C.checks_paused(monitor):
+        return "Paused — BookMyShow access is not approved", "amber"
     if state.last_check_at is None:
         return "Waiting for the first check", "amber"
     if state.consecutive_errors and is_rate_limited(state.last_error):
         return "BookMyShow asked for a pause (HTTP 429) — availability unknown until it ends", "amber"
+    if state.is_blocked:
+        return "Stopped — BookMyShow refused a check and is not asked again until the owner allows it", "amber"
+    if state.is_partial:
+        return "Read in part — the film's other listings follow as the request limit allows", "amber"
     if state.consecutive_errors:
         return "Availability unknown — the last check got no full answer", "amber"
     waited = (at - state.last_check_at).total_seconds() / 60
@@ -87,6 +94,50 @@ def checks_now(monitor: Monitor, state: MonitorState, at, pace: int | None = Non
     if C.checks_overdue(monitor, state, at):
         return "Delayed", "amber"
     return "Normal", ""
+
+
+def _read_now(state: MonitorState) -> tuple[str, str]:
+    """What the last check read of the film, what it took from earlier reads,
+    and what nobody knows (``reads.coverage``)."""
+    now, earlier, unknown = state.coverage
+    parts = [f"{now} of {now + earlier + unknown} version and date listings read"]
+    if earlier:
+        parts.append(f"{earlier} known from earlier checks")
+    if unknown:
+        parts.append(f"{unknown} not read yet")
+    return " · ".join(parts), "amber" if unknown else ""
+
+
+def short_date(code: str) -> str:
+    try:
+        return f"{datetime.strptime(code, '%Y%m%d'):%a %d %b}"
+    except ValueError:
+        return code
+
+
+def versions_table(state: MonitorState) -> str:
+    """Which versions and dates were read, and when."""
+    if len(state.versions) < 2:
+        return ""
+    many_days = len({day for _, day, _, _ in state.versions}) > 1
+    rows = []
+    for label, day, read_at, shut in state.versions:
+        when = parse_iso(read_at) if read_at else None
+        name = (label or "Main version") + (f" · {short_date(day)}" if many_days and day else "")
+        text, css = (("not read yet", "amber") if when is None else
+                     (f"{'not on sale yet, ' if shut else ''}read {fmt_time(when)}", ""))
+        rows.append(f'<div class="tr-det-ver"><span>{C.e(name)}</span><b class="{css}">{C.e(text)}</b></div>')
+    listed = (f"BookMyShow's list of versions is from {fmt_time(state.listed_at)}. One added since is not in it yet."
+              if state.listed_at else "It is not known when BookMyShow's list of versions was made.")
+    return (f'<section class="tr-det-sec wide">{_eyebrow("search", "Versions checked")}'
+            f'<div class="tr-det-vers">{"".join(rows)}</div><div class="tr-det-nobook">{C.e(listed)}</div></section>')
+
+
+def _kept_pace(monitor: Monitor, state: MonitorState) -> tuple[str, str]:
+    """The interval as it really was, beside the one that was set."""
+    slow = state.pace > monitor.interval_minutes * C.PACE_SLACK
+    return (f"About every {round(state.pace)} min" + (f" — set to {monitor.interval_minutes}: BookMyShow limits requests "
+                                                      "or did not answer" if slow else ""), "amber" if slow else "")
 
 
 def _eyebrow(icon: str, text: str) -> str:
@@ -160,11 +211,13 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool,
         lang = f"{monitor.movie.language} " if monitor.movie.language else ""
         shows = f"the {lang}shows watched here" + (f" ({times})" if times else "")
         hint = (f"{monitor.category_label}: no seats left at {shows}" if monitor.is_category_watch
-                else f"Every seat is taken at {shows}") + " — you'll be emailed if seats come back."
+                else f"Every seat is taken at {shows}") + f", {C.answer_note(monitor, state, target.key)}" + (
+                    " — you'll be emailed if seats come back.")
     elif availability in (Availability.ERROR, Availability.NOT_FOUND):
         hint = "The last check didn't get an answer for this theatre — it is retried automatically."
     else:
-        hint = "No booking link yet — you'll be emailed the moment tickets open here."
+        hint = (f"No tickets seen: {C.answer_note(monitor, state, target.key)}. "
+                "You'll be emailed when a check finds some.")
     others = () if finished else _other_languages(monitor, target.venue_code)
     note = (f'<div class="tr-det-nobook">Watching the {C.e(monitor.movie.language)} listing only. '
             f'{C.e(monitor.movie.title)} is also listed here in {C.e(", ".join(others))} — a separate '
@@ -193,11 +246,12 @@ def _other_languages(monitor: Monitor, venue_code: str) -> tuple[str, ...]:
 
 
 def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None = None,
-           too_large: int = 0) -> str:
+           too_large: int = 0, others: int = 0) -> str:
     """The whole dialog body as one HTML string, so tests can read it and
     the page paints it with a single markdown call. ``pace``: about how many
     minutes really pass between checks, when more than the interval.
-    ``too_large``: the requests a check needs when no run may send that many."""
+    ``too_large``: the requests a check needs when that many may never be sent. ``others``:
+    how often, in minutes, the film's other listings are read."""
     at = at or now_ist()
     phase = C.phase_for(monitor, state, at=at)
     running = monitor.is_running(at)
@@ -221,7 +275,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None =
     # is doing, which check it is on, when the next sweep is due.
     if running:
         doing = {"available": "TICKETS FOUND", "sold_out": "WATCHING FOR A REOPEN", "waiting": "WAITING FOR FIRST CHECK",
-                 "problem": "NEEDS ATTENTION", "blocked": "RETRYING", "error": "RETRYING",
+                 "problem": "NEEDS ATTENTION", "blocked": "CHECKS STOPPED", "partial": "PARTLY CHECKED", "error": "RETRYING",
                  "stale": "CHECKS DELAYED"}.get(phase.key, "SCANNING")
         marks = [f"LIVE MONITOR · {doing}"]
         if state.success_count:
@@ -259,10 +313,13 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None =
             {_fact("Check interval", f"Every {monitor.interval_minutes} min", icon="clock")}
             {_fact("Checks", *checks_now(monitor, state, at, pace), icon="radar") if running and not too_large else ""}
             {_fact("Expected pace", f"About every {pace} min — BookMyShow limits requests", "amber", icon="clock") if pace and running and not too_large else ""}
-            {_fact("Cannot be checked", f"One check needs {too_large} BookMyShow requests and a run may send {CAP}. Stop it and watch fewer show dates.", "amber", icon="clock") if too_large and running else ""}
+            {_fact("This movie's other listings", f"Read about every {others} min{' or more' if others >= 90 else ''}", icon="clock") if others > monitor.interval_minutes and running and not too_large else ""}
+            {_fact("Cannot be checked", f"One check needs {too_large} BookMyShow requests and at most {CAP} may be sent at once. Stop it and watch fewer show dates.", "amber", icon="clock") if too_large and running else ""}
+            {_fact("Kept so far", *_kept_pace(monitor, state), icon="clock") if state.pace and state.check_count > 3 else ""}
+            {_fact("Last check read", *_read_now(state), icon="check") if state.coverage and sum(state.coverage) > 1 else ""}
             {_fact("Checks completed", checks, icon="check")}
             {_fact("Last successful check", fmt_time(C.last_successful_check(state, at)), icon="clock")}
-            {_fact("Last attempt", f"{fmt_time(state.last_check_at)} — not successful", "amber", icon="clock") if state.consecutive_errors and state.last_check_at else ""}
+            {_fact("Last attempt", f"{fmt_time(state.last_check_at)} — {'answered in part' if state.is_partial else 'not successful'}", "amber", icon="clock") if state.consecutive_errors and state.last_check_at else ""}
             {_fact("Next check", next_value, next_class, icon="radar")}
             {_fact(until_label, until_value, icon="calendar")}
           </div>
@@ -272,6 +329,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None =
         <div class="tr-det-sec-head">{_eyebrow("theatre", "Theatres &amp; formats")}<em>{C.e(tgt_sub)}</em></div>
         {targets}
       </section>
+      {versions_table(state) if running and not too_large else ""}
     </div>"""
 
 
@@ -291,7 +349,8 @@ def dialog(monitors: list[Monitor], states: dict[str, MonitorState]) -> None:
 
     @st.dialog("Monitor details", width="large", on_dismiss=close)
     def _dialog() -> None:
-        C.html(markup(monitor, state, pace=pace, too_large=reads.too_large(monitor, resolve=cv.current_film)))
+        C.html(markup(monitor, state, pace=pace, too_large=reads.too_large(monitor, resolve=cv.current_film),
+                      others=reads.refresh_minutes(monitor, monitors, now_ist(), resolve=cv.current_film)))
         if st.button("Close", key="close_detail", use_container_width=True):
             close()
             st.rerun()
@@ -423,6 +482,10 @@ CSS = "<style>" + radar.CSS + """
 .tr-det .tr-chips .tr-chip { font-size:13px; padding:8px 13px; border-radius:10px; }
 .tr-det-book { margin-top:14px; padding:16px; font-size:15px; letter-spacing:.06em; border-radius:14px;
   box-shadow: inset 0 1px 0 rgba(255,255,255,.35), inset 0 -1px 0 rgba(0,0,0,.2), 0 22px 50px -22px rgba(62,213,152,.75); }
+.tr-det-vers { display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:4px 22px; }
+.tr-det-ver { display:flex; justify-content:space-between; gap:10px; min-width:0; padding:6px 0; border-bottom:1px solid rgba(255,255,255,.06); font-size:12.5px; color:var(--tr-text-2); }
+.tr-det-ver span { min-width:0; overflow-wrap:anywhere; }
+.tr-det-ver b { flex:none; font-weight:600; color:var(--tr-text-3); } .tr-det-ver b.amber { color:var(--tr-warning); }
 .tr-det-nobook { margin-top:11px; font-size:12.5px; color:var(--tr-text-3); line-height:1.5; }
 .tr-det-tgt-foot { display:flex; gap:18px; flex-wrap:wrap; margin-top:12px; font-family:var(--tr-mono); font-size:10px; letter-spacing:.1em; text-transform:uppercase; color:var(--tr-text-4); }
 /* the way out: a finished secondary, quiet next to a green BOOK */

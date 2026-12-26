@@ -16,6 +16,7 @@ session that answers 200 (or 429 when asked to), and records what was sent.
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime
 
 EMULATOR_PROJECT = "demo-ticketradar-ratelimit"
@@ -27,6 +28,9 @@ def _use_store(kind: str, where: str) -> None:
         os.environ.pop(name, None)
     from monitor import state as state_mod
 
+    from platforms import access
+
+    access.BOOKMYSHOW_APPROVED = True              # off in the code itself until approved
     state_mod.set_scope_provider(None)
     if kind == "json":
         from pathlib import Path
@@ -87,6 +91,9 @@ def read_once(kind: str, where: str, owner: str, at_iso: str, status: int, barri
 
     at = datetime.fromisoformat(at_iso)
     gate = ratelimit.SharedGate(owner=owner, clock=lambda: at, virtual_sleep=True)
+    skip = gate._wait
+    # Its clock jumps, but the others are real processes: give them a moment.
+    gate._wait = lambda seconds: (time.sleep(min(seconds, 0.1)), skip(seconds))
     rg.set_request_gate(gate)
     session = _Session(status)
     provider = BookMyShowProvider(session=session, sleeper=lambda _s: None)
@@ -121,8 +128,13 @@ def limited_without_store_writes(kind: str, where: str, at_iso: str, results) ->
 
     store = state_mod.worker_store()
 
-    def refuse(*_a, **_k):
-        raise OSError("injected: the shared cooldown cannot be written")
+    ratelimit.SharedGate(clock=lambda: datetime.fromisoformat(at_iso)).begin()      # it could be written until now
+    real = store.update_worker_doc
+
+    def refuse(name, change):
+        if name == ratelimit.COOLDOWN_DOC:
+            raise OSError("injected: the shared cooldown cannot be written")
+        return real(name, change)                  # the request itself was counted
 
     store.update_worker_doc = refuse
     at = datetime.fromisoformat(at_iso)
@@ -136,3 +148,21 @@ def limited_without_store_writes(kind: str, where: str, at_iso: str, results) ->
     except PlatformRateLimited as exc:
         outcome = "held" if exc.refused else "limited"
     results.put((outcome, session.sent, len(gate._pending)))
+
+
+def lost_during_a_request(kind: str, where: str, at_iso: str) -> None:
+    """A runner that is gone while BookMyShow is still answering: no handler,
+    no ``finally``, nothing at exit runs."""
+    _use_store(kind, where)
+    from monitor import ratelimit
+    from monitor.models import MovieRef
+    from platforms import request_gate as rg
+    from platforms.bookmyshow import BookMyShowProvider
+
+    class Gone:
+        def get(self, *_a, **_k):
+            os._exit(9)
+
+    at = datetime.fromisoformat(at_iso)
+    rg.set_request_gate(ratelimit.SharedGate(owner="lost", clock=lambda: at, virtual_sleep=True))
+    BookMyShowProvider(session=Gone()).fetch(MovieRef("bookmyshow", "ET00439706", "Doomsday", "HYD", "hyderabad"))

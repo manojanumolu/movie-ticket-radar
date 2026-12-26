@@ -259,10 +259,22 @@ def test_the_film_s_own_event_missing_is_a_failure_and_removes_nothing(make_moni
 def test_a_source_that_answers_nothing_is_not_asked_eighteen_times(make_monitor, monkeypatch):
     movies = [film(make_monitor, i) for i in range(12)]
     w = World(movies, {m.event_code: {D1: [show("AMB", D1)]} for m in movies})
-    w.override = {n: FakeResponse(403) for n in range(1, 99)}
+    w.override = {n: FakeResponse(408) for n in range(1, 99)}
     result = sync(w, monkeypatch)
     assert len(w.calls) == catalogue.FAILURES_IN_A_ROW
     assert result["complete"] is False and result["failed"] == 3
+
+
+def test_one_refusal_ends_the_sync_and_keeps_what_is_stored(make_monitor, monkeypatch):
+    movies = [film(make_monitor, i) for i in range(12)]
+    w = World(movies, {m.event_code: {D1: [show("AMB", D1)]} for m in movies})
+    sync(w, monkeypatch)
+    kept = rows(movies[0])
+    advance(monkeypatch, 13)
+    w.calls.clear()
+    w.override = {n: FakeResponse(403) for n in range(1, 99)}
+    result = sync(w, monkeypatch)
+    assert len(w.calls) == 1 and result["complete"] is False and kept and rows(movies[0]) == kept
 
 
 def test_a_part_that_keeps_failing_waits_longer_each_time_and_blocks_nobody(make_monitor, monkeypatch):
@@ -641,7 +653,7 @@ def test_further_dates_get_their_turn_when_a_run_may_send_only_a_few(make_monito
     budget(18)
     sync(w, monkeypatch)                                            # every film's nearest date, few others
     advance(monkeypatch, 31)                                        # and all of them are too old again
-    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 3)
+    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 4)      # one lists the city
     asked = []
     for _ in range(4):
         sync(w, monkeypatch)
@@ -654,7 +666,7 @@ def test_further_dates_get_their_turn_when_a_run_may_send_only_a_few(make_monito
 def test_the_previous_release_is_told_which_dates_were_not_read(make_monitor, monkeypatch):
     a, w = three_events(make_monitor)
     budget(8)
-    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 1)
+    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 2)      # one lists the city
     sync(w, monkeypatch)
     assert D2 in record(a)["missing_dates"]
     monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 18)

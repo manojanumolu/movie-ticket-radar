@@ -121,8 +121,10 @@ def test_a_full_worker_tick_never_touches_streamlit_session_state(tmp_path):
         from config.timezone import IST
         from monitor import checker, discovery
         from monitor.models import ANY_FORMAT, Monitor, MovieRef, TheatreTarget
+        from platforms import access
         from platforms.base import PlatformError
 
+        access.BOOKMYSHOW_APPROVED = True
         monitor = Monitor(
             movie=MovieRef(platform="bookmyshow", event_code="ET1", title="T", region_code="HYD",
                            region_slug="hyderabad", city="Hyderabad", source_url="https://x"),

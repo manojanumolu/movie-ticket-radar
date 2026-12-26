@@ -15,7 +15,7 @@ from config.timezone import now_ist
 from monitor import catalogue
 from monitor.models import ANY_FORMAT, Availability, MonitorStatus, TheatreTarget
 from monitor.state import MonitorState, get_monitor, load_monitors, save_state, upsert_monitor
-from tests.conftest import APP_SCRIPT
+from tests.conftest import agree, APP_SCRIPT
 
 AppTest = pytest.importorskip("streamlit.testing.v1").AppTest
 APP = APP_SCRIPT
@@ -403,7 +403,7 @@ def test_expired_monitor_can_be_extended(make_monitor):
     app = run("My Monitors")
     app.button(key=f"m_ext_{monitor.id}").click().run()
     assert get_monitor(monitor.id).status is MonitorStatus.EXPIRED     # choosing is not confirming
-    app.button(key=f"m_extok_{monitor.id}").click().run()
+    agree(app).button(key=f"m_extok_{monitor.id}").click().run()
     assert get_monitor(monitor.id).status is MonitorStatus.ACTIVE
 
 
@@ -758,7 +758,8 @@ def test_release_watch_monitor_is_saved_and_fires_when_the_theatre_appears(
     save_state({monitor.id: state}, mirror=False)
     assert monitor.is_running(at)
     body = text(run("My Monitors"))
-    assert "waiting for this theatre to release" in body
+    # No listing of the city was made for it: a version nobody knows of may have it.
+    assert "a newer version may exist" in body and "confirmed at" not in body
 
     # Check 2: Prasads lists it, PCX, bookable — the release we were waiting for.
     provider = provider_factory([build_payload(ALLU_LIVE + PRASADS_LIVE)] * 3)

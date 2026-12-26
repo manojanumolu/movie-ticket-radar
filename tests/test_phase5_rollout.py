@@ -20,7 +20,7 @@ from monitor.models import ANY_FORMAT, Monitor, MonitorStatus, MovieRef, Theatre
 from monitor.state import get_monitor
 
 AppTest = pytest.importorskip("streamlit.testing.v1").AppTest
-from tests.conftest import APP_SCRIPT
+from tests.conftest import agree, APP_SCRIPT
 
 
 def _legacy_over_limit_monitor() -> Monitor:
@@ -84,11 +84,11 @@ def test_extend_on_a_pre_limit_monitor_says_so_instead_of_reaching_the_rules(leg
     store.write_json(store.MONITORS_FILE, [stopped.to_dict()], mirror=False)
     app = _my_monitors()
     app.button(key=f"m_ext_{legacy.id}").click().run()
-    app.button(key=f"m_extok_{legacy.id}").click().run()
+    assert app.button(key=f"m_extok_{legacy.id}").disabled          # and offers no way to try
     assert not app.exception
     assert get_monitor(legacy.id).status is MonitorStatus.STOPPED, "not made running again"
     shown = " ".join(e.value for e in app.error) + " ".join(m.value for m in app.markdown)
-    assert "BookMyShow requests every check" in shown
+    assert "more than may ever be sent at once" in shown
 
 
 def test_an_ordinary_expired_monitor_still_extends(make_monitor):
@@ -99,6 +99,6 @@ def test_an_ordinary_expired_monitor_still_extends(make_monitor):
     _my_monitors(page="Home")
     app = _my_monitors()
     app.button(key=f"m_ext_{monitor.id}").click().run()
-    app.button(key=f"m_extok_{monitor.id}").click().run()
+    agree(app).button(key=f"m_extok_{monitor.id}").click().run()
     assert not app.exception
     assert get_monitor(monitor.id).status is MonitorStatus.ACTIVE

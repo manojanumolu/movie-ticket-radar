@@ -24,7 +24,7 @@ import sys
 
 from config.locations import DEFAULT_LOCATION, enabled_locations, get_location
 from config.timezone import fmt_datetime, now_ist
-from monitor.catalogue import DETAIL_LIMIT, SyncStatus, sync_region
+from monitor.catalogue import DETAIL_LIMIT, SyncStatus, absorb, sync_region
 from platforms import get_provider
 
 #: Set by tools/bms_requests.py: the exit code meaning "kept partial work,
@@ -66,7 +66,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="max movies to resolve detail for in one run")
     parser.add_argument("--probe", action="store_true",
                         help="report what every listing strategy does, then exit")
+    parser.add_argument("--from-watches", action="store_true",
+                        help="write what this runner's watches read for the pages; requests nothing")
     args = parser.parse_args(argv)
+
+    if args.from_watches:
+        # No request, so no gate: only answers that are here already.
+        for city in enabled_locations():
+            absorb(city.slug, args.platform)
+        return 0
 
     if args.platform == "bookmyshow":
         # Every BookMyShow request of this run goes through the one shared
@@ -110,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
                       f"{result['waiting']} refresh(es) waiting their turn, {result['overdue']} overdue")
             if result.get("held"):
                 print(f"::warning::{city.name} catalogue refresh was held by the shared BookMyShow rate-limit "
-                      f"gate; {deferred} movie refresh(es) wait for the next sync (no BookMyShow refusal).")
+                      f"gate; {deferred} movie refresh(es) wait for the next sync.")
             if result.get("overdue"):
                 print(f"::warning::{city.name}: {result['overdue']} movie(s) have theatre/format details "
                       "older than 30 h or none yet; the app may show out-of-date theatres or formats for them.")

@@ -164,7 +164,7 @@ def test_the_panel_re_reads_rather_than_trusting_its_argument():
     assert "state_store.load_states_for(asked) if asked else {}" in source
     assert "asked = live_poll.due_ids(" in source and "watched.setdefault(monitor.id, monitor)" in source
     assert "fresh = known.get(monitor.id, state)" in source
-    assert "C.active_monitor_card(monitor, fresh)" in source
+    assert "C.active_monitor_card(monitor, fresh," in source
     assert "C.target_rows(monitor, fresh)" in source
     assert app.live_monitor_panel.__wrapped__ is not None      # still a fragment
 

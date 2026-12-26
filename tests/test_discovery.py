@@ -313,9 +313,10 @@ def test_a_refused_listing_leaves_the_check_and_the_monitor_untouched(provider_f
     assert load_state()[monitor.id].consecutive_errors == 0
 
 
-def test_a_resolved_monitor_never_lists_the_city(provider_factory, monkeypatch, at):
+def test_a_resolved_monitor_lists_the_city_only_every_half_hour(provider_factory, monkeypatch, at):
     """A target that is bookable, sold out or awaiting booking has found its
-    event. Nothing a new sibling could add — so no request is made."""
+    event. Another version may still open, so the city is listed again, but
+    not at each check."""
     upsert_monitor(make_monitor(at, ALLU), mirror=False)
     wire = Wire(provider_factory, monkeypatch)
     wire.tick(listing_payload=listing((BARCO, "BARCO LASER")),
@@ -325,14 +326,14 @@ def test_a_resolved_monitor_never_lists_the_city(provider_factory, monkeypatch, 
     assert wire.listing_calls == 1 and report.checked
     assert load_state()[load_monitors()[0].id].targets[ALLU.key].availability is Availability.AVAILABLE
 
-    for minutes, shows in ((20, [[ALLU_BARCO_LIVE], [PVR_3D], [ALLU_BARCO_LIVE]]),
-                           (40, [[show(ALLU, "BARCO LASER 4K ATMOS", "0")], [PVR_3D], [ALLU_BARCO_LIVE]]),
-                           (60, [[show(ALLU, "BARCO LASER 4K ATMOS", None)], [PVR_3D], [ALLU_BARCO_LIVE]])):
-        wire.tick(shows=shows)
+    for minutes, listings, shows in ((20, 0, [[ALLU_BARCO_LIVE], [PVR_3D], [ALLU_BARCO_LIVE]]),
+                           (40, 1, [[show(ALLU, "BARCO LASER 4K ATMOS", "0")], [PVR_3D], [ALLU_BARCO_LIVE]]),
+                           (60, 0, [[show(ALLU, "BARCO LASER 4K ATMOS", None)], [PVR_3D], [ALLU_BARCO_LIVE]])):
+        wire.tick(shows=shows, **({"listing_payload": listing((BARCO, "BARCO LASER"))} if listings else {}))
         report = checker.run_once(at=at + timedelta(minutes=minutes), mirror=False,
                                   notifier=lambda m, c: None)
-        assert report.checked and not report.discovery.ran and report.discovery.skipped == []
-        assert wire.listing_calls == 0
+        assert report.checked and bool(report.discovery.ran) == bool(listings)
+        assert wire.listing_calls == listings, minutes
 
 
 def test_a_catalogue_sync_counts_as_a_listing(provider_factory, monkeypatch, at):

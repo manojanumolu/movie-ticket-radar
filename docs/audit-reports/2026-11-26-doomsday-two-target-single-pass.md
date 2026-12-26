@@ -1,14 +1,14 @@
 # Doomsday two-target monitor — single-pass implementation and activation decision
 
-**Decision: KEEP STOPPED.** `af1711d4` has not been changed, extended or activated.
+**Decision: KEEP STOPPED.** The monitor has not been changed, extended or activated.
 
 ## Configuration (prepared, not applied)
 
 | | |
 |---|---|
-| Document | `af1711d4…` (unchanged ID, owner, history and state) |
-| Keep | ALLU Cinemas · Dolby Cinema; Prasads Multiplex · PCX |
-| Remove | AMB Cinemas · HDR By Barco; PVR Lakeshore PXL… · PXL; Prasads Multiplex · HDR By Barco |
+| Document | one monitor (unchanged ID, owner, history and state) |
+| Keep | two of its five targets (their names were taken out in December 2026) |
+| Remove | the other three |
 | Interval | 5 minutes (unchanged; both targets every pass) |
 | Timestamps | The schema stores `created_at` and `monitor_until` (there are no `start_at`/`stop_at` fields). Both are preserved exactly by the tool; values are printed by its dry run. They could not be read here (no Firestore access). |
 | How | Manual workflow *Monitor maintenance* → `action=narrow`, dry run first, then `confirm=APPLY` (`tools/narrow_monitor_targets.py`). |

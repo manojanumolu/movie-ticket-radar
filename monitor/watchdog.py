@@ -8,13 +8,12 @@ wait for mailbox reconciliation (``docs/monitor-watchdog.md``). Automatic
 retries apply to definite failures only.
 
 The repository is public, so the issue is too: it holds no monitor data, only
-a per-episode salt, salted hashes of monitor IDs, ISO times and delivery
+a per-episode salt, keyed hashes of monitor IDs, ISO times and delivery
 states. GitHub keeps every revision of the body in its public edit history.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -28,6 +27,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 from uuid import uuid4
 
+from config import publiclog
 from config.timezone import now_ist
 
 WORKER_WORKFLOW = "bookmyshow-monitor.yml"
@@ -108,7 +108,9 @@ class Episode:
         return cls(at.isoformat(), uuid4().hex, {}, reason)
 
     def fingerprint(self, monitor_id: str) -> str:
-        return hashlib.sha256(f"{self.salt}:{monitor_id}".encode()).hexdigest()
+        """What stands for a monitor in the public record. The salt is public
+        too, so without the key an ID could be found by trying them all."""
+        return publiclog.digest(f"{self.salt}:{monitor_id}")
 
     @property
     def code(self) -> str:
@@ -178,6 +180,9 @@ def _hold_inconsistency(view, at: datetime) -> str | None:
         return "no pause end or no 429 time"
     if view.strikes < 1:
         return "no 429 counted"
+    if view.refused_at is not None:
+        # A refusal: no end, so no length to compare (``after_429``).
+        return "refusal recorded in the future" if view.last_429_at > at + HOLD_SKEW else None
     if not RETRY_AFTER_MIN.total_seconds() <= view.pause_s <= (RETRY_AFTER_MAX + HOLD_SKEW).total_seconds():
         return "pause length out of range"
     if view.until <= view.last_429_at:
@@ -670,8 +675,11 @@ def _paused_by_bookmyshow(stale: set[str], running: dict, states: dict, worker: 
         if hold_explains(hold, since, monitor.interval_minutes, at):
             paused.add(monitor_id)
     if paused:
-        when = ("until " if hold.until > at else "which ended at ") + hold.until.isoformat()
-        say(f"::notice::[watchdog] {len(paused)} monitor(s) paused by BookMyShow (HTTP 429, {when}) while a "
+        from platforms.request_gate import NO_END
+
+        when = (f"refused, {NO_END}" if hold.refused_at is not None else "HTTP 429, "
+                + ("until " if hold.until > at else "which ended at ") + hold.until.isoformat())
+        say(f"::notice::[watchdog] {len(paused)} monitor(s) paused by BookMyShow ({when}) while a "
             "worker run is in progress; not an outage. Ticket availability is unknown meanwhile.")
     return paused
 
@@ -857,6 +865,13 @@ def _census() -> dict:
 
 
 def main() -> int:
+    from platforms import access
+
+    publiclog.protect()
+
+    if access.nothing_to_ask():
+        print(f"::notice::[watchdog] {access.PAUSED}; there are no checks to watch over")
+        return 0
     token, repo = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
     if not token or not repo:
         print("::error::[watchdog] GitHub credentials or repository not configured")

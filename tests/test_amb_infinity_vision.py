@@ -289,14 +289,16 @@ def test_a_new_infinity_vision_showtime_is_announced_and_a_new_barco_one_is_not(
 
 def test_an_infinity_vision_showtime_on_another_date_is_filtered_out(
         provider_factory, monkeypatch, at):
-    """The monitor watches 25 Sep. A 26 Sep Infinity Vision show is not it."""
+    """The monitor watches 25 Sep. A 26 Sep Infinity Vision show is not it, and
+    says nothing of the 25th either: that date is on sale, and not answered."""
     monitor = make_monitor(at, AMB_IV)
     upsert_monitor(monitor, mirror=False)
     sent: list = []
     wire = Wire(provider_factory, monkeypatch)
     wire.tick([BARCO_LIVE], [{**IV_LIVE, "date": "20260926"}])
     check(at, sent, force=True)
-    assert load_state()[monitor.id].targets[AMB_IV.key].availability is Availability.SHOW_NOT_AVAILABLE
+    state = load_state()[monitor.id]
+    assert state.is_partial and AMB_IV.key not in state.targets
     assert sent == []
 
 

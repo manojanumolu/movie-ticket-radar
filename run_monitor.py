@@ -20,6 +20,7 @@ import json
 import os
 import sys
 
+from config import publiclog
 from config.timezone import fmt_datetime, now_ist
 from monitor.checker import run_once, short_id
 from monitor.models import is_monitor_id
@@ -81,6 +82,7 @@ def targeted_request(event_path: str):
 
 
 def main(argv: list[str] | None = None) -> int:
+    publiclog.protect()                              # the log of a run is public
     parser = argparse.ArgumentParser(description="Movie Ticket Radar — monitoring worker")
     parser.add_argument("--force", action="store_true",
                         help="check even if the interval hasn't elapsed")

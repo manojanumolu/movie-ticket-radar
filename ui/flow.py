@@ -403,7 +403,7 @@ def step_movie() -> bool:
         # Never let an unreadable catalogue masquerade as "no movies".
         if state["status"].is_failure:
             st.caption(
-                "The background sync will retry automatically. You can also run it now "
+                "The background sync tries again once BookMyShow may be asked. An admin can also start it "
                 "from **Settings → Refresh catalogue**."
             )
         else:
@@ -1012,18 +1012,101 @@ def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int,
     return interval, until, (email or "").strip(), bool(start_now), show_dates
 
 
-def pace_note(interval: int, minutes: int | None, too_large: int = 0) -> None:
+def pace_note(interval: int, minutes: int | None, too_large: int = 0, others: int = 0) -> None:
     """Said before a monitor is saved: it will be checked less often than
-    asked, or (``too_large``: the requests a check needs) not at all. Never a
-    refusal, and the chosen interval is kept."""
+    asked, or (``too_large``: the requests a check needs) not at all, or
+    (``others``, minutes) how long a show under another listing of the film
+    can go unseen. Never a refusal, and the chosen interval is kept."""
     if too_large:
         st.error(f"This monitor could not be checked. One check would need {too_large} BookMyShow requests, because "
-                 f"this movie is sold as several separate listings, and one run may send {CAP}. Choose fewer show "
-                 "dates, or one monitor for each date.")
-    elif minutes is not None:
-        st.warning(f"Checks will probably run about every {minutes} minutes, not every {interval}. This movie is sold "
-                   "as several separate listings, each check has to read them all, and the number of requests "
-                   "BookMyShow accepts is limited. Fewer show dates or fewer monitors make checks more frequent.")
+                 f"this movie is sold as several separate listings, and at most {CAP} may be sent at once. Choose "
+                 "fewer show dates, or one monitor for each date.")
+        return
+    if minutes is not None:
+        st.warning(f"Checks will probably run about every {minutes} minutes, not every {interval}: your running "
+                   "monitors together need more BookMyShow requests than TicketRadar may send. Fewer show dates or "
+                   "fewer monitors make checks more frequent.")
+    if others > interval:
+        st.info(f"This movie is sold as several separate listings. The one your screen is in is read at every check; "
+                f"the others about every {others} minutes{' or more' if others >= 90 else ''}. Tickets that appear "
+                "in one of those can be noticed that much later.")
+
+
+def _minutes(value: float) -> str:
+    return "several hours" if value > 180 else f"about {round(value)} minute{'s' if round(value) != 1 else ''}"
+
+
+def admission_note(seen, titles: dict[str, str], instead=(), *, saving: str = "Save") -> bool:
+    """What a new or changed monitor can expect, whether it is supported and
+    why, who else would get less, and what would do better
+    (``monitor.admission``). Returns whether it may be saved now: at once when
+    it is supported, after a tick when it is not certain, never when it could
+    not be served. Nothing is changed here."""
+    from monitor.admission import Verdict
+
+    mine, then, lines = seen.mine, seen.later, []
+
+    def once(value: str, now: float, later: float) -> str:
+        return f" ({value} once all the show dates are on sale)" if later > 1.1 * now + 0.5 else ""
+    if seen.verdict is Verdict.SUPPORTED:
+        lines.append("**This monitor is supported.** There is room for it.")
+    elif seen.verdict is Verdict.DEGRADED:
+        lines.append("**This monitor would work, but not as well as it should.**" if seen.known else
+                     "**It is not known how well this monitor would work.**")
+    else:
+        lines.append("**This is too much to monitor, so it can't be saved like this.** BookMyShow may only be asked a limited "
+                     "number of times an hour, for all monitors together.")
+    if seen.verdict is not Verdict.SUPPORTED:
+        lines.append("\nWhy: " + "; ".join(seen.why) + ".")
+    if mine is not None and seen.verdict is not Verdict.UNSUPPORTED:
+        lines.append("\nWhat to expect:")
+        lines.append(f"- A check {_minutes(mine.minutes).replace('about', 'about every')}"
+                     + (f", not every {mine.asked} as set" if mine.minutes > 1.1 * mine.asked + 0.3 else ", as set")
+                     + (once(_minutes(then.minutes), mine.minutes, then.minutes) if then else ""))
+        lines.append(f"- A complete answer {_minutes(mine.whole_minutes).replace('about', 'about every')}; at times it can take "
+                     f"{_minutes(mine.whole_longest).removeprefix('about ')}"
+                     + (once(_minutes(then.whole_longest).removeprefix("about "), mine.whole_longest, then.whole_longest) if then else ""))
+        lines.append(f"- Up to {round(max(mine.partial, then.partial if then else 0))} in 100 checks answered only in part. Tickets found are still reported, but "
+                     "\"not available\" is not confirmed by those")
+        if seen.new_version:
+            lines.append(f"- A new version of the film on BookMyShow is read within {_minutes(seen.new_version)}")
+        if seen.fresh is not None:
+            lines.append(f"- About {seen.fresh}% or more of the theatre and showtime lists up to date")
+        if not seen.harmed:
+            lines.append("- Your other monitors are not affected noticeably" if titles else "- No other monitor of yours is running")
+    if seen.harmed:
+        lines.append("\nYour running monitors that would get less:")
+        for h in seen.harmed:
+            a, b = h.now, h.then
+            what = []
+            if b.minutes > 1.05 * a.minutes:
+                what.append(f"checked every {round(b.minutes, 1):g} minutes instead of {round(a.minutes, 1):g}")
+            if b.partial > a.partial + 1:
+                what.append(f"{round(b.partial)} instead of {round(a.partial)} in 100 checks answered only in part")
+            if b.whole_longest > a.whole_longest + 5:
+                what.append(f"up to {_minutes(b.whole_longest).removeprefix('about ')} without a complete answer instead of "
+                            f"{_minutes(a.whole_longest).removeprefix('about ')}")
+            lines.append(f"- {_plain(titles.get(h.id, 'Another monitor'))}: {', '.join(what) or 'a little less'}")
+    if instead:
+        lines.append("\nWhat would do better:")
+        for a in instead:
+            says = {Verdict.SUPPORTED: " (supported)", Verdict.DEGRADED: " (possible, with limits)"}.get(a.verdict, "")
+            lines.append(f"- {_plain(a.text[0].upper() + a.text[1:])}{'' if a.change == 'share' else says}")
+    elif seen.verdict is Verdict.UNSUPPORTED:
+        lines.append("\nNo single change to this monitor makes it fit. Stopping a monitor you no longer need would.")
+    lines.append("\nThis is a careful estimate, not a guarantee"
+                 + (f"; not certain: {'; '.join(seen.unsure)}" if seen.unsure else "")
+                 + ". Your monitors and settings stay as they are unless you change them.")
+    {Verdict.SUPPORTED: st.success, Verdict.DEGRADED: st.warning, Verdict.UNSUPPORTED: st.error}[seen.verdict]("\n".join(lines))
+    if not seen.asks:
+        return seen.allowed
+    # Bound to exactly this outcome: another one starts unticked.
+    return bool(st.checkbox(f"I understand what to expect. {saving} it anyway.", key=f"admit_{seen.key}", value=False))
+
+
+def _plain(text: str) -> str:
+    """A film's name as text, whatever it holds: no markup of the page's."""
+    return "".join(f"\\{c}" if c in "\\`*_{}[]()#+!|<>~$:" else c for c in text)
 
 
 def date_listing_note(show_dates: list[str]) -> None:

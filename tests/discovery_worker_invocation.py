@@ -40,6 +40,7 @@ def main() -> int:
     store.push_to_github = lambda *a, **k: False
 
     from monitor import checker, policy
+    from platforms import access
     from monitor import state as state_mod
 
     state_mod.MONITORS_FILE = data / "monitors.json"
@@ -47,6 +48,7 @@ def main() -> int:
     state_mod.SETTINGS_FILE = data / "settings.json"
     policy.set_identity_resolver(policy.LOCAL)
     fs._sleep = lambda _s: None
+    access.BOOKMYSHOW_APPROVED = True          # off in the code itself until approved
 
     from _pytest.monkeypatch import MonkeyPatch
 

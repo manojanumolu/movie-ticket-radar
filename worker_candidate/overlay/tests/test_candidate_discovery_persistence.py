@@ -14,7 +14,7 @@ import pytest
 from monitor import checker, discovery, sharing
 from monitor import state as state_mod
 from tests.test_expedited_dolby_discovery import (
-    ALLU_ID, ALLU_OWNER, DOLBY, EXPEDITED_CONFIG_DOC, PRASADS_PCX, BookMyShow, watch,
+    ALLU_ID, ALLU_OWNER, DOLBY, PRASADS_PCX, BookMyShow, watch,
 )
 
 REGION = "bookmyshow:hyderabad"
@@ -63,9 +63,6 @@ class FakeExecution:
 def configured(monkeypatch):
     state_mod.set_scope_provider(None)
     state_mod.invalidate_cache()
-    real = discovery._load_worker_doc
-    monkeypatch.setattr(discovery, "_load_worker_doc", lambda name: (
-        {"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER} if name == EXPEDITED_CONFIG_DOC else real(name)))
     yield
     state_mod.set_scope_provider(None)
 

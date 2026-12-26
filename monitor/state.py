@@ -34,6 +34,8 @@ from __future__ import annotations
 import contextlib
 import json
 import secrets
+import threading
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -528,6 +530,10 @@ class _JsonStore:
                 else:
                     current.pop(key, None)
         return True
+
+    def taking_turns(self) -> contextlib.AbstractContextManager:
+        """Held, nobody else reads or writes the monitors (``_admitted``)."""
+        return _file_lock(MONITORS_FILE)
 
     def update_monitor_fields(self, monitor_id: str, decide: Callable[[Monitor], dict[str, Any] | None], *,
                               mirror: bool = True, message: str = "chore: update monitor") -> tuple[Monitor | None, bool]:
@@ -1032,6 +1038,40 @@ class _FirestoreStore:
     #: Conflicting writers re-read and decide again this many times.
     EXTEND_ATTEMPTS = 3
 
+    def taking_turns(self) -> contextlib.AbstractContextManager:
+        """Nothing to hold here: a signed-in account has no lock on Firestore.
+        ``_admitted`` therefore looks again after it has written."""
+        return contextlib.nullcontext()
+
+    def update_monitor_fields(self, monitor_id: str, decide: Callable[[Monitor], dict[str, Any] | None], *,
+                              mirror: bool = True, message: str = "") -> tuple[Monitor | None, bool]:
+        """The same contract as the JSON store's: ``decide`` judges the record
+        as it is stored now and names the fields to write; only those are
+        written, on the version that was judged."""
+        for attempt in range(1, self.EXTEND_ATTEMPTS + 1):
+            try:
+                doc, version = self.client.get_versioned(MONITORS, monitor_id)
+            except fs.FirestoreError as exc:
+                if self.uid is not None and exc.status == 403:
+                    return None, False          # to an account "gone" and "not yours" are one answer
+                raise
+            if doc is None or not self._owned(doc):
+                return None, False
+            monitor = Monitor.from_dict({**doc, "id": monitor_id})
+            fields = decide(monitor)
+            if fields is None:
+                return monitor, False
+            try:
+                self.client.update_fields(MONITORS, monitor_id, fields, mask=list(fields), update_time=version)
+            except fs.FirestoreError as exc:
+                if not exc.conflict:
+                    raise
+                print(f"[state] a monitor changed while it was being saved ({exc.reason}); reading it again "
+                      f"({attempt}/{self.EXTEND_ATTEMPTS})", flush=True)
+                continue
+            return Monitor.from_dict({**doc, **fields, "id": monitor_id}), True
+        raise fs.FirestoreError("a monitor kept changing while it was being saved", 409, "ABORTED")
+
     #: The only fields a retry request writes (``record_retry``).
     RETRY_FIELDS = ("first_check_requested_at", "problem")
 
@@ -1130,7 +1170,12 @@ class _FirestoreStore:
         then finds a different end time and writes nothing (``"changed"``).
         """
         for attempt in range(1, self.EXTEND_ATTEMPTS + 1):
-            doc, version = self.client.get_versioned(MONITORS, monitor_id)
+            try:
+                doc, version = self.client.get_versioned(MONITORS, monitor_id)
+            except fs.FirestoreError as exc:
+                if self.uid is not None and exc.status == 403:
+                    return Extension("missing")     # to an account "gone" and "not yours" are one answer
+                raise
             if doc is None or not self._owned(doc):
                 return Extension("missing")
             fields, result = _plan_extension(Monitor.from_dict({**doc, "id": monitor_id}), hours=hours,
@@ -1516,6 +1561,11 @@ class _FirestoreStore:
                 if attempt < self.WORKER_DOC_ATTEMPTS and _retry_transaction(exc):
                     fs._sleep(fs.backoff_delay(attempt))
                     continue
+                raise
+            except BaseException:
+                # ``change`` itself raised. Not rolled back, the transaction
+                # would keep its lock and block whoever writes here next.
+                self.client.rollback(tx)
                 raise
         raise AssertionError("unreachable")  # pragma: no cover
 
@@ -2051,6 +2101,7 @@ def upsert_monitor(monitor: Monitor, *, mirror: bool = True) -> list[Monitor]:
     monitors = load_monitors()
     _assert_may_create_or_keep(monitor, monitors)
     _assert_interval_allowed(monitor)
+    _assert_admitted(monitor, monitors)
     if _signed_in_scope() is not None and monitor.is_running():
         # Refused with a reason, not silently shortened: this is the
         # person's own choice being saved.
@@ -2074,6 +2125,96 @@ def upsert_monitor(monitor: Monitor, *, mirror: bool = True) -> list[Monitor]:
     # made — creating, stopping or extending anything else included.
     save_monitors(monitors, mirror=mirror, changed=[monitor])
     return monitors
+
+
+#: ``admit(monitors as stored)`` raises when the change may not be made
+#: beside them (``monitor.admission.admit``).
+Admit = Callable[[list[Monitor]], None]
+
+#: The app is one process: its sessions decide and write one after another.
+_ADMITTING = threading.RLock()
+#: ``held``: this thread is writing what was admitted.
+_admission = threading.local()
+
+NOT_ADMITTED = "Not saved: it was not estimated what this monitor would take. Please try again."
+
+
+def _assert_admitted(monitor: Monitor, monitors: list[Monitor] = ()) -> None:
+    """In a deployment a person's monitor starts, or asks for more than it did,
+    only by way of :func:`_admitted`. Whatever page or tool calls the store
+    some other way is refused here, not served without a decision. The worker
+    and the command line have no signed-in scope and start none."""
+    scope = _signed_in_scope()
+    if scope is None or not scope.deployment or not monitor.is_running() or getattr(_admission, "held", False):
+        return
+    stored = next((m for m in monitors if m.id == monitor.id), None)
+    if stored is monitor:                           # the page changed the cached record itself
+        stored = next((m for m in _backend().load_monitors() if m.id == monitor.id), None)
+    if stored is None or not stored.is_running() or monitor.interval_minutes < stored.interval_minutes or any(
+            stored.to_dict().get(k) != monitor.to_dict().get(k) for k in WATCH_IDENTITY_FIELDS):
+        raise policy.MonitorNotAllowed(NOT_ADMITTED)
+
+
+def _admitted(admit: Admit, write: Callable[[], Any], undo: Callable[[], None]) -> Any:
+    """``write()``, if ``admit`` agrees to it for the monitors as they are
+    stored now, and still does afterwards.
+
+    Within this process, and with the JSON store on this machine, nothing can
+    come between the two. Another process on Firestore can: whoever then finds
+    a monitor beside its own that was not there when it decided takes its own
+    change back. When two find each other both do. Nothing is saved then and
+    both people are asked again, which is better than both being saved on a
+    decision that knew of one."""
+    with _ADMITTING, _backend().taking_turns():
+        invalidate_cache("monitors")
+        admit(load_monitors())
+        _admission.held = True
+        try:
+            out = write()
+        finally:
+            _admission.held = False
+        invalidate_cache("monitors")
+        try:
+            now = load_monitors()
+        except (fs.FirestoreError, StoreWriteError) as exc:
+            print(f"[state] saved, and not looked at again: {type(exc).__name__}", flush=True)
+            return out
+        try:
+            admit(now)
+        except Exception:
+            undo()
+            invalidate_cache("monitors")
+            raise
+        return out
+
+
+def save_admitted(monitor: Monitor, admit: Admit, *, mirror: bool = True) -> None:
+    """Save a new monitor, admitted beside the others (``monitor.admission``)."""
+    _admitted(admit, lambda: upsert_monitor(monitor, mirror=mirror), lambda: delete_monitor(monitor.id, mirror=mirror))
+
+
+def change_interval(monitor_id: str, minutes: int, *, seen: int, admit: Admit, mirror: bool = True) -> str:
+    """Set another interval on a running monitor, and change nothing else
+    about it. ``seen``: the interval the person was shown. Returns "changed",
+    "missing", "finished", or "other" when it was not that any more."""
+    said: list[str] = []
+
+    def decide(monitor: Monitor) -> dict[str, Any] | None:
+        said.append("finished" if not monitor.is_running() else "other" if monitor.interval_minutes != seen else "changed")
+        if said[-1] != "changed":
+            return None
+        planned = deepcopy(monitor)
+        planned.interval_minutes = minutes
+        _assert_interval_allowed(planned)
+        if _signed_in_scope() is not None:
+            policy.assert_affordable(planned)
+        return {"interval_minutes": minutes}
+
+    def back(monitor: Monitor) -> dict[str, Any] | None:
+        return {"interval_minutes": seen} if monitor.interval_minutes == minutes else None
+    _admitted(admit, lambda: _backend().update_monitor_fields(monitor_id, decide, mirror=mirror),
+              lambda: _backend().update_monitor_fields(monitor_id, back, mirror=mirror) if said[-1:] == ["changed"] else None)
+    return said[-1] if said else "missing"
 
 
 def get_monitor(monitor_id: str) -> Monitor | None:
@@ -2244,6 +2385,22 @@ def record_retry(monitor_id: str, *, ok: bool, message: str = "", at: datetime |
     return stored
 
 
+def record_first_check_problem(monitor_id: str, message: str, *, at: datetime | None = None, mirror: bool = True) -> None:
+    """The first check of a monitor just saved could not be started. Written
+    like a retry: these fields, on the stored record, and nothing for one that
+    is gone."""
+    def apply(monitor: Monitor) -> None:
+        monitor.first_check_requested_at = None
+        monitor.set_problem("FIRST_CHECK_NOT_STARTED", message, at or now_ist())
+
+    def decide(monitor: Monitor) -> dict[str, Any]:
+        apply(monitor)
+        data = monitor.to_dict()
+        return {key: data.get(key) for key in _FirestoreStore.RETRY_FIELDS}
+    _backend().update_monitor_fields(monitor_id, decide, mirror=mirror)
+    invalidate_cache("monitors")
+
+
 def extend_monitor(monitor_id: str, hours: int = 24, *, mirror: bool = True) -> Monitor | None:
     """Extending a finished monitor makes it ACTIVE again, so it is a slot
     like any other and the same limit applies — checked before the flip."""
@@ -2263,13 +2420,17 @@ def extend_monitor(monitor_id: str, hours: int = 24, *, mirror: bool = True) -> 
         # rules refuse to make such a monitor running again, so say why here
         # (as a message) rather than let Firestore's refusal reach the page.
         policy.assert_affordable(target)
+        if not target.is_running():
+            again = deepcopy(target)
+            again.extend(hours)
+            _assert_admitted(again)
     target.extend(hours)
     save_monitors(monitors, mirror=mirror, changed=[target])
     return target
 
 
 def extend_monitor_by(monitor_id: str, days: int, *, seen_until: datetime | None = None,
-                      at: datetime | None = None, mirror: bool = True) -> Extension:
+                      at: datetime | None = None, mirror: bool = True, admit: Admit | None = None) -> Extension:
     """Extend a monitor by ``days`` (one of :data:`EXTENSION_DAYS`), from its
     current end or from now, whichever is later.
 
@@ -2279,6 +2440,9 @@ def extend_monitor_by(monitor_id: str, days: int, *, seen_until: datetime | None
     starts a check, as the 24-hour extension always did). Decided against
     the store's current record, never the page's copy; ``seen_until`` is the
     end time the person confirmed, so a repeated confirmation is a no-op.
+
+    ``admit``: a finished one that starts again takes requests like a new one
+    and is admitted like one. One that runs already takes no more than before.
     """
     if days not in EXTENSION_DAYS:
         raise ValueError(f"an extension is {', '.join(map(str, EXTENSION_DAYS))} days")
@@ -2293,11 +2457,30 @@ def extend_monitor_by(monitor_id: str, days: int, *, seen_until: datetime | None
         if _signed_in_scope() is not None:
             policy.assert_until_allowed(new_until, at)
             policy.assert_affordable(monitor)
+            if not was_running:
+                restarted = deepcopy(monitor)
+                restarted.extend(24 * days, at)
+                _assert_admitted(restarted)
+
+    def extend() -> Extension:
+        return _backend().extend_monitor_until(monitor_id, hours=24 * days, seen_until=seen_until,
+                                               at=at, guard=guard, mirror=mirror)
 
     invalidate_cache("monitors")
     try:
-        return _backend().extend_monitor_until(monitor_id, hours=24 * days, seen_until=seen_until,
-                                               at=at, guard=guard, mirror=mirror)
+        before = None if admit is None else deepcopy(get_monitor(monitor_id))
+        if before is None or before.is_running(at):
+            return extend()
+        was, done = before.to_dict(), []
+
+        def back(monitor: Monitor) -> dict[str, Any] | None:
+            if monitor.monitor_until != done[0].until:
+                return None                       # somebody has changed it since: theirs stands
+            return {key: was.get(key) for key in EXTEND_RESTART_FIELDS}
+        return _admitted(
+            admit, lambda: done.append(extend()) or done[0],
+            lambda: _backend().update_monitor_fields(monitor_id, back, mirror=mirror)
+            if done[0].outcome == "restarted" else None)
     finally:
         invalidate_cache("monitors")
 
@@ -2379,6 +2562,10 @@ class TargetState:
 
     availability: Availability = Availability.UNKNOWN
     since: datetime | None = None
+    #: When a check last answered for this screen, and the oldest read a "not
+    #: available" of it rests on (``monitor.evidence``).
+    seen_at: datetime | None = None
+    rests_on: datetime | None = None
     showtime_keys: list[str] = field(default_factory=list)
     time_labels: list[str] = field(default_factory=list)
     #: ``[[label, url], …]`` — the per-showtime links behind ``time_labels``.
@@ -2502,6 +2689,8 @@ class TargetState:
             **({"observations": [{"change": dict(o["change"]), "status": o["status"],
                                   "fallback": o.get("fallback", "")} for o in self.observations]}
                if self.observations else {}),
+            **({"seen_at": to_iso(self.seen_at)} if self.seen_at else {}),
+            **({"rests_on": to_iso(self.rests_on)} if self.rests_on else {}),
             "availability": self.availability.value,
             "since": to_iso(self.since),
             "showtime_keys": self.showtime_keys,
@@ -2527,6 +2716,8 @@ class TargetState:
         return cls(
             availability=avail("availability"),
             since=parse_iso(raw.get("since")),
+            seen_at=parse_iso(raw.get("seen_at")),
+            rests_on=parse_iso(raw.get("rests_on")),
             showtime_keys=list(raw.get("showtime_keys", [])),
             time_labels=list(raw.get("time_labels", [])),
             time_links=[
@@ -2552,6 +2743,31 @@ class TargetState:
         return at - self.new_showtime_notice_at >= NEW_SHOWTIME_COOLDOWN
 
 
+def _three(raw: Any) -> tuple[int, int, int] | None:
+    ok = isinstance(raw, (list, tuple)) and len(raw) == 3 and all(type(n) is int and n >= 0 for n in raw)
+    return tuple(raw) if ok else None
+
+
+def _versions(raw: Any) -> list[list]:
+    out = []
+    for text in raw if isinstance(raw, list) else ():
+        try:
+            label, day, read_at, shut = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        if all(isinstance(x, str) for x in (label, day, read_at)):
+            out.append([label, day, read_at, bool(shut)])
+    return out
+
+
+def _share(raw: Any, most: float) -> float:
+    return float(raw) if type(raw) in (int, float) and 0 <= raw <= most else 0.0
+
+
+#: In every reason of a check that got part of its answer.
+PARTLY = "can't say what is or isn't listed"
+
+
 @dataclass
 class MonitorState:
     """Run bookkeeping for one monitor."""
@@ -2565,6 +2781,21 @@ class MonitorState:
     #: "BLOCKED" when the platform refused us, "ERROR" for anything else, ""
     #: when the last check succeeded. Lets the UI say which one happened.
     last_error_kind: str = ""
+    #: Of the film's versions on the dates watched, at the last check: read by
+    #: it, known from earlier reads, not known (``reads.coverage``).
+    coverage: tuple[int, int, int] | None = None
+    #: ``[version, date, read at, not on sale]`` of each of them
+    #: (``reads.details``), and when BookMyShow's list of the film's versions
+    #: was last made: one it opened since is not among them.
+    versions: list[list] = field(default_factory=list)
+    listed_at: datetime | None = None
+    #: Minutes between checks as they really were, and the share of what the
+    #: checks asked that got no answer: running averages of the last dozen or so.
+    pace: float = 0.0
+    unanswered: float = 0.0
+    #: Requests an hour that other people's watches took when it was last
+    #: checked (``reads.beside``); None: not known.
+    beside: int | None = None
     #: The last email delivery failure, until a send succeeds. Retried
     #: automatically; surfaced as a problem so it is never silent.
     last_email_error: str = ""
@@ -2602,6 +2833,12 @@ class MonitorState:
     def is_blocked(self) -> bool:
         return bool(self.consecutive_errors) and self.last_error_kind == "BLOCKED"
 
+    @property
+    def is_partial(self) -> bool:
+        """BookMyShow answered, but not for all of the film's listings: what
+        was found is known, "not available" is not (``checker.describe_failures``)."""
+        return bool(self.consecutive_errors) and not self.is_blocked and PARTLY in self.last_error
+
     def target(self, key: str) -> TargetState:
         return self.targets.setdefault(key, TargetState())
 
@@ -2636,6 +2873,13 @@ class MonitorState:
             "last_error_kind": self.last_error_kind,
             "last_email_error": self.last_email_error,
             "targets": {k: v.to_dict() for k, v in self.targets.items()},
+            **({"coverage": list(self.coverage)} if self.coverage else {}),
+            # A list in a list is nothing Firestore stores: one text each.
+            **({"versions": [json.dumps(v) for v in self.versions]} if self.versions else {}),
+            **({"listed_at": to_iso(self.listed_at)} if self.listed_at else {}),
+            **({"pace": self.pace} if self.pace else {}),
+            **({"unanswered": self.unanswered} if self.unanswered else {}),
+            **({"beside": self.beside} if self.beside is not None else {}),
             **({"prepared_alert": self.prepared_alert} if self.prepared_alert else {}),
             **({"failing_since": to_iso(self.failing_since)} if self.failing_since else {}),
             **({"episode_failures": self.episode_failures} if self.episode_failures else {}),
@@ -2657,6 +2901,12 @@ class MonitorState:
             last_error=raw.get("last_error", "") or "",
             last_error_kind=str(raw.get("last_error_kind", "") or ""),
             last_email_error=str(raw.get("last_email_error", "") or ""),
+            coverage=_three(raw.get("coverage")),
+            versions=_versions(raw.get("versions")),
+            listed_at=parse_iso(raw.get("listed_at")),
+            pace=_share(raw.get("pace"), 1e4),
+            unanswered=_share(raw.get("unanswered"), 1.0),
+            beside=raw["beside"] if type(raw.get("beside")) is int and 0 <= raw["beside"] <= 9999 else None,
             prepared_alert=str(raw.get("prepared_alert", "") or ""),
             failing_since=parse_iso(raw.get("failing_since")),
             episode_failures=int(raw.get("episode_failures", 0) or 0),
@@ -2843,6 +3093,7 @@ __all__ = [
     "Extension",
     "extend_monitor_by",
     "extend_monitor",
+    "record_first_check_problem",
     "may_create_monitors",
     "get_monitor",
     "get_monitor_state",

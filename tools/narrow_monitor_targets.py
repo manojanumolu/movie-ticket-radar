@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Narrow one existing monitor to a set of its own targets, or resume it, in place.
 
-    python tools/narrow_monitor_targets.py --monitor af1711d4 \
-        --keep "ALLU Cinemas · Dolby Cinema" --keep "Prasads Multiplex · PCX"          # dry run
-    ... --apply                                                                           # write targets
-    python tools/narrow_monitor_targets.py --monitor af1711d4 --resume --apply            # ACTIVE, same end time
+    python tools/narrow_monitor_targets.py --monitor <its whole ID> \
+        --keep "Theatre · Format" --keep "Other Theatre · Format"          # dry run
+    ... --apply                                                            # write targets
+    python tools/narrow_monitor_targets.py --monitor <ID> --resume --apply # ACTIVE, same end time
 
 Runs with the worker's Firestore credential (FIREBASE_PROJECT_ID +
 FIREBASE_SERVICE_ACCOUNT), from the manual "Monitor maintenance" workflow.
 Never recreates the document and never touches monitor_state or history.
 
 Narrowing:
-  * exactly one document whose ID starts with --monitor, or it refuses;
+  * exactly the document with that ID, named whole, or it refuses;
   * every --keep label must already be one of its targets;
   * it must not be ACTIVE (the worker is not mid-check on it);
   * only ``targets`` changes — created_at, monitor_until, owner, recipient,
@@ -22,20 +22,27 @@ Resume (``--resume``):
   * sets ``status`` ACTIVE and clears ``stopped_at``/``stopped_reason`` only;
   * ``monitor_until`` is NOT changed (unlike the app's Extend by 24 hours),
     so the monitor still stops automatically at its existing end time;
-  * refuses if that end time has already passed.
+  * refuses if that end time has already passed;
+  * refuses unless it is supported beside what runs now (``monitor.admission``),
+    like a monitor started in the app. The app can ask for a yes to less; a
+    log cannot.
 
-The log prints the ID prefix, status, timestamps, interval and target labels.
-Never an address or a UID.
+The workflow's log is public. It says how many targets there are and what was
+done; the ID, the theatres, the formats and the dates have a tag in their
+place or are left out, and the inputs are read from the event file, for
+GitHub prints a step's environment.
 """
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
-#: The only monitor this tool may touch. Anything else is refused outright.
-ALLOWED_PREFIXES = ("af1711d4",)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))       # run by its path, as the workflow does
 
 IDENTITY_UNCHANGED = ("id", "movie", "date_codes", "categories", "show_time", "created_at",
                       "monitor_until", "owner_uid", "notify_email", "interval_minutes", "status",
@@ -60,18 +67,38 @@ def _client():
     return client
 
 
-def find(client, prefix: str) -> tuple[str, dict[str, Any]]:
-    if len(prefix) < 8:
-        raise Refused("give at least the 8-character ID prefix")
-    if not prefix.startswith(ALLOWED_PREFIXES):
-        raise Refused(f"this tool only maintains {', '.join(ALLOWED_PREFIXES)}")
-    ids = [d for d in client.query("monitors") if d.startswith(prefix)]
-    if len(ids) != 1:
-        raise Refused(f"expected exactly one monitor starting {prefix}, found {len(ids)}")
-    doc = client.get("monitors", ids[0])
+def find(client, monitor_id: str) -> tuple[str, dict[str, Any]]:
+    from monitor.models import is_monitor_id
+
+    if not is_monitor_id(monitor_id):
+        raise Refused("give the whole monitor ID, not a part of it")
+    doc = client.get("monitors", monitor_id)
     if not doc:
-        raise Refused("the monitor disappeared while reading it")
-    return ids[0], doc
+        raise Refused("there is no monitor with that ID")
+    return monitor_id, doc
+
+
+def admitted(client, doc_id: str, doc: dict[str, Any], now: datetime) -> None:
+    """A monitor made to run again takes requests like a new one. Refused
+    unless the worker's own planner says it is supported beside its owner's
+    others, with what everybody else's take."""
+    from monitor import admission, capacity, reads
+    from monitor.checker import with_current_variants
+    from monitor.models import Monitor
+
+    again = Monitor.from_dict({**doc, "id": doc_id})
+    running = []
+    for other_id, other in client.query("monitors", equals={"status": "ACTIVE"}).items():
+        if other_id != doc_id:
+            running.append(Monitor.from_dict({**other, "id": other_id}))
+    running = [m for m in running if m.is_running(now)]
+    beside = reads.beside([*running, again], now, resolve=with_current_variants).get(again.owner_uid, 0)
+    seen = admission.assess([m for m in running if m.owner_uid == again.owner_uid], again, now,
+                            lambda these: capacity.estimate(these, now, resolve=with_current_variants,
+                                                            catalogue_parts=capacity.catalogue_parts(), elsewhere_per_hour=beside),
+                            resolve=with_current_variants)
+    if seen.verdict is not admission.Verdict.SUPPORTED:
+        raise Refused(f"it is {seen.verdict.value} beside what runs now; extend it in the app, which says what to expect")
 
 
 def narrowed(doc: dict[str, Any], keep: list[str]) -> dict[str, Any]:
@@ -79,7 +106,7 @@ def narrowed(doc: dict[str, Any], keep: list[str]) -> dict[str, Any]:
     labels = [label(t) for t in targets]
     missing = [k for k in keep if k not in labels]
     if missing:
-        raise Refused(f"not a current target of this monitor: {missing}")
+        raise Refused(f"{len(missing)} of the names given are no current target of this monitor")
     if len(set(keep)) != len(keep):
         raise Refused("a target is named twice")
     if doc.get("status") == "ACTIVE":
@@ -99,19 +126,22 @@ def resumed(doc: dict[str, Any], now: datetime) -> dict[str, Any]:
 
 
 def summary(doc_id: str, doc: dict[str, Any]) -> list[str]:
-    return [f"monitor   {doc_id[:8]}…",
+    from config import publiclog
+
+    public = publiclog.public()
+    return [f"monitor   {publiclog.tag('watch', doc_id) if public else doc_id}",
             f"status    {doc.get('status')}",
-            f"created   {doc.get('created_at')}",
-            f"until     {doc.get('monitor_until')}",
+            *([] if public else [f"created   {doc.get('created_at')}", f"until     {doc.get('monitor_until')}"]),
             f"interval  {doc.get('interval_minutes')} min",
-            *[f"target    {label(t)}" for t in doc.get("targets") or []]]
+            *[f"target    {publiclog.tag('target', label(t)) if public else label(t)}" for t in doc.get("targets") or []]]
 
 
-def run(client, prefix: str, keep: list[str], *, resume: bool, apply: bool, now: datetime) -> list[str]:
-    doc_id, before = find(client, prefix)
+def run(client, monitor_id: str, keep: list[str], *, resume: bool, apply: bool, now: datetime) -> list[str]:
+    doc_id, before = find(client, monitor_id)
     lines = ["BEFORE", *summary(doc_id, before)]
     if resume:
         after = resumed(before, now)
+        admitted(client, doc_id, after, now)
         allowed = {"status", "stopped_at", "stopped_reason"}
     else:
         if not keep:
@@ -136,13 +166,41 @@ def run(client, prefix: str, keep: list[str], *, resume: bool, apply: bool, now:
     return lines
 
 
+def from_event(path: str) -> dict[str, Any]:
+    """The workflow's inputs; the ID and the names never reach the log."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            inputs = json.load(handle).get("inputs") or {}
+        got = {k: str(inputs.get(k) or "") for k in ("monitor", "action", "keep", "confirm")}
+    except (OSError, ValueError, AttributeError):
+        raise Refused("the workflow's inputs could not be read") from None
+    keep = [k.strip() for k in got["keep"].split(";") if k.strip()]
+    for secret in (got["monitor"], *keep):
+        for line in secret.splitlines():
+            if line.strip():
+                print(f"::add-mask::{line}", flush=True)
+    return {"monitor": got["monitor"], "keep": [] if got["action"] == "resume" else keep,
+            "resume": got["action"] == "resume", "apply": got["confirm"] == "APPLY"}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--monitor", required=True, help="monitor ID or its first 8+ characters")
+    parser.add_argument("--from-event", action="store_true", help="take everything from the workflow_dispatch event")
+    parser.add_argument("--monitor", default="", help="the whole monitor ID")
     parser.add_argument("--keep", action="append", default=[], help='"Venue · Format" to keep (repeat)')
     parser.add_argument("--resume", action="store_true", help="set ACTIVE without changing the end time")
     parser.add_argument("--apply", action="store_true", help="write (default: dry run)")
     args = parser.parse_args(argv)
+    from config import publiclog
+
+    publiclog.protect()
+    if args.from_event:
+        try:
+            for name, value in from_event(os.environ.get("GITHUB_EVENT_PATH", "")).items():
+                setattr(args, name, value)
+        except Refused as exc:
+            print(f"REFUSED: {exc}")
+            return 1
     if args.resume and args.keep:
         print("REFUSED: narrowing and resuming are separate runs")
         return 2

@@ -7,9 +7,9 @@ moved and nobody was told. On 5 Dec 2026 BookMyShow refused six checks in a
 row (HTTP 429, 25 minutes) and no email went out. For the one watch the
 project exists for, the owner must know when the monitor cannot see.
 
-What: for a monitor holding the expedited watch (Avengers: Doomsday,
+What: for a monitor holding the release watch (Avengers: Doomsday,
 Hyderabad, ALLU Cinemas, Dolby Cinema, every five minutes —
-:func:`monitor.discovery.is_expedited_watch`), after
+:func:`monitor.discovery.is_release_watch`), after
 :data:`FAILURE_ALERT_AFTER` consecutive failed checks, one email to the
 monitor's own alert address saying BookMyShow could not be checked and that
 availability is **unknown**; and after the first successful check that
@@ -52,10 +52,10 @@ def _send(to: str, subject: str, html: str, text: str) -> None:
 
 
 def watched(monitor: Monitor) -> bool:
-    from monitor.discovery import is_expedited_watch
+    from monitor.discovery import is_release_watch
 
     try:
-        return is_expedited_watch(monitor)
+        return is_release_watch(monitor)
     except Exception:  # noqa: BLE001 - never stops a check
         return False
 

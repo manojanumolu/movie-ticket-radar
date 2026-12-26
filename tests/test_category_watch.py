@@ -777,7 +777,7 @@ def test_a_failed_read_between_checks_is_an_error_not_an_opening(make_monitor, p
     key = watch.targets[0].key
     sent = []
     _run(provider_factory([payload(AMB_SHOWS, amb(GOLD="0"))]), monkeypatch, later(0), sent)
-    _run(provider_factory([FakeResponse(403)] * 3), monkeypatch, later(10), sent)
+    _run(provider_factory([FakeResponse(408)] * 3), monkeypatch, later(10), sent)
     state = get_state(watch.id)
     assert state.consecutive_errors == 1 and state.targets[key].availability is Availability.SOLD_OUT
     _run(provider_factory([payload(AMB_SHOWS, amb(GOLD="0"))]), monkeypatch, later(20), sent)

@@ -21,7 +21,7 @@ from monitor import state as state_mod
 from monitor.models import MonitorStatus
 from tests.smtp_protocol import SMTPProtocol, install_smtp
 from tests.test_expedited_dolby_discovery import (  # noqa: F401 - fixtures (two autouse)
-    ALLU_DOLBY, BookMyShow, _allu_with_prior_state, bound_watch, firestore, github_issues, watch, worker_view)
+    ALLU_DOLBY, BookMyShow, _allu_with_prior_state, firestore, github_issues, watch, worker_view)
 
 KEY = ALLU_DOLBY.key
 
@@ -111,7 +111,8 @@ def test_crash_while_handing_over_is_uncertain_never_resent_and_surfaced(
     assert smtp.accepted == 0 and "DATA" not in smtp.commands              # not resent
     assert delivery(firestore, tickets.id) == ("uncertain", "AVAILABLE")
     [issue] = github_issues.posts
-    assert "TICKETS ARE LIVE" in issue["title"] and ALLU_DOLBY.venue_name in issue["title"]
+    assert "needs your attention (reference " in issue["title"]
+    assert not any(name in issue["title"] + issue["body"] for name in (ALLU_DOLBY.venue_name, tickets.movie.title))
     assert "Email status: uncertain" in issue["body"]
     assert "watcher@example.com" not in issue["title"] + issue["body"] and tickets.id not in issue["body"]
     later(monkeypatch, 30)
