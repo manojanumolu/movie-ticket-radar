@@ -416,7 +416,8 @@ def test_the_page_says_all_of_it_in_plain_words(at, page):
     kind, text = page[0]
     assert kind == "success" and "is supported" in text and "not a guarantee" in text and len(page) == 1
     for part in ("A check about every 5 minutes, as set", "A complete answer about every", "answered only in part",
-                 "new version of the film", "theatre and showtime lists"):
+                 "new version of the film", "theatre and showtime lists", "counts on BookMyShow answering as usual",
+                 "if they leave no room, this one waits"):
         assert part in text, part
     page.clear()
     running = [one(at, 0, every=2, events=1), one(at, 1, events=2), one(at, 2, events=2)]

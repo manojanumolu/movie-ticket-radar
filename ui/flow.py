@@ -1049,7 +1049,7 @@ def admission_note(seen, titles: dict[str, str], instead=(), *, saving: str = "S
     def once(value: str, now: float, later: float) -> str:
         return f" ({value} once all the show dates are on sale)" if later > 1.1 * now + 0.5 else ""
     if seen.verdict is Verdict.SUPPORTED:
-        lines.append("**This monitor is supported.** There is room for it.")
+        lines.append("**This monitor is supported.** There is room for it beside your others.")
     elif seen.verdict is Verdict.DEGRADED:
         lines.append("**This monitor would work, but not as well as it should.**" if seen.known else
                      "**It is not known how well this monitor would work.**")
@@ -1094,6 +1094,10 @@ def admission_note(seen, titles: dict[str, str], instead=(), *, saving: str = "S
             lines.append(f"- {_plain(a.text[0].upper() + a.text[1:])}{'' if a.change == 'share' else says}")
     elif seen.verdict is Verdict.UNSUPPORTED:
         lines.append("\nNo single change to this monitor makes it fit. Stopping a monitor you no longer need would.")
+    if seen.allowed and seen.proposal and mine is not None:
+        lines.append("\nThis counts on BookMyShow answering as usual, on the worker running, and on the film keeping about the "
+                     "versions it has now. When one of these fails, checks are missed or partial and the page says so. Other "
+                     "people's monitors share the same requests: if they leave no room, this one waits, and its card says that.")
     lines.append("\nThis is a careful estimate, not a guarantee"
                  + (f"; not certain: {'; '.join(seen.unsure)}" if seen.unsure else "")
                  + ". Your monitors and settings stay as they are unless you change them.")

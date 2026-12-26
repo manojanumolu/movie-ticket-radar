@@ -166,3 +166,22 @@ def lost_during_a_request(kind: str, where: str, at_iso: str) -> None:
     at = datetime.fromisoformat(at_iso)
     rg.set_request_gate(ratelimit.SharedGate(owner="lost", clock=lambda: at, virtual_sleep=True))
     BookMyShowProvider(session=Gone()).fetch(MovieRef("bookmyshow", "ET00439706", "Doomsday", "HYD", "hyderabad"))
+
+
+def reserve_once(kind, where, name, at_iso, numbers, barrier, results):
+    """One worker process deciding who has room (``monitor.reservations``),
+    with the monitors it knows. Reports whom it let in."""
+    try:
+        _use_store(kind, where)
+        from monitor import capacity, reservations
+        from monitor import state as state_mod
+        from tests.test_reservations import PARTS, large
+
+        capacity.catalogue_parts = lambda: PARTS
+        at = datetime.fromisoformat(at_iso)
+        known = [large(at, i, "ab"[i % 2]) for i in numbers]
+        barrier.wait(timeout=120)
+        given = reservations.decide(known, lambda _m: False, at, state_mod.worker_store())
+        results.put((name, sorted(given.let_in), sorted(given.waits.values())))
+    except Exception as exc:  # noqa: BLE001 - told to the parent
+        results.put((name, "error", repr(exc)[:300]))

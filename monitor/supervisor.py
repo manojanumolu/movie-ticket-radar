@@ -251,8 +251,12 @@ def _read(read: Callable[[], Snapshot], say: Callable[[str], None]) -> Snapshot 
 
 
 def _running(snapshot: Snapshot, at: datetime) -> list:
-    monitors, _, unknown = snapshot
-    return [m for m in monitors if m.id not in unknown and m.is_running(at)]
+    """Those that are to be checked: not one that waits for room, which the
+    worker says every ten minutes (``monitor.reservations``)."""
+    from monitor.state import waits_for_room
+
+    monitors, states, unknown = snapshot
+    return [m for m in monitors if m.id not in unknown and m.is_running(at) and not waits_for_room(states.get(m.id), at)]
 
 
 @dataclass

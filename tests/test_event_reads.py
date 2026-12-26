@@ -507,7 +507,7 @@ def test_several_films_and_dates_keep_their_intervals(city):
     assert max(gaps(checked["a"])) <= 5.7 and max(gaps(checked["b"])) <= 5.7 and max(gaps(checked["c"])) <= 10.7
 
 
-def test_more_monitors_than_there_is_room_for_take_turns(city):
+def test_more_monitors_than_there_is_room_for_take_turns(city, let_in):
     """Ten films every five minutes need 60 requests in thirty minutes, and 36
     may be sent. Each waits its turn, the longest waiting first; none is
     dropped, and the page said so beforehand."""

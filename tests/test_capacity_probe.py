@@ -18,6 +18,9 @@ from tests.test_worker_reads import _monitor, firestore_worker  # noqa: F401
 from monitor.checker import fetch_listing as real_fetch_listing
 from monitor.models import ANY_FORMAT, TheatreTarget, normalise_format
 
+#: What reservations read and write is counted in ``test_reservations``.
+pytestmark = pytest.mark.usefixtures("let_in")
+
 
 def _read_total(store):
     return (sum(max(1, count) for _, count, _ in store.queries())

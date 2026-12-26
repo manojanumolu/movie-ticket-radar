@@ -207,7 +207,7 @@ They are in the pull request, with the commit they were run on.
 | A show under an event that never held the screen | Found late: 7 minutes with one film, about an hour and a half with five large ones |
 | BookMyShow answers with a redirect | Such a read fails and says so. Whether it ever did is unknown: until now redirects were followed silently |
 | GitHub starts a run late | A gap no code here can close; supervisor and watchdog restart and report it |
-| Pillow 13.0.0, CVE-2026-137940 | No fixed release. The flaw is in `ImageMath`, which neither this project nor Streamlit calls, and the app takes no image from anyone. 12.3.0 has dozens of flaws that 13.0.0 fixed, so 13.0.0 is the safest there is. The audit stays on, and red |
+| Pillow 13.0.0, CVE-2026-137940 | No fixed release. The flaw is in `ImageMath`, which neither this project nor Streamlit calls, and the app takes no image from anyone (tested in `tests/test_dependency_audit.py`). Checked again on 26 December 2026: 13.0.0 is the newest release and PyPI's advisory names no fixed one. The worker does not install Pillow at all. 12.3.0 has dozens of flaws that 13.0.0 fixed, so 13.0.0 is the safest there is. The audit stays on, and red |
 
 ## Seen in production (read only)
 

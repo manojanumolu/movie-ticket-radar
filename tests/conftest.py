@@ -184,6 +184,27 @@ def pinned_clock(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_reservation_remembered():
+    """The worker's memory of who has room (``monitor.reservations``) ends
+    with its process; so it does with a test."""
+    from monitor import reservations
+
+    reservations.reset()
+    yield
+    reservations.reset()
+
+
+@pytest.fixture
+def let_in(monkeypatch):
+    """Everybody has a reservation: for tests that count what something else
+    reads, writes or puts off. What this costs itself is counted in
+    ``test_reservations``."""
+    from monitor import reservations
+
+    monkeypatch.setattr(reservations, "decide", lambda running, *_a, **_k: reservations.Given())
+
+
+@pytest.fixture(autouse=True)
 def clean_read_cache():
     """Every test starts with an empty store cache.
 

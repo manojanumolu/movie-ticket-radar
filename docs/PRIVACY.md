@@ -12,6 +12,11 @@ the logs of its Actions runs.
 | `data/catalogue.json`, `data/showtimes.json` | what BookMyShow shows everybody | that anything, or what, is watched |
 | Commit messages of the automation | what kind of file changed, when | names |
 
+Between accounts: a watch that waits for room says that other monitors use the
+requests there are, and the page counts on a number of requests an hour that
+others take. Never whose they are, how many, or what they watch. The list of
+reservations is readable by the worker only.
+
 Tags, references and hashes are made with a key only the worker's jobs have
 (HMAC-SHA256), so a guessed name cannot be tried out. They stay the same from
 run to run: a reader can see that *something* is still watched, not what.

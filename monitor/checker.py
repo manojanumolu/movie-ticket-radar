@@ -50,6 +50,7 @@ from monitor.discovery import DiscoveryReport, discover_siblings, last_listed_at
 from monitor import allowance
 from monitor import failure_alerts
 from monitor import handoff
+from monitor import capacity, reservations
 from monitor import metrics
 from monitor import ratelimit
 from monitor import reads
@@ -68,6 +69,7 @@ from monitor.models import (
 from monitor import policy
 from monitor.sharing import SharingReport, describe, fetch_identity, select_for_fetch
 from monitor.state import (
+    worker_store,
     MonitorState,
     backend_name,
     expire_due_monitors,
@@ -760,6 +762,45 @@ def _listed_at(group, clock: Callable[[], dict]) -> datetime | None:
     return when if ok else None
 
 
+def _room_given(running: list[Monitor], present: set[str], state: dict[str, MonitorState], at: datetime,
+                dry_run: bool) -> reservations.Given:
+    """``reservations.decide`` with what the worker knows."""
+    def checked(m: Monitor) -> bool:
+        last = getattr(state.get(m.id), "last_check_at", None)
+        return last is not None and timedelta(0) <= at - last < timedelta(hours=3)
+
+    def ran(m: Monitor) -> bool:
+        ms = state.get(m.id)
+        return getattr(ms, "last_check_at", None) is not None and (not ms.held or ms.held_minutes > 0)
+    missed = [ms.unanswered for m in running if (ms := state.get(m.id)) is not None and ms.check_count]
+    try:
+        shut = capacity.not_on_sale(at)
+    except Exception:  # noqa: BLE001 - then every date counts as on sale
+        shut = lambda _code, _day: False  # noqa: E731
+    try:
+        store = worker_store()
+    except Exception:  # noqa: BLE001 - decide() then finds no document it can read
+        store = None
+    return reservations.decide(running, checked, at, store, ran=ran, present=present, resolve=with_current_variants,
+                               fails=round(sum(missed) / len(missed), 1) if missed else 0.0, shut=shut, write=not dry_run)
+
+
+def _say_who_waits(running: list[Monitor], given: reservations.Given, state: dict[str, MonitorState], at: datetime) -> bool:
+    """Tell the owners, in their monitors' own records. True: something to save."""
+    dirty = False
+    for m in running:
+        ms = state[m.id]
+        why = given.waits.get(m.id, reservations.SLOWER if m.id in given.at_most else None)
+        if why is None:
+            if ms.held:
+                ms.held, ms.held_minutes, ms.held_at, dirty = "", 0, None, True
+        elif why and (given.fresh or ms.held != why):
+            # What others take, for its owner's next estimate: a number only.
+            ms.beside = _beside([o for o in running if o.id == m.id or o.id not in given.waits], at).get(m.owner_uid, ms.beside)
+            ms.held, ms.held_minutes, ms.held_at, dirty = why, given.at_most.get(m.id, 0), at, True
+    return dirty
+
+
 def _beside(running: list[Monitor], at: datetime) -> dict[str, int]:
     """``reads.beside``; an estimate is never worth a check."""
     try:
@@ -1430,8 +1471,17 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         report.active = None                     # the store holds something newer now
     monitors = screened.eligible
 
+    # One that waits for room is not due: its record need not be read again
+    # every thirty seconds.
+    remembered = reservations.remembered([m for m in monitors if m.is_running(at)], at)
+    waits = remembered.waits if remembered is not None else {}
+    slow = remembered.at_most if remembered is not None else {}
+
     def is_due(monitor: Monitor, current: MonitorState) -> bool:
-        return _is_due(monitor, current, at, exact=align_before is not None)
+        if monitor.id in waits:
+            return False
+        return _is_due(monitor, current, at, exact=align_before is not None,
+                       **({"minutes": slow[monitor.id]} if monitor.id in slow else {}))
 
     sweeping = False
     confirmed_hold = ratelimit.current_hold(at)
@@ -1490,6 +1540,19 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             naturally_due.add(monitor.id)
         if force or monitor.id in naturally_due:
             due.append(monitor)
+
+    given = _room_given(running, {m.id for m in stored if m.is_running(at)}, state, at, dry_run)
+    if given.waits or given.at_most or any(state[m.id].held for m in running):
+        dirty = _say_who_waits(running, given, state, at) and not dry_run or dirty
+        report.skipped += [f"{short_id(i)} (waits for room)" for i in given.waits]
+        # Whoever waits takes no part in anything below. A shorter interval
+        # that there is no room for yet is as if it had not been asked for.
+        running = [replace(m, interval_minutes=given.at_most[m.id]) if m.id in given.at_most else m
+                   for m in running if m.id not in given.waits]
+        by_id = {m.id: m for m in running}
+        due = [by_id[m.id] for m in due if m.id in by_id and (
+            force or m.id not in given.at_most or _is_due(by_id[m.id], state[m.id], at, exact=align_before is not None))]
+        naturally_due &= {m.id for m in due}
 
     if align_before is not None and not force and not monitor_id:
         report.alignment_wait = _wait_for_matching_watch(running, due, state, at, align_before)
@@ -1985,10 +2048,11 @@ ORPHAN_SWEEP_DOC = "orphan_sweep"
 _orphan_swept_at: float | None = None
 
 
-def _is_due(monitor: Monitor, current: MonitorState, at: datetime, *, exact: bool) -> bool:
+def _is_due(monitor: Monitor, current: MonitorState, at: datetime, *, exact: bool, minutes: int = 0) -> bool:
+    """``minutes``: the interval it is checked at, when not its own."""
     if not exact:
-        return current.is_due(monitor.interval_minutes, at)
-    deadline = current.next_check_at(monitor.interval_minutes)
+        return current.is_due(minutes or monitor.interval_minutes, at)
+    deadline = current.next_check_at(minutes or monitor.interval_minutes)
     return deadline is None or deadline <= at
 
 

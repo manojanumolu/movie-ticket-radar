@@ -32,7 +32,7 @@ from config.timezone import (
 )
 from monitor import evidence
 from monitor.models import Availability, Monitor, MonitorStatus, describe_date_codes
-from monitor.state import MonitorState
+from monitor.state import waits_for_room, MonitorState
 from platforms import access, is_platform_url, platform_name
 
 ASSETS = Path(__file__).parent / "assets"
@@ -732,6 +732,8 @@ def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = No
         return Phase("stopped", "STOPPED", "neutral", False)
     if monitor.status is MonitorStatus.EXPIRED or monitor.is_expired(at):
         return Phase("expired", "EXPIRED", "warn", False)
+    if waits_for_room(state, at):
+        return Phase("held", "WAITING FOR ROOM", "warn", False)
     if checks_overdue(monitor, state, at):
         # Whatever the last check said — even tickets on sale — is old news
         # now: it must not read as a live, healthy watch.
@@ -790,7 +792,7 @@ def problems_for(monitor: Monitor, state: MonitorState, *, at: datetime | None =
         }.get(str(monitor.problem.get("kind", "")), "Monitoring problem")
         when = fmt_time(_parse(monitor.problem.get("at")))
         out.append((title, f"{monitor.problem.get('message', '')} (at {when})"))
-    elif (state.last_check_at is None and monitor.first_check_requested_at
+    elif (state.last_check_at is None and monitor.first_check_requested_at and not waits_for_room(state, at)
           and at - monitor.first_check_requested_at > FIRST_CHECK_GRACE):
         out.append(("The worker hasn't picked this monitor up",
                     f"A check was requested at {fmt_time(monitor.first_check_requested_at)} but no run "
@@ -850,6 +852,8 @@ def next_check_text(monitor: Monitor, state: MonitorState, at: datetime) -> tupl
         return "paused", "amber"
     if state.is_blocked:
         return "stopped", "bad"
+    if waits_for_room(state, at):
+        return "when there is room", "amber"
     next_at = state.next_check_at(monitor.interval_minutes)
     if next_at is None:
         requested = monitor.first_check_requested_at
@@ -911,6 +915,10 @@ def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> 
             sub = f"First check requested at {fmt_time(requested)}."
         return (f'<div class="tr-note warn"><span class="tr-spin amber"></span>'
                 f'<div><div class="t">Waiting for first check…</div><div class="s">{e(sub)}</div></div></div>')
+    if phase.key == "held":
+        return ('<div class="tr-note warn"><span style="color:#FFB020;font-size:14px;">!</span>'
+                '<div><div class="t">Not being checked yet</div>'
+                f'<div class="s">{e(state.held)} Nothing is known about tickets meanwhile.</div></div></div>')
     if phase.key == "stale":
         last = last_successful_check(state, at)
         return ('<div class="tr-note warn"><span style="color:#FFB020;font-size:14px;">!</span>'
@@ -958,7 +966,7 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
     at = at or now_ist()
     phase = phase_for(monitor, state, at=at)
     next_value, next_class = next_check_text(monitor, state, at)
-    card_class = {"waiting": " waiting", "stale": " waiting", "error": " bad", "blocked": " bad",
+    card_class = {"waiting": " waiting", "held": " waiting", "stale": " waiting", "error": " bad", "blocked": " bad",
                   "problem": " bad"}.get(phase.key, "")
     dates = monitor.date_range_label
     dates_metric = (
@@ -1065,7 +1073,7 @@ def target_rows(monitor: Monitor, state: MonitorState) -> None:
 PILL_LABEL = {
     "available": "AVAILABLE", "sold_out": "SOLD OUT", "stopped": "STOPPED", "expired": "EXPIRED",
     "problem": "PROBLEM", "blocked": "BLOCKED", "error": "ERROR", "waiting": "WAITING",
-    "not_released": "ACTIVE", "stale": "DELAYED", "partial": "PARTLY CHECKED",
+    "not_released": "ACTIVE", "stale": "DELAYED", "held": "WAITING", "partial": "PARTLY CHECKED",
 }
 #: One plain sentence per status, shown on hover of the pill and the Status
 #: cell. Beginner-friendly; nothing about how the check is made.
@@ -1081,6 +1089,7 @@ PILL_HELP = {
     "waiting": "Saved. The first check runs within a minute or two.",
     "not_released": "Being checked on schedule. You are emailed the moment tickets open.",
     "stale": "No check has reported in on schedule. The last result may be out of date.",
+    "held": "Not being checked yet: other monitors use the requests there are. It starts by itself.",
 }
 
 

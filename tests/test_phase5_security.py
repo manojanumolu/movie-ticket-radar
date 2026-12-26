@@ -146,7 +146,7 @@ def _bookable(movie, date_codes=None):
                                              showtimes=[show]))
 
 
-def test_one_accounts_expensive_monitors_wait_their_turn(firestore_worker, monkeypatch):  # noqa: F811 - the imported fixture
+def test_one_accounts_expensive_monitors_wait_their_turn(firestore_worker, monkeypatch, let_in):  # noqa: F811 - the imported fixture
     """Three accounts, each with a monitor costing 120 requests (the per-check
     maximum), and one cheap monitor. The budget (240) takes the two most
     overdue reads this tick; the rest wait, untouched, and are read first on

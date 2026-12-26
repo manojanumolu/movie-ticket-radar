@@ -137,10 +137,44 @@ is supported.
 
 **What it cannot know.** Outages, and versions BookMyShow adds later: My
 Monitors judges everything that runs again at each visit and says when it no
-longer fits. Another account's watches: the worker leaves with each check the
-number of requests an hour that others take (`MonitorState.beside`), so an
-account with nothing running lately is judged as if it were alone. Overload is
-estimated too gloomily rather than too kindly.
+longer fits. "Supported" therefore means: as long as BookMyShow answers as
+usual, the worker runs and a film keeps about the versions it has now. The
+page says so before saving. Another account's watches: the worker leaves with
+each check the number of requests an hour that others take
+(`MonitorState.beside`), so an account with nothing running lately is judged
+as if it were alone; the section below catches that. Overload is estimated too
+gloomily rather than too kindly.
+
+## Room for everybody (`monitor/reservations.py`)
+
+No account may see another's watches, so none can decide for all. The worker
+sees them all, and decides again before a watch is checked at all.
+
+- What runs has a reservation, in one document only the worker can reach
+  (`worker_runtime/monitor_reservations`), written in a transaction. When
+  another worker wrote in between, it is decided again; after three times, or
+  when the document cannot be read, written or understood, nobody new is let
+  in, and what runs goes on.
+- A new watch, one started again, and one that wants a shorter interval are
+  played through beside all reservations, the longest waiting first. They
+  wait when all together would be *unsupported*, or when a watch of another
+  account that is served as declared no longer would be. One that adds no
+  request (all it reads is read as often already) never waits.
+- One that waits is not requested. Its card says "WAITING FOR ROOM" and that
+  it starts by itself. Not whose watches take the room. It is looked at again
+  when a watch comes, goes or changes, and every ten minutes. A watch that
+  wants a shorter interval is checked at its former one meanwhile. The
+  setting it was saved with is never changed.
+- A reservation ends with its watch, whichever way that ended. Nothing has to
+  be given back.
+- What ran before there were reservations keeps its place, also after a long
+  pause, even if it is too much together.
+- Watchdog and supervisor do not count a waiting watch as overdue while the
+  worker says at least every 25 minutes that it waits. After that they do.
+
+**Consequences.** "Saved" is not "running": the last word is the worker's, a
+minute or two later. A large watch can wait while smaller, later ones start.
+There is no time limit on waiting, and no mail about it.
 
 ## Measured
 

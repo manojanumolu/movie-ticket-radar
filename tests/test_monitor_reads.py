@@ -146,7 +146,7 @@ def test_an_unreadable_ledger_begins_no_read(at, ledger):  # noqa: F811
 
 
 @pytest.mark.parametrize("order", ["ab", "ba"])
-def test_two_watches_that_do_not_fit_together_take_turns(watch, monkeypatch, at, ledger, order):  # noqa: F811
+def test_two_watches_that_do_not_fit_together_take_turns(watch, monkeypatch, at, ledger, order, let_in):  # noqa: F811
     """10 and 14 dates of two films, 18 requests at a time: read in stored
     order, the second was left out for ever."""
     days = [f"202609{d:02d}" for d in range(1, 31)]

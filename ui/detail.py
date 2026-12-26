@@ -36,7 +36,7 @@ from monitor import reads
 from monitor.allowance import CAP
 from monitor.ratelimit import is_rate_limited
 from monitor.models import Availability, Monitor
-from monitor.state import MonitorState
+from monitor.state import MonitorState, waits_for_room
 from platforms import is_platform_url, platform_name
 from platforms.bookmyshow import is_bookmyshow_url
 from ui import radar
@@ -78,6 +78,10 @@ def checks_now(monitor: Monitor, state: MonitorState, at, pace: int | None = Non
     concluded from ``pace`` (``reads.expected_minutes``) and worded so."""
     if C.checks_paused(monitor):
         return "Paused — BookMyShow access is not approved", "amber"
+    if waits_for_room(state, at):
+        return f"Not being checked yet. {state.held}", "amber"
+    if state.held_minutes:
+        return f"Every {state.held_minutes} min for now, not every {monitor.interval_minutes}. {state.held}", "amber"
     if state.last_check_at is None:
         return "Waiting for the first check", "amber"
     if state.consecutive_errors and is_rate_limited(state.last_error):
@@ -276,7 +280,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None, pace: int | None =
     if running:
         doing = {"available": "TICKETS FOUND", "sold_out": "WATCHING FOR A REOPEN", "waiting": "WAITING FOR FIRST CHECK",
                  "problem": "NEEDS ATTENTION", "blocked": "CHECKS STOPPED", "partial": "PARTLY CHECKED", "error": "RETRYING",
-                 "stale": "CHECKS DELAYED"}.get(phase.key, "SCANNING")
+                 "stale": "CHECKS DELAYED", "held": "WAITING FOR ROOM"}.get(phase.key, "SCANNING")
         marks = [f"LIVE MONITOR · {doing}"]
         if state.success_count:
             marks.append(f"CHECK #{state.success_count}")

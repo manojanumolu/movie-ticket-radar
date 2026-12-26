@@ -121,6 +121,17 @@ def catalogue_parts() -> int | None:
 Shut = Callable[[str, str], bool]
 
 
+def not_on_sale(at: datetime) -> Shut:
+    """Which versions the catalogue saw without a date on sale, not long ago."""
+    from config.timezone import parse_iso
+    from explorer import snapshot
+
+    dates = {code: info.get("dates") or () for rec in snapshot.shared()["movies"].values() if isinstance(rec, dict)
+             for code, info in (rec.get("events") or {}).items() if isinstance(info, dict)
+             and (seen := parse_iso(info.get("at"))) is not None and at - seen < snapshot.MAX_AGE}
+    return lambda code, day: code in dates and day not in dates[code]
+
+
 def play(running: list[Monitor], at: datetime, *, resolve: reads.Resolve | None = None, found: bool = False,
          opens: bool = False, elsewhere_per_hour: float = 0.0, fails: float = 0.0,
          shut: Shut = lambda _code, _day: False) -> dict:
@@ -353,4 +364,4 @@ def _partial(checks: list[tuple[datetime, bool]]) -> int:
     return round(100 * sum(not ok for _, ok in checks) / len(checks)) if checks else 100
 
 
-__all__ = ["Estimate", "PER_HOUR", "WatchPace", "catalogue_parts", "estimate", "play"]
+__all__ = ["Estimate", "PER_HOUR", "WatchPace", "catalogue_parts", "estimate", "not_on_sale", "play"]

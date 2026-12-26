@@ -39,6 +39,10 @@ from tests.test_catalogue_rate_limit import films
 from tools import catalogue_due
 
 try:
+    from monitor import reservations
+except ImportError:                       # an older revision
+    reservations = None
+try:
     from monitor import capacity, evidence, metrics
 except ImportError:                       # an older revision
     capacity = evidence = metrics = None
@@ -245,7 +249,10 @@ def _dates(movie_index, now):
 
 
 def simulate(make_monitor, monkeypatch, tmp_path, *, days=2.0, watches=(), films_=28, fail=0.0, down=None, refused=None,
-             network=None, grows=(), open_dates=(), tickets=True):
+             network=None, grows=(), open_dates=(), tickets=True, shared=False):
+    if reservations is not None and not shared:
+        # What a set of watches gets once all of it is let in: that is measured here.
+        monkeypatch.setattr(reservations, "decide", lambda running, *_a, **_k: reservations.Given())
     base, start = films(make_monitor, 1)[0], suite.SUITE_NOW
     movies = [replace(base, event_code=f"ET0070{i:04d}", title=f"F{i}", variants=tuple(
         (f"ET8{i:03d}{k:04d}", LABELS[k]) for k in range(SIBLINGS[i % 10]))) for i in range(films_)]

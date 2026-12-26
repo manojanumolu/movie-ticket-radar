@@ -141,7 +141,8 @@ ANSWERS_SHARED = ["monitor/handoff.py"]
 #: requests, and names kept out of public logs.
 #: Admin and maintenance tools: nothing of whose account or which monitor in the log.
 QUIET_TOOLS = ["tools/grant_admin.py"]
-CAPACITY = ["config/publiclog.py", "monitor/admission.py", "monitor/capacity.py", "monitor/evidence.py", "monitor/metrics.py"]
+CAPACITY = ["config/publiclog.py", "monitor/admission.py", "monitor/capacity.py", "monitor/evidence.py", "monitor/metrics.py",
+            "monitor/reservations.py"]
 
 
 def test_production_runtime_files_match_the_baseline():

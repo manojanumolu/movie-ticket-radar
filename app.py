@@ -937,7 +937,7 @@ def _estimate(monitors, own, *, opened: bool = False):
     """``capacity.estimate`` for ``monitors``, this account's. ``own``: those
     running now. ``opened``: as if every show date were on sale already."""
     at = now_ist()
-    shut = _not_on_sale(at)
+    shut = capacity.not_on_sale(at)
     # The dates that cost nothing yet; the estimate is another one when they change.
     waits: set[tuple[str, str]] = set()
     for m in () if opened else monitors:
@@ -996,16 +996,6 @@ def _remember(key, work):
             _estimates.pop(next(iter(_estimates)))
         _estimates[key] = work()
     return _estimates[key]
-
-
-def _not_on_sale(at: datetime):
-    """Which versions the catalogue saw without a date on sale, not long ago."""
-    from explorer import snapshot as saved
-
-    dates = {code: info.get("dates") or () for rec in saved.shared()["movies"].values() if isinstance(rec, dict)
-             for code, info in (rec.get("events") or {}).items() if isinstance(info, dict)
-             and (seen := parse_iso(info.get("at"))) is not None and at - seen < saved.MAX_AGE}
-    return lambda code, day: code in dates and day not in dates[code]
 
 
 def overload_note(monitors) -> None:

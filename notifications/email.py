@@ -503,16 +503,16 @@ def render_change(monitor: Monitor, change: Change) -> tuple[str, str, str]:
     ) if live else "NEW SHOWTIME"
     lede = (
         f"This alert is late. TicketRadar saw tickets available at {fmt_datetime(detected)} IST, but "
-        "its email could not go out then, and they were not seen on the latest check — they may have "
-        "sold out. This is a record of what was seen, not a claim that tickets are available now. "
+        "its email could not go out then, and the latest check did not see them or got no answer — they "
+        "may have sold out. This is a record of what was seen, not a claim that tickets are available now. "
         "Check BookMyShow now."
         if change.historical
         else f"Seats in {categories} were already available when this watch started — this is where things "
         "stand now, not a new release. You'll be emailed again only if they sell out and come back."
         if already
-        else f"Seats in {categories} just became bookable at the theatre, format and show you're watching."
+        else f"Seats in {categories} {'are' if change.earlier else 'just became'} bookable at the theatre, format and show you're watching."
         if live and categories
-        else "Booking just opened for the theatre and format you're watching."
+        else f"Booking {'is open' if change.earlier else 'just opened'} for the theatre and format you're watching."
         if live
         else "A showtime that wasn't there on the last check has appeared."
     )

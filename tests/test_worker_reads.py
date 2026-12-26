@@ -39,6 +39,9 @@ from tests.test_isolation import MemoryFirestore, PROJECT
 from tests.test_scheduling import Clock
 from monitor.ratelimit import COOLDOWN_DOC
 
+#: What reservations read and write is counted in ``test_reservations``.
+pytestmark = pytest.mark.usefixtures("let_in")
+
 GATE_DOC = f"/worker_runtime/{COOLDOWN_DOC}"
 
 OWNER = "uid-friend-1"

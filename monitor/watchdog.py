@@ -468,8 +468,10 @@ def _deliver(store: IssueStore, episode: Episode, kind: str, send: Callable[[str
 def _evaluate(monitor, state, at: datetime) -> tuple[bool, bool, bool]:
     """``(running, stale, failed)`` for one monitor. Raises on a record whose
     values cannot be evaluated (a malformed expiry, interval or time)."""
-    if not monitor.is_running(at):
-        return False, False, False
+    from monitor.state import waits_for_room
+
+    if not monitor.is_running(at) or waits_for_room(state, at):
+        return False, False, False                  # nobody checks it, on purpose
     limit = stale_after(monitor.interval_minutes)
     since = (state.last_check_at if state else None) or monitor.created_at
     if since is not None and not isinstance(since, datetime):
