@@ -67,8 +67,11 @@ If 4 or 5 is not so, go to section 6.
       agreement names another address, key or name, that is a change to the
       adapter with its own review. Not a proxy, not a browser's name, not a
       solved challenge.
-- [ ] **The limits** agreed on are not lower than 18 requests in ten minutes
-      and 36 in thirty (`monitor/allowance.py`). If they are, lower ours first.
+- [ ] **The limits** agreed on cover what is sent: a full catalogue sync is
+      about 140 to 200 requests, one to two seconds apart, four times a day, and
+      a check is one request for each version of the film on each date. There
+      is no limit of our own on the total. If fewer are allowed, change the
+      schedules or the watches first.
 - [ ] **Secrets**, in GitHub's `production` environment, by name only:
       `FIREBASE_PROJECT_ID`, `FIREBASE_SERVICE_ACCOUNT`, `GMAIL_ADDRESS`,
       `GMAIL_APP_PASSWORD`. No new one is needed. None is printed.
@@ -92,9 +95,9 @@ If 4 or 5 is not so, go to section 6.
    goes on to its end after about fifty minutes. Its successor is refused by
    GitHub, and the supervisor starts nothing in a workflow that is off. Check
    on GitHub that the run does go on; this has not been tried here.
-5. Expect at most 18 requests in any ten minutes and 36 in any thirty. A due
-   catalogue sync runs beside the checks, also in a dry run, inside the same
-   limits. The first request may be refused; that is an answer.
+5. Expect one request for each version of the film and each date at every
+   check. The catalogue sync is another workflow and is still off. The first
+   request may be refused; that is an answer.
 
 A dry run is no rehearsal without requests: it asks BookMyShow like any other
 and only sends and stores nothing.
@@ -106,15 +109,28 @@ What to do then is section 5, last paragraph.
 
 | What | Where | Good |
 | --- | --- | --- |
-| Requests | the run's log | within 18 and 36, one at a time |
+| Requests | the run's log | versions × dates at each check |
 | Refusals and pauses | the log; the supervisor's notice and mail | none |
 | Freshness | the monitor's card, "last checked" | within the interval it promises |
 | Partial answers | the card, "partly checked" | few, and never called "not available" |
-| Waiting for room | the card | not with a single monitor |
 | Alerts | the mailbox | only for a show that is on BookMyShow's page at that moment; a late one says so |
 
-**Then decide again.** A day with one monitor before others are started. Then
-"Catalogue sync". "Resolve movie" and "BookMyShow diagnose" stay disabled until
+**Then decide again.** A day with one monitor before others are started.
+
+**Then one full catalogue sync**, by hand, with its schedule still untested:
+
+1. Enable "Catalogue sync" and at once start it by hand from `main` ("Run
+   workflow", all fields empty). If only this one run is wanted, disable the
+   workflow again while it runs.
+2. The log ends with a table. It is a full sync only if "Overall completion"
+   says 100 % and the run is green. A red run says which films are missing and
+   why; what was read is kept, and nothing is tried again by itself before the
+   next scheduled run.
+3. If BookMyShow refused it, stop: section 5. Do not start it again to get past
+   a refusal.
+4. Meanwhile the monitor's checks must have kept their interval ("last checked").
+
+"Resolve movie" and "BookMyShow diagnose" stay disabled until
 somebody needs them. Offline results are projections: only this shows whether
 checks every five minutes hold.
 
@@ -126,8 +142,6 @@ checks every five minutes hold.
 | A challenge or bot-check page, with any status | the same | section 6. Never solve it |
 | HTTP 429 | waits as long as `Retry-After` says, or two minutes and more without it | one: watch. A second the same day: section 6 |
 | Three web pages in a row in place of data | stops for good | section 6 |
-| A runner lost during a request | stops for good, for its answer is unknown | look at the log, then decide |
-| More than 18 in ten minutes or 36 in thirty | should be impossible | section 6. It is a fault |
 | Requests while the four workflows are off | should be impossible | section 6, and look for a run of old code |
 | An alert for a show that is not on sale | | section 6 |
 | Monitors, history or accounts missing or changed | | section 6. Write nothing more |
@@ -142,13 +156,11 @@ the stored record (`worker_runtime/bookmyshow_cooldown`) instead.
 1. **Disable the four workflows** on GitHub. That stops new runs, not the one
    in progress.
 2. **The run in progress**: let it end when nothing is wrong with its
-   requests. Otherwise cancel it. If that hits it in the middle of a request,
-   the answer is unknown and everything stays stopped until the owner allows
-   it: right, and not a fault.
+   requests. Otherwise cancel it.
 3. **Turn the switch off**: a pull request that sets
    `BOOKMYSHOW_APPROVED = False`. Leave `RESUME_REFUSALS_UNTIL` as it is.
 4. **Do not revert pull request 53.** That would put the client that imitates
-   browsers back on `main`, without the switch, the shared count or the stop
+   browsers back on `main`, without the switch or the stop
    after a refusal. If the app itself is faulty, repair it forward, or take
    back only the faulty part.
 5. **Delete nothing**: no monitors, history, `worker_runtime` documents, runs
