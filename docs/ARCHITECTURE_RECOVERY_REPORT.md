@@ -143,6 +143,8 @@ What the stop and the count cover, and what they cannot, is in
 
 ## Pause, switch on, roll back
 
+The order of the steps, what to watch and when to stop: `docs/CUTOVER.md`.
+
 - **Paused today:** the owner had the four BookMyShow workflows disabled on 25
   December 2026. For a pause, disabling "BookMyShow monitor" and "Catalogue
   sync" is enough, and both are needed: the monitor's job also runs the sync that is due. What
@@ -155,9 +157,10 @@ What the stop and the count cover, and what they cannot, is in
   `BOOKMYSHOW_APPROVED = True` in a reviewed change, and enable the workflows.
 - **After a refusal:** set `RESUME_REFUSALS_UNTIL`, see above.
 - **Stop after a switch-on:** set it back to False. This is the first choice.
-- **Roll back:** revert the merge (rehearsed locally: the files are then those
-  of main, all of them). This also brings the browser imitation back, so
-  disable the two workflows first. No data is migrated. The new worker
+- **Do not revert the merge as a way back.** It works (rehearsed locally: the
+  files are then those of main, all of them), but it also brings the browser
+  imitation back, without the switch and the shared count. If there is no other
+  way, all four workflows are disabled first and stay so. No data is migrated. The new worker
   documents, `bookmyshow_requests` and `bookmyshow_allowance`, are ignored by
   older code.
 
@@ -207,7 +210,7 @@ They are in the pull request, with the commit they were run on.
 | A show under an event that never held the screen | Found late: 7 minutes with one film, about an hour and a half with five large ones |
 | BookMyShow answers with a redirect | Such a read fails and says so. Whether it ever did is unknown: until now redirects were followed silently |
 | GitHub starts a run late | A gap no code here can close; supervisor and watchdog restart and report it |
-| Pillow 13.0.0, CVE-2026-137940 | No fixed release. The flaw is in `ImageMath`, which neither this project nor Streamlit calls, and the app takes no image from anyone (tested in `tests/test_dependency_audit.py`). Checked again on 26 December 2026: 13.0.0 is the newest release and PyPI's advisory names no fixed one. The worker does not install Pillow at all. 12.3.0 has dozens of flaws that 13.0.0 fixed, so 13.0.0 is the safest there is. The audit stays on, and red |
+| Pillow 13.0.0, CVE-2026-137940 | No fixed release. The flaw is in `ImageMath`, which neither this project nor Streamlit calls, and the app takes no image from anyone (tested in `tests/test_dependency_audit.py`). Checked again on 27 December 2026: 13.0.0 is the newest release and the advisory names no fixed one; the repair is in Pillow's source for 13.1.0, which is not released. The worker does not install Pillow at all. 12.3.0 has dozens of flaws that 13.0.0 fixed, so 13.0.0 is the safest there is. The audit stays on, and red |
 
 ## Seen in production (read only)
 
