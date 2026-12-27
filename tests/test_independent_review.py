@@ -110,8 +110,7 @@ def test_the_watch_is_checked_every_five_minutes_beside_a_larger_one(watch, work
 
 
 def test_many_impossible_watches_do_not_fill_the_tick(make_monitor, watch, worker):  # noqa: F811
-    """Never checked, they always waited longest and took the whole tick's
-    request budget; the watch behind them never had a turn."""
+    """The watch behind them has its turn at every tick."""
     for i in range(14):
         m = watch(f"x{i:02d}", dates=[f"202609{d:02d}" for d in range(1, 20)], target=LASER)
         upsert_monitor(replace(m, movie=replace(m.movie, event_code=f"ET0099{i:04d}")), mirror=False)

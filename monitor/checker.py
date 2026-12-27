@@ -134,11 +134,6 @@ class RunReport:
     #: Running monitors whose owners could not be looked up this tick: not
     #: checked, retried on the next tick.
     deferred: list[str] = field(default_factory=list)
-    #: Listing reads that were due but did not fit this tick's request budget
-    #: (``policy.TICK_REQUEST_BUDGET``). Untouched: still due, read first next tick.
-    budget_deferred: list = field(default_factory=list)
-    #: BookMyShow requests this tick's reads were expected to cost.
-    budgeted_requests: int = 0
     #: BookMyShow is paused after HTTP 429 until then (``monitor.ratelimit``);
     #: the worker sleeps until it rather than ticking for due monitors.
     rate_limited_until: datetime | None = None
@@ -1062,50 +1057,16 @@ def _revalidate(monitor: Monitor, at: datetime, read: frozenset[str] = frozenset
     return _ineligible(fresh, monitor, _decision_time(at), read)
 
 
-def _within_budget(groups: list, state: dict[str, MonitorState]) -> tuple[list, list]:
-    """The reads this tick can afford, most overdue first, and the rest.
-
-    Each read costs ``FetchKey.request_count`` BookMyShow requests. Reads
-    are taken in order of how long their longest-waiting monitor has gone
-    unchecked — never checked first — until :data:`policy.TICK_REQUEST_BUDGET`
-    would be exceeded; the first is always taken, so a read can never be
-    starved. What is left is not checked and not touched: it is still due,
-    and the next tick (thirty seconds on) reaches it first, because it has
-    now waited longest. One account's expensive monitors therefore delay
-    their own checks, not everybody else's.
-    """
-    def waited(group) -> tuple[float, int]:
-        # Since when it is due by its own interval, not since when it was
-        # checked: ten minutes are late for one watch and nothing for another.
-        seen = [state.get(m.id).last_check_at + timedelta(minutes=m.interval_minutes) for m in group.monitors
-                if state.get(m.id) is not None and state.get(m.id).last_check_at is not None]
-        if not seen or len(seen) < len(group.monitors):
-            return float("inf"), 0           # a member never checked waits longest
-        # As long as each other: whoever has been checked less often goes first.
-        return -min(seen).timestamp(), -min(state[m.id].check_count for m in group.monitors)
-
-    ordered = sorted(groups, key=waited, reverse=True)
-    taken, left, spent = [], [], 0
-    for group in ordered:
-        cost = group.key.request_count
-        if taken and spent + cost > policy.TICK_REQUEST_BUDGET:
-            left.append(group)
-            continue
-        taken.append(group)
-        spent += cost
-    if left:
-        print(f"[checker] request budget: {len(taken)} read(s) this tick ({spent} requests); "
-              f"{len(left)} wait for the next tick", flush=True)
-    # Keep the original order among the reads taken, so a tick with room
-    # for everything behaves exactly as it always has.
-    # Only among the watches of one film the one with the most dates goes
-    # first: what it reads answers for the others (``handoff.Tick``).
+def _in_order(groups: list) -> list:
+    """Every read that is due, in the order the monitors were saved. Only among
+    the watches of one film the one with the most dates goes first: what it
+    reads answers for the others (``handoff.Tick``)."""
     first: dict[tuple, int] = {}
     for i, g in enumerate(groups):
         first.setdefault((g.key.region_slug, g.key.event_code), i)
     order = {id(g): (first[(g.key.region_slug, g.key.event_code)], -len(g.key.date_codes), i)
              for i, g in enumerate(groups)}
-    return sorted(taken, key=lambda g: order[id(g)]), left
+    return sorted(groups, key=lambda g: order[id(g)])
 
 
 def _no_mail_in_a_dry_run(monitor, change):
@@ -1351,13 +1312,10 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     # A listing read serves only monitors that are due now. Each is evaluated
     # independently against the fresh response from this tick.
     groups = select_for_fetch(running, (m.id for m in due), resolve=with_current_variants)
-    groups, report.budget_deferred = _within_budget(groups, state)
+    groups = _in_order(groups)
     checked_ids = {m.id for g in groups for m in g.monitors}
-    deferred_ids = {m.id for g in report.budget_deferred for m in g.monitors}
     for monitor in running:
-        if monitor.id in deferred_ids:
-            report.skipped.append(f"{short_id(monitor.id)} (waiting for the next tick: request budget)")
-        elif monitor.id not in checked_ids and (not monitor_id or monitor.id == monitor_id):
+        if monitor.id not in checked_ids and (not monitor_id or monitor.id == monitor_id):
             report.skipped.append(f"{short_id(monitor.id)} (not due)")
     report.sharing = describe(groups)
     defer_validation = not dry_run and not force and not monitor_id and backend_name() == "firestore"
@@ -1410,7 +1368,6 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             report.rate_limited_until = pause
         _count_answers(group, listing)
         report.fetches += 1
-        report.budgeted_requests += group.requests
         _warn_if_listing_vanished(group, listing, state)
         if listing is not None and listing.ok and group.movie.platform == "bookmyshow":
             listing = replace(listing, snapshot=reads.doubt_one_slip(group, listing.snapshot))

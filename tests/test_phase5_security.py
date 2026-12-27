@@ -138,7 +138,7 @@ def test_saving_an_expensive_monitor_is_refused_with_a_reason(monkeypatch, at):
         state_mod.set_scope_provider(None)
 
 
-# ── The per-tick request budget: fairness between accounts ──────────────────
+# ── No budget shared between accounts ──────────────────────────────────────
 def _bookable(movie, date_codes=None):
     show = Showtime("ALLU", "ALLU Cinemas", "S1", "20261201", "07:30 PM", "1930", "Dolby Cinema",
                     Availability.AVAILABLE)
@@ -146,48 +146,20 @@ def _bookable(movie, date_codes=None):
                                              showtimes=[show]))
 
 
-def test_one_accounts_expensive_monitors_wait_their_turn(firestore_worker, monkeypatch):  # noqa: F811 - the imported fixture
-    """Three accounts, each with a monitor costing 120 requests (the per-check
-    maximum), and one cheap monitor. The budget (240) takes the two most
-    overdue reads this tick; the rest wait, untouched, and are read first on
-    the next tick. Nobody is starved and nobody is checked twice."""
+def test_every_due_monitor_is_checked_whatever_the_others_cost(firestore_worker, monkeypatch):  # noqa: F811 - the imported fixture
+    """Three accounts with a monitor of 120 requests each, the largest there
+    is, and a cheap one: all four in the same tick (from 15 Nov to 27 Dec 2026
+    a shared budget of 240 made two of them wait)."""
     w = firestore_worker
+    read: list[str] = []
     monkeypatch.setattr(checker, "fetch_listing", lambda movie, date_codes=None: (
-        reads.append(movie.event_code), _bookable(movie))[1])
-    reads: list[str] = []
+        read.append(movie.event_code), _bookable(movie))[1])
     heavy = [w.seed(_monitor(w.now, movie=_film(f"ET0060000{i}", _siblings(2)), dates=_dates(40),
                              owner=f"uid-heavy-{i}"), checked=False) for i in range(3)]
     light = w.seed(_monitor(w.now, movie=_film("ET00700001")), checked=False)
-
-    first = run_once(at=w.now, force=True, notifier=lambda m, c: None)
-    assert first.budgeted_requests <= policy.TICK_REQUEST_BUDGET
-    assert len(first.budget_deferred) == 2
-    waiting = {m.id for g in first.budget_deferred for m in g.monitors}
-    for monitor_id in waiting:
-        # Not checked: at most the blank record every running monitor gets.
-        record = MonitorState.from_dict(w.docs.get("monitor_state", {}).get(monitor_id, {}))
-        assert record.check_count == 0 and record.last_check_at is None and not record.targets
-
-    second = run_once(at=w.now + timedelta(seconds=30), notifier=lambda m, c: None)
-    assert waiting <= set(second.checked), "what waited is read first next tick"
-    assert set(first.checked) | set(second.checked) == {m.id for m in [*heavy, light]}
-    assert len(reads) == len(set(reads)) == 4, "every read made once"
-
-
-def test_a_tick_with_room_for_everything_is_unchanged(firestore_worker, monkeypatch):  # noqa: F811 - the imported fixture
-    w = firestore_worker
-    monkeypatch.setattr(checker, "fetch_listing", _bookable)
-    for i in range(4):
-        w.seed(_monitor(w.now, movie=_film(f"ET0080000{i}")), checked=False)
-    report = run_once(at=w.now, force=True, notifier=lambda m, c: None)
-    assert report.budget_deferred == [] and len(report.checked) == 4
-
-
-def test_a_single_read_over_budget_is_still_made_so_nothing_starves(monkeypatch):
-    monkeypatch.setattr(policy, "TICK_REQUEST_BUDGET", 5)
-    group = types.SimpleNamespace(key=types.SimpleNamespace(request_count=50, region_slug="", event_code="", date_codes=()), monitors=[])
-    taken, left = checker._within_budget([group], {})
-    assert taken == [group] and left == []
+    report = run_once(at=w.now, notifier=lambda m, c: None)
+    assert set(report.checked) == {m.id for m in [*heavy, light]} and report.skipped == []
+    assert len(read) == len(set(read)) == 4
 
 
 def test_the_rules_state_the_same_bounds_as_the_policy():

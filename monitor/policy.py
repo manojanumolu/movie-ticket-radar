@@ -72,11 +72,6 @@ MAX_VARIANTS = 12
 #: is refused with a reason, in the app before it is saved and by the
 #: worker if it was written some other way.
 MAX_REQUESTS_PER_CHECK = 120
-#: What the worker will spend on BookMyShow in one tick (every 30 seconds),
-#: across all accounts. Groups beyond it wait for the next tick, most
-#: overdue first, so one account's expensive monitors cannot hold back
-#: everybody else's; at least one group is always read, so nothing starves.
-TICK_REQUEST_BUDGET = 240
 
 #: BookMyShow's identifiers, as everything that reads them expects them.
 EVENT_CODE = re.compile(r"^ET\d{1,12}$")
@@ -543,7 +538,6 @@ __all__ = [
     "MonitorNotAllowed",
     "OwnerIdentity",
     "Screened",
-    "TICK_REQUEST_BUDGET",
     "assert_affordable",
     "assert_until_allowed",
     "interval_allowed",
