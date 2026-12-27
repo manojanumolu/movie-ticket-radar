@@ -145,7 +145,7 @@ index e782bb9..c16d68d 100644
          return _default_for(path)
      data.setdefault("movies", [])
 diff --git a/monitor/checker.py b/monitor/checker.py
-index 6c12357..91a6ba3 100644
+index 70bd7d7..7b5236e 100644
 --- a/monitor/checker.py
 +++ b/monitor/checker.py
 @@ -36,6 +36,7 @@ from __future__ import annotations
@@ -158,24 +158,24 @@ index 6c12357..91a6ba3 100644
  from functools import lru_cache
 @@ -67,6 +68,7 @@ from monitor.models import (
  from monitor import policy
- from monitor.sharing import SharingReport, describe, fetch_identity, select_for_fetch
+ from monitor.sharing import SharingReport, describe, select_for_fetch
  from monitor.state import (
 +    VariantUpdate,
      MonitorState,
      backend_name,
      expire_due_monitors,
-@@ -1148,7 +1150,9 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
+@@ -1117,7 +1119,9 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
               known_state: dict[str, MonitorState] | None = None,
               carry: dict[str, MonitorState] | None = None,
-              dry_run: bool = False, align_before: datetime | None = None,
+              dry_run: bool = False, exact_due: bool = False,
 -             known_active: ActiveSnapshot | None = None) -> RunReport:
 +             known_active: ActiveSnapshot | None = None,
 +             execution=None, request_id: str = "",
 +             within_deadline=lambda: True) -> RunReport:
      """Check every monitor that is due (see :func:`_run_once`).
  
-     A segment passes ``align_before`` to use exact due times and allow a
-@@ -1165,10 +1169,16 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
+     A segment passes ``exact_due``: a monitor is due at its own interval to
+@@ -1133,10 +1137,16 @@ def run_once(*, at: datetime | None = None, force: bool = False, monitor_id: str
      reached anyway is refused rather than performed. A later real run sees
      the store exactly as it was, and alerts exactly as it would have.
      """
@@ -186,24 +186,24 @@ index 6c12357..91a6ba3 100644
 +        raise ValueError("fenced execution owns state and notification intent")
      if not dry_run:
          return _run_once(at=at, force=force, monitor_id=monitor_id, mirror=mirror, notifier=notifier,
-                          known_state=known_state, carry=carry, dry_run=False, align_before=align_before,
+                          known_state=known_state, carry=carry, dry_run=False, exact_due=exact_due,
 -                         known_active=known_active)
 +                         known_active=known_active, execution=execution,
 +                         request_id=request_id, within_deadline=within_deadline)
      with readonly.read_only():
          return _run_once(at=at, force=force, monitor_id=monitor_id, mirror=False,
                           notifier=_no_mail_in_a_dry_run, known_state=known_state, carry=None,
-@@ -1179,7 +1189,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1147,7 +1157,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                known_state: dict[str, MonitorState] | None,
                carry: dict[str, MonitorState] | None, dry_run: bool,
-               align_before: datetime | None = None,
+               exact_due: bool = False,
 -              known_active: ActiveSnapshot | None = None) -> RunReport:
 +              known_active: ActiveSnapshot | None = None,
 +              execution=None, request_id="", within_deadline=lambda: True) -> RunReport:
      """Check every monitor that is due. This is what the workflow calls.
  
      ``mirror`` is False by default because inside Actions the workflow makes
-@@ -1236,6 +1247,17 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1204,6 +1215,17 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
          # a monitor past its end time is not running either way.
          stored, newly_expired = load_monitors_for_checking(), []
          report.would_expire = [m.id for m in stored if m.status.is_running and m.is_expired(at)]
@@ -220,8 +220,8 @@ index 6c12357..91a6ba3 100644
 +                    newly_expired.append(monitor)
      else:
          stored = None if force or monitor_id or carry else _unchanged_monitors(
-             known_active, known_state, at, exact=align_before is not None)
-@@ -1254,6 +1276,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+             known_active, known_state, at, exact=exact_due)
+@@ -1222,6 +1244,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
      # owner's verified account address, enforces the intervals, the end-date
      # cap, admin-only features and the active-monitor limit, and refuses
      # anything malformed — whatever the document, the rules or the app said.
@@ -229,7 +229,7 @@ index 6c12357..91a6ba3 100644
      # Pin each watch's identity as stored *before* the policy normalizes it in
      # memory: the store is compared with what it held, never with the
      # normalized copy (which would look "changed" on every attempt).
-@@ -1265,7 +1288,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1233,7 +1256,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
          report.skipped.append(f"{short_id(monitor_ref.id)} (owner not verified yet)")
      for rejected_id in screened.rejected:
          report.skipped.append(f"{short_id(rejected_id)} (refused)")
@@ -238,7 +238,7 @@ index 6c12357..91a6ba3 100644
          # The whole list: the JSON store rewrites its file from what it is
          # given, so a subset would drop every other monitor.
          save_monitors(stored, mirror=mirror, changed=screened.clamped)
-@@ -1287,7 +1310,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1255,7 +1278,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
          state = known_state
          report.state_read_skipped = True
      else:
@@ -247,7 +247,7 @@ index 6c12357..91a6ba3 100644
          if sweeping or backend_name() != "firestore":
              state = load_state()
          else:
-@@ -1369,9 +1392,54 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1327,9 +1350,54 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
      # ``state.update_monitor_variants`` — so nothing here writes the tick's
      # stale copy of a monitor back over a stop, an expiry change or a
      # deletion made in the app since the tick began.
@@ -303,7 +303,7 @@ index 6c12357..91a6ba3 100644
      if report.discovery.withdrawn:
          # Found deleted, stopped, expired or changed in the store while its
          # new events were being saved: not checked, emailed or recorded this
-@@ -1409,8 +1477,22 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1365,8 +1433,22 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
          print(f"[checker] sharing: {report.sharing.summary()}")
  
      tick = handoff.Tick() if any(g.movie.platform == "bookmyshow" for g in groups) else None
@@ -327,7 +327,7 @@ index 6c12357..91a6ba3 100644
          if group.shared:
              print(f"[checker] one read for {len(group.monitors)} monitors "
                    f"({len(group.subscribers)} account(s)) — {group.key.label}")
-@@ -1465,6 +1547,16 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1421,6 +1503,16 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
              # bookkeeping — is this monitor's problem this tick, and the
              # next monitor is still checked.
              try:
@@ -344,7 +344,7 @@ index 6c12357..91a6ba3 100644
                  if _check_one(monitor, listing, state, report, at=at, mirror=mirror,
                                notifier=notifier, carry=carry, dry_run=dry_run, read=read,
                                defer_validation=defer_validation,
-@@ -1481,7 +1573,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
+@@ -1437,7 +1529,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                  print(f"::warning::monitor {short_id(monitor.id)} could not be processed this tick "
                        f"({type(exc).__name__}); the others continue", flush=True)
  
@@ -444,7 +444,7 @@ index 275e381..10deedf 100644
  
  
 diff --git a/monitor/state.py b/monitor/state.py
-index 346bb44..119af07 100644
+index b69ab0d..fa75cde 100644
 --- a/monitor/state.py
 +++ b/monitor/state.py
 @@ -119,6 +119,7 @@ ScopeProvider = Callable[[], "Scope | None"]
