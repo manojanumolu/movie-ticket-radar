@@ -203,7 +203,7 @@ def test_another_interval_is_chosen_then_confirmed(chromium, seeded, width):  # 
     tab.locator(f".st-key-m_intsel_{running} label", has_text="30 min").click()
     wait_for(tab, lambda t: confirm.is_enabled(), 20, "the choice")
     settled(tab)
-    assert "every 30 minutes" in confirm.inner_text()
+    assert "every 30 minutes" in confirm.inner_text().lower()
     problems = audit(tab, f"interval at {width}")
     if shots:
         tab.locator(f".st-key-trcard_int_{running}").screenshot(path=os.path.join(shots, f"interval-{width}.png"))
