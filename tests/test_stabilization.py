@@ -167,9 +167,11 @@ def test_card_actions_run_as_callbacks_not_mid_script_reruns():
         return _code_only(chunk)
 
     actions = body_of("monitor_actions")
-    # Running: Stop, Extend, Delete. Finished: Extend, Delete.
-    assert "st.rerun()" not in actions and actions.count("on_click=") == 5
+    # Running: Stop, Extend, Delete, Interval. Finished: Extend, Delete.
+    assert "st.rerun()" not in actions and actions.count("on_click=") == 6
     panel = body_of("extend_panel")                       # Confirm and Cancel
+    assert "st.rerun()" not in panel and panel.count("on_click=") == 2
+    panel = body_of("interval_panel")
     assert "st.rerun()" not in panel and panel.count("on_click=") == 2
     rail = body_of("live_monitor_panel")
     assert "st.rerun()" not in rail and "on_click=do_stop_monitor_from_rail" in rail

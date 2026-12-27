@@ -16,6 +16,7 @@ import tests.conftest as suite
 from config.timezone import IST, now_ist, to_iso
 from explorer import snapshot as snap, source as S
 from monitor import catalogue, refresh
+from platforms import access
 from platforms.request_gate import DeniedGate, set_request_gate
 from tests.test_showtime_explorer import (  # noqa: F401 - fixture
     ENTRIES, TODAY, TOMORROW, body, ok, page_env, pick_movie, ramayana, run,
@@ -134,6 +135,28 @@ def test_the_strip_names_each_state_as_what_it_is(denied):
     assert kind == "warn" and head == "Saved showtimes are out of date" and "3:20 PM IST" in detail
     for text in (head, detail):
         assert "couldn't be read" not in text and "Live" not in text
+
+
+def test_old_saved_showtimes_are_called_old(denied):
+    show = [("AMBH", TOMORROW, "1900", "2D", CODE)]
+    save(FILM, {(CODE, TOMORROW): 11}, show)
+    assert strip(TOMORROW)[:2] == ("snap", "Saved showtimes · read 11:20 AM IST")
+    save(FILM, {(CODE, TOMORROW): 13}, show)
+    kind, head, detail = strip(TOMORROW)
+    assert kind == "warn" and head.startswith("Old saved showtimes · read") and "about 13 hours ago" in detail
+
+
+def test_while_reading_is_switched_off_no_state_promises_a_read(denied, monkeypatch):
+    monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", False)
+    save(FILM, {(CODE, TOMORROW): 2}, [("AMBH", TOMORROW, "1900", "2D", CODE)])
+    states = [strip(TOMORROW), strip(TODAY)]
+    save(FILM, {(CODE, TOMORROW): 31})
+    states.append(strip(TOMORROW))
+    assert [head.split(" ·")[0] for _, head, _ in states] == [
+        "Saved showtimes", "Not read yet", "Saved showtimes are out of date"]
+    for kind, _, detail in states:
+        assert kind in ("warn", "wait") and "switched off until access to BookMyShow is approved" in detail
+        assert "scheduled" not in detail and "again" not in detail
 
 
 # ── the page ──────────────────────────────────────────────────────────────

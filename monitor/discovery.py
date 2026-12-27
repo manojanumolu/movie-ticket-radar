@@ -22,9 +22,8 @@ So while something is being watched, the worker re-lists the city itself.
 * **Targeted.** One QUICKBOOK request per city — the very request the catalogue
   sync starts with — not a full catalogue sync. No per-movie detail reads.
 * **Only when it can matter.** It runs when a *due* monitor still has a target
-  it hasn't found (``UNRESOLVED``). A target that is already bookable, sold out
-  or waiting for booking to open has found its event; a new sibling changes
-  nothing for it.
+  it hasn't found (``UNRESOLVED``), and every half hour (:data:`RESOLVED_TTL`)
+  when all have been: the event found may be sold out, and a new one not.
 * **Shared and rate-limited.** Every monitor in the city shares the one
   listing, and a city is re-listed at most once per :data:`DISCOVERY_TTL`
   (a failed attempt retries after :data:`DISCOVERY_RETRY`). A catalogue sync
@@ -45,19 +44,18 @@ So while something is being watched, the worker re-lists the city itself.
   the stored monitor one the worker's screen refuses outright — no checks at all
   — and one its owner could no longer stop under the Phase 5 rules.
 
-* **Expedited for one exact watch.** :data:`EXPEDITED_WATCH` is the watch
-  whose release must not wait a quarter hour (Avengers: Doomsday · ALLU
-  Cinemas · Dolby Cinema, every five minutes); :func:`expedited_watches`
-  binds it to one monitor document — its ID and owner — named only in the
-  private, worker-only Firestore document :data:`EXPEDITED_CONFIG_DOC`.
-  Without a valid configuration it is bound to the exact watch itself
-  (``ExpeditedWatch.by_content``). While the bound
-  monitor is *naturally* due (not merely forced by "Check now") and its
-  target unresolved, a successful listing is trusted for
-  :data:`EXPEDITED_TTL` (4 min 30 s) instead of :data:`DISCOVERY_TTL`; every
-  other watch, and that one once resolved, keeps the quarter hour. A failed
-  listing by the worker is retried after :data:`DISCOVERY_RETRY` whatever
-  else has listed the city since.
+* **As often as the watch.** A premium format usually arrives as a *new*
+  event, so a five-minute watch that only learns of new events every quarter
+  hour can be fifteen minutes late. While a watch of
+  :data:`FAST_INTERVAL` or less is *naturally* due (not merely forced by
+  "Check now") and one of its targets is unresolved, the listing is trusted
+  for :data:`EXPEDITED_TTL` (4 min 30 s) instead of :data:`DISCOVERY_TTL`. That is
+  one request per city, however many watches share it. It holds for every
+  film, theatre and format (until 25 Dec 2026: for one watch only). It is one
+  of the counted requests, so the checks that are due come first, and with
+  many films it is made less often, hourly at the least
+  (``monitor.reads.list_every``, :data:`RELIST_AT_LATEST`). A failed listing by the worker is retried after
+  :data:`DISCOVERY_RETRY` whatever else has listed the city since.
 * **Stored safely, then counted.** New siblings are stored through a
   ``persist`` hook — in production :func:`monitor.state.update_monitor_variants`,
   which writes ``movie.variants`` and nothing else, merged with the store's
@@ -78,7 +76,6 @@ the catalogue: the sync notices the changed family on its own
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable
@@ -86,11 +83,12 @@ from typing import Any, Callable, Iterable
 from config.store import load_discovery, save_discovery
 import os
 from config.timezone import now_ist, parse_iso, to_iso
-from monitor import policy
-from monitor.models import Availability, Monitor, MovieRef, is_monitor_id, normalise_format
+from monitor import handoff, metrics, policy
+from monitor.models import Availability, Monitor, MovieRef, normalise_format
 from monitor.state import DUE_TOLERANCE_SECONDS, MonitorState, update_monitor_variants
 from platforms import get_provider, is_enabled
 from platforms.base import PlatformBlocked, PlatformError
+from platforms.request_gate import held_text
 
 #: How long one city listing is trusted before a watching worker re-lists it.
 #: Shorter than the catalogue's six-hour detail TTL by design: this is the
@@ -99,127 +97,41 @@ from platforms.base import PlatformBlocked, PlatformError
 DISCOVERY_TTL = timedelta(minutes=15)
 
 #: Back-off after a failed listing (BookMyShow's bot check is intermittent).
-#: The same for every watch, expedited or not: a refusal is not retried
-#: faster because the watch is urgent.
+#: The same for every watch: a failure is not retried faster because the
+#: watch is urgent. (After a refusal nothing is asked at all.)
 DISCOVERY_RETRY = timedelta(minutes=5)
 
 
-@dataclass(frozen=True)
-class ExpeditedWatch:
-    """One exact production watch whose release must not wait for the
-    quarter-hour re-listing.
-
-    Why it exists: a premium format usually arrives on BookMyShow as a *new*
-    sibling event. Under :data:`DISCOVERY_TTL` a five-minute monitor learns of
-    it only at the next quarter-hour listing, so for up to fifteen minutes it
-    reads only the events it already knew while the new one is on sale.
-
-    It is bound to one monitor *document* — its ID and its owner — and to the
-    watch that document holds: platform, city, film row, cinema, format and
-    interval. A second monitor with the same film, cinema and format (another
-    account's, or a copy) does not match, and neither does this one if any of
-    those is changed. An entry whose ``monitor_id`` or ``owner_uid`` is empty
-    is not configured and matches nothing: the expedited policy is never
-    applied on a guess.
-    """
-
-    monitor_id: str
-    owner_uid: str
-    platform: str
-    region_slug: str
-    event_code: str
-    venue_code: str
-    fmt: str               # as normalise_format renders it
-    interval_minutes: int
-    #: Bound to the watch itself rather than to one document: any monitor
-    #: holding exactly this platform, city, film row, cinema, format and
-    #: interval. What :func:`expedited_watches` falls back to when no valid
-    #: private configuration names a document (see there).
-    by_content: bool = False
-    #: Other intervals the same watch may hold. The admin-only two-minute
-    #: interval is the same release-day watch checked more often: it keeps
-    #: the expedited discovery (still on its own five-minute clock,
-    #: EXPEDITED_TTL) and the failure/recovery emails.
-    also_intervals: tuple[int, ...] = ()
-
-    @property
-    def configured(self) -> bool:
-        return self.by_content or (bool(self.monitor_id.strip()) and bool(self.owner_uid.strip()))
-
-    def matches(self, monitor: Monitor) -> tuple[bool, list]:
-        """``(is this the monitor, its matching targets)``."""
-        movie = monitor.movie
-        if (not self.configured
-                or (not self.by_content
-                    and (monitor.id != self.monitor_id or monitor.owner_uid != self.owner_uid))
-                or movie.platform != self.platform
-                or (movie.region_slug or "").strip().lower() != self.region_slug
-                or (movie.event_code or "").strip().upper() != self.event_code
-                or monitor.interval_minutes not in (self.interval_minutes, *self.also_intervals)):
-            return False, []
-        targets = [t for t in monitor.targets
-                   if (t.venue_code or "").strip().upper() == self.venue_code
-                   and normalise_format(t.fmt) == self.fmt]
-        return bool(targets), targets
+#: Watches checked this often or more often are told of new events at every
+#: check, not every quarter hour.
+FAST_INTERVAL = timedelta(minutes=5)
+#: How long a *successful* listing is trusted while such a watch is due and
+#: unresolved: its interval less the early-check tolerance
+#: (``MonitorState.is_due`` accepts a check up to ``DUE_TOLERANCE_SECONDS``
+#: early), so a five-minute check that lands 30 s early still re-lists.
+EXPEDITED_TTL = FAST_INTERVAL - timedelta(seconds=DUE_TOLERANCE_SECONDS)
+#: ...and while everything watched has been found: a new version may still
+#: have seats where the known ones are sold out.
+RESOLVED_TTL = timedelta(minutes=30)
+#: A listing waits for the checks that are due when there is not room for
+#: both, but not once the last one is this old.
+RELIST_AT_LATEST = timedelta(hours=1)
 
 
-#: The production watch this exists for (Doomsday release, Dec 2026):
-#: Avengers: Doomsday (English row, ET00439706) in Hyderabad at ALLU Cinemas
-#: (ALUC), Dolby Cinema, every five minutes. Only the *watch* is public; the
-#: document it is bound to — its monitor ID and owner UID — is private and
-#: lives in the worker-only Firestore document :data:`EXPEDITED_CONFIG_DOC`
-#: (see :func:`expedited_watches`). Nothing here names a monitor or a person.
-EXPEDITED_WATCH = ExpeditedWatch(monitor_id="", owner_uid="",
-                                 platform="bookmyshow", region_slug="hyderabad", event_code="ET00439706",
-                                 venue_code="ALUC", fmt=normalise_format("Dolby Cinema"), interval_minutes=5,
-                                 also_intervals=(2,))
-
-#: ``worker_runtime/expedited_discovery``: ``{"monitor_id": "<12 hex>",
-#: "owner_uid": "<Firebase UID>"}`` and nothing else. Denied to every client
-#: by the rules' final ``match /{document=**}``; read only with the worker's
-#: service account. Missing, unreadable or malformed → no watch is expedited.
-EXPEDITED_CONFIG_DOC = "expedited_discovery"
-#: A Firebase UID as this application sees them: letters, digits, ``_`` and
-#: ``-``, 1–128 characters. Matched against the *whole* string
-#: (``fullmatch``): an anchored ``match`` would accept a trailing newline.
-_OWNER_UID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+def is_fast(monitor: Monitor) -> bool:
+    return monitor.interval_minutes <= FAST_INTERVAL.total_seconds() / 60
 
 
-def expedited_watches(loader: Callable[[str], Any] | None = None) -> tuple[ExpeditedWatch, ...]:
-    """The expedited watch: bound to the document the private configuration
-    names, or — when there is no valid configuration — to the watch itself.
-
-    A valid ``{monitor_id, owner_uid}`` document narrows the watch to that
-    one monitor document, as before. Without one — missing (production
-    never had it: the 5-minute re-listing was never on), unreadable or
-    malformed — the watch is bound by content (``by_content``): a monitor
-    holding exactly Avengers: Doomsday's English row in Hyderabad, ALLU
-    Cinemas, Dolby Cinema, every five minutes. That is not a guess: the
-    whole watch must match, and it changes only how often the city listing
-    — one request per city per tick, shared by every monitor in it — is
-    re-read while that target is unresolved. The values are never logged.
-    """
-    try:
-        raw = (loader or _load_worker_doc)(EXPEDITED_CONFIG_DOC)
-    except Exception as exc:  # noqa: BLE001 - an unreadable config never stops a tick
-        print(f"[discover] expedited discovery: its configuration could not be read "
-              f"({type(exc).__name__}); using the watch itself", flush=True)
-        return (replace(EXPEDITED_WATCH, by_content=True),)
-    if raw is None:
-        return (replace(EXPEDITED_WATCH, by_content=True),)
-    if (not isinstance(raw, dict) or set(raw) != {"monitor_id", "owner_uid"}
-            or not is_monitor_id(raw["monitor_id"])
-            or not isinstance(raw["owner_uid"], str) or not _OWNER_UID.fullmatch(raw["owner_uid"])):
-        print("[discover] expedited discovery: its configuration is malformed; using the watch itself",
-              flush=True)
-        return (replace(EXPEDITED_WATCH, by_content=True),)
-    return (replace(EXPEDITED_WATCH, monitor_id=raw["monitor_id"], owner_uid=raw["owner_uid"]),)
-
-
-def is_expedited_watch(monitor: Monitor) -> bool:
-    """Does the monitor hold the expedited watch (by content, whatever
-    document it is)? The ALLU Dolby watch, for ``monitor.failure_alerts``."""
-    return replace(EXPEDITED_WATCH, by_content=True).matches(monitor)[0]
+def is_release_watch(monitor: Monitor) -> bool:
+    """The Doomsday watch at ALLU's Dolby Cinema: its alert address also gets
+    the mails about failed checks and outages (``monitor.failure_alerts``).
+    It has no other privilege."""
+    movie = monitor.movie
+    return (is_fast(monitor) and movie.platform == "bookmyshow"
+            and (movie.region_slug or "").strip().lower() == "hyderabad"
+            and (movie.event_code or "").strip().upper() == "ET00439706"
+            and any((t.venue_code or "").strip().upper() == "ALUC"
+                    and normalise_format(t.fmt) == normalise_format("Dolby Cinema") for t in monitor.targets))
 
 
 def _load_worker_doc(name: str) -> Any:
@@ -227,20 +139,6 @@ def _load_worker_doc(name: str) -> Any:
 
     return load_worker_doc(name)
 
-
-def _signature_matches(monitor: Monitor) -> bool:
-    """Does the monitor hold the expedited watch at all (ignoring which
-    document it is)? Used only to avoid reading the private configuration
-    on ticks where nothing could match it."""
-    probe = replace(EXPEDITED_WATCH, monitor_id=monitor.id, owner_uid=monitor.owner_uid or "-")
-    return probe.matches(monitor)[0]
-
-#: How long a *successful* listing is trusted while an expedited watch is due
-#: and unresolved: its interval less the early-check tolerance
-#: (``MonitorState.is_due`` accepts a check up to ``DUE_TOLERANCE_SECONDS``
-#: early), so a five-minute check that lands 30 s early still re-lists — 4 min
-#: 30 s. Failed listings keep :data:`DISCOVERY_RETRY`.
-EXPEDITED_TTL = timedelta(minutes=5) - timedelta(seconds=DUE_TOLERANCE_SECONDS)
 
 #: A target in one of these states has not found its theatre+format yet — the
 #: only situation a newly created sibling event can change.
@@ -365,7 +263,7 @@ class DiscoveryReport:
         if over:
             text += f" over_limit={over}"
         if self.expedited:
-            text += " expedited=1"
+            text += f" expedited={len(self.expedited)}"
         if self.save_failed:
             text += f" save_failed={len(self.save_failed)}"
         if self.withdrawn:
@@ -390,36 +288,22 @@ def needs_discovery(monitor: Monitor, ms: MonitorState | None) -> str:
     return ""
 
 
-def expedited_reason(monitor: Monitor, ms: MonitorState | None,
-                     watches: tuple[ExpeditedWatch, ...] | None = None) -> str:
-    """Why this monitor's due check calls for :data:`EXPEDITED_TTL` — '' when
-    it does not: it is not the configured expedited watch (``watches``,
-    default :func:`expedited_watches`), or every one of its matching targets
-    has resolved (found its event: bookable, sold out or waiting to open).
-    Its other targets, if any, never qualify it."""
-    for watch in (expedited_watches() if watches is None else watches):
-        matched, targets = watch.matches(monitor)
-        if not matched:
-            continue
-        for target in targets:
-            ts = ms.targets.get(target.key) if ms is not None else None
-            availability = ts.availability if ts is not None else Availability.UNKNOWN
-            if availability in UNRESOLVED:
-                return f"{target.label} is {availability.value} (expedited watch)"
-    return ""
-
-
 def _region_key(monitor: Monitor) -> str:
     return f"{monitor.movie.platform}:{monitor.movie.region_slug}"
 
 
 def last_listed_at(region_key: str, clock: dict[str, Any], *,
-                   own_only: bool = False) -> tuple[datetime | None, bool]:
+                   own_only: bool = False, sure: bool = False) -> tuple[datetime | None, bool]:
     """``(when, ok)`` for the most recent listing of a city, from either the
     worker's own clock or the catalogue sync — whichever is later.
-    ``own_only``: the worker's own listing alone (the expedited watch: a
-    catalogue listing stores no sibling events on monitors, so it must not
-    stand in for the five-minute re-listing)."""
+    ``own_only``: the worker's own listing alone (a fast watch: a catalogue
+    listing stores no sibling events on monitors, so it must not stand in
+    for the five-minute re-listing).
+
+    A sync may have used a list the watches made up to an hour before. Its
+    public record does not say so: that would tell that something is watched.
+    The runner's own copy has the time. Without it ``sure`` takes the oldest
+    it can have been, for an answer that is to be called confirmed."""
     raw = clock.get(region_key)
     raw = raw if isinstance(raw, dict) else {}
     when, ok = parse_iso(raw.get("at")), bool(raw.get("ok", False))
@@ -431,8 +315,11 @@ def last_listed_at(region_key: str, clock: dict[str, Any], *,
     _platform, _, slug = region_key.partition(":")
     sync = catalogue.sync_state(slug, platform=_platform)
     if sync["at"] is not None and not sync["status"].is_failure:
-        if when is None or sync["at"] > when:
-            when, ok = sync["at"], True
+        known = handoff.listing(slug, handoff.KEPT) if _platform == "bookmyshow" else None
+        made = min(known[0], sync["at"]) if known is not None else sync["at"] - (
+            handoff.LISTING_FOR if sure else timedelta(0))
+        if when is None or made > when:
+            when, ok = made, True
     return when, ok
 
 
@@ -608,7 +495,9 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                       persist: "Persist | None" = None,
                       load_pending: Callable[[], dict[str, Any]] | None = None,
                       save_pending: Callable[[dict[str, Any]], None] | None = None,
-                      decide: Callable[[datetime], datetime] | None = None) -> DiscoveryReport:
+                      decide: Callable[[datetime], datetime] | None = None,
+                      room: Callable[[], bool] = lambda: True,
+                      every: Callable[[], timedelta] = lambda: timedelta(0)) -> DiscoveryReport:
     """Re-list each city a due, unresolved monitor is watching, and store any
     sibling events the listing names that the monitors don't know yet.
 
@@ -617,6 +506,9 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
     has elapsed (default: all of ``due``). Only a naturally due watch earns
     :data:`EXPEDITED_TTL` — a forced "Check now" a few seconds early still
     checks, and still discovers on the ordinary policy, but never shortens it.
+    ``room()``: is there a request for a listing beside the checks due now?
+    ``every()``: with many films, how long a listing is trusted at least
+    (``monitor.reads.list_every``).
 
     New siblings are stored on *every* running monitor of that movie — the
     listing is shared — with :func:`monitor.state.update_monitor_variants`,
@@ -710,26 +602,23 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             pending_dirty = True
 
     # 2 · Which cities need a fresh listing, and the first reason why. A city
-    # is judged by EXPEDITED_TTL only while an expedited watch in it is
-    # naturally due *and* unresolved this tick; any other reason keeps
-    # DISCOVERY_TTL.
+    # is judged by EXPEDITED_TTL only while a fast watch in it is naturally due
+    # *and* unresolved this tick; any other reason keeps DISCOVERY_TTL.
     reasons: dict[str, str] = {}
-    expedite: dict[str, str] = {}
-    # The private configuration is read only on a tick where a naturally due,
-    # unresolved monitor holds the expedited watch at all.
-    candidates = [m for m in due if m.id in natural and m.id not in report.withdrawn
-                  and _signature_matches(m) and needs_discovery(m, state.get(m.id))]
-    watches = expedited_watches() if candidates else ()
+    fast: dict[str, str] = {}
+    unresolved: set[str] = set()
     for monitor in due:
         if monitor.id in report.withdrawn or not is_enabled(monitor.movie.platform):
             continue                       # a disabled platform is never read, not even listed
-        ms = state.get(monitor.id)
-        why = needs_discovery(monitor, ms)
+        why = needs_discovery(monitor, state.get(monitor.id))
         if why:
             reasons.setdefault(_region_key(monitor), f"{monitor.movie.title}: {why}")
-        fast = expedited_reason(monitor, ms, watches) if monitor.id in natural else ""
-        if fast:
-            expedite.setdefault(_region_key(monitor), f"{monitor.movie.title}: {fast}")
+            unresolved.add(_region_key(monitor))
+            if is_fast(monitor) and monitor.id in natural:
+                fast.setdefault(_region_key(monitor), f"{monitor.movie.title}: {why}")
+        elif monitor.movie.platform == "bookmyshow":
+            # Found, but BookMyShow may open one more version all the same.
+            reasons.setdefault(_region_key(monitor), f"{monitor.movie.title}: other versions may have opened")
         # A durable recovery mark enqueues its city on its own: the events
         # its last listing named were never stored, and a watch that resolved
         # from the events it already knows is no reason to forget them.
@@ -738,15 +627,20 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                                f"{monitor.movie.title}: events from an earlier listing are still to be stored")
 
     dirty = False
+    pace = every() if reasons else timedelta(0)
     #: cities whose listing's events were not all stored this tick
     unstored: set[str] = set()
     for region_key, why in reasons.items():
         platform, _, slug = region_key.partition(":")
         ttl = DISCOVERY_TTL
-        if region_key in expedite:
-            ttl, why = EXPEDITED_TTL, expedite[region_key]
+        if region_key in fast:
+            ttl, why = EXPEDITED_TTL, fast[region_key]
             report.expedited.append(slug)
-        fresh, age = is_fresh(region_key, clock, at, ttl=ttl, own_only=region_key in expedite)
+        if platform == "bookmyshow":
+            ttl = max(ttl, pace)
+            if region_key not in unresolved and not _relist_marked(region_key, clock):
+                ttl = max(ttl, RESOLVED_TTL)
+        fresh, age = is_fresh(region_key, clock, at, ttl=ttl, own_only=region_key in fast)
         if fresh and not pending_known and not age.startswith("last attempt failed"):
             fresh, age = False, f"{age}; re-listing anyway: pending work is unreadable"
         if fresh:
@@ -762,21 +656,29 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
 
             held = ratelimit.current_hold(at)
             if held is not None:
-                report.skipped.append(f"{slug} (BookMyShow held until {to_iso(held[0])})")
-                print(f"[discover] {slug}: BookMyShow held until {to_iso(held[0])} ({held[1]}); "
-                      "not re-listing")
+                text = held_text(*held, to_iso)
+                report.skipped.append(f"{slug} (BookMyShow held {text})")
+                print(f"[discover] {slug}: BookMyShow held {text}; not re-listing")
+                continue
+            last = last_listed_at(region_key, clock)[0]
+            if last is not None and at - last < min(RELIST_AT_LATEST, max(ttl * 1.5, DISCOVERY_TTL)) and not room():
+                report.skipped.append(f"{slug} (the checks due now come first)")
+                print(f"[discover] {slug}: {age}; not re-listing: the checks due now need the requests there are")
                 continue
         watched = [m for m in running.values()
                    if _region_key(m) == region_key and m.id not in report.withdrawn]
         titles = sorted({m.movie.title for m in watched})
         print(f"[discover] {slug}: re-listing the city for {len(watched)} monitor(s) on "
               f"{len(titles)} movie(s) — {why}; {age}")
-        from monitor import allowance
         from platforms.base import PlatformRateLimited
 
         try:
-            with allowance.uncounted():
-                listed = provider_for(platform).list_movies(slug)
+            # The sync may just have listed it. Half the time this watch allows:
+            # its age is counted from now on.
+            known = handoff.listing(slug, ttl / 2) if platform == "bookmyshow" else None
+            if known is not None:
+                metrics.add("reused_listing")
+            listed = known[1] if known is not None else provider_for(platform).list_movies(slug)
         except PlatformRateLimited as exc:
             if exc.refused:
                 # Held by the gate before anything was sent: not an attempt.
@@ -792,8 +694,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             continue
         except PlatformBlocked as exc:
             report.failed.append(f"{slug}: {exc}")
-            print(f"[discover] {slug}: listing refused ({exc}) — keeping known siblings, "
-                  f"retry in {int(DISCOVERY_RETRY.total_seconds() // 60)} min")
+            print(f"[discover] {slug}: listing refused ({exc}) — keeping known siblings; "
+                  "not asked again until the owner allows it")
             clock[region_key] = _carry_relist(clock, region_key,
                                               {"at": to_iso(at), "ok": False, "message": str(exc)[:300]})
             dirty = True
@@ -816,6 +718,9 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
 
         report.listed.append(slug)
         print(f"[discover] {slug}: {len(listed)} movie(s) listed")
+        if platform == "bookmyshow" and known is None:
+            # The sync starts with this very list: it need not ask again.
+            handoff.keep_listing(slug, listed, getattr(provider_for(platform), "base_dimensions", None), now_ist())
 
         stored_all = True
         for monitor in watched:
@@ -840,7 +745,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
         # already stale, or this listing would not have been made — so a
         # lost pending record still leads to a fresh listing.
         if stored_all:
-            clock[region_key] = {"at": to_iso(at), "ok": True, "message": "", "movies": len(listed)}
+            clock[region_key] = {"at": to_iso(known[0] if known is not None else at), "ok": True, "message": "",
+                                 "movies": len(listed)}
             _RELIST.discard(region_key)
             dirty = True
         else:
@@ -1090,17 +996,14 @@ def _store_siblings(monitor: Monitor, family: list[tuple[str, str]], new: list[t
 __all__ = [
     "DISCOVERY_RETRY",
     "DISCOVERY_TTL",
-    "EXPEDITED_CONFIG_DOC",
+    "FAST_INTERVAL",
     "EXPEDITED_TTL",
-    "is_expedited_watch",
-    "EXPEDITED_WATCH",
     "DiscoveryReport",
-    "ExpeditedWatch",
     "PENDING_KEY",
     "UNRESOLVED",
     "discover_siblings",
-    "expedited_reason",
-    "expedited_watches",
+    "is_fast",
+    "is_release_watch",
     "pin_stored_identity",
     "still_the_watch",
     "watch_identity",

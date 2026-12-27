@@ -37,6 +37,13 @@ SLOT_HOURS = tuple(range(1, 24, 2))      # twelve two-hour slots: 01, 03, … 23
 MIN_GAP = timedelta(minutes=45)
 
 
+#: ...but a sync that merely found no more room beside the running monitors
+#: goes on in the next worker run. A run is 50 minutes and a sync may take 20
+#: of them: with the gap above every third run had none, and those are the
+#: times the catalogue needs it most. The request limits hold all the same.
+UNFINISHED_GAP = timedelta(minutes=25)
+
+
 #: Statuses of an attempt that read nothing: it does not complete its slot.
 FAILED = frozenset({"ERROR", "BLOCKED"})
 #: monitor.catalogue.RATE_LIMIT_COOLDOWN: after BookMyShow refused a sync,
@@ -82,6 +89,17 @@ def sync_times(path: Path) -> tuple[datetime | None, datetime | None]:
     return (max(done) if done else None), (max(tried) if tried else None)
 
 
+def _ran_out_of_room(path: Path) -> bool:
+    """Did every city's newest attempt read what it could and end for want of
+    room (``outcome_why``), not because BookMyShow failed or refused?"""
+    try:
+        records = (json.loads(path.read_text(encoding="utf-8")).get("sync") or {}).values()
+        return any(r.get("outcome_why") == "no room" for r in records) and all(
+            completed(r) or r.get("outcome_why") == "no room" for r in records)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def cooldown_until(path: Path) -> datetime | None:
     """The end of the latest catalogue cooldown after a BookMyShow refusal
     (``sync.<city>.rate_limited_at`` + RATE_LIMIT_COOLDOWN), or None."""
@@ -123,8 +141,9 @@ def is_due(path: Path, event: str, now: datetime | None = None) -> tuple[bool, s
     if done is not None and done >= start:
         return False, (f"last sync {now - done} ago, inside the slot that began {start:%H:%M}Z; "
                        "this slot is already synced")
-    if tried is not None and now - tried < MIN_GAP:
-        return False, f"last attempt only {now - tried} ago (< {MIN_GAP}); not reading BookMyShow again yet"
+    gap = UNFINISHED_GAP if done is not None and _ran_out_of_room(path) else MIN_GAP
+    if tried is not None and now - tried < gap:
+        return False, f"last attempt only {now - tried} ago (< {gap}); not reading BookMyShow again yet"
     cooled = cooldown_until(path)
     if cooled is not None and now < cooled:
         return False, (f"BookMyShow refused a sync; its cooldown runs to {cooled.astimezone(timezone.utc):%H:%M}Z, "

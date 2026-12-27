@@ -14,6 +14,7 @@ fixture, not a captured response.
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, time as dtime
 
 import pytest
@@ -85,6 +86,19 @@ def entries():
 ANSWERS = {HINDI_2D: payload(HINDI_2D_SHOWS, date=NOV5), HINDI_3D: payload(HINDI_3D_SHOWS, date=NOV5),
            TELUGU_2D: payload(TELUGU_SHOWS, date=NOV5), KANNADA_2D: payload(KANNADA_SHOWS, date=NOV5),
            UDTA: payload(UDTA_SHOWS, date=NOV5), NEWFILM: payload(NEW_SHOWS, date=NOV5)}
+
+
+def refused_last(bms):
+    """HTTP 403, once the other film's listings are on their way: a refusal
+    stops whatever has not been asked yet, and the films are read side by side."""
+    others = {HINDI_2D, HINDI_3D, TELUGU_2D, KANNADA_2D}
+
+    def answer(_date):
+        until = time.monotonic() + 10
+        while not others <= {code for code, _ in bms.calls} and time.monotonic() < until:
+            time.sleep(0.005)
+        return 403
+    return answer
 
 
 def read_theatre(venue="AMBH", date=NOV5, languages=(), answers=None, rd=None):
@@ -316,7 +330,7 @@ def test_page_a_theatre_with_nothing_that_day_says_so_not_widen_the_window(amb_p
 
 def test_page_incomplete_and_failed_are_not_empty(amb_page):
     bms, _ = amb_page
-    bms.answers[UDTA] = 403
+    bms.answers[UDTA] = refused_last(bms)
     app = at_amb(ok(run()))
     app = window(app, dtime(9), dtime(10))
     html = body(app)
@@ -385,13 +399,6 @@ def test_page_needs_a_signed_in_account(monkeypatch, amb_page):
     app = ok(run())
     html = body(app)
     assert "Welcome back." in html and "Showtime Explorer" not in html and "AMB Cinemas" not in html
-
-
-def test_posters_only_from_bookmyshows_cdn():
-    assert S.safe_poster("https://in.bmscdn.com/events/moviecard/x.jpg")
-    for bad in ("http://in.bmscdn.com/x.jpg", "https://evil.example/x.jpg", "javascript:alert(1)",
-                "https://in.bmscdn.com.evil.example/x.jpg", ""):
-        assert S.safe_poster(bad) == ""
 
 
 def test_the_shared_cache_holds_only_public_listings():

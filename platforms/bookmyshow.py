@@ -47,10 +47,8 @@ from dataclasses import dataclass, replace
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
-import requests
-
 from config.timezone import now_ist
-from platforms.http import REQUEST_ERRORS, build_session, transport_name
+from platforms.http import REQUEST_ERRORS, USER_AGENT, build_session
 from monitor.models import (
     Availability,
     MovieRef,
@@ -63,7 +61,8 @@ from monitor.models import (
     merge_categories,
 )
 from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound, PlatformRateLimited
-from platforms.request_gate import PLATFORM as _GATED, report_429, request_gate
+from platforms import answers
+from platforms.request_gate import NOT_DATA, PLATFORM as _GATED, WAIT_503, parse_retry_after, report_429, request_gate
 
 API_URL = "https://in.bookmyshow.com/api/movies-data/v4/showtimes-by-event/primary-dynamic"
 #: The error of a request BookMyShow answered with HTTP 429. One attempt: a
@@ -71,6 +70,8 @@ API_URL = "https://in.bookmyshow.com/api/movies-data/v4/showtimes-by-event/prima
 RATE_LIMITED_TEXT = "BookMyShow rate-limited the request (HTTP 429 (rate limited))."
 #: A request of a read that was not sent because an earlier one met HTTP 429.
 NOT_REQUESTED_TEXT = "Not requested: BookMyShow rate-limited an earlier request of this read (HTTP 429)."
+#: The same after a refusal (``platforms.answers``).
+REFUSED_TEXT = "Not requested: BookMyShow refused an earlier request of this read."
 SITE = "https://in.bookmyshow.com"
 
 #: City -> (regionCode, regionSlug, latitude, longitude, geohash).
@@ -574,9 +575,7 @@ class BookMyShowProvider:
     name = "BookMyShow"
 
     def __init__(self, session=None, sleeper=time.sleep) -> None:
-        # Default to the TLS-impersonating client; BookMyShow refuses plain
-        # `requests` outright (platforms/http.py documents the evidence).
-        self._session = session if session is not None else build_session(sleeper)
+        self._session = session if session is not None else build_session()
         self._sleep = sleeper
         #: Each listed row's own dimension ("2D", "3D"…) as the city listing
         #: gave it, by event code. Filled by the QUICKBOOK strategy, read by
@@ -585,102 +584,91 @@ class BookMyShowProvider:
         #: screen. Nothing else reads it; ``MovieRef`` is unchanged.
         self.base_dimensions: dict[str, str] = {}
 
-    @property
-    def transport(self) -> str:
-        return transport_name(self._session)
-
     # ── HTTP ─────────────────────────────────────────────────────────────
-    def _headers(self, region_code: str, region_slug: str, lat: str, lon: str, geohash: str,
-                 event_code: str) -> dict[str, str]:
-        return {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
-            ),
-            "Accept": "application/json, text/plain, */*",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Referer": f"{SITE}/movies/{region_slug}/buytickets/{event_code}/",
-            "Origin": SITE,
-            "sec-ch-ua": '"Chromium";v="140", "Not:A-Brand";v="99"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
-            "x-app-code": "WEB",
-            "x-region-code": region_code,
-            "x-region-slug": region_slug,
-            "x-geohash": geohash,
-            "x-latitude": lat,
-            "x-longitude": lon,
-            "x-location-selection": "manual",
-            "x-lsid": "",
-        }
-
-    def _browse_headers(self, region: tuple[str, str, str, str, str], *,
-                        accept: str = "application/json, text/plain, */*") -> dict[str, str]:
-        """Headers for city-wide browsing, where there is no event yet."""
+    def _headers(self, region: tuple[str, str, str, str, str], *,
+                 accept: str = "application/json, text/plain, */*") -> dict[str, str]:
+        """What is asked for and for which city; nothing that poses as a browser."""
         region_code, region_slug, lat, lon, geohash = region
         return {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": USER_AGENT,
             "Accept": accept,
             "Accept-Language": "en-US,en;q=0.9",
-            "Referer": f"{SITE}{BROWSE_PATH.format(slug=region_slug)}",
-            "sec-ch-ua": '"Chromium";v="140", "Not:A-Brand";v="99"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
-            "x-app-code": "WEB",
             "x-region-code": region_code,
             "x-region-slug": region_slug,
             "x-geohash": geohash,
             "x-latitude": lat,
             "x-longitude": lon,
             "x-location-selection": "manual",
-            # The legacy endpoints key the city off this cookie rather than a header.
-            "Cookie": f"Rgn=Code%3D{region_code}; bmsId=; _region_slug={region_slug}",
+            # The city listing takes the city from this cookie.
+            "Cookie": f"Rgn=Code%3D{region_code}",
         }
 
     def _raw_get(self, url: str, headers: dict[str, str], params: dict[str, str] | None = None):
-        """A single unretried request. Returns the response or raises.
-
-        Used by the catalogue strategies, which each get one shot: when one
-        approach is refused we want to fall through to the next rather than
-        spend three retries proving the same block.
-        """
+        """A single unretried request, for the city listing. Returns the response or raises."""
         return self._send(url, headers, params or {})
 
     def _send(self, url: str, headers: dict[str, str], params: dict[str, str]):
         """Every BookMyShow request goes through here, and through the
         process's request gate (``platforms.request_gate``).
 
-        The request itself — URL, headers, parameters, timeout — and what a
-        non-429 response does are unchanged. Two things are added: the gate
-        may hold the request (``PlatformRateLimited``, ``refused=True``:
-        nothing is sent), and an HTTP 429 is reported to the gate with the
-        server's ``Retry-After`` and the moment it arrived, then raised at
-        once — never retried, never followed by another request of the read.
+        The gate may hold the request (``PlatformRateLimited``,
+        ``refused=True``: nothing is sent). An HTTP 429 is reported to it
+        with the server's ``Retry-After`` and the moment it arrived, then
+        raised at once — never retried, never followed by another request of
+        the read. A refusal (``platforms.answers.refusal``: HTTP 401 or 403,
+        or a bot check under any status) is taken at its word: every process
+        stops asking until the owner allows it again
+        (``platforms.access.RESUME_REFUSALS_UNTIL``).
+
+        ``before_request`` leaves a record that this request is under way.
+        ``finished`` closes it. A process that dies in between leaves it
+        open, and then nobody asks until the owner has looked (``SharedGate``).
+        So only what is known closes it: an answer, or that none came.
         """
         gate = request_gate()
         gate.before_request(_GATED)
-        resp = self._session.get(url, headers=headers, params=params, timeout=TIMEOUT)
+        try:
+            resp = self._session.get(url, headers=headers, params=params, timeout=TIMEOUT)
+        except REQUEST_ERRORS:
+            gate.finished(_GATED)
+            raise
         status = getattr(resp, "status_code", None)
         if status == 429:
             # Recorded, then raised — always, whatever the header holds.
             report_429(gate, resp, where=url.rsplit("/", 1)[-1][:40])
+        text = getattr(resp, "text", "") or ""
+
+        def stop(where: str) -> None:
+            at = gate.now()
+            asked = parse_retry_after((getattr(resp, "headers", None) or {}).get("Retry-After"), now=at)
+            gate.rate_limited(_GATED, at=at, retry_after=asked, where=where)
+
+        if refused := answers.refusal(resp, text):
+            stop(refused)
+            raise PlatformBlocked(f"BookMyShow refused the request ({refused.removesuffix(', refused by BookMyShow')}). "
+                                  "This is not a 'no tickets' answer.")
+        if answers.asked_to_wait(resp):
+            stop(WAIT_503)
+            raise PlatformRateLimited("BookMyShow asked TicketRadar to wait (HTTP 503 with Retry-After).",
+                                      at=gate.now())
+        if "json" in headers.get("Accept", "json") and (got := answers.not_data(resp, text)):
+            stop(f"{NOT_DATA} ({got})")
+            raise PlatformError(f"BookMyShow answered with {got} instead of data (HTTP {status}). "
+                                "This is not a 'no tickets' answer.")
         if status == 200:
             gate.answered(_GATED)
+        gate.finished(_GATED)
         return resp
 
     def _get(self, event_code: str, date_code: str, region: tuple[str, str, str, str, str]) -> dict[str, Any]:
         """One API read, with bounded retries.
 
         Retries only what retrying can fix: timeouts, connection resets and
-        5xx. A 403 is a bot-check — hammering it is both useless and rude,
-        so it fails immediately as :class:`PlatformBlocked`. A 429 is never
-        retried: :meth:`_send` raises :class:`PlatformRateLimited` at once.
+        5xx. A refusal, a 429 and a request to wait are never retried:
+        :meth:`_send` raises at once.
         """
         region_code, region_slug, lat, lon, geohash = region
-        headers = self._headers(region_code, region_slug, lat, lon, geohash, event_code)
+        headers = self._headers(region)
         params = {
             "eventCode": event_code,
             "dateCode": date_code or "",
@@ -715,11 +703,6 @@ class BookMyShowProvider:
                     validate_showtimes_payload(payload, event_code)
                     return payload
 
-                if resp.status_code in (401, 403):
-                    raise PlatformBlocked(
-                        f"BookMyShow refused the request (HTTP {resp.status_code}). "
-                        "This is a bot check, not a 'no tickets' answer."
-                    )
                 if resp.status_code == 404:
                     raise PlatformNotFound(f"BookMyShow has no listing for {event_code} (HTTP 404).")
                 if 500 <= resp.status_code < 600:
@@ -736,17 +719,9 @@ class BookMyShowProvider:
 
     # ── City catalogue ───────────────────────────────────────────────────
     #
-    # BookMyShow has no public "what's showing in this city" API. Several
-    # internal ones are known to exist, they are not documented, and which of
-    # them answers depends on the caller's network and the day. Rather than
-    # betting the feature on one guess, we try a chain of approaches and use
-    # the first that returns real data; `probe_listing` reports what every
-    # single one did, which is how the working strategy was established from
-    # a CI runner (see README §Catalogue).
-    #
-    # The chain deliberately ends with an HTML strategy: parsing the page a
-    # browser loads is the slowest and ugliest option, but it is the one that
-    # cannot be turned off without also breaking the website.
+    # BookMyShow has no public "what's showing in this city" API. `list_movies`
+    # asks for its internal listing, and for another form of it only when one
+    # answered with nothing usable (a changed format), never after a refusal.
 
     def listing_strategies(self):
         """(name, callable) pairs returning ListingResult, best-evidenced first.
@@ -778,8 +753,8 @@ class BookMyShowProvider:
         for name, strategy in self.listing_strategies():
             try:
                 result = strategy(region)
-            except PlatformRateLimited:
-                raise          # 429 (or held by the gate): no other strategy is tried
+            except (PlatformRateLimited, PlatformBlocked):
+                raise          # 429, held by the gate, or refused: no other way in is tried
             except PlatformError as exc:
                 failures.append(f"{name}: {exc}")
                 continue
@@ -796,9 +771,7 @@ class BookMyShowProvider:
                 return result.movies
             failures.append(f"{name}: returned nothing")
 
-        blocked = any("refused" in f or "403" in f for f in failures)
-        message = "Could not read the BookMyShow city listing — " + "; ".join(failures)
-        raise (PlatformBlocked if blocked else PlatformError)(message)
+        raise PlatformError("Could not read the BookMyShow city listing — " + "; ".join(failures))
 
     def probe_listing(self, region_slug: str = DEFAULT_CITY) -> list[dict[str, Any]]:
         """Run every strategy and report what each did. Diagnostics only."""
@@ -820,22 +793,20 @@ class BookMyShowProvider:
             report.append(entry)
         return report
 
-    def _check_listing_response(self, resp, name: str) -> None:
-        if resp.status_code == 200:
-            return
-        if resp.status_code in (401, 403):
-            raise PlatformBlocked(f"refused (HTTP {resp.status_code})")
-        raise PlatformError(f"HTTP {resp.status_code}")
+    @staticmethod
+    def _check_listing_response(resp) -> None:
+        if resp.status_code != 200:
+            raise PlatformError(f"HTTP {resp.status_code}")
 
     def _listing_explore_api(self, region: tuple[str, str, str, str, str]) -> ListingResult:
         """The JSON the browse page's own client calls."""
         region_code, region_slug, *_ = region
         url = f"{SITE}/api/explore/v1/discover/movies-{region_slug}"
         try:
-            resp = self._raw_get(url, self._browse_headers(region), {"regionCode": region_code})
+            resp = self._raw_get(url, self._headers(region), {"regionCode": region_code})
         except REQUEST_ERRORS as exc:
             raise PlatformError(f"{type(exc).__name__}") from None
-        self._check_listing_response(resp, "explore-api")
+        self._check_listing_response(resp)
         try:
             payload = resp.json()
         except ValueError:
@@ -862,8 +833,7 @@ class BookMyShowProvider:
         "Kantara (Hindi)" end up as separate, separately-watchable rows.
         """
         region_code, region_slug, *_ = region
-        headers = self._browse_headers(region)
-        headers["Cookie"] = f"Rgn=Code%3D{region_code}"
+        headers = self._headers(region)
         try:
             resp = self._raw_get(
                 f"{SITE}/serv/getData",
@@ -872,7 +842,7 @@ class BookMyShowProvider:
             )
         except REQUEST_ERRORS as exc:
             raise PlatformError(f"{type(exc).__name__}") from None
-        self._check_listing_response(resp, "quickbook")
+        self._check_listing_response(resp)
         try:
             payload = resp.json()
         except ValueError:
@@ -940,14 +910,14 @@ class BookMyShowProvider:
         """
         _, region_slug, *_ = region
         url = f"{SITE}{BROWSE_PATH.format(slug=region_slug)}"
-        headers = self._browse_headers(
+        headers = self._headers(
             region, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         )
         try:
             resp = self._raw_get(url, headers)
         except REQUEST_ERRORS as exc:
             raise PlatformError(f"{type(exc).__name__}") from None
-        self._check_listing_response(resp, "browse-html")
+        self._check_listing_response(resp)
 
         html = resp.text or ""
         for payload in _embedded_json(html):
@@ -1050,7 +1020,45 @@ class BookMyShowProvider:
         movie = self._movie_ref(payload, parsed, region, source_url=url.strip())
         return self._snapshot(payload, movie)
 
-    def fetch(self, movie: MovieRef, date_codes: list[str] | None = None) -> Snapshot:
+    #: The answers of the worker's present tick (``monitor.handoff.Tick``); None elsewhere.
+    tick: Any = None
+
+    def _answer(self, event_code: str, date_code: str, region: tuple[str, str, str, str, str]) -> dict[str, Any]:
+        """This tick's own answer to the same question, or BookMyShow's."""
+        held = self.tick.get(region[1], event_code, date_code) if self.tick is not None else None
+        if held is not None:
+            return held
+        payload = self._get(event_code, date_code, region)
+        if self.tick is not None:
+            on_sale, closed = self._parse_dates(payload.get("data") or {})
+            self.tick.put(region[1], event_code, date_code, payload,
+                          frozenset(on_sale) if on_sale or closed else None)
+        return payload
+
+    def answers_for(self, payload: dict[str, Any], asked: str) -> str:
+        """The date an answer is for. Asked for one that is not on sale,
+        BookMyShow answers for another and marks that one in its list."""
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        on_sale, closed = self._parse_dates(data)
+        if not asked or asked in on_sale or not (on_sale or closed):
+            return asked
+        marked = self._answered_date(data)
+        return marked if marked in on_sale else asked
+
+    def read_kept(self, payload: dict[str, Any], movie: MovieRef, at: Any) -> Snapshot:
+        """An answer that was kept (``monitor.handoff``), read as :meth:`fetch`
+        reads one for this event alone, as old as it is."""
+        validate_showtimes_payload(payload, movie.event_code)
+        return replace(self._snapshot(payload, movie), fetched_at=at)
+
+    def fetch(self, movie: MovieRef, date_codes: list[str] | None = None, *,
+              skip: frozenset[tuple[str, str]] = frozenset(),
+              last: frozenset[tuple[str, str]] = frozenset()) -> Snapshot:
+        """``skip``: ``(event, date)`` not to ask (``monitor.reads.choose``).
+        ``last``: those to ask after an event's other dates, whose answers
+        will most likely do for them (``monitor.handoff.Tick``). For a watch
+        (:attr:`tick`) the siblings are asked although the first event did not
+        answer: it may need only one of them."""
         region = region_for(movie.region_slug)
         wanted = [c for c in (date_codes or []) if c] or [""]
 
@@ -1064,23 +1072,29 @@ class BookMyShowProvider:
         #: would have carried are missing from this snapshot, and the checker
         #: must know that before it reads "not listed" out of what is left.
         failures: list[ReadFailure] = []
+        missing: list[str] = []
+        unsettled: list[ReadFailure] = []
+        shut: list[tuple[str, str]] = []
         named = False
-        #: The first HTTP 429 of this read: nothing more is requested after it.
+        #: The first HTTP 429 or refusal of this read: nothing more is requested after it.
         #: Every request it leaves unsent is a failure of the read, so the
         #: snapshot can never pass for a complete answer.
-        limited: PlatformRateLimited | None = None
+        limited: PlatformRateLimited | PlatformBlocked | None = None
 
-        for idx, date_code in enumerate(wanted):
+        def in_turn(code: str) -> list[str]:
+            return sorted((d for d in wanted if (code, d) not in skip), key=lambda d: (code, d) in last)
+        own = in_turn(movie.event_code)
+        for idx, date_code in enumerate(own):
             if limited is not None:
-                failures.append(self._not_requested(movie.event_code, date_code))
+                failures.append(self._not_requested(movie.event_code, date_code, limited))
                 continue
             if idx:  # be a polite client when sweeping several dates
                 self._sleep(1.0)
             try:
-                payload = self._get(movie.event_code, date_code, region)
-            except PlatformRateLimited as exc:
-                if exc.refused or not named:
-                    raise            # held by the gate, or nothing answered yet: the read is the 429
+                payload = self._answer(movie.event_code, date_code, region)
+            except (PlatformRateLimited, PlatformBlocked) as exc:
+                if not named or getattr(exc, "refused", False):
+                    raise            # held by the gate, or nothing answered yet: the read is the 429 or refusal
                 limited = exc
                 errors.append(exc)
                 failures.append(self._failure(movie.event_code, date_code, exc))
@@ -1103,13 +1117,17 @@ class BookMyShowProvider:
                     variants=movie.variants,
                 )
             snap = self._snapshot(payload, resolved)
+            unsettled += self._unsettled(movie.event_code, date_code, snap)
+            shut += self._shut(movie.event_code, date_code, snap)
             for v in snap.venues:
                 venues.setdefault(v.code, v)
             showtimes.extend(snap.showtimes)
             bookable.extend(snap.bookable_dates)
             closed.extend(snap.closed_dates)
 
-        if errors and not showtimes and len(errors) == len(wanted):
+        go_on = self.tick is not None and bool(movie.variant_codes) and limited is None and not any(
+            isinstance(e, PlatformNotFound) for e in errors)
+        if errors and not showtimes and len(errors) == len(own) and not go_on:
             # Every date failed — we learned nothing. Say so, as what it was:
             # a refusal stays a refusal (``PlatformBlocked``).
             raise errors[0]
@@ -1120,43 +1138,56 @@ class BookMyShowProvider:
         # film. Best-effort per sibling: a refused 4DX event must not lose the
         # 2D answer we already have, and the checker treats what is returned
         # as the truth for the venues it contains.
+        silent = int(bool(errors) and len(errors) == len(own))        # events in a row that did not answer
         for code in resolved.variant_codes:
+            before = len(failures)
             sibling = replace(resolved, event_code=code, variants=(),
                               source_url=self._sibling_url(resolved, code))
             fallback = dict(resolved.variants).get(code, "")
-            for date_code in wanted:
+            for date_code in in_turn(code):
                 if limited is not None:
-                    failures.append(self._not_requested(code, date_code, label=fallback))
+                    failures.append(self._not_requested(code, date_code, limited, label=fallback))
+                    continue
+                if self.tick is not None and silent >= 2:
+                    # Nobody answers: the rest is asked at another check.
+                    failures.append(ReadFailure(event_code=code, date_code=date_code or "", label=fallback,
+                                                message="not asked: BookMyShow did not answer for two versions in a row"))
                     continue
                 self._sleep(1.0)
                 try:
-                    payload = self._get(code, date_code, region)
+                    payload = self._answer(code, date_code, region)
                     snap = self._snapshot(payload, sibling, default_format=fallback)
-                except PlatformRateLimited as exc:
-                    if exc.refused:
+                except (PlatformRateLimited, PlatformBlocked) as exc:
+                    if getattr(exc, "refused", False):
                         raise        # the gate holds the rest: the read is not complete
                     limited = exc
                     failures.append(self._failure(code, date_code, exc, label=fallback))
                     continue
                 except PlatformNotFound:
-                    # The one failure that is an answer: an event BookMyShow
-                    # no longer has holds no shows. The read stays complete.
-                    print(f"[bookmyshow] sibling event {code} no longer exists (HTTP 404); "
-                          "it holds no shows", flush=True)
+                    # An answer of a kind: an event BookMyShow does not have
+                    # holds no shows. Once may be a slip (``reads.learn``).
+                    print(f"[bookmyshow] sibling event {code} was not found (HTTP 404)", flush=True)
+                    missing.append(code)
                     continue
                 except PlatformError as exc:
                     failures.append(self._failure(code, date_code, exc, label=fallback))
                     continue
+                unsettled += self._unsettled(code, date_code, snap, label=fallback)
+                shut += self._shut(code, date_code, snap)
                 for v in snap.venues:
                     venues.setdefault(v.code, v)
                 showtimes.extend(snap.showtimes)
                 bookable.extend(snap.bookable_dates)
                 closed.extend(snap.closed_dates)
+            silent = silent + 1 if len(failures) > before else 0
+
+        if errors and not any((showtimes, venues, bookable, closed, shut, missing)):
+            raise errors[0]              # nobody answered
 
         for failure in failures:
             print(f"[bookmyshow] partial read: {failure.where}"
                   f"{f' ({failure.label})' if failure.label else ''} did not answer — "
-                  f"{'refused (bot check)' if failure.blocked else failure.message[:120]}", flush=True)
+                  f"{'refused' if failure.blocked else failure.message[:120]}", flush=True)
 
         return Snapshot(
             movie=resolved,
@@ -1166,7 +1197,27 @@ class BookMyShowProvider:
             closed_dates=[d for d in dedupe(closed) if d not in set(bookable)],
             fetched_at=now_ist(),
             failures=failures,
+            missing=dedupe(missing),
+            unsettled=unsettled,
+            not_on_sale=shut,
         )
+
+    @staticmethod
+    def _shut(event_code: str, date_code: str, snap: Snapshot) -> list[tuple[str, str]]:
+        from monitor.refresh import NOT_ON_SALE, verdict
+
+        return [(event_code, date_code)] if date_code and verdict(snap, date_code) == NOT_ON_SALE else []
+
+    @staticmethod
+    def _unsettled(event_code: str, date_code: str, snap: Snapshot, *, label: str = "") -> list[ReadFailure]:
+        """The request as one that did not answer, when it says nothing about
+        the date asked. (The catalogue decides that for itself.)"""
+        from monitor.refresh import NOTHING, OTHER_DAY, verdict
+
+        said = verdict(snap, date_code) if date_code else NOTHING if not (
+            snap.showtimes or snap.venues or snap.bookable_dates or snap.closed_dates) else ""
+        why = {OTHER_DAY: "answered with another day's shows", NOTHING: "answered with neither shows nor dates"}.get(said)
+        return [ReadFailure(event_code=event_code, date_code=date_code, message=why, label=label)] if why else []
 
     @staticmethod
     def _failure(event_code: str, date_code: str, exc: PlatformError, *, label: str = "") -> ReadFailure:
@@ -1174,10 +1225,11 @@ class BookMyShowProvider:
                            blocked=isinstance(exc, PlatformBlocked), label=label)
 
     @staticmethod
-    def _not_requested(event_code: str, date_code: str, *, label: str = "") -> ReadFailure:
-        """A request of the read left unsent after an earlier HTTP 429."""
-        return ReadFailure(event_code=event_code, date_code=date_code or "", message=NOT_REQUESTED_TEXT,
-                           label=label)
+    def _not_requested(event_code: str, date_code: str, after: PlatformError, *, label: str = "") -> ReadFailure:
+        """A request of the read left unsent after an earlier HTTP 429 or refusal."""
+        refused = isinstance(after, PlatformBlocked)
+        return ReadFailure(event_code=event_code, date_code=date_code or "", label=label, blocked=refused,
+                           message=REFUSED_TEXT if refused else NOT_REQUESTED_TEXT)
 
     def read_day(self, movie: MovieRef, date_code: str) -> "DayRead":
         """One film's listing on one date — its base event and every premium
@@ -1203,10 +1255,10 @@ class BookMyShowProvider:
         showtimes: list[Showtime] = []
         venues: dict[str, Venue] = {}
         errors: list[tuple[str, str]] = []
-        limited = False
+        stopped = ""
         for index, (code, label, ref) in enumerate(events):
-            if limited:
-                errors.append((code, NOT_REQUESTED_TEXT))
+            if stopped:
+                errors.append((code, stopped))
                 continue
             if index:
                 self._sleep(1.0)  # the same politeness gap fetch() keeps between events
@@ -1215,13 +1267,14 @@ class BookMyShowProvider:
             except PlatformRateLimited as exc:
                 if index == 0 or exc.refused:
                     raise        # nothing known, or the gate holds the rest
-                limited = True   # no further event is requested after a 429
+                stopped = NOT_REQUESTED_TEXT   # no further event is requested after a 429
                 errors.append((code, str(exc)))
                 continue
             except PlatformBlocked:
                 if index == 0:
                     raise
-                errors.append((code, "BookMyShow refused this request (bot check)."))
+                stopped = REFUSED_TEXT         # nor after a refusal
+                errors.append((code, "BookMyShow refused this request."))
                 continue
             except PlatformError as exc:
                 if index == 0:

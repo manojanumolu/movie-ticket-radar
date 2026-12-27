@@ -20,7 +20,7 @@ import pytest
 import requests
 
 from config import firestore as fs
-from monitor import ratelimit
+from monitor import allowance, ratelimit
 from platforms import request_gate as rg
 from tests import rate_limit_procs
 
@@ -142,3 +142,59 @@ def test_the_requested_diagnostics_run_through_the_emulator_gate(requested, emul
     requested.serve(scheduled=False)
     assert requested.sent() and req.id not in requested.requests_on_main()
     assert _stored(emulator).permit_owner                             # it verified the shared gate first
+
+
+def test_processes_that_share_only_firestore_never_pass_the_request_limit(emulator):
+    """Six workers on six machines, two requests left in these ten minutes."""
+    before = [(AT - timedelta(minutes=1)).isoformat()] * (allowance.CAP - 2)
+    # Written before the first request ever, so it is there when requests are.
+    emulator.set("worker_runtime", ratelimit.COOLDOWN_DOC, rg.Cooldown(permit_at=AT, permit_owner="sync").to_dict())
+    emulator.set("worker_runtime", allowance.REQUESTS_DOC, {"sent": [{"at": t, "for": t, "by": "sync"} for t in before]})
+    out = _spawn(6, AT)
+    assert sum(r[2] for r in out) == 2, out
+    assert all("request limit" in r[4] for r in out if not r[2]), out
+    assert len(emulator.get("worker_runtime", allowance.REQUESTS_DOC)["sent"]) == allowance.CAP
+
+
+def test_a_runner_killed_during_a_request_stops_the_machines_after_it(emulator):
+    """Real processes that share Firestore and nothing else."""
+    child = multiprocessing.get_context("spawn").Process(
+        target=rate_limit_procs.lost_during_a_request, args=("emulator", FIRESTORE, AT.isoformat()))
+    child.start()
+    child.join(timeout=60)
+    entry, = emulator.get("worker_runtime", allowance.REQUESTS_DOC)["sent"]
+    assert child.exitcode == 9 and entry["open"]
+    assert [r[2] for r in _spawn(4, AT + timedelta(minutes=4))] == [0, 0, 0, 0]
+    assert _stored(emulator).refused_at and _stored(emulator).reason.startswith(rg.UNKNOWN_ANSWER)
+    assert [r[2] for r in _spawn(2, AT + timedelta(days=400))] == [0, 0]
+    entry, = emulator.get("worker_runtime", allowance.REQUESTS_DOC)["sent"]
+    assert "open" not in entry
+
+
+def test_every_request_leaves_a_closed_entry(emulator):
+    out = _spawn(5, AT)
+    entries = emulator.get("worker_runtime", allowance.REQUESTS_DOC)["sent"]
+    assert sum(r[2] for r in out) == len(entries) >= 1 and not any("open" in e for e in entries), out
+
+
+def test_processes_never_give_the_same_room_twice(emulator):
+    """Four workers at once, each with other monitors in hand, then one that
+    knows them all: what is reserved in Firestore was given once, fits, and
+    nobody that was let in is put out."""
+    from monitor import admission, capacity, reservations
+    from tests.test_reservations import PARTS, large
+
+    ctx = multiprocessing.get_context("spawn")
+    hands = ([1, 2], [3, 4], [1, 2, 3, 4], [4, 3])
+    barrier, results = ctx.Barrier(len(hands)), ctx.Queue()
+    procs = [ctx.Process(target=rate_limit_procs.reserve_once,
+                         args=("emulator", FIRESTORE, f"P{n}", AT.isoformat(), hand, barrier, results))
+             for n, hand in enumerate(hands)]
+    [p.start() for p in procs]
+    out = [results.get(timeout=240) for _ in procs]
+    [p.join(timeout=60) for p in procs]
+    assert not [r for r in out if r[1] == "error"], out
+    held = set(emulator.get("worker_runtime", reservations.DOC)["held"])
+    assert held and all(set(r[1]) <= held for r in out), (out, held)
+    fits = capacity.estimate([large(AT, int(i[1:]), "ab"[int(i[1:]) % 2]) for i in held], AT, catalogue_parts=PARTS)
+    assert admission.judge(fits)[0] is not admission.Verdict.UNSUPPORTED

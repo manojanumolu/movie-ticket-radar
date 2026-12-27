@@ -187,26 +187,49 @@ def test_part_unread(entry, dates, unread):
 def test_the_expected_pace_is_said_only_when_it_is_slower(make_monitor, at):
     m = make_monitor(interval=5, until=at + timedelta(days=1), targets=[ALLU])
     m = replace(m, movie=replace(m.movie, variants=()), date_codes=["20260926"])
-    many = replace(m, id="many", movie=replace(m.movie, variants=(("ET1", "3D"), ("ET2", "4DX"), ("ET3", "IMAX"))))
-    assert reads.expected_minutes(m, [], at) is None                               # 10 requests: fits
-    assert reads.expected_minutes(many, [], at) == 11                              # 40 in 18: every 11 min
-    assert reads.expected_minutes(m, [many], at) == 14                             # beside it: 50 in 18
+    others = [replace(m, id=f"o{i}", movie=replace(m.movie, event_code=f"ET9{i}")) for i in range(8)]
+    assert reads.expected_minutes(m, [], at) is None
+    assert reads.expected_minutes(m, others[:4], at) is None                       # five films and a city listing: 36 in 30 min
+    assert reads.expected_minutes(m, others[:5], at) == 6                          # six: 42 for room of 36
+    assert reads.expected_minutes(m, others, at) == 8                              # nine: 60
     assert reads.expected_minutes(m, [m], at) is None                              # itself is not another monitor
-    stopped = replace(many, status=MonitorStatus.STOPPED)
-    assert reads.expected_minutes(m, [stopped], at) is None
-    assert "About every 11 min" in detail.markup(many, state(at), at=at, pace=11)
+    stopped = [replace(o, status=MonitorStatus.STOPPED) for o in others]
+    assert reads.expected_minutes(m, stopped, at) is None
+    assert "About every 8 min" in detail.markup(m, state(at), at=at, pace=8)
     assert "Expected pace" not in detail.markup(m, state(at), at=at)
 
 
-def test_a_monitor_no_run_could_ever_check_is_named_as_one(make_monitor, at):
-    many = tuple((f"ET{i}", "3D") for i in range(4))
+def test_how_late_a_show_under_another_listing_can_be_noticed_is_said(make_monitor, at, monkeypatch):
     m = make_monitor(interval=5, until=at + timedelta(days=1), targets=[ALLU])
-    m = replace(m, movie=replace(m.movie, variants=many), date_codes=["20260926", "20260927", "20260928"])
-    assert reads.too_large(m) == 0                                                 # 15 of 18
-    m = replace(m, date_codes=[*m.date_codes, "20260929"])
-    assert reads.too_large(m) == 20
-    page = detail.markup(m, state(at), at=at, pace=30, too_large=20)
-    assert "Cannot be checked" in page and "needs 20 BookMyShow requests" in page and "Expected pace" not in page
+    m = replace(m, movie=replace(m.movie, variants=()), date_codes=["20260926"])
+    many = replace(m, movie=replace(m.movie, variants=tuple((f"ET{i}", f"{n} 3D") for i, n in enumerate(
+        ("4DX", "IMAX", "Dolby Cinema", "EPIQ", "ICE", "Barco")))))
+    films = [replace(many, id=f"o{i}", movie=replace(many.movie, event_code=f"ET9{i}", variants=tuple(
+        (f"ET9{i}{k}", name) for k, (_, name) in enumerate(many.movie.variants)))) for i in range(5)]
+    assert reads.refresh_minutes(m, [], at) == 0                                   # one listing: always read
+    assert reads.refresh_minutes(many, [], at) == 10
+    assert reads.refresh_minutes(many, films[:1], at) == 30
+    assert reads.refresh_minutes(many, films, at) == 90                            # no room: an hour and a half or more
+    assert "Read about every 20 min" in detail.markup(many, state(at), at=at, others=20)
+    assert "Read about every 90 min or more" in detail.markup(many, state(at), at=at, others=90)
+    said = []
+    for kind in ("error", "warning", "info"):
+        monkeypatch.setattr(flow.st, kind, lambda text, kind=kind: said.append((kind, text)))
+    flow.pace_note(5, None, 0, 0)
+    assert said == []
+    flow.pace_note(5, 8, 0, 90)
+    assert [k for k, _ in said] == ["warning", "info"]
+    assert "every 8 minutes, not every 5" in said[0][1] and "about every 90 minutes or more" in said[1][1]
+
+
+def test_a_monitor_no_run_could_ever_check_is_named_as_one(make_monitor, at):
+    m = make_monitor(interval=5, until=at + timedelta(days=1), targets=[ALLU])
+    m = replace(m, movie=replace(m.movie, variants=()), date_codes=[f"202609{d:02d}" for d in range(1, 19)])
+    assert reads.too_large(m) == 0                                                 # 18 of 18
+    m = replace(m, date_codes=[*m.date_codes, "20260919"])
+    assert reads.too_large(m) == 19
+    page = detail.markup(m, state(at), at=at, pace=30, too_large=19)
+    assert "Cannot be checked" in page and "needs 19 BookMyShow requests" in page and "Expected pace" not in page
 
 
 # ── diagnostics ───────────────────────────────────────────────────────────

@@ -26,10 +26,12 @@ from email.utils import formataddr
 from html import escape
 from typing import Callable
 
+from config import publiclog
 from config.timezone import fmt_date_code, fmt_datetime, fmt_time, now_ist, parse_iso
 from monitor.changes import Change, ChangeKind
 from monitor.models import Monitor, describe_date_codes
 from monitor.policy import InvalidRecipient, normalise_recipient
+from platforms import access
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
@@ -334,7 +336,8 @@ def send_email(to: str, subject: str, html: str, text: str, *,
     msg.add_alternative(html, subtype="html")
 
     _over_either_port(msg, address, password, before_submit)
-    print(f"[email] sent '{subject}' to {_mask(to)}")
+    # Who it went to and what for is nobody's business in a public log.
+    print("[email] sent" if publiclog.public() else f"[email] sent '{subject}' to {_mask(to)}")
 
 
 def _usable_credentials() -> tuple[str, str]:
@@ -500,19 +503,21 @@ def render_change(monitor: Monitor, change: Change) -> tuple[str, str, str]:
     ) if live else "NEW SHOWTIME"
     lede = (
         f"This alert is late. TicketRadar saw tickets available at {fmt_datetime(detected)} IST, but "
-        "its email could not go out then, and they were not seen on the latest check — they may have "
-        "sold out. This is a record of what was seen, not a claim that tickets are available now. "
+        "its email could not go out then, and the latest check did not see them or got no answer — they "
+        "may have sold out. This is a record of what was seen, not a claim that tickets are available now. "
         "Check BookMyShow now."
         if change.historical
         else f"Seats in {categories} were already available when this watch started — this is where things "
         "stand now, not a new release. You'll be emailed again only if they sell out and come back."
         if already
-        else f"Seats in {categories} just became bookable at the theatre, format and show you're watching."
+        else f"Seats in {categories} {'are' if change.earlier else 'just became'} bookable at the theatre, format and show you're watching."
         if live and categories
-        else "Booking just opened for the theatre and format you're watching."
+        else f"Booking {'is open' if change.earlier else 'just opened'} for the theatre and format you're watching."
         if live
         else "A showtime that wasn't there on the last check has appeared."
     )
+    if not change.historical:
+        lede += f" This is {_pname(monitor)}'s own answer at this check, not an earlier one."
     if change.earlier:
         # Earlier observations of this target whose own alerts never went out:
         # each kept and named, with the time it was seen.
@@ -623,7 +628,7 @@ def _html(*, eyebrow: str, title: str, lede: str, venue: str, fmt: str, city: st
 
     Tables and inline styles only — Gmail strips <style> blocks and ignores
     flex/grid — and every colour is a plain hex so dark and light clients
-    both render it. The poster is shown when the catalogue has an https one;
+    both render it. The poster is shown when it may be (``access.image_url``);
     it is never a link, so the only anchors in the mail are the verified
     showtime chips and the BOOK button.
     """
@@ -633,13 +638,13 @@ def _html(*, eyebrow: str, title: str, lede: str, venue: str, fmt: str, city: st
     font = "'Manrope','Segoe UI',Helvetica,Arial,sans-serif"
     mono = "'DM Mono',Consolas,'Courier New',monospace"
 
-    poster = (monitor.movie.poster_url or "").strip()
+    poster = access.image_url(monitor.movie.poster_url)
     poster_cell = (
         f'<td width="112" valign="top" style="padding:0 18px 0 0;">'
         f'<img src="{escape(poster, quote=True)}" width="112" height="160" alt="" '
         f'style="display:block;width:112px;height:160px;border-radius:12px;border:1px solid {HAIRLINE};'
         f'object-fit:cover;background:#16161C;"></td>'
-        if poster.startswith("https://") else ""
+        if poster else ""
     )
 
     button = ""

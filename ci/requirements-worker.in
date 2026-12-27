@@ -7,7 +7,6 @@
 # Regenerate, keeping the versions already pinned:
 #   uv pip compile ci/requirements-worker.in --python-version 3.12 --universal --generate-hashes --no-header -o ci/requirements-worker.lock
 requests>=2.32,<3
-curl_cffi>=0.7,<1
 PyGithub>=2.4,<3
 tzdata>=2025.1,<2027
 google-auth>=2.30,<3

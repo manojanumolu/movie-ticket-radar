@@ -49,6 +49,9 @@ from tests.test_isolation import PROJECT
 from tests.test_scheduling import Clock
 from tests.test_worker_reads import OWNER, firestore_worker  # noqa: F401 - the fixture
 
+#: What reservations read and write is counted in ``test_reservations``.
+pytestmark = pytest.mark.usefixtures("let_in")
+
 OK = (200, {})
 
 

@@ -246,7 +246,7 @@ def test_one_movie_failing_detail_does_not_abort_the_sync(provider_factory, monk
         build_payload(ALLU_LIVE),       # Mandaadi Telugu: 2D …
         build_payload(ALLU_LIVE),       #   … + EPIQ sibling
         build_payload(ALLU_LIVE),       #   … + Dolby Cinema sibling
-        FakeResponse(403),              # Mandaadi Tamil refused (its sibling is never asked)
+        FakeResponse(408),              # Mandaadi Tamil unanswered (its sibling is never asked)
         build_payload(ALLU_LIVE),       # Hanuman Ansh
     ])
     _patch_provider(monkeypatch, provider)
@@ -287,7 +287,7 @@ def test_ensure_detail_reports_the_problem_instead_of_an_empty_list(provider_fac
 
     assert entry is not None
     assert catalogue.venues_from_entry(entry) == []
-    assert "bot check" in problem       # and the caller shows this, not "no theatres"
+    assert "refused" in problem       # and the caller shows this, not "no theatres"
 
 
 def test_ensure_detail_fetches_when_missing(provider_factory, monkeypatch):
@@ -377,7 +377,8 @@ def test_a_refused_sibling_keeps_the_base_answer(provider_factory):
                                  build_payload(ENCORE_MS)])
     english = next(m for m in provider.list_movies("hyderabad") if m.language == "English")
     snapshot = provider.fetch(english)
-    assert sorted(v.code for v in snapshot.venues) == ["ACAS", "AMBH"]
+    # The first event's answer stays; after a refusal the third is not asked.
+    assert [v.code for v in snapshot.venues] == ["ACAS"] and not snapshot.complete
 
 
 def test_sync_shows_every_theatre_of_the_film_not_one_format_of_it(provider_factory, monkeypatch):

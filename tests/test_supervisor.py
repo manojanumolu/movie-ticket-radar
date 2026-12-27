@@ -89,6 +89,8 @@ class World:
             event[1]()
 
     # GitHub
+    workflow_state = "active"
+
     def api(self, path, *, method="GET", data=None):
         if path.startswith("/actions/runs/"):
             run_id = int(path.rsplit("/", 1)[1])
@@ -96,6 +98,8 @@ class World:
         if path.startswith("/actions/workflows/") and method == "GET":
             if self.fail_runs_api:
                 raise OSError("fixture GitHub down")
+            if path.endswith(sup.WORKER_WORKFLOW):
+                return {"state": self.workflow_state}
             return {"workflow_runs": [dict(r) for r in self.runs]}
         if path.endswith("/dispatches"):
             assert data == {"ref": "main", "inputs": sup.DISPATCH_INPUTS}
@@ -162,8 +166,8 @@ class World:
 
 @pytest.fixture(autouse=True)
 def not_the_alu_watch(monkeypatch):
-    # Recipient lookup: only the test that asks treats a monitor as the expedited ALLU watch.
-    monkeypatch.setattr("monitor.failure_alerts.watched", lambda monitor: getattr(monitor, "expedited", False))
+    # Recipient lookup: only the test that asks treats a monitor as the ALLU release watch.
+    monkeypatch.setattr("monitor.failure_alerts.watched", lambda monitor: getattr(monitor, "release", False))
 
 
 # ── The 7–8 Dec incident ─────────────────────────────────────────────────
@@ -384,9 +388,9 @@ def test_recovery_closes_the_outage_issue_and_says_so_once():
     assert [s for _, s in world.mail][-1] == "TicketRadar monitoring is checking again"
 
 
-def test_the_expedited_watch_owner_is_emailed_with_the_operator():
+def test_the_release_watch_owner_is_emailed_with_the_operator():
     allu = Monitor()
-    allu.expedited = True
+    allu.release = True
     world = World(monitors=[allu, Monitor("other", email="someone-else@example.com")])
     world.successor(start_after=timedelta(hours=2))
     world.supervise()

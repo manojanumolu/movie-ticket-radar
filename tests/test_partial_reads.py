@@ -141,7 +141,7 @@ def test_a_read_whose_every_request_answered_is_complete(provider_factory, at):
 
 
 @pytest.mark.parametrize("failure,blocked,calls", [
-    (REFUSED, True, 2),          # a bot check is not retried
+    (REFUSED, True, 2),          # a refusal is not retried
     (SERVER_ERROR, False, 4),    # a 5xx is, three times — exactly as before
     (TIMED_OUT, False, 4),
 ], ids=["403", "500", "timeout"])
@@ -170,7 +170,7 @@ def test_the_failure_is_logged_without_being_lost(provider_factory, at, capsys):
     read(provider_factory, watch(at), BASE, REFUSED)
     out = capsys.readouterr().out
     assert f"partial read: {DOLBY_EVENT}@default date (Dolby Cinema 2D)" in out
-    assert "refused (bot check)" in out
+    assert "did not answer — refused" in out
 
 
 def test_a_sibling_event_that_no_longer_exists_is_an_answer_not_a_failure(provider_factory, at):
@@ -295,7 +295,7 @@ def test_a_sold_out_observation_survives_a_partial_read(provider_factory, at):
     run = Run(provider_factory, watch(at), at)
     run.tick(BASE, DOLBY_SOLD)
     assert run.target.availability is Availability.SOLD_OUT
-    run.tick(BASE, REFUSED)
+    run.tick(BASE, TIMED_OUT)
     assert run.target.availability is Availability.SOLD_OUT
     # …and the genuine return from sold out is still announced, once.
     run.tick(BASE, DOLBY)
@@ -305,7 +305,7 @@ def test_a_sold_out_observation_survives_a_partial_read(provider_factory, at):
 def test_a_release_that_arrives_after_a_failed_read_is_announced_once(provider_factory, at):
     """The failed read delays the alert by a check; it never suppresses it."""
     run = Run(provider_factory, watch(at), at)
-    run.tick(BASE, REFUSED)
+    run.tick(BASE, TIMED_OUT)
     assert run.inbox == []
     run.tick(BASE, DOLBY)
     run.tick(BASE, DOLBY)

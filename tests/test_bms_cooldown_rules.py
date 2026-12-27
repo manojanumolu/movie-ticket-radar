@@ -2,7 +2,7 @@
 
 * A pause only moves later: a shorter 429, recorded before or after a longer
   one, by this process or another, never shortens it.
-* A valid Retry-After is honoured in full up to seven days (the 15 Dec
+* A valid Retry-After is honoured in full up to a year (the 15 Dec
   incident: ``Retry-After: 86400`` was cut to 30 minutes on main).
 * Missing state is "no pause"; corrupt or unreadable state sends nothing.
 * Only an answer to the recovery probe moves the episode on; nothing the
@@ -60,11 +60,11 @@ def test_a_shorter_429_through_the_gate_never_shortens_a_recorded_day(provider_f
 
 @pytest.mark.parametrize("retry_after,expected", [
     (86400.0, timedelta(days=1)), (3 * 86400.0, timedelta(days=3)),
-    (7 * 86400.0, timedelta(days=7)), (30 * 86400.0, timedelta(days=7)),
+    (7 * 86400.0, timedelta(days=7)), (30 * 86400.0, timedelta(days=30)),
 ])
-def test_long_retry_after_is_honoured_up_to_seven_days(retry_after, expected):
+def test_a_long_retry_after_is_honoured_in_full(retry_after, expected):
     assert rg.pause_for(1, retry_after)[0] == expected
-    assert rg.RETRY_AFTER_MAX == timedelta(days=7)
+    assert rg.RETRY_AFTER_MAX == timedelta(days=365)
 
 
 def test_no_request_is_sent_while_a_day_long_pause_holds(provider_factory, listing_url, clock):

@@ -357,7 +357,7 @@ def test_a_blocked_check_does_not_report_unavailability(make_monitor, provider_f
     assert live_ticketing_calls == []
     assert outcome.ok is False
     assert outcome.results == []
-    assert "bot check" in outcome.error
+    assert "refused" in outcome.error
 
 
 def test_an_error_never_overwrites_the_last_known_state(make_monitor, provider_factory,
@@ -385,7 +385,7 @@ def test_error_then_recovery_does_not_re_email(make_monitor, provider_factory, m
     sent = []
 
     _run(monitor, provider_factory([build_payload(ALLU_LIVE)]), monkeypatch, later(0), sent)
-    _run(monitor, provider_factory([FakeResponse(403)]), monkeypatch, later(10), sent)
+    _run(monitor, provider_factory([FakeResponse(408)]), monkeypatch, later(10), sent)
     _run(monitor, provider_factory([build_payload(ALLU_LIVE)]), monkeypatch, later(20), sent)
 
     assert len(sent) == 1

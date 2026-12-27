@@ -1,6 +1,6 @@
 """Supervisor and watchdog during a long shared BookMyShow pause.
 
-A 429 can hold every BookMyShow request for up to seven days
+A 429 can hold every BookMyShow request for up to a year
 (``RETRY_AFTER_MAX``). No check can succeed meanwhile, so ``last_success_at``
 stops moving. Before this change both health checks read that as an outage
 ("monitoring has STOPPED") even with a healthy worker waiting out the pause.
@@ -133,6 +133,25 @@ def test_the_pause_notice_is_sent_once_per_pause():
     assert world.cooldown_doc["last_429_at"] in world.issues[0]["body"]
 
 
+def test_a_refusal_that_ends_a_pause_is_news_and_is_not_called_a_429():
+    """The 429's notice said that checks resume by themselves."""
+    from platforms.request_gate import after_429
+
+    world = HeldWorld()
+    world.running_worker()
+    world.supervise(after_run_id=None)
+    met = world.now + timedelta(minutes=1)
+    refused = after_429(Cooldown.parse(pause()), met, None, "HTTP 403, refused by BookMyShow")
+    assert refused.hold_started_at == HIT                            # one unbroken hold
+    world.cooldown_doc = refused.to_dict()
+    for _ in range(3):
+        world.sleep(30 * 60)
+        assert world.supervise(after_run_id=None).verdict == "paused"
+    [notice] = world.issues
+    assert len(world.mail) == 2 and "refused" in world.mail[1][0 if "refused" in world.mail[1][0] else 1]
+    assert "429" not in notice["title"] + notice["body"] and "nothing starts again by itself" in notice["body"]
+
+
 def test_no_pause_email_when_the_notice_cannot_be_recorded():
     """Without the issue nothing could stop the next run repeating the email."""
     world = HeldWorld()
@@ -189,8 +208,8 @@ def test_without_a_valid_pause_the_outage_behaviour_is_unchanged(case, handover)
         "unreadable": pause(),
         # Ended long enough ago for every interval's grace (max 30 minutes here).
         "expired": pause(at=T0 - timedelta(days=1, hours=2)),
-        # Longer than the gate's seven-day cap: not something the gate wrote.
-        "implausible": pause(length=timedelta(days=30)),
+        # Longer than the gate's one-year cap: not something the gate wrote.
+        "implausible": pause(length=timedelta(days=400)),
         "not_open": {**pause(), "open": False},
     }
     world = HeldWorld(cooldown=docs[case] if docs[case] is not None else {})
@@ -309,7 +328,7 @@ def test_watchdog_dead_worker_during_a_pause_alerts():
 
 
 @pytest.mark.parametrize("cooldown", [None, {"until": "garbage", "open": True}, OSError("down"),
-                                      pause(at=T0 - timedelta(days=2)), pause(length=timedelta(days=30))],
+                                      pause(at=T0 - timedelta(days=2)), pause(length=timedelta(days=400))],
                          ids=["missing", "corrupt", "unreadable", "expired", "implausible"])
 def test_watchdog_without_a_valid_pause_alerts_as_before(cooldown):
     result = watch(cooldown=cooldown)
@@ -573,7 +592,7 @@ def test_a_dead_worker_outage_costs_a_bounded_number_of_reads(firestore_worker, 
                             "conclusion": "startup_failure", "created_at": clock.now.isoformat()})
             return None
         if path.startswith("/actions/workflows/"):
-            return {"workflow_runs": [dict(r) for r in runs]}
+            return {"state": "active", "workflow_runs": [dict(r) for r in runs]}
         if path.startswith("/issues?"):
             return []
         if path == "/issues" and method == "POST":

@@ -71,19 +71,15 @@ def main() -> None:
     import platforms.bookmyshow as bms
     import requests
 
+    from platforms import access
+
+    access.BOOKMYSHOW_APPROVED = True          # off in the code itself until approved
     fake = BookMyShow()
     bms.build_session = lambda *a, **k: fake
     import platforms
     platforms._PROVIDERS["bookmyshow"] = bms.BookMyShowProvider(session=fake)
     requests.get = BookMyShow().get
     requests.Session = lambda *a, **k: BookMyShow()
-    try:  # the diagnostics' impersonating stack, when installed: never the network
-        from curl_cffi import requests as creq
-
-        creq.Session = lambda *a, **k: BookMyShow()
-        creq.get = BookMyShow().get
-    except ImportError:
-        pass
     sys.argv = [entry, *args]
     runpy.run_path(str(worktree / entry), run_name="__main__")
 

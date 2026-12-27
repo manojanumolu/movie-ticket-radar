@@ -40,10 +40,7 @@ from monitor.discovery import (
     DISCOVERY_RETRY,
     DISCOVERY_TTL,
     EXPEDITED_TTL,
-    EXPEDITED_CONFIG_DOC,
-    EXPEDITED_WATCH,
     discover_siblings,
-    expedited_reason,
     is_fresh,
     merge_variants,
 )
@@ -71,34 +68,8 @@ SHOW_DATE = "20261217"
 ALLU_DOLBY = TheatreTarget("ALUC", "ALLU Cinemas", "Kokapet", "Dolby Cinema")
 PRASADS_PCX = TheatreTarget("PRHY", "Prasads Multiplex", "Hyderabad", "PCX")
 
-#: The production entry as shipped: the watch is fixed, the document identity
-#: (ID and owner) is not filled in — it cannot be read from the repository.
-PRODUCTION_ENTRY = EXPEDITED_WATCH
-#: What expedited_watches() returns without a valid private configuration:
-#: the watch bound by its own content, not by a document.
-BY_CONTENT = replace(EXPEDITED_WATCH, by_content=True)
-
-
-def bound_to_a_document(watches) -> bool:
-    """Did a valid private configuration narrow the watch to one document?"""
-    return len(watches) == 1 and not watches[0].by_content
-#: A synthetic monitor identity the tests bind the entry to (never production's).
+#: A synthetic monitor identity (never production's).
 ALLU_ID, ALLU_OWNER = "a11d0b1e0001", "uid-allu-test"
-
-
-@pytest.fixture(autouse=True)
-def bound_watch(monkeypatch):
-    """The private configuration document names the test ALLU monitor's ID
-    and owner, exactly as production's must name the real document's. Every
-    other private document is read from the real (fake or JSON) store."""
-    real = discovery._load_worker_doc
-
-    def load(name):
-        if name == EXPEDITED_CONFIG_DOC:
-            return {"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER}
-        return real(name)
-
-    monkeypatch.setattr(discovery, "_load_worker_doc", load)
 
 
 def pending_records() -> dict:
@@ -214,8 +185,8 @@ class BookMyShow:
 
 def watch(at, target: TheatreTarget = ALLU_DOLBY, *, interval: int = 5, movie: MovieRef | None = None,
           owner: str = "", monitor_id: str = "") -> Monitor:
-    """A monitor. The default — ALLU · Dolby · 5 min — is the bound expedited
-    watch (ALLU_ID / ALLU_OWNER) unless another ID or owner is given."""
+    """A monitor. The default — ALLU · Dolby · 5 min — has the
+    identity ALLU_ID / ALLU_OWNER unless another ID or owner is given."""
     monitor = Monitor(movie=movie or doomsday(), targets=[target], interval_minutes=interval,
                       monitor_until=at + timedelta(days=3), notify_email="watcher@example.com",
                       date_codes=[SHOW_DATE])
@@ -240,83 +211,64 @@ def minutes(at, when) -> float:
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# Scope: exactly one watch, and only while it is unresolved
+# Scope: every watch of five minutes or less, and only while it is unresolved
 # ══════════════════════════════════════════════════════════════════════════
 def test_the_expedited_ttl_is_the_five_minute_interval_less_the_early_check_tolerance():
     assert DUE_TOLERANCE_SECONDS == 30                     # what is_due still allows early
     assert EXPEDITED_TTL == timedelta(minutes=4, seconds=30)
     assert DISCOVERY_TTL == timedelta(minutes=15)          # unchanged for everyone else
     assert DISCOVERY_RETRY == timedelta(minutes=5)         # unchanged for everyone
-    entry = PRODUCTION_ENTRY
-    assert (entry.platform, entry.region_slug, entry.event_code, entry.venue_code, entry.fmt,
-            entry.interval_minutes) == ("bookmyshow", "hyderabad", DOOMSDAY, "ALUC", "dolbycinema", 5)
 
 
-def test_an_entry_without_its_document_identity_matches_nothing(at):
-    """Fail closed: never a signature match. The shipped entry has no
-    monitor ID or owner (they are not in the repository), so it matches no
-    monitor at all until both are filled in from the Firebase console."""
-    for unconfigured in (replace(PRODUCTION_ENTRY, monitor_id="", owner_uid=""),
-                         replace(PRODUCTION_ENTRY, monitor_id=ALLU_ID, owner_uid=""),
-                         replace(PRODUCTION_ENTRY, monitor_id="", owner_uid=ALLU_OWNER)):
-        assert not unconfigured.configured
-        assert unconfigured.matches(watch(at)) == (False, [])
-    assert not PRODUCTION_ENTRY.configured                           # the public code names no one
-    assert PRODUCTION_ENTRY.matches(watch(at)) == (False, [])
+#: Watches that until 25 Dec 2026 heard of a new event up to a quarter hour late.
+OTHERS = {
+    "allu-dolby": lambda at: watch(at),
+    "another account": lambda at: watch(at, owner="uid-someone-else", monitor_id="b22e1c2f0002"),
+    "another cinema": lambda at: watch(at, TheatreTarget("AMBH", "AMB Cinemas", "Gachibowli", "HDR By Barco")),
+    "another format": lambda at: watch(at, PRASADS_PCX),
+    "another film": lambda at: watch(at, movie=replace(doomsday(), event_code="ET00514163", title="Another Film")),
+    "two minutes": lambda at: watch(at, interval=2),
+}
 
 
-def test_1_the_exact_allu_dolby_watch_gets_the_expedited_policy(at):
-    allu = watch(at)
-    assert expedited_reason(allu, None)                                  # never checked: unresolved
+@pytest.mark.parametrize("name", sorted(OTHERS))
+def test_1_every_five_minute_watch_hears_of_a_new_event_at_its_next_check(at, name, monkeypatch):
+    bms, other = BookMyShow(monkeypatch), OTHERS[name](at)
+    store.save_discovery({"bookmyshow:hyderabad": {"at": (at - timedelta(minutes=6)).isoformat(), "ok": True}},
+                         mirror=False)
     for unresolved in (Availability.SHOW_NOT_AVAILABLE, Availability.THEATRE_NOT_AVAILABLE,
                        Availability.UNKNOWN, Availability.NOT_FOUND):
-        ms = MonitorState(targets={ALLU_DOLBY.key: TargetState(availability=unresolved)})
-        assert "expedited" in expedited_reason(allu, ms)
+        state = {other.id: MonitorState(targets={other.targets[0].key: TargetState(availability=unresolved)})}
+        assert discover_siblings([other], [other], state, at=at).expedited == ["hyderabad"]
+    assert bms.listings == 1                                     # the first of the four listed it for all
 
 
-@pytest.mark.parametrize("change", [
-    "other-id", "other-owner", "other-region", "interval-10", "other-cinema", "other-format",
-    "dolby-2d-label", "other-movie", "other-platform",
-])
-def test_2_any_other_unresolved_watch_keeps_the_fifteen_minute_policy(at, change):
-    """Each near miss differs from the bound watch in exactly one respect —
-    the same document ID and owner wherever the change is not the ID or owner."""
-    allu = watch(at)
-
-    def same_doc(**kw):
-        return watch(at, monitor_id=ALLU_ID, owner=ALLU_OWNER, **kw)
-
-    other = {
-        "other-id": lambda: watch(at, monitor_id="b22e1c2f0002", owner=ALLU_OWNER),
-        "other-owner": lambda: watch(at, monitor_id=ALLU_ID, owner="uid-someone-else"),
-        "other-region": lambda: same_doc(movie=replace(doomsday(), region_slug="bengaluru", region_code="BANG")),
-        "interval-10": lambda: same_doc(interval=10),
-        "other-cinema": lambda: same_doc(target=TheatreTarget("AMBH", "AMB Cinemas", "Gachibowli", "Dolby Cinema")),
-        "other-format": lambda: same_doc(target=PRASADS_PCX),
-        "dolby-2d-label": lambda: same_doc(target=replace(ALLU_DOLBY, fmt="Dolby Cinema 2D")),
-        "other-movie": lambda: same_doc(movie=replace(doomsday(), event_code="ET00514163")),
-        "other-platform": lambda: same_doc(movie=replace(doomsday(), platform="pvr")),
-    }[change]()
-    if change == "other-region":
-        # a different city is a different clock: judge it by its own
-        assert expedited_reason(allu, None) and not expedited_reason(other, None)
-        return
-    assert expedited_reason(allu, None) and not expedited_reason(other, None)
-    if change == "other-platform":
-        return                     # a different platform's city is a different clock entirely
-    # And through discovery itself: listed 6 minutes ago, the other watch is
-    # due and unresolved, so the city is fresh under the quarter hour.
-    clock = {"bookmyshow:hyderabad": {"at": (at - timedelta(minutes=6)).isoformat(), "ok": True}}
-    store.save_discovery(clock, mirror=False)
+def test_2_a_slower_watch_keeps_the_fifteen_minute_policy(at):
+    other = watch(at, interval=10)
+    store.save_discovery({"bookmyshow:hyderabad": {"at": (at - timedelta(minutes=6)).isoformat(), "ok": True}},
+                         mirror=False)
     report = discover_siblings([other], [other], {}, at=at)
     assert not report.listed and not report.expedited and report.skipped
+
+
+def test_2b_five_watches_share_one_listing_and_the_checks_come_first(at, monkeypatch):
+    bms = BookMyShow(monkeypatch)
+    watches = [make(at) for name, make in sorted(OTHERS.items()) if name != "two minutes"]
+    for m in watches:
+        upsert_monitor(m, mirror=False)
+    assert discover_siblings(watches, watches, {}, at=at).listed == ["hyderabad"] and bms.listings == 1
+    later = at + timedelta(minutes=5)
+    held = discover_siblings(watches, watches, {}, at=later, room=lambda: False)
+    assert not held.listed and "come first" in held.skipped[0] and bms.listings == 1
+    # ...but new events are looked for once an hour at least.
+    assert discover_siblings(watches, watches, {}, at=at + discovery.RELIST_AT_LATEST, room=lambda: False).listed
 
 
 def test_3_a_resolved_allu_dolby_watch_no_longer_expedites_and_others_keep_their_policy(at):
     allu, prasads = watch(at), watch(at, PRASADS_PCX, interval=10)
     for resolved in (Availability.AVAILABLE, Availability.SOLD_OUT, Availability.NOT_BOOKABLE):
         ms = MonitorState(targets={ALLU_DOLBY.key: TargetState(availability=resolved)})
-        assert expedited_reason(allu, ms) == ""
+        assert discovery.needs_discovery(allu, ms) == ""
     resolved = {allu.id: MonitorState(targets={ALLU_DOLBY.key: TargetState(availability=Availability.AVAILABLE)})}
     clock = {"bookmyshow:hyderabad": {"at": (at - timedelta(minutes=6)).isoformat(), "ok": True}}
     store.save_discovery(clock, mirror=False)
@@ -324,9 +276,9 @@ def test_3_a_resolved_allu_dolby_watch_no_longer_expedites_and_others_keep_their
     # and is judged by the quarter hour, so 6 minutes is still fresh.
     report = discover_siblings([allu, prasads], [allu, prasads], resolved, at=at)
     assert report.expedited == [] and report.listed == [] and "next re-list in 9 min" in report.skipped[0]
-    # Only ALLU due and resolved: no reason to list at all.
+    # Only ALLU due and resolved: every half hour, for a version that may have opened since.
     report = discover_siblings([allu, prasads], [allu], resolved, at=at + timedelta(minutes=20))
-    assert not report.ran and not report.skipped
+    assert not report.ran and "next re-list in 4 min" in report.skipped[0]
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -362,28 +314,6 @@ def test_4_9_17_a_dolby_event_published_just_after_a_sweep_is_found_and_alerted_
     # Exactly one alert for one genuine transition (17).
     assert [(minutes(at, when), c.kind.value, c.fmt) for when, _, c in sent] == [
         (5, "TICKETS_LIVE", "Dolby Cinema")]
-
-
-def test_without_a_private_configuration_the_watch_itself_is_expedited(monkeypatch, at):
-    """Production (Dec 2026) never had the private configuration, so the
-    five-minute re-listing was never on and the release would have waited
-    for the quarter hour. Now the exact watch is expedited by its content."""
-    monkeypatch.setattr(discovery, "_load_worker_doc", lambda name: None)
-    bms = BookMyShow(monkeypatch)
-    allu = watch(at)
-    upsert_monitor(allu, mirror=False)
-    sent: list = []
-    seen = []
-    for step in range(5):
-        tick(at + timedelta(minutes=5 * step), sent)
-        if step == 0:
-            bms.publish_dolby()
-        listings, requests = bms.tick_counts()
-        seen.append((5 * step, listings, DOLBY in requests))
-    # Re-listed at +5 (found, alerted); resolved from then on, so no more
-    # re-listing on its account — exactly as with a configured document.
-    assert seen == [(0, 1, False), (5, 1, True), (10, 0, True), (15, 0, True), (20, 0, True)]
-    assert [minutes(at, when) for when, _, _ in sent] == [5]
 
 
 def test_5_a_check_thirty_seconds_early_still_relists_and_finds_the_event(monkeypatch, at):
@@ -470,11 +400,9 @@ def test_16_both_production_watches_keep_their_intervals_and_share_reads(monkeyp
     assert all(r[3] == 1 for r in rows)                                     # one read per tick
     assert [r[0] for r in rows if r[4]] == [0, 10, 20, 30]                  # shared at the boundary
     # One read sweeps base + 4 known (+ Dolby once stored): 5 then 6 requests
-    # — no duplicate provider fetch for the second monitor. At 5 minutes ALLU
-    # is checked alone, has never seen Dolby on sale and leaves the 4DX and HDR
-    # By Barco events out (monitor/reads.py): 4. Once it is on sale the whole
-    # family is read again.
-    assert [r[5] for r in rows] == [5, 4, 6, 6, 6, 6, 6]
+    # — no duplicate provider fetch for the second monitor. (On a runner, with
+    # its request ledger, fewer: tests/test_event_reads.py.)
+    assert [r[5] for r in rows] == [5, 6, 6, 6, 6, 6, 6]
     # Listings: 0 (both unresolved) and 5 (expedited); then ALLU is resolved
     # and only Prasads' quarter-hour rule applies (due at 10, 20, 30; listed
     # at 20 — 15 min after 5).
@@ -800,7 +728,8 @@ def test_firestore_discovery_writes_only_movie_variants_with_a_version_precondit
     firestore.calls.clear()
     report = _found_dolby(firestore, allu, at)
     assert report.updated == {allu.id: [(DOLBY, "Dolby Cinema")]}
-    commits = [body for call, body in firestore.calls if call == "POST :commit"]
+    commits = [body for call, body in firestore.calls if call == "POST :commit"
+               and "/worker_runtime/" not in str(body["writes"])]       # the shared pause record
     assert len(commits) == 1
     write = commits[0]["writes"][0]
     assert write["updateMask"] == {"fieldPaths": ["movie.variants"]}
@@ -1216,7 +1145,8 @@ def test_b3_pending_work_for_a_stopped_deleted_expired_or_changed_watch_is_disca
     assert allu.id in report.discovery.discarded                            # dropped, never applied
     assert allu.id not in report.discovery.retried
     assert pending_records() == {}
-    assert [m for _, m, _ in sent] == []
+    # A changed watch is told what this check itself found for it, once.
+    assert [m for _, m, _ in sent] == ([allu.id] if change == "redefine" else [])
     doc = _doc(firestore, allu)
     if change == "redefine":
         # Now a different watch (AMB): checked as what it is now. Whatever it
@@ -1254,7 +1184,7 @@ def test_b3_a_retry_of_work_that_had_actually_landed_adds_nothing_twice(firestor
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# Blocker 4 · only a naturally due check of the exact watch is expedited
+# Blocker 4 · only a naturally due check is expedited
 # ══════════════════════════════════════════════════════════════════════════
 def test_b4_an_early_forced_check_runs_but_is_not_expedited(monkeypatch, at):
     bms = BookMyShow(monkeypatch)
@@ -1284,18 +1214,6 @@ def test_b4_a_forced_check_at_the_natural_due_time_may_be_expedited(monkeypatch,
     report = tick(at + timedelta(minutes=5), force=True, monitor_id=allu.id)
     assert report.discovery.expedited == ["hyderabad"]
     assert allu_state(allu.id) is Availability.AVAILABLE
-
-
-@pytest.mark.parametrize("who", ["other-id", "other-owner"])
-def test_b4_a_second_identical_watch_by_id_or_owner_is_not_expedited(monkeypatch, at, who):
-    bms = BookMyShow(monkeypatch)
-    twin = (watch(at, monitor_id="d44a3e4b0004", owner=ALLU_OWNER) if who == "other-id"
-            else watch(at, monitor_id=ALLU_ID, owner="uid-someone-else"))
-    upsert_monitor(twin, mirror=False)
-    tick(at)
-    bms.publish_dolby()
-    report = tick(at + timedelta(minutes=5))
-    assert report.discovery.expedited == [] and not report.discovery.listed      # quarter hour
 
 
 def test_b2_when_the_tick_s_state_save_fails_the_deleted_id_is_not_parked_in_carry(firestore, monkeypatch, at):
@@ -1512,80 +1430,13 @@ def test_r4_a_catalogue_sync_five_seconds_after_a_worker_failure_does_not_shorte
     assert report.discovery.listed == ["hyderabad"]
 
 
-# ══════════════════════════════════════════════════════════════════════════
-# Review 2 · blocker 5 — the identity is private, validated, fail-closed
-# ══════════════════════════════════════════════════════════════════════════
-@pytest.mark.parametrize("config,ok", [
-    ({"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER}, True),
-    (None, False),                                                       # missing
-    ({"monitor_id": ALLU_ID}, False),                                    # incomplete
-    ({"owner_uid": ALLU_OWNER}, False),
-    ({"monitor_id": ALLU_ID, "owner_uid": ""}, False),
-    ({"monitor_id": "07e462ba", "owner_uid": ALLU_OWNER}, False),        # a prefix is not an ID
-    ({"monitor_id": ALLU_ID.upper(), "owner_uid": ALLU_OWNER}, False),
-    ({"monitor_id": 123456789012, "owner_uid": ALLU_OWNER}, False),
-    ({"monitor_id": ALLU_ID, "owner_uid": "uid with space"}, False),
-    ({"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER, "enabled": True}, False),   # unknown field
-    (["a11d0b1e0001", "uid-allu-test"], False),
-])
-def test_r5_only_a_complete_valid_private_configuration_names_a_document(capsys, config, ok):
-    watches = discovery.expedited_watches(loader=lambda name: config)
-    assert bound_to_a_document(watches) is ok
-    if ok:
-        assert (watches[0].monitor_id, watches[0].owner_uid) == (ALLU_ID, ALLU_OWNER)
-    else:
-        assert watches == (BY_CONTENT,)                                  # the watch itself, never nothing
-    out = capsys.readouterr().out
-    assert ALLU_ID not in out and ALLU_OWNER not in out                  # values never logged
-
-
-def test_r5_an_unreadable_configuration_falls_back_to_the_watch_itself(
-        firestore, monkeypatch, capsys, at):
-    monkeypatch.setattr(discovery, "_load_worker_doc", lambda name: (_ for _ in ()).throw(
-        fs.FirestoreError("unavailable", 503, "UNAVAILABLE")) if name == EXPEDITED_CONFIG_DOC else None)
-    bms = BookMyShow(monkeypatch)
-    allu = watch(at)
-    _seed(firestore, allu)
-    tick(at)
-    bms.publish_dolby()
-    report = tick(at + timedelta(minutes=5))
-    assert report.discovery.expedited == ["hyderabad"] and report.discovery.listed == ["hyderabad"]
-    assert report.checked == [allu.id]                                   # the check itself goes on
-    assert "could not be read" in capsys.readouterr().out
-
-
-def test_r5_a_configuration_naming_another_monitor_expedites_nothing_here(monkeypatch, at):
-    monkeypatch.setattr(discovery, "_load_worker_doc",
-                        lambda name: {"monitor_id": "e5e5e5e5e5e5", "owner_uid": ALLU_OWNER}
-                        if name == EXPEDITED_CONFIG_DOC else None)
-    bms = BookMyShow(monkeypatch)
-    allu = watch(at)
-    upsert_monitor(allu, mirror=False)
-    tick(at)
-    bms.publish_dolby()
-    report = tick(at + timedelta(minutes=5))
-    assert report.discovery.expedited == [] and not report.discovery.listed
-
-
-def test_r5_the_configuration_is_read_from_the_private_store(firestore, monkeypatch, at):
-    """Through the worker's own Firestore store, not a monkeypatch: the
-    document ``worker_runtime/expedited_discovery``."""
-    monkeypatch.undo()                                                   # drop the bound_watch shortcut
-    monkeypatch.setattr(state_mod, "_backend", lambda: firestore.store)
-    monkeypatch.setattr(fs, "_sleep", lambda _s: None)
-    assert discovery.expedited_watches() == (BY_CONTENT,)                # nothing configured: the watch itself
-    firestore.write_raw("worker_runtime", "expedited_discovery", {"monitor_id": ALLU_ID, "owner_uid": ALLU_OWNER})
-    (only,) = discovery.expedited_watches()
-    assert only.matches(watch(at))[0]
-
-
 def test_r5_a_signed_in_page_cannot_read_or_write_worker_documents():
     from monitor.state import Scope
 
     state_mod.set_scope_provider(lambda: Scope("", "uid-page", lambda: "tok", firestore_enabled=False, admin=True))
     try:
         with pytest.raises(PermissionError):
-            state_mod.load_worker_doc(EXPEDITED_CONFIG_DOC)
+            state_mod.load_worker_doc("discovery_pending")
         with pytest.raises(PermissionError):
             state_mod.save_worker_doc("discovery_pending", {"records": {}})
     finally:
@@ -1880,16 +1731,6 @@ def test_q4_only_an_app_shaped_monitor_id_is_accepted(value, ok):
 
     assert is_monitor_id(value) is ok
     assert is_monitor_id(Monitor(movie=doomsday(), targets=[ALLU_DOLBY]).id)   # what the app generates
-    if isinstance(value, str):
-        watches = discovery.expedited_watches(loader=lambda name: {"monitor_id": value, "owner_uid": ALLU_OWNER})
-        assert bound_to_a_document(watches) is ok
-
-
-@pytest.mark.parametrize("owner,ok", [(ALLU_OWNER, True), (ALLU_OWNER + "\n", False), (" " + ALLU_OWNER, False),
-                                      (ALLU_OWNER + " ", False), ("", False), ("x" * 129, False)])
-def test_q4_the_owner_uid_is_matched_as_a_whole_string(owner, ok):
-    watches = discovery.expedited_watches(loader=lambda name: {"monitor_id": ALLU_ID, "owner_uid": owner})
-    assert bound_to_a_document(watches) is ok
 
 
 @pytest.mark.parametrize("value,expected", [
@@ -2523,9 +2364,10 @@ def test_a_tickets_live_alert_gmail_refuses_reaches_github_once_and_email_later(
     checker.run_once(at=at, mirror=False)
     checker.run_once(at=at + timedelta(minutes=5), mirror=False)
     [issue] = github_issues.posts                                        # one issue, not one per check
-    assert "TICKETS ARE LIVE" in issue["title"] and ALLU_DOLBY.venue_name in issue["title"]
-    assert "https://in.bookmyshow.com/" in issue["body"]
-    assert "retries it at every check" in issue["body"]
+    assert "needs your attention (reference " in issue["title"]
+    public = issue["title"] + issue["body"]
+    assert not any(x in public for x in (ALLU_DOLBY.venue_name, allu.movie.title, "bookmyshow.com", "Dolby"))
+    assert "tries again at its next checks" in issue["body"]
     assert allu.id not in issue["title"] + issue["body"]                 # the repository is public:
     assert "watcher@example.com" not in issue["title"] + issue["body"]   # no monitor ID, no recipient
     assert smtp.accepted == 0
@@ -2593,19 +2435,8 @@ def test_an_uncertain_tickets_live_send_stays_marked_and_is_not_resent(firestore
     assert smtp.connections == 1 and smtp.commands.count("BODY") == 1
 
 
-# ══════════════════════════════════════════════════════════════════════════
-# Dec 2026 — the five-minute re-listing without the private configuration
-# ══════════════════════════════════════════════════════════════════════════
-# Production never had worker_runtime/expedited_discovery, so the ALLU Dolby
-# watch re-listed the city every 15 min (worker logs 4–5 Dec: listings at
-# :12, :27, :42, :57). Without a valid configuration the watch is now bound
-# by its own content.
-@pytest.fixture
-def no_configuration(monkeypatch):
-    monkeypatch.setattr(discovery, "_load_worker_doc", lambda name: None)
-
-
-def test_d1_an_unresolved_watch_relists_once_every_five_minute_check(no_configuration, monkeypatch, at):
+# ── the five-minute re-listing over time ─────────────────────────────────
+def test_d1_an_unresolved_watch_relists_once_every_five_minute_check(monkeypatch, at):
     """Two hours, nothing published: one city listing per check, every check —
     never two in one check, never a skipped one."""
     bms = BookMyShow(monkeypatch)
@@ -2620,7 +2451,7 @@ def test_d1_an_unresolved_watch_relists_once_every_five_minute_check(no_configur
     assert counts == [1] * 24
 
 
-def test_d2_a_recent_catalogue_listing_does_not_cancel_the_five_minute_relisting(no_configuration, monkeypatch, at):
+def test_d2_a_recent_catalogue_listing_does_not_cancel_the_five_minute_relisting(monkeypatch, at):
     """A catalogue sync stores no sibling event on any monitor, so its
     listing must not stand in for the watch's own re-listing."""
     bms = BookMyShow(monkeypatch)
@@ -2637,7 +2468,7 @@ def test_d2_a_recent_catalogue_listing_does_not_cancel_the_five_minute_relisting
     assert [minutes(at, w) for w, _, _ in sent] == [5]               # alerted in that same check
 
 
-def test_d3_the_new_dolby_event_is_checked_in_the_check_that_discovers_it(no_configuration, monkeypatch, at):
+def test_d3_the_new_dolby_event_is_checked_in_the_check_that_discovers_it(monkeypatch, at):
     bms = BookMyShow(monkeypatch)
     allu = watch(at)
     upsert_monitor(allu, mirror=False)
@@ -2648,19 +2479,3 @@ def test_d3_the_new_dolby_event_is_checked_in_the_check_that_discovers_it(no_con
     listings, requests = bms.tick_counts()
     assert report.discovery.updated and DOLBY in requests       # discovered and read in one tick
     assert [minutes(at, w) for w, _, _ in sent] == [5]
-
-
-@pytest.mark.parametrize("other", [
-    lambda at: watch(at, PRASADS_PCX),                               # another cinema
-    lambda at: watch(at, interval=10),                               # another interval
-    lambda at: watch(at, TheatreTarget("ALUC", "ALLU Cinemas", "Kokapet", "Laser 4K Atmos")),   # another format
-])
-def test_d4_without_a_configuration_no_other_watch_is_expedited(no_configuration, at, other):
-    monitor = other(at)
-    assert expedited_reason(monitor, None) == ""                     # the quarter hour, as before
-
-
-def test_d5_a_valid_configuration_still_narrows_the_watch_to_its_document(monkeypatch, at):
-    monkeypatch.setattr(discovery, "_load_worker_doc",
-                        lambda name: {"monitor_id": "e5e5e5e5e5e5", "owner_uid": ALLU_OWNER})
-    assert expedited_reason(watch(at), None) == ""                   # another document is named

@@ -36,6 +36,19 @@ def active() -> bool:
     return _READ_ONLY.get()
 
 
+@contextmanager
+def requests_sent():
+    """The one thing even a dry run records: that it really asked BookMyShow
+    something, and that BookMyShow refused it or asked it to slow down
+    (``monitor.ratelimit``). Unrecorded, the next worker would send too much,
+    or ask again after a refusal."""
+    token = _READ_ONLY.set(False)
+    try:
+        yield
+    finally:
+        _READ_ONLY.reset(token)
+
+
 def refuse(what: str) -> None:
     """Raise when a write is attempted under :func:`read_only`."""
     if _READ_ONLY.get():
@@ -43,4 +56,4 @@ def refuse(what: str) -> None:
         raise ReadOnlyViolation(f"dry run: refused to write {what}")
 
 
-__all__ = ["ReadOnlyViolation", "active", "read_only", "refuse"]
+__all__ = ["ReadOnlyViolation", "active", "read_only", "refuse", "requests_sent"]

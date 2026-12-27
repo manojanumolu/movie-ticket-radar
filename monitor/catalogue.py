@@ -20,6 +20,7 @@ catalogue untouched rather than replacing it with an empty one.
 
 from __future__ import annotations
 
+import time
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
@@ -27,7 +28,7 @@ from typing import Any, Callable
 
 from config.store import load_catalogue, save_catalogue
 from config.timezone import now_ist, parse_iso, to_iso
-from monitor import allowance, refresh
+from monitor import allowance, handoff, metrics, refresh
 from monitor.models import (
     Availability,
     MovieRef,
@@ -71,8 +72,8 @@ BUDGET_START = 18
 BUDGET_STEP = 8
 BUDGET_MIN = 8
 #: Hard cap, whatever the learning says: BookMyShow answers about 20
-#: showtime requests per runner and refuses the next for a day (``CAP`` in
-#: ``monitor.allowance``, which the monitors on the same runner share). On
+#: showtime requests sent close together and refuses the next for a day
+#: (``monitor.allowance``, which the monitors beside the sync share). On
 #: 23 Dec 2026 clean runs had probed the learned limit up to 22 and brought
 #: on a 24-hour pause.
 BUDGET_MAX = allowance.CAP
@@ -608,6 +609,39 @@ def _overdue(entry: dict[str, Any], at: datetime) -> bool:
     return resolved is None or at - resolved > DETAIL_OVERDUE
 
 
+def _city(provider, region_slug: str, platform: str, say: Callable[[str], None]) -> tuple[list[MovieRef], dict[str, str]]:
+    """The city's films and their dimensions: the list the watches asked for
+    within the hour when there is one, else BookMyShow's."""
+    known = handoff.listing(region_slug) if platform == "bookmyshow" else None
+    if known is not None:
+        at, movies, dimensions = known
+        metrics.add("reused_listing")
+        say(f"the city was listed for the watches at {to_iso(at)[11:16]}: not asked again")
+        return movies, dimensions
+    movies = _list_city(provider, region_slug)
+    dimensions = dict(getattr(provider, "base_dimensions", None) or {})
+    if platform == "bookmyshow":
+        handoff.keep_listing(region_slug, movies, dimensions, now_ist())
+    return movies, dimensions
+
+
+def _list_city(provider, region_slug: str) -> list[MovieRef]:
+    """The city's films. This one request counts like any other, but does not
+    wait until the monitors leave room: a sync beside many monitors would
+    otherwise end as an error and the list of films would age with the rest."""
+    from platforms.request_gate import request_gate
+
+    gate = request_gate()
+    role = getattr(gate, "role", None)
+    if role is None:
+        return provider.list_movies(region_slug)
+    gate.role = allowance.OTHER
+    try:
+        return provider.list_movies(region_slug)
+    finally:
+        gate.role = role
+
+
 def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool = False,
                 detail_limit: int = DETAIL_LIMIT, detail: bool = True, budgeted: bool = False,
                 on_progress: Callable[[str], None] | None = None) -> dict[str, Any]:
@@ -641,17 +675,36 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
 
     #: This runner's allowance is shared with the monitors it is checking,
     #: which come first: plan only what they leave.
-    room = allowance.room_for_sync(started) if budget and platform == "bookmyshow" else None
+    turn = allowance.begin_turn(started) if budget and platform == "bookmyshow" else None
+    try:
+        return _sync_region(region_slug, platform, provider, started, budget, cooldown_until, turn, mirror=mirror,
+                            detail_limit=detail_limit, detail=detail, budgeted=budgeted, say=say)
+    finally:
+        if turn is not None:
+            allowance.end_turn(now_ist())
+
+
+def _sync_region(region_slug: str, platform: str, provider, started: datetime, budget: int | None,
+                 cooldown_until: datetime | None, turn: datetime | None, *, mirror: bool, detail_limit: int,
+                 detail: bool, budgeted: bool, say: Callable[[str], None]) -> dict[str, Any]:
+    # In its turn it takes room as it comes, one request at a time. Waiting for
+    # six at once spent most of the turn: beside many watches they never come.
+    room = (allowance.room_for_sync(started, **({"worth": 1} if turn is not None and allowance.TURN_S else {}))
+            if budget and platform == "bookmyshow" else None)
+    if room:
+        room -= 1                                    # the city listing is one of the requests
     reserved = allowance.CAP - room if room is not None else None
     limited = room is not None and room < budget
-    if limited:
+    if limited and allowance.TURN_S and turn is not None:
+        say(f"room for {room} request(s) beside the running monitors now; more as it comes, until "
+            f"{to_iso(turn)[11:16]}")
+    elif limited:
         say(f"request budget {budget} reduced to {room}: this runner's allowance is shared with the "
             "running monitors")
         budget = room
 
     try:
-        with allowance.uncounted():
-            movies = provider.list_movies(region_slug)
+        movies, dimensions = _city(provider, region_slug, platform, say)
     except PlatformBlocked as exc:
         say(f"blocked: {exc}")
         _record_sync(region_slug, SyncStatus.BLOCKED, str(exc), mirror=mirror, platform=platform)
@@ -677,9 +730,8 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
 
     say(f"{len(movies)} movie(s) listed in {region_slug}")
 
-    # The listing's own dimension per row ("2D"…), kept beside the movie for
-    # the Showtime Explorer; absent when the listing strategy gives none.
-    dimensions = dict(getattr(provider, "base_dimensions", None) or {})
+    # ``dimensions``: the listing's own per row ("2D"…), kept beside the movie
+    # for the Showtime Explorer; empty when the listing strategy gives none.
     # Keep whatever detail we already have; only re-read what we must.
     existing = {movie_from_entry(e).id: e for e in list_entries(region_slug, platform)}
     entries: list[dict[str, Any]] = []
@@ -760,7 +812,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
             say(f"detail refresh paused until {to_iso(cooldown_until)[:16]} (cooldown after BookMyShow "
                 "rate-limited a sync); stored detail kept")
         passed = _read_parts(provider, region_slug, entries, budget=budget or 0, film_limit=detail_limit,
-                             counts=counts, mirror=mirror, platform=platform, say=say)
+                             counts=counts, mirror=mirror, platform=platform, say=say, until=turn)
         detailed, partial, failed = passed.refreshed, passed.partial, passed.failed
         used, waiting, deferred = passed.used, passed.waiting, passed.deferred
         throttled, held, interrupted = passed.throttled, passed.held, passed.interrupted
@@ -909,7 +961,9 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         f"deferred {deferred + waiting}, overdue {overdue}"
         + (", rate limited by BookMyShow" if throttled else "")
         + (", held by the shared gate" if held is not None and not throttled else ""))
-    extra = {**(extra or {}), "outcome": "complete" if complete else "incomplete"}
+    extra = {**(extra or {}), "outcome": "complete" if complete else "incomplete",
+             **({"outcome_why": "no room"} if not complete and not (throttled or failed or partial)
+                and getattr(held, "reason", "") in (allowance.SPENT, allowance.KEPT_FOR_CHECKS) else {})}
     _record_sync(region_slug, status, message, movie_count=len(entries), mirror=mirror, platform=platform,
                  extra=extra)
     return {
@@ -941,6 +995,7 @@ class _Pass:
     deferred: int = 0        # films with parts due left by a refusal or a hold
     interrupted: int = 0     # of those, films this run had started
     overdue: int = 0         # films whose nearest date is not known or is too old
+    taken: int = 0           # reads taken over from the watches
     throttled: bool = False
     stopped: bool = False    # too many requests in a row were not answered
     held: BaseException | None = None
@@ -970,8 +1025,101 @@ def _sound_row(entry: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _take_in(records: dict[str, Any], films: dict[str, MovieRef], region_slug: str, fresh: dict[str, list[Venue]],
+             say: Callable[[str], None], done: set[tuple], *, after: datetime | None = None) -> int:
+    """Put what the watches were answered (``monitor.handoff``) into the
+    films' records, exactly as an answer of the sync's own, each as old as it
+    is, and only what the sync would have asked for itself by now. The file is
+    public: films whose times are always minutes old would tell which ones
+    somebody watches. ``done``: those looked at before, each only once.
+    Returns how many reads were taken in."""
+    from platforms.bookmyshow import BookMyShowProvider
+
+    owner = {code: (movie_id, label) for movie_id, movie in films.items() for code, label in refresh.events_of(movie)}
+    reader, taken, now = BookMyShowProvider(session=object()), 0, now_ist()
+    due = {movie_id: {(p.event, p.date) for p in refresh.due(records[movie_id], movie, now)}
+           for movie_id, movie in films.items() if movie_id in records}
+    for at, event, date, payload in handoff.kept(region_slug, after):
+        movie_id, label = owner.get(event, ("", ""))
+        rec = records.get(movie_id)
+        if (at, event, date) in done:
+            continue
+        done.add((at, event, date))
+        if rec is None or not any(e == event for e, _ in due[movie_id]):
+            continue
+        # A watch on a date not on sale yet was answered with another day's
+        # listing, whole, and that one the catalogue can use.
+        date = reader.answers_for(payload, date)
+        if date and date < now_ist().strftime("%Y%m%d"):
+            continue
+        part = rec["parts"].get(f"{event}{refresh.SEP}{date}") or {}
+        seen = [parse_iso(part.get(k)) for k in ("read_at", "failed_at")]
+        about = rec["events"].get(event) or {}
+        if not date or date not in (about.get("dates") or ()):
+            seen.append(parse_iso(about.get("at")))        # "not on sale" leaves no part behind
+        if any(t is not None and t >= at for t in seen):
+            continue
+        if date and not {(event, date), (event, "")} & due[movie_id]:
+            continue
+        try:
+            snapshot = refresh.named(reader.read_kept(payload, refresh.request_for(films[movie_id], event), at), label)
+            answered = refresh.merge(rec, event, date, snapshot, now_ist())
+        except Exception as exc:  # noqa: BLE001 - then it is asked for as before
+            say(f"::warning::an answer the watches read could not be used ({type(exc).__name__})")
+            continue
+        fresh.setdefault(movie_id, []).extend(snapshot.venues)
+        taken += answered is not None
+        metrics.add("reused_by_sync", int(answered is not None))
+    return taken
+
+
+def absorb(region_slug: str, platform: str = "bookmyshow", *, mirror: bool = False,
+           say: Callable[[str], None] = lambda text: print(f"[catalogue] {text}", flush=True)) -> int:
+    """Write for the pages what the watches read and a sync would have to ask
+    for by now. Sends nothing, and is no sync: the time of the last one stays.
+    Returns how many reads were taken in; 0 when there was none to write."""
+    from explorer import snapshot as explorer_snapshot
+    from platforms.bookmyshow import BookMyShowProvider
+
+    data, now, news, reader = explorer_snapshot.load(), now_ist(), False, BookMyShowProvider(session=object())
+    entries = list_entries(region_slug, platform)
+    events = {code: movie_from_entry(e).id for e in entries for code, _ in refresh.events_of(movie_from_entry(e))}
+    for at, event, date, payload in handoff.kept(region_slug):
+        date = reader.answers_for(payload, date)
+        rec = data["movies"].get(events.get(event, ""))
+        parts = rec.get("parts") if isinstance(rec, dict) else None
+        read = (parts.get(f"{event}{refresh.SEP}{date}") or {}).get("read_at") if isinstance(parts, dict) else None
+        known = parse_iso(read) if isinstance(read, str) else None
+        news = news or event in events and bool(date) and (known is None or now - known >= min(refresh.NEAR))
+    if not news:
+        return 0
+    counts = _RequestCounts(False)
+    try:
+        passed = _read_parts(None, region_slug, entries, budget=0, film_limit=0, counts=counts,
+                             mirror=mirror, platform=platform, say=say)
+    finally:
+        counts.close()
+    say(f"{passed.taken} read(s) of the watches written for the pages at {to_iso(now)[11:16]}; nothing was requested")
+    return passed.taken
+
+
+#: While the sync has its turn it looks for room this often.
+TURN_STEP_S = 30.0
+MAX_WAITS = int(allowance.TURN_S / TURN_STEP_S)
+_sleep = time.sleep
+
+
+def _worth_waiting(exc: BaseException, turn: datetime | None) -> bool:
+    """Held only by the request limit, and the sync's turn is not over. A
+    pause, a refusal or a state nobody can verify is never waited out here."""
+    reason = getattr(exc, "reason", "")
+    return (turn is not None and now_ist() + timedelta(seconds=TURN_STEP_S) < turn
+            and reason in (allowance.SPENT, allowance.KEPT_FOR_CHECKS))
+
+
 def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, budget: int, film_limit: int,
-                counts: _RequestCounts, mirror: bool, platform: str, say: Callable[[str], None]) -> _Pass:
+                counts: _RequestCounts, mirror: bool, platform: str, say: Callable[[str], None],
+                until: datetime | None = None) -> _Pass:
     """The scheduled sync's detail pass: one request at a time, the most
     urgent (film, event, date) of the whole city next (``monitor.refresh``),
     until the budget is spent, nothing is due, BookMyShow refuses or the
@@ -1017,6 +1165,11 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
 
     fresh: dict[str, list[Venue]] = {}
     saved = [True]
+    looked = now_ist()
+    done: set[tuple] = set()
+    out.taken = _take_in(records, films, region_slug, fresh, say, done)
+    if out.taken:
+        say(f"{out.taken} event-and-date read(s) taken over from the watches: not asked again")
 
     def save() -> None:
         at = now_ist()
@@ -1036,7 +1189,7 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
 
     good: set[str] = set()
     bad: set[str] = set()
-    last, misses = "", 0
+    last, misses, waits = "", 0, 0
 
     def queue() -> list[refresh.Part]:
         at = now_ist()
@@ -1055,6 +1208,11 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
         # What was really sent counts, a request the adapter retried included.
         if max(out.used, counts.sent()) >= budget:
             break
+        since, looked = looked, now_ist()
+        if more := _take_in(records, films, region_slug, fresh, say, done, after=since - timedelta(minutes=1)):
+            out.taken += more                      # a watch was answered meanwhile
+            waiting = queue()
+            continue
         allowed = [p for p in waiting if p.movie_id in tried or len(tried) < film_limit]
         if not allowed:
             break
@@ -1089,6 +1247,12 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
         except Exception as exc:  # noqa: BLE001 - one bad answer must not end the sync
             if held_by_gate(exc):
                 out.used -= 1                          # nothing was sent
+                if waits < MAX_WAITS and _worth_waiting(exc, until):
+                    waits += 1
+                    tried[part.movie_id].discard(part.key)
+                    _sleep(TURN_STEP_S)
+                    waiting = queue()
+                    continue
                 out.held = exc
                 say(f"  {name}: {exc} — nothing sent; everything already answered is stored")
                 break
@@ -1104,6 +1268,7 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
                 break
             bad.add(part.movie_id)
             refresh.failed(rec, part, now_ist())
+            metrics.add("failed")
             misses += 1
             if misses >= FAILURES_IN_A_ROW:
                 say(f"  {misses} requests in a row were not answered: the pass stops here instead of asking "
@@ -1141,6 +1306,8 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
     else:
         out.waiting = len(left)
     known = [refresh.coverage(records[m], movie, at) for m, movie in films.items()]
+    if budget:
+        metrics.add("already_fresh", sum(k["parts"] for k in known) - len(still_due) - out.answered)
     out.overdue = sum(bool(k["overdue"]) for k in known)
     out.totals = {
         "parts_total": sum(k["parts"] for k in known),
@@ -1385,6 +1552,7 @@ __all__ = [
     "listings_from_entry",
     "listings_from_showtimes",
     "merge_snapshots",
+    "absorb",
     "next_budget",
     "plan_budget",
     "platform_of",
