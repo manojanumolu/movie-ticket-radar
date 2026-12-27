@@ -1105,7 +1105,7 @@ def extend_panel(monitor: Monitor, monitors) -> None:
     options = list(EXTENSION_DAYS)
     with st.container(border=True, key=f"trcard_ext_{monitor.id}"):
         st.markdown(
-            f"**Status:** {'Active' if running else 'Finished (' + monitor.status.value.lower() + ')'}  \n"
+            f"**Status:** {'Active — checking now' if running else 'Finished (' + monitor.status.value.lower() + ')'}  \n"
             f"**Current end time:** {fmt_datetime(monitor.monitor_until)} IST")
         days = st.radio("Extend by", options, index=0, horizontal=True, format_func=_days,
                         key=f"m_extdays_{monitor.id}")
