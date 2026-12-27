@@ -252,7 +252,7 @@ def _read(read: Callable[[], Snapshot], say: Callable[[str], None]) -> Snapshot 
 
 def _running(snapshot: Snapshot, at: datetime) -> list:
     """Those that are to be checked: not one that waits for room, which the
-    worker says every ten minutes (``monitor.reservations``)."""
+    worker says every ten minutes (until 27 Dec 2026)."""
     from monitor.state import waits_for_room
 
     monitors, states, unknown = snapshot

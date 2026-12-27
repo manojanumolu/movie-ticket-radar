@@ -1,46 +1,24 @@
 name: Catalogue sync
 
 # Keeps data/catalogue.json — the city's movie list, the theatres each movie
-# plays at, and the formats each theatre runs — current.
+# plays at, and the formats each theatre runs — and data/showtimes.json current.
 #
 # This is the backend half of the location-first flow. The Streamlit app never
 # calls BookMyShow to build its movie grid; it reads what this job committed.
-# That is deliberate: BookMyShow's bot check refuses some hosts outright, and
-# an Actions runner is far more likely to get through than a Streamlit Cloud
-# container. The user picks a city and sees movies either way.
+#
+# One run is one full sync: every film the city lists, every event of it, on
+# its first three dates on sale (monitor/catalogue.py, sync_region). It is a
+# job of its own, on its own runner and in its own concurrency group: it
+# neither starts, waits for, nor slows the monitor, and needs none running.
+#
+# Every answer is written as it comes. A run that ends early (a refusal, a
+# timeout, a lost runner) commits what it read, prints what is missing and
+# fails; the next one goes on where it stopped.
 
-# When it runs: once in each of twelve two-hour slots a day, starting at
-# every odd UTC hour (01, 03, … 23 UTC; 06:30, 08:30, … IST). BookMyShow
-# answers about 20 detail requests in a row and then refuses for a day
-# (19 Dec 2026: the 21st, Retry-After 86400), so the catalogue is refreshed
-# in twelve small reads a day instead of four, each under that limit. Nothing here depends
-# on the ticket monitors: with no monitor running, or every one expired, the
-# schedule below still drives it.
-#
-# GitHub's scheduler cannot be relied on to deliver a given cron event: this
-# workflow's own history (cron "0 1,7,13,19 * * *", Sep–Dec 2026) shows 27 of
-# 28 runs a week in September falling to 14 of 28 by late November, a median
-# of 3.7 h late. So each slot has three opportunities, all off the top of the
-# hour, where GitHub's docs say events are most often delayed or dropped:
-# h+0:17, h+1:47 and h+3:37 for a slot starting at hour h. Whichever is
-# delivered first syncs; the "due" job (tools/catalogue_due.py) skips the rest
-# in seconds, starting no BookMyShow read: it syncs only when the last
-# recorded sync is older than the current slot and at least an hour old. A
-# run that fails before committing records nothing, so the slot's next
-# opportunity tries again. Runs never overlap: the workflow-level concurrency
-# group queues them one at a time.
-#
-# The monitor's segment chain, when one is running, is a further fallback: a
-# segment ending in a slot's first hour dispatches this workflow with
-# `scheduled: true` after its own handover (monitor/worker.py,
-# start_catalogue_sync), checked by the same due rule. (A `workflow_run`
-# trigger cannot do that: segments are dispatched with the run's
-# GITHUB_TOKEN, and GitHub starts no workflow from that token's events except
-# `workflow_dispatch`.) A manual dispatch always runs.
 on:
   schedule:
-    - cron: "17 1,3,5,7,9,11,13,15,17,19,21,23 * * *"     # each two-hour slot's first opportunity
-    - cron: "17 0,2,4,6,8,10,12,14,16,18,20,22 * * *"     # its second, an hour later
+    # Four times a day. Listings change on release days, not by the minute.
+    - cron: "0 1,7,13,19 * * *"
   workflow_dispatch:
     inputs:
       city:
@@ -55,10 +33,6 @@ on:
         description: "Only list movies; skip per-movie theatre/format reads"
         type: boolean
         default: false
-      scheduled:
-        description: "Started by the monitor's segment chain: sync only if this slot has not synced yet"
-        type: boolean
-        default: false
 
 concurrency:
   group: catalogue-sync
@@ -68,61 +42,79 @@ permissions:
   contents: write
 
 jobs:
-  due:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      due: ${{ steps.due.outputs.due }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-        with:
-          sparse-checkout: |
-            data/catalogue.json
-            tools/catalogue_due.py
-          sparse-checkout-cone-mode: false
-
-      - id: due
-        env:
-          # A dispatch by the segment chain is checked like the cron; only a
-          # person's dispatch is always due.
-          EVENT: ${{ (github.event_name == 'workflow_dispatch' && inputs.scheduled) && 'worker' || github.event_name }}
-        run: python3 tools/catalogue_due.py data/catalogue.json "$EVENT" >> "$GITHUB_OUTPUT"
-
   sync:
-    # The sync itself runs in the worker job, beside its segment, through the
-    # one shared BookMyShow rate-limit gate (tools/bms_requests.py): only that
-    # job's service account can reach the gate, and this workflow holds no
-    # production secret. A scheduled sync needs no request — the worker
-    # applies the same due rule itself; a person's dispatch is recorded as a
-    # request on main (durable: a superseded dispatch loses nothing). Then
-    # the worker is started. Its run commits the catalogue as before.
-    needs: due
-    if: ${{ needs.due.outputs.due == 'true' }}
+    # The production environment (main only) for one thing: when BookMyShow has
+    # refused any of our requests, or named a Retry-After, that is recorded in
+    # Firestore, and this job must see it and keep to it. No mail secret.
+    environment: production
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write   # the request file
-      actions: write    # start the worker job
+    timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
-          fetch-depth: 0
-          persist-credentials: false   # the push below gets the token for itself only
+          fetch-depth: 0   # the rebase needs a merge base
 
-      - name: Request the sync
-        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.scheduled }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install --require-hashes -r ci/requirements-worker.lock
+
+      - name: Probe listing strategies
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.probe }}
         env:
-          GH_TOKEN: ${{ github.token }}   # to push the request, never stored
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          TZ: Asia/Kolkata
           INPUT_CITY: ${{ inputs.city }}
-          INPUT_PROBE: ${{ inputs.probe }}
-          INPUT_NO_DETAIL: ${{ inputs.no_detail }}
-        run: python3 tools/bms_requests.py request catalogue
+        run: python sync_catalogue.py --probe --city "${INPUT_CITY:-hyderabad}"
 
-      - name: Start the worker
+      - name: Sync catalogue
+        # Less than the job's limit, so that a sync cut short is still committed.
+        timeout-minutes: 20
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.probe) }}
         env:
-          GH_TOKEN: ${{ github.token }}
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          TZ: Asia/Kolkata
+          PYTHONUNBUFFERED: "1"
+          DISPATCHED: ${{ github.event_name == 'workflow_dispatch' }}
+          INPUT_CITY: ${{ inputs.city }}
+          INPUT_NO_DETAIL: ${{ inputs.no_detail }}
         run: |
-          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/bookmyshow-monitor.yml/dispatches" \
-            -f ref=main -f "inputs[force]=false" -f "inputs[dry_run]=false" -f "inputs[monitor_id]=" --silent
-          echo "Worker started: the sync runs there, through the shared BookMyShow rate-limit gate."
+          args=()
+          if [ "$DISPATCHED" = "true" ]; then
+            [ -n "$INPUT_CITY" ] && args+=(--city "$INPUT_CITY")
+            [ "$INPUT_NO_DETAIL" = "true" ] && args+=(--no-detail)
+          fi
+          python sync_catalogue.py "${args[@]}"
+
+      - name: Commit catalogue
+        # Complete or not: what was read is kept. Probe runs change nothing,
+        # so this is a no-op for them.
+        if: ${{ !cancelled() }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/catalogue.json
+          if [ -f data/showtimes.json ]; then git add data/showtimes.json; fi
+          if git diff --cached --quiet; then
+            echo "Catalogue unchanged"
+            exit 0
+          fi
+          git commit -m "chore: sync movie catalogue [skip ci]"
+          for attempt in 1 2 3; do
+            # "theirs" in a rebase is the commit being moved: this sync's own.
+            if git pull --rebase -X theirs origin "${GITHUB_REF_NAME}" && git push; then
+              python -c 'import json; [json.load(open(f"data/{n}.json")) for n in ("catalogue", "showtimes")]'
+              echo "Catalogue pushed"
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            echo "push attempt $attempt failed, retrying…"
+            sleep $((attempt * 5))
+          done
+          echo "::error::could not push the catalogue after 3 attempts"
+          exit 1

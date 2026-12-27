@@ -1,23 +1,15 @@
 """One answer, used by everybody it answers.
 
-BookMyShow is asked for one event on one date. That is what a watch asks, and
-it is what the catalogue's sync asks. So an answer is passed on, never asked
-for twice:
+BookMyShow is asked for one event on one date. Within one tick of the worker
+(:class:`Tick`) two watches of a film whose dates overlap share the dates they
+have in common. It ends with the tick, and an answer older than
+:data:`SAME_TICK` is not used, so a watch is never judged by an old one.
 
-* **within one tick** (:class:`Tick`): two watches of a film whose dates
-  overlap share the dates they have in common. It ends with the tick, and an
-  answer older than :data:`SAME_TICK` is not used, so a watch is never judged
-  by an old one;
-* **from the watches to the catalogue** (:func:`keep`, :func:`kept`): the
-  runner keeps the newest answer of every event and date its checks read, and
-  the newest list of the city's films. The sync takes them in before it sends
-  anything (``monitor.catalogue``), each with the time it was read. Nothing is
-  made younger by being passed on.
+The worker also keeps the newest list of the city's films it asked for
+(:func:`keep_listing`) in the runner's temporary folder: its next listing is
+timed by it. Public listings only; lost with the runner, it is asked again.
 
-Only whole, valid answers get here: what failed, was refused or was a block
-page is no answer. Nothing here sends a request, and nothing here can allow
-one. The files lie in the runner's temporary folder and hold public listings
-only. Lost with the runner, they are read again, that is all.
+The catalogue's sync runs on another runner and has no part in this.
 """
 
 from __future__ import annotations
@@ -27,7 +19,7 @@ import os
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from config.timezone import now_ist, parse_iso, to_iso
 from monitor import metrics
@@ -36,10 +28,9 @@ from monitor import metrics
 FOLDER_ENV = "TICKETRADAR_ANSWERS"
 #: An answer is this tick's own for so long.
 SAME_TICK = timedelta(minutes=2)
-#: The city's films, listed for the watches or by the sync this recently, are
-#: not listed again for the sync. The watches ask for a younger list.
+#: A list of the city's films that needs no newer one before this.
 LISTING_FOR = timedelta(hours=1)
-#: What is older is no news to the catalogue, and is deleted.
+#: The oldest list anybody looks at.
 KEPT = timedelta(hours=3)
 
 _NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
@@ -64,9 +55,8 @@ class Tick:
     would answer for another day, with the same list. So a watch on three
     dates of an unreleased film needs one request, not three."""
 
-    def __init__(self, *, pass_on: bool = True) -> None:
+    def __init__(self) -> None:
         self._held: dict[tuple[str, str], dict[str, tuple[datetime, dict[str, Any], frozenset[str] | None]]] = {}
-        self._pass_on = pass_on
         self.saved = 0
 
     def _find(self, region: str, event: str, date: str) -> dict[str, Any] | None:
@@ -93,10 +83,7 @@ class Tick:
     def put(self, region: str, event: str, date: str, payload: dict[str, Any],
             on_sale: frozenset[str] | None = None) -> None:
         """``on_sale``: the dates its list names as on sale; None: it has no list."""
-        at = now_ist()
-        self._held.setdefault((region, event), {})[date] = (at, payload, on_sale)
-        if self._pass_on:
-            keep(region, event, date, payload, at)
+        self._held.setdefault((region, event), {})[date] = (now_ist(), payload, on_sale)
 
 
 def _write(name: str, content: dict[str, Any], at: datetime) -> None:
@@ -111,7 +98,7 @@ def _write(name: str, content: dict[str, Any], at: datetime) -> None:
         os.utime(tmp, (at.timestamp(), at.timestamp()))        # its age, without opening it
         os.replace(tmp, where / f"{name}.json")
     except (OSError, TypeError, ValueError) as exc:
-        print(f"::warning::an answer was not kept for the catalogue ({type(exc).__name__})", flush=True)
+        print(f"::warning::the list of films was not kept ({type(exc).__name__})", flush=True)
 
 
 def _read(path: Path) -> tuple[datetime, dict[str, Any]] | None:
@@ -122,36 +109,6 @@ def _read(path: Path) -> tuple[datetime, dict[str, Any]] | None:
     except (OSError, ValueError, AttributeError):
         return None
     return (at, raw) if at is not None and at.tzinfo is not None and at <= now_ist() + timedelta(minutes=1) else None
-
-
-def keep(region: str, event: str, date: str, payload: dict[str, Any], at: datetime) -> None:
-    if all(_NAME.fullmatch(x) for x in (region, event, date or "first")):
-        _write(f"show-{region}-{event}-{date or 'first'}",
-               {"at": to_iso(at), "region": region, "event": event, "date": date, "payload": payload}, at)
-
-
-def kept(region: str, after: datetime | None = None) -> Iterator[tuple[datetime, str, str, dict[str, Any]]]:
-    """``(read at, event, date, payload)`` of the kept answers for a city, the
-    oldest first; only those read since ``after`` when it is given."""
-    where = folder()
-    if where is None or not where.is_dir():
-        return
-    found = []
-    for path in where.glob("show-*.json"):
-        try:
-            if after is not None and path.stat().st_mtime < after.timestamp():
-                continue
-        except OSError:
-            continue
-        read = _read(path)
-        if read is None or now_ist() - read[0] > KEPT:
-            path.unlink(missing_ok=True)
-            continue
-        at, raw = read
-        if raw.get("region") == region and isinstance(raw.get("payload"), dict) and all(
-                isinstance(raw.get(k), str) for k in ("event", "date")):
-            found.append((at, raw["event"], raw["date"], raw["payload"]))
-    yield from sorted(found, key=lambda f: f[:3])
 
 
 def keep_listing(region: str, movies: list, dimensions: dict[str, str] | None, at: datetime) -> None:
@@ -177,4 +134,4 @@ def listing(region: str, within: timedelta = LISTING_FOR) -> tuple[datetime, lis
     return (read[0], movies, dimensions) if movies else None
 
 
-__all__ = ["FOLDER_ENV", "KEPT", "LISTING_FOR", "SAME_TICK", "Tick", "folder", "keep", "keep_listing", "kept", "listing"]
+__all__ = ["FOLDER_ENV", "KEPT", "LISTING_FOR", "SAME_TICK", "Tick", "folder", "keep_listing", "listing"]

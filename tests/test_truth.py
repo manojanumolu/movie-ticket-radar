@@ -69,53 +69,6 @@ def test_no_alert_is_sent_on_an_answer_that_is_not_this_check_s_own(city, monkey
 
 
 # ── what a check reads, one version on one date at a time ──────────────────
-def test_a_large_film_on_several_dates_is_read_in_parts_and_never_called_whole_early(city):  # noqa: F811
-    """Seven versions on three dates are 21 requests, and 18 may be sent."""
-    watch(city, dates=(DAY, NEXT, "20260928"))
-    run(city, 1, minutes=3)
-    state, availability = said()
-    asked = {(code, day) for _, code, day in city.asked}
-    assert 7 < len(asked) <= 18 and state.is_partial and not availability.is_answer
-    # A version on sale on none of the dates says so in one answer.
-    assert state.coverage[0] >= len(asked) and state.coverage[2] == 21 - state.coverage[0] > 0
-    run(city, 1, minutes=35)
-    state, _ = said()
-    assert state.consecutive_errors == 0 and state.coverage[2] == 0 and sum(state.coverage) == 21
-
-
-def test_a_date_nobody_read_is_unread_although_the_version_was_read_for_another(city):  # noqa: F811
-    from monitor import reads
-    from monitor.models import Snapshot
-    from monitor.sharing import group_for_fetch
-    from tests.test_event_reads import FOURDX
-
-    group = group_for_fetch([watch(city, dates=(DAY, NEXT), save=False)])[0]
-    small = reads.replace(group, skip=frozenset({(FOURDX, NEXT)}), whole=group, narrowed=True)
-    read = Snapshot(movie=group.movie, venues=[], showtimes=[])
-    judged, record = reads.learn(small, read, {}, city.start)
-    assert [(f.event_code, f.date_code) for f in judged.failures] == [(FOURDX, NEXT)]
-    assert reads.coverage(small, record, judged, city.start) == (13, 0, 1) and FOURDX not in [
-        c for c, when in record["read"].items() if when]
-    # The next check asks for that one alone, beside its own version.
-    later = reads.choose(group, {reads.film_key(group): record}, city.start + timedelta(minutes=5))
-    assert later.requests == 3 and (FOURDX, NEXT) not in later.skip and (FOURDX, DAY) in later.skip
-
-
-def test_under_load_the_version_on_sale_is_read_at_every_check_and_the_sold_out_one_in_its_turn(city):  # noqa: F811
-    """Reading both every time took the last request, and with five films no
-    check of any was whole from then on. With room both are read."""
-    from monitor import reads
-    from monitor.sharing import group_for_fetch
-    from tests.test_event_reads import THREE_D
-
-    group = group_for_fetch([watch(city, save=False)])[0]
-    screen = [["ALUC", "Allu Cinemas", "Dolby Cinema"]]
-    record = {"held": {DOLBY: screen, THREE_D: screen}, "open": {f"{THREE_D}|{DAY}": screen}}
-    assert reads.home(group, record) == [THREE_D, DOLBY]
-    assert reads.home(group, {**record, "tight": True}) == [THREE_D]
-    assert reads.home(group, {**record, "tight": True, "open": {}}) == [THREE_D, DOLBY]      # none on sale: either may be
-
-
 def test_no_stale_or_unsettled_answer_is_ever_confirmed_empty(city):  # noqa: F811
     watch(city)
     run(city, 1, minutes=7)

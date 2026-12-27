@@ -16,7 +16,7 @@ import pytest
 
 from config.timezone import parse_iso, to_iso
 from explorer import snapshot as saved
-from monitor import allowance, checker, discovery, ratelimit, refresh
+from monitor import checker, discovery, ratelimit, refresh
 from monitor.models import Availability, MovieRef, Showtime, Snapshot, TheatreTarget, Venue
 from monitor.state import load_state, upsert_monitor
 from platforms.bookmyshow import BookMyShowProvider
@@ -25,8 +25,19 @@ from tests.test_bookmyshow_rate_limit_gate import Clock
 from tests.test_catalogue_incremental import (
     D1, D2, D3, SIB, World, advance, entry, film, now_ist, record, rows, show, sync, three_events,
 )
-from tests.test_monitor_reads import DOLBY, FAMILY, watch  # noqa: F401 - fixture
-from tests.test_runner_allowance import ledger  # noqa: F401 - fixture
+DOLBY = TheatreTarget("ALUC", "Allu Cinemas", "Kokapet", "Dolby Cinema")
+FAMILY = (("ET00500001", "3D"), ("ET00500002", "Dolby Cinema 2D"), ("ET00500003", "4DX"),
+          ("ET00500004", "HDR By Barco"), ("ET00500005", "Infinity Vision 3D"), ("ET00500006", "EPIQ"),
+          ("ET00500007", "Ms - Inf Vsn 4DX 3D"))
+
+
+@pytest.fixture
+def watch(make_monitor, at):
+    def make(mid="m1", *, interval=5, target=DOLBY, variants=(), until=None, dates=("20260926",)):
+        m = make_monitor(interval=interval, until=until or at + timedelta(days=1), targets=[target])
+        return replace(m, id=mid, date_codes=list(dates), movie=replace(m.movie, variants=tuple(variants)))
+    return make
+
 
 DATES = ("20260926", "20260927", "20260928")
 LASER = replace(DOLBY, fmt="Laser 4K")
@@ -49,7 +60,7 @@ class Tickets:
 
 
 @pytest.fixture
-def worker(monkeypatch, at, ledger):  # noqa: F811
+def worker(monkeypatch, at):
     clock, bms = Clock(at), Tickets()
     ratelimit.reset_memory()
     ratelimit.install(clock=clock).virtual_sleep = True
@@ -67,7 +78,7 @@ def worker(monkeypatch, at, ledger):  # noqa: F811
         clock.advance(seconds=60 * minutes)
         return checker.run_once(at=clock(), mirror=False, **kw)
 
-    tick.bms, tick.clock, tick.ledger = bms, clock, ledger
+    tick.bms, tick.clock = bms, clock
     return tick
 
 
@@ -77,19 +88,15 @@ def saved_checks(*monitors):
 
 @pytest.mark.parametrize("order", list(itertools.permutations("abc")))
 def test_a_watch_with_many_events_does_not_stop_another_due_with_it(watch, worker, order):  # noqa: F811
-    """Three accounts, one film, the same dates: 21 requests in all. Read
-    whole they never fit. Each event is read once; what one watch cannot
-    conclude yet is unknown, not unavailable."""
+    """Three accounts, one film, the same dates: seven versions on three
+    dates, each read once for all of them."""
     all_ = {"a": replace(watch("aaa", variants=SEVEN, dates=DATES), owner_uid="u1"),
             "b": replace(watch("bbb", variants=SEVEN, dates=DATES, target=LASER), owner_uid="u2"),
             "c": replace(watch("ccc", variants=SEVEN, dates=DATES), owner_uid="u3")}
     for name in order:
         upsert_monitor(all_[name], mirror=False)
     report = worker()
-    assert report.fetches == 1 and len(worker.bms.asked) <= allowance.CAP              # they share it
-    assert not any(saved_checks(*all_.values())) and "still to be read" in load_state()["aaa"].last_error
-    for _ in range(6):                                          # the city listings take their part too
-        worker(5)
+    assert report.fetches == 1 and len(worker.bms.asked) == len(set(worker.bms.asked)) <= 21       # they share it
     assert saved_checks(*all_.values()) == [True, True, True]
 
 
@@ -112,11 +119,11 @@ def test_many_impossible_watches_do_not_fill_the_tick(make_monitor, watch, worke
     upsert_monitor(good, mirror=False)
     worker()
     worker(5)
-    assert saved_checks(good) == [True] and len(worker.bms.asked) == 2
+    assert saved_checks(good) == [True] and len([a for a in worker.bms.asked if a[0] == good.movie.event_code]) == 2
 
 
 @pytest.mark.parametrize("how", ["force", "monitor_id", "both"])
-def test_a_forced_or_targeted_check_reads_what_fits(watch, worker, how):  # noqa: F811
+def test_a_forced_or_targeted_check_reads_every_version(watch, worker, how):  # noqa: F811
     m = watch("aaa", variants=SEVEN, dates=DATES)
     upsert_monitor(m, mirror=False)
     worker.bms.on_sale[("ET00500002", D2)] = [
@@ -124,7 +131,7 @@ def test_a_forced_or_targeted_check_reads_what_fits(watch, worker, how):  # noqa
          "time_code": "1900", "date": D2, "fmt": "DOLBY CINEMA", "status": "3"}]
     report = worker(**{**({"force": True} if how != "monitor_id" else {}),
                        **({"monitor_id": m.id} if how != "force" else {}), "notifier": lambda *_a, **_k: True})
-    assert 3 <= len(worker.bms.asked) <= allowance.CAP and report.fetches == 1
+    assert 8 <= len(worker.bms.asked) <= 21 and report.fetches == 1
     [target] = load_state()[m.id].targets.values()
     assert target.availability is Availability.AVAILABLE
 
@@ -134,9 +141,9 @@ def test_a_forced_check_that_fits_still_reads_every_event(watch, worker, at):  #
     upsert_monitor(m, mirror=False)
     worker()
     worker(5)
-    assert len(worker.bms.asked) == 7 + 1                              # every event, then the Dolby one alone
-    worker(6, force=True, monitor_id=m.id)
-    assert len(worker.bms.asked) == 7 + 1 + 7
+    assert len(worker.bms.asked) == 7 + 7                              # every event, at every check
+    worker(2, force=True, monitor_id=m.id)
+    assert len(worker.bms.asked) == 7 + 7 + 7
 
 
 # ── 3. A show is as old as the moment it was seen ──────────────────────────
@@ -227,8 +234,7 @@ def test_another_day_s_answer_does_not_empty_the_day_asked_for(one, at):
     part = rec["parts"][f"{main}|{B}"]
     assert parse_iso(part["read_at"]) == at and parse_iso(part["failed_at"]) == later    # as old as it was
     assert offered(movie, rec, later) == ["AMB"] and offered(movie, rec, later, A) == ["PVR"]
-    assert B not in [p.date for p in refresh.due(rec, movie, later) if p.event == main]  # not at once
-    assert B in [p.date for p in refresh.due(rec, movie, later + timedelta(hours=2)) if p.event == main]
+    assert refresh.Part(main, B) in refresh.unread_since(rec, movie, later, later)       # and still to be read
     refresh.merge(rec, main, B, answer(later, []), later)                                # now it answers for B
     assert offered(movie, rec, later) == [] and "failed_at" not in rec["parts"][f"{main}|{B}"]
 
@@ -313,11 +319,12 @@ def test_a_blank_answer_still_shows_the_event_exists(make_monitor, at):
     movie = film(make_monitor, 0, SIB[:1])
     rec, code = refresh.blank(movie), SIB[0][0]
     refresh.merge(rec, code, D1, answer(at, [("PVR", D1, "2100")], (D1,)), at)
-    page = refresh.Part(movie.id, code, "", at, refresh.DUE)
+    page = refresh.Part(code, "")
     assert refresh.not_found(rec, page, at) is False
     refresh.merge(rec, code, "", answer(at, [], ()), at)
     assert refresh.not_found(rec, page, at) is False and len(rec["shows"]) == 1
-    assert refresh.not_found(rec, page, at) is True
+    assert refresh.not_found(rec, page, at + timedelta(minutes=1)) is False                # a retry is no second word
+    assert refresh.not_found(rec, page, at + timedelta(hours=6)) is True
 
 
 @pytest.mark.parametrize("shows, dates, closed, said, state", [
@@ -363,10 +370,10 @@ def test_404s_for_two_dates_erase_no_show(make_monitor, at):
     before = [list(r) for r in rec["shows"]]
     later = at + timedelta(hours=13)
     for day in (D1, D2, D1):
-        assert refresh.not_found(rec, refresh.Part(movie.id, code, day, later, refresh.DUE), later) is False
+        assert refresh.not_found(rec, refresh.Part(code, day), later) is False
     assert rec["shows"] == before and all(parse_iso(rec["parts"][f"{code}|{d}"]["read_at"]) == at for d in (D1, D2, D3))
     # The event's own page is asked before any other date of it.
-    assert [p.date for p in refresh.due(rec, movie, later + timedelta(hours=9)) if p.event == code] == [""]
+    assert [p.date for p in refresh.unread_since(rec, movie, later, later) if p.event == code] == [""]
 
 
 def test_dates_that_answer_404_while_the_event_lives_cost_nothing(make_monitor, monkeypatch):
@@ -382,7 +389,7 @@ def test_dates_that_answer_404_while_the_event_lives_cost_nothing(make_monitor, 
         sync(w, monkeypatch)
         asked += [c for c in w.calls if c[0] == code]
         assert [r for r in rows(a) if r[8] == code] == before          # its page answered each time: it is there
-    assert (code, "") in asked and len(asked) <= 12
+    assert (code, "") in asked and len(asked) <= 15
 
 
 def test_an_event_that_is_gone_is_removed_after_its_page_says_so_twice(make_monitor, monkeypatch):
@@ -399,4 +406,4 @@ def test_an_event_that_is_gone_is_removed_after_its_page_says_so_twice(make_moni
     assert len(rows(a)) == 8 and "4DX" not in json.dumps(entry(a)["listings"])
     advance(monkeypatch, 3)
     sync(w, monkeypatch)
-    assert not [c for c in w.calls if c[0] == code]                    # and not asked for again today
+    assert [c for c in w.calls if c[0] == code] == [(code, "")]        # one request a sync, should it come back

@@ -59,7 +59,7 @@ SESSION_RESTORE_RESILIENCE = ["auth/gate.py", "auth/session.py", "ui/restoring.p
 #: The monitor workflow itself is unchanged by it.
 CATALOGUE_SCHEDULE = [".github/workflows/catalogue-sync.yml"]
 #: The Movie catalogue card says when the next automatic sync is expected,
-#: read from that workflow's crons and due rule (display only; app.py draws it).
+#: read from that workflow's crons (display only; app.py draws it).
 CATALOGUE_NEXT_SYNC_DISPLAY = ["ui/catalogue_schedule.py"]
 #: Failure and recovery emails for the ALLU Dolby watch, after two
 #: consecutive failed checks (monitor.checker calls it after each check).
@@ -111,15 +111,10 @@ MONITOR_SAVE_ERRORS = ["ui/save_errors.py"]
 #: The Home rail's live panel wakes every minute and reads only monitors due a
 #: check (ui/live_poll.py; app.py is listed above). Display only.
 LIVE_PANEL_POLLING = ["ui/live_poll.py"]
-#: One allowance of BookMyShow showtime requests per runner, shared by its
-#: monitors and the catalogue sync, spent at the gate (monitor/allowance.py;
-#: ratelimit, checker, discovery and catalogue are listed above).
-RUNNER_ALLOWANCE = ["monitor/allowance.py"]
-#: The incremental catalogue (monitor/refresh.py: one event and date at a
-#: time), what the monitors really need of a runner's requests
-#: (monitor/reads.py) and catalogue ageing counted when a page is drawn
+#: The full catalogue sync's record (monitor/refresh.py: one event and date at
+#: a time), what one check read of a film (monitor/reads.py) and catalogue ageing counted when a page is drawn
 #: (ui/catalogue_health.py). catalogue, checker, sharing, snapshot, source and
-#: the pages are listed above. No workflow, rule or adapter change.
+#: the pages are listed above. The shared budgets of December are gone (27 Dec).
 CATALOGUE_RECOVERY = ["monitor/refresh.py", "monitor/reads.py", "ui/catalogue_health.py",
                       "ui/catalogue_view.py", "ui/theme.py"]
 
@@ -135,9 +130,9 @@ ACCESS_SWITCH = ["monitor/dispatch.py", "platforms/access.py", "requirements.txt
 DRY_RUN_COUNTS = ["config/readonly.py"]
 #: What BookMyShow's answers mean: a refusal, a wait, no data.
 ANSWERS = ["platforms/answers.py"]
-#: One answer for the watches, the catalogue's sync and the pages.
+#: One answer for the watches of one tick.
 ANSWERS_SHARED = ["monitor/handoff.py"]
-#: What a set of watches costs, what an answer is worth, what became of
+#: What an answer is worth, what became of
 #: requests, and names kept out of public logs.
 #: Admin and maintenance tools: nothing of whose account or which monitor in the log.
 QUIET_TOOLS = ["tools/grant_admin.py"]
@@ -145,8 +140,7 @@ QUIET_TOOLS = ["tools/grant_admin.py"]
 #: whatever ran. Its words only; everything else of the September product that
 #: was restored is in files listed above (tests/test_original_model.py).
 TRUTHFUL_LOGIN = ["ui/login.py"]
-CAPACITY = ["config/publiclog.py", "monitor/admission.py", "monitor/capacity.py", "monitor/evidence.py", "monitor/metrics.py",
-            "monitor/reservations.py"]
+EVIDENCE = ["config/publiclog.py", "monitor/evidence.py", "monitor/metrics.py"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -159,9 +153,9 @@ def test_production_runtime_files_match_the_baseline():
                              + EMAIL_SAFEGUARDS + HANDOVER_SUPERVISOR + HISTORICAL_ALERTS
                              + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD + TWO_MINUTE_INTERVAL
                              + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING
-                             + RUNNER_ALLOWANCE + CATALOGUE_RECOVERY + WORKER_WITHOUT_PAGE_PACKAGES
+                             + CATALOGUE_RECOVERY + WORKER_WITHOUT_PAGE_PACKAGES
                              + ACCESS_SWITCH + DRY_RUN_COUNTS + ANSWERS + ANSWERS_SHARED
-                             + CAPACITY + QUIET_TOOLS + TRUTHFUL_LOGIN), changed
+                             + EVIDENCE + QUIET_TOOLS + TRUTHFUL_LOGIN), changed
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
@@ -189,8 +183,7 @@ def test_only_test_ci_can_change_on_release():
     # monitor-watchdog.yml: the read-only monitoring watchdog (monitor/watchdog.py).
     # monitor-supervisor.yml: the handover supervisor (monitor/supervisor.py).
     # dependency-audit.yml: the vulnerability audit, moved out of tests.yml; no secrets.
-    # bms-diagnose.yml, resolve-movie.yml (and catalogue-sync.yml's sync job):
-    # credential-free requesters; the worker job does their BookMyShow work
+    # bms-diagnose.yml, resolve-movie.yml: credential-free requesters; the worker job does their BookMyShow work
     # through the shared rate-limit gate (tools/bms_requests.py).
     assert changed == [".github/workflows/bms-diagnose.yml", ".github/workflows/bookmyshow-monitor.yml",
                        ".github/workflows/catalogue-sync.yml", ".github/workflows/dependency-audit.yml",
@@ -198,9 +191,8 @@ def test_only_test_ci_can_change_on_release():
                        ".github/workflows/monitor-watchdog.yml", ".github/workflows/resolve-movie.yml",
                        ".github/workflows/tests.yml"]
     catalogue = git("show", "HEAD:.github/workflows/catalogue-sync.yml")
-    # Twelve two-hour slots a day, two opportunities each (19 Dec 2026: BookMyShow
-    # answers a run about 20 requests, so the catalogue is read in small runs).
-    assert re.findall(r'cron:\s*"([^"]+)"', catalogue) == ["17 1,3,5,7,9,11,13,15,17,19,21,23 * * *", "17 0,2,4,6,8,10,12,14,16,18,20,22 * * *"]
+    # The original schedule: four full syncs a day.
+    assert re.findall(r'cron:\s*"([^"]+)"', catalogue) == ["0 1,7,13,19 * * *"]
     tests = git("show", "HEAD:.github/workflows/tests.yml")
     lines = tests.splitlines()
     event_block = lines.index("on:")

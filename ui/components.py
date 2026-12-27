@@ -1104,11 +1104,11 @@ PILL_HELP = {
     "problem": "Something needs your attention — open PROBLEM OCCURRED on the card.",
     "blocked": "BookMyShow refused the last check. TicketRadar does not ask again for now.",
     "error": "The last check failed. We retry automatically.",
-    "partial": "The last check read part of this film's listings. The rest follows as the request limit allows.",
+    "partial": "The last check read part of this film's listings. The rest is asked for again at the next check.",
     "waiting": "Saved. The first check runs within a minute or two.",
     "not_released": "Being checked on schedule. You are emailed the moment tickets open.",
     "stale": "No check has reported in on schedule. The last result may be out of date.",
-    "held": "Not being checked yet: other monitors use the requests there are. It starts by itself.",
+    "held": "Not being checked yet. It starts by itself.",
 }
 
 
@@ -1127,11 +1127,11 @@ PACE_SLACK = 1.2
 
 
 def pace_pill(monitor: Monitor, pace: int | None = None) -> str:
-    """How often it is checked: the chosen interval, or ``pace``
-    (``reads.expected_minutes``) when the request limit allows less."""
+    """How often it is checked: the chosen interval, or ``pace`` when the
+    checks really were further apart."""
     if pace:
-        return (f'<span class="tr-pill warn" title="You chose every {monitor.interval_minutes} minutes. BookMyShow limits '
-                f'requests, so expect about every {pace}.">ABOUT EVERY {pace} MIN</span>')
+        return (f'<span class="tr-pill warn" title="You chose every {monitor.interval_minutes} minutes. The checks so far '
+                f'were about {pace} minutes apart.">ABOUT EVERY {pace} MIN</span>')
     return (f'<span class="tr-pill neutral" title="How often this monitor checks {e(_pname(monitor))}, '
             f'as long as BookMyShow answers">EVERY {monitor.interval_minutes} MIN</span>')
 

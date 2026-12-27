@@ -251,19 +251,6 @@ def test_2_a_slower_watch_keeps_the_fifteen_minute_policy(at):
     assert not report.listed and not report.expedited and report.skipped
 
 
-def test_2b_five_watches_share_one_listing_and_the_checks_come_first(at, monkeypatch):
-    bms = BookMyShow(monkeypatch)
-    watches = [make(at) for name, make in sorted(OTHERS.items()) if name != "two minutes"]
-    for m in watches:
-        upsert_monitor(m, mirror=False)
-    assert discover_siblings(watches, watches, {}, at=at).listed == ["hyderabad"] and bms.listings == 1
-    later = at + timedelta(minutes=5)
-    held = discover_siblings(watches, watches, {}, at=later, room=lambda: False)
-    assert not held.listed and "come first" in held.skipped[0] and bms.listings == 1
-    # ...but new events are looked for once an hour at least.
-    assert discover_siblings(watches, watches, {}, at=at + discovery.RELIST_AT_LATEST, room=lambda: False).listed
-
-
 def test_3_a_resolved_allu_dolby_watch_no_longer_expedites_and_others_keep_their_policy(at):
     allu, prasads = watch(at), watch(at, PRASADS_PCX, interval=10)
     for resolved in (Availability.AVAILABLE, Availability.SOLD_OUT, Availability.NOT_BOOKABLE):

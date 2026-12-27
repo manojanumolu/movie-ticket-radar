@@ -46,7 +46,7 @@ def test_the_gate_lets_nothing_through(monkeypatch, make_monitor, at):
 def test_the_worker_ends_at_once_and_changes_nothing(monkeypatch, make_monitor, at, capsys):
     upsert_monitor(make_monitor(interval=5, until=at + timedelta(days=1)), mirror=False)
     before = [m.id for m in load_monitors()]
-    for name in ("preflight", "git_configure", "git_commit_and_push", "worker_store"):
+    for name in ("preflight", "git_configure", "git_commit_and_push", "run_once"):
         monkeypatch.setattr(worker, name, lambda *_a, _n=name, **_k: pytest.fail(f"{_n} was called"))
     loop = worker.run_loop(max_minutes=50, poll_seconds=30, clock=lambda: at, use_git=True, chain=True,
                            sleeper=lambda _s: pytest.fail("it waited"))

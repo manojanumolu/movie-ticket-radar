@@ -660,9 +660,7 @@ def test_12_a_catalogue_city_listing_429_sets_the_shared_pause_and_stops_the_syn
     assert stored().until == at + timedelta(seconds=300) and stored().strikes == 1
     # The next scheduled sync, a new process, during the pause:
     new_process(lambda: at + timedelta(minutes=2))
-    with pytest.raises(SystemExit) as exit_:
-        sync_catalogue.main(["--city", "hyderabad"])
-    assert exit_.value.code == 0 and len(session.calls) == 1     # a skip, nothing sent
+    assert sync_catalogue.main(["--city", "hyderabad"]) == sync_catalogue.INCOMPLETE and len(session.calls) == 1
 
 
 def test_12b_the_city_listing_tries_no_other_strategy_after_a_429(clock):
@@ -791,18 +789,18 @@ def test_14b_every_command_line_entry_point_obeys_the_gate(entry, argv, situatio
         readable = ReadOnly(state_mod.worker_store())
         monkeypatch.setattr(state_mod, "worker_store", lambda: readable)
     new_process(lambda: at + timedelta(minutes=1))
+    if entry == "sync_catalogue" and situation == "paused":
+        code = module.INCOMPLETE                                 # no sync: said, and the run is red
     try:
-        module.main(argv)
+        result = module.main(argv) or "ran"
     except SystemExit as exit_:
         result = exit_.code
-    else:
-        result = "ran"
     if entry == "resolve_movie" and argv == ["--refresh-all"]:
         assert result in (code, 2)                               # no cached movie: argparse's own exit
     else:
         assert result == code
         out = capsys.readouterr().out
-        assert ("::notice::" if code == 0 else "::error::") in out and "Nothing was requested" in out
+        assert ("::notice::" if situation == "paused" else "::error::") in out and "Nothing was requested" in out
     assert sent == []
 
 
@@ -909,15 +907,15 @@ def test_15d_no_file_outside_the_gated_ones_names_bookmyshow_and_sends_http():
 
 
 def test_15f_a_github_actions_job_without_the_worker_store_fails_closed(monkeypatch, at, capsys):
-    """The catalogue sync, URL resolution and diagnostics workflows hold no
+    """The URL resolution and diagnostics workflows hold no
     production credential (``tests/test_phase7_environments.py``), so in
     Actions they have only the runner's own local files — never the shared
-    pause. They fail closed: nothing is sent to BookMyShow."""
+    pause. They, and a catalogue sync without its credential, fail closed: nothing is sent to BookMyShow."""
     import yaml
 
     import sync_catalogue
 
-    for name in ("catalogue-sync.yml", "resolve-movie.yml", "bms-diagnose.yml"):
+    for name in ("resolve-movie.yml", "bms-diagnose.yml"):
         text = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
         assert "FIREBASE_SERVICE_ACCOUNT" not in text, name
         assert all("environment" not in job for job in yaml.safe_load(text)["jobs"].values()), name

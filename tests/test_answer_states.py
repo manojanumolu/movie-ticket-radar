@@ -78,7 +78,7 @@ def known(monitor, availability, *, at, seen=timedelta(minutes=3), rests=None, c
     return state
 
 
-PART = f"2 other version(s) of this film are still to be read, so this check {PARTLY}."
+PART = f"2 version(s) of this film answered without the shows they had. They are asked once more, so this check {PARTLY}."
 M = timedelta(minutes=1)
 CASES = {
     "live": (dict(availability=Availability.AVAILABLE), Answer.LIVE, 3),
@@ -133,8 +133,7 @@ def test_the_worker_writes_what_an_answer_rests_on(city):  # noqa: F811
     run(city, 1, minutes=40)
     state = load_state()["a"]
     ts, = state.targets.values()
-    others = [t for t, code, _ in city.asked if code != DOLBY]
-    assert ts.seen_at == state.last_success_at and ts.rests_on in others and ts.rests_on < ts.seen_at
+    assert ts.seen_at == state.last_success_at and ts.rests_on is None      # every version, now
     city.shows[DOLBY] = [show()]
     run(city, 1, minutes=7)
     ts, = load_state()["a"].targets.values()

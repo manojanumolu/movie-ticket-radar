@@ -36,7 +36,7 @@ import pytest
 import run_monitor
 from config import firestore as fs
 from config import readonly, store
-from monitor import checker, ratelimit, worker, reservations
+from monitor import checker, ratelimit, worker
 from monitor import state as state_mod
 from monitor.checker import run_once
 from monitor.discovery import DiscoveryReport
@@ -228,7 +228,6 @@ def test_dry_runs_change_nothing_a_real_run_would_record(cloud):
     cloud.docs.update(copy.deepcopy(pristine))
     cloud.inbox.clear()
     checker._orphan_swept_at = None                    # a new process, as the first world had
-    reservations.reset()
     for minutes in (0, 10, 20):
         run_once(at=cloud.now + timedelta(minutes=minutes), force=True, dry_run=True)
     run_once(at=cloud.now + timedelta(minutes=30), force=True, notifier=cloud.notify)

@@ -13,7 +13,7 @@ from datetime import timedelta
 import pytest
 import requests
 
-from monitor import allowance, ratelimit
+from monitor import ratelimit
 from monitor.state import worker_store
 from platforms import request_gate as rg
 from platforms.base import PlatformBlocked, PlatformError, PlatformRateLimited
@@ -76,12 +76,6 @@ def test_whatever_comes(seed, at, monkeypatch, tmp_path):
         return call
     monkeypatch.setattr(cls, "update_worker_doc", flaky(real_update))
     monkeypatch.setattr(cls, "load_worker_doc_strict", flaky(real_read))
-    # Without the runner's own plan the shared count stands alone. (Unset, that
-    # is: "off" makes conftest leave the count out.)
-    if seed % 4 > 1:
-        monkeypatch.delenv(allowance.LEDGER_ENV)
-    else:
-        monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "plan.json"))
     monkeypatch.setenv(ratelimit.SPOOL_ENV, str(tmp_path / "spool"))
 
     def process():
@@ -113,8 +107,6 @@ def test_whatever_comes(seed, at, monkeypatch, tmp_path):
             pass
         broken[0] = 0
     sent = [t for t, _ in site.log]
-    for window, limit in allowance.LIMITS:
-        assert all(b - a >= window for a, b in zip(sent, sent[limit:])), (window, limit)
     assert not hurried or len(sent) > 60
     stop = next((n for n, (_, kind) in enumerate(site.log) if kind in REFUSED), None)
     assert stop is None or len(site.log) == stop + 1, "asked again after a refusal"

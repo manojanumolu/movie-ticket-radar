@@ -97,7 +97,7 @@ jobs:
 
       - name: Start requested BookMyShow work
         # Work the credential-free workflows request (tools/bms_requests.py):
-        # their sync, URL resolution and diagnostics run here, beside the
+        # their URL resolution and diagnostics run here, beside the
         # segment, as a separate process in its own worktree of main — so
         # every BookMyShow request passes the one shared rate-limit gate,
         # which only this job's service account can reach. No mail secret.

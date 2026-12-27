@@ -25,13 +25,6 @@ def doc(status="STOPPED", until=NOW + timedelta(days=10)):
             "targets": [{"venue_code": f"V{i}", "venue_name": v, "area": "", "fmt": f} for i, (v, f) in enumerate(FIVE)]}
 
 
-@pytest.fixture(autouse=True)
-def a_catalogue(monkeypatch):
-    from monitor import capacity
-
-    monkeypatch.setattr(capacity, "catalogue_parts", lambda: 110)
-
-
 class Client:
     def __init__(self, *docs):
         self.docs = {d["id"]: deepcopy(d) for d in docs}
@@ -154,17 +147,6 @@ def test_a_change_to_any_protected_field_is_refused_before_writing(monkeypatch, 
     monkeypatch.setattr(tool, "narrowed", lambda d, k: {**real(d, k), field: "tampered"})
     with pytest.raises(tool.Refused, match="more than allowed"):
         tool.run(client, ID, KEEP, resume=False, apply=True, now=NOW)
-    assert client.writes == []
-
-
-def test_one_that_runs_again_is_admitted_like_a_new_one():
-    """It was made ACTIVE beside whatever ran, with nothing worked out."""
-    crowd = [{**doc("ACTIVE"), "id": f"{i:012x}", "date_codes": ["20261217", "20261218"], "interval_minutes": 2,
-              "movie": {**doc()["movie"], "event_code": f"ET0050000{i}",
-                        "variants": [[f"ET005{i}00{k}", "Dolby Cinema"] for k in range(6)]}} for i in range(1, 8)]
-    client = Client(doc(), *crowd)
-    with pytest.raises(tool.Refused, match="beside what runs now"):
-        tool.run(client, ID, [], resume=True, apply=True, now=NOW)
     assert client.writes == []
 
 

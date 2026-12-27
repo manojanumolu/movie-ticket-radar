@@ -51,10 +51,8 @@ So while something is being watched, the worker re-lists the city itself.
   "Check now") and one of its targets is unresolved, the listing is trusted
   for :data:`EXPEDITED_TTL` (4 min 30 s) instead of :data:`DISCOVERY_TTL`. That is
   one request per city, however many watches share it. It holds for every
-  film, theatre and format (until 25 Dec 2026: for one watch only). It is one
-  of the counted requests, so the checks that are due come first, and with
-  many films it is made less often, hourly at the least
-  (``monitor.reads.list_every``, :data:`RELIST_AT_LATEST`). A failed listing by the worker is retried after
+  film, theatre and format (until 25 Dec 2026: for one watch only). A failed
+  listing by the worker is retried after
   :data:`DISCOVERY_RETRY` whatever else has listed the city since.
 * **Stored safely, then counted.** New siblings are stored through a
   ``persist`` hook — in production :func:`monitor.state.update_monitor_variants`,
@@ -113,9 +111,6 @@ EXPEDITED_TTL = FAST_INTERVAL - timedelta(seconds=DUE_TOLERANCE_SECONDS)
 #: ...and while everything watched has been found: a new version may still
 #: have seats where the known ones are sold out.
 RESOLVED_TTL = timedelta(minutes=30)
-#: A listing waits for the checks that are due when there is not room for
-#: both, but not once the last one is this old.
-RELIST_AT_LATEST = timedelta(hours=1)
 
 
 def is_fast(monitor: Monitor) -> bool:
@@ -495,9 +490,7 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                       persist: "Persist | None" = None,
                       load_pending: Callable[[], dict[str, Any]] | None = None,
                       save_pending: Callable[[dict[str, Any]], None] | None = None,
-                      decide: Callable[[datetime], datetime] | None = None,
-                      room: Callable[[], bool] = lambda: True,
-                      every: Callable[[], timedelta] = lambda: timedelta(0)) -> DiscoveryReport:
+                      decide: Callable[[datetime], datetime] | None = None) -> DiscoveryReport:
     """Re-list each city a due, unresolved monitor is watching, and store any
     sibling events the listing names that the monitors don't know yet.
 
@@ -506,9 +499,6 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
     has elapsed (default: all of ``due``). Only a naturally due watch earns
     :data:`EXPEDITED_TTL` — a forced "Check now" a few seconds early still
     checks, and still discovers on the ordinary policy, but never shortens it.
-    ``room()``: is there a request for a listing beside the checks due now?
-    ``every()``: with many films, how long a listing is trusted at least
-    (``monitor.reads.list_every``).
 
     New siblings are stored on *every* running monitor of that movie — the
     listing is shared — with :func:`monitor.state.update_monitor_variants`,
@@ -627,7 +617,6 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                                f"{monitor.movie.title}: events from an earlier listing are still to be stored")
 
     dirty = False
-    pace = every() if reasons else timedelta(0)
     #: cities whose listing's events were not all stored this tick
     unstored: set[str] = set()
     for region_key, why in reasons.items():
@@ -636,10 +625,8 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
         if region_key in fast:
             ttl, why = EXPEDITED_TTL, fast[region_key]
             report.expedited.append(slug)
-        if platform == "bookmyshow":
-            ttl = max(ttl, pace)
-            if region_key not in unresolved and not _relist_marked(region_key, clock):
-                ttl = max(ttl, RESOLVED_TTL)
+        if platform == "bookmyshow" and region_key not in unresolved and not _relist_marked(region_key, clock):
+            ttl = max(ttl, RESOLVED_TTL)
         fresh, age = is_fresh(region_key, clock, at, ttl=ttl, own_only=region_key in fast)
         if fresh and not pending_known and not age.startswith("last attempt failed"):
             fresh, age = False, f"{age}; re-listing anyway: pending work is unreadable"
@@ -659,11 +646,6 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
                 text = held_text(*held, to_iso)
                 report.skipped.append(f"{slug} (BookMyShow held {text})")
                 print(f"[discover] {slug}: BookMyShow held {text}; not re-listing")
-                continue
-            last = last_listed_at(region_key, clock)[0]
-            if last is not None and at - last < min(RELIST_AT_LATEST, max(ttl * 1.5, DISCOVERY_TTL)) and not room():
-                report.skipped.append(f"{slug} (the checks due now come first)")
-                print(f"[discover] {slug}: {age}; not re-listing: the checks due now need the requests there are")
                 continue
         watched = [m for m in running.values()
                    if _region_key(m) == region_key and m.id not in report.withdrawn]

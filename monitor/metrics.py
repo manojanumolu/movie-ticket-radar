@@ -1,8 +1,8 @@
 """What became of requests, sent or not, on this runner.
 
-Numbers only: no film, no theatre, no person. The worker and the sync are two
-processes; each writes a file of its own beside the kept answers
-(``monitor.handoff``), so nothing is locked and nothing counted twice.
+Numbers only: no film, no theatre, no person. The worker and the requests it
+serves are two processes; each writes a file of its own
+(``monitor.handoff.folder``), so nothing is locked and nothing counted twice.
 
 A request that was not needed is never an answer: ``reused_*`` say how often
 an answer that was there already was used, and nothing here counts as a check.
@@ -19,10 +19,7 @@ NAMES = {
     "sent": "requests sent to BookMyShow",
     "reused_by_watches": "not sent: another watch had just read the same",
     "reused_dates": "not sent: a version's own list of dates said the date is not on sale",
-    "reused_by_sync": "not sent: the catalogue used what a watch had read",
     "reused_listing": "not sent: the city had been listed already",
-    "already_fresh": "not needed: read recently enough",
-    "deferred": "put off for want of room under the limits",
     "blocked": "held back by a refusal, a pause or a state nobody could verify",
     "failed": "sent and not answered with data",
     "partial": "checks answered only in part",

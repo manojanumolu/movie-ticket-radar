@@ -212,10 +212,9 @@ def test_discovery_is_the_only_code_that_rewrites_a_stored_monitors_film():
     assert movie_writes == ["monitor/discovery.py"]
     # The provider builds families from BookMyShow (deduplicated, validated) and
     # siblings with none; the checker's union is for a fetch and never saved, and
-    # so is the catalogue's one-event request (``refresh.request_for``) and a
-    # check that leaves out other screens' events (``reads.narrowed``). The
-    # estimate adds an invented version to its own copies (``capacity.play``).
-    assert sorted(set(variant_rebuilds)) == ["monitor/capacity.py", "monitor/checker.py", "monitor/discovery.py", "monitor/reads.py",
+    # so is the catalogue's one-event request (``refresh.request_for``); the
+    # catalogue's own row takes the listing's (``catalogue._merge_listing``).
+    assert sorted(set(variant_rebuilds)) == ["monitor/catalogue.py", "monitor/checker.py", "monitor/discovery.py",
                                              "monitor/refresh.py",
                                              "platforms/bookmyshow.py"]
 

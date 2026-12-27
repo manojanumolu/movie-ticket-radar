@@ -123,7 +123,7 @@ def banner(state: dict[str, Any], now: Health) -> tuple[str, str]:
     if now.never:
         parts.append(f"{_films(now.never)} not read yet.")
     if now.overdue or now.never:
-        parts.append(f"{_films(now.current)} up to date. A few are read at every sync, nearest dates first.")
+        parts.append(f"{_films(now.current)} up to date. The next sync reads them again.")
     message = " ".join(p for p in parts if p)
     return ("PARTIAL" if message else "OK"), message
 
@@ -137,16 +137,17 @@ def diagnostics(record: dict[str, Any], now: Health) -> list[tuple[str, str]]:
     """(label, value) rows for the administrator: what the last sync did, and
     separately what the catalogue covers now. A finished run and a full
     catalogue are different things, so they are never one number."""
-    planned, sent, answered = (record.get(k) for k in ("requests_planned", "requests_sent", "requests_answered"))
-    counted = all(isinstance(v, int) for v in (planned, sent, answered))
+    def of(name: str, whole: str) -> str:
+        return f"{_n(record, name)} of {_n(record, whole)}" if isinstance(record.get(whole), int) else "not recorded"
+
     return [
-        ("Last batch", {"complete": "Finished what it planned", "incomplete": "Stopped before its plan was done"}
+        ("Last full sync", {"complete": "Complete", "incomplete": "Not complete", "running": "Begun, not ended"}
          .get(str(record.get("outcome")), "Not recorded")),
-        ("Requests planned / sent / answered", f"{planned} / {sent} / {answered}" if counted else "not recorded"),
-        ("Planned but not sent", str(max(0, planned - sent)) if counted else "not recorded"),
-        ("Kept for or used by monitors", _n(record, "requests_reserved")),
-        ("Next request budget", _n(record, "request_budget")),
-        ("Last HTTP 429", str(record.get("rate_limited_at") or "none recorded")[:16].replace("T", " ")),
+        ("Films fully synced", of("synced", "eligible")),
+        ("Films in part / failed / not reached", " / ".join(_n(record, k) for k in ("partial", "failed", "not_attempted"))),
+        ("Date pages read in that sync", of("read", "required")),
+        ("Stopped because", str(record.get("stopped") or "it did not stop early")[:160]),
+        ("Last complete sync", str(record.get("completed_at") or "none recorded")[:16].replace("T", " ")),
         ("Films up to date now", f"{now.current} of {now.films}"),
         ("Films out of date / never read", f"{now.overdue} / {now.never}"),
         (f"Date pages read in the last {GOAL} hours", f"{now.recent} of {now.parts}"),

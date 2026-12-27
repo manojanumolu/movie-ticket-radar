@@ -136,66 +136,21 @@ def test_detail_merge_keeps_failed_reads_from_each_response(make_monitor):
     assert not result.complete
 
 
-def test_detail_throttling_keeps_the_city_and_flags_failed_and_partial_movies(make_monitor, monkeypatch):
-    from dataclasses import replace
-
-    from explorer import snapshot as explorer_snapshot
-    from monitor.models import Snapshot, Venue
-
-    movie = make_monitor().movie
-    failed_movie = replace(movie, event_code="ET01234567")
-    calls = []
-
-    class Provider:
-        def list_movies(self, slug):
-            assert slug == "hyderabad"
-            return [movie, failed_movie]
-
-        def fetch(self, film, dates=None):
-            calls.append((film.id, dates))
-            if dates or film.id == failed_movie.id:
-                raise PlatformError("HTTP 429 (rate limited)")
-            return Snapshot(film, [Venue("ALLU", "ALLU Cinemas")], [], bookable_dates=["20260926"])
-
-    _patch_provider(monkeypatch, Provider())
-    result = catalogue.sync_region("hyderabad")
-    assert result == {"ok": True, "status": SyncStatus.PARTIAL, "complete": False, "movies": 2, "detailed": 0,
-                      "failed": 1, "partial": 1}
-    assert calls == [(movie.id, None), (movie.id, ["20260926"]), (failed_movie.id, None)]
-    state = catalogue.sync_state("hyderabad")
-    assert state["status"] is SyncStatus.PARTIAL and "2 movie(s)" in state["message"]
-
-    entry = catalogue.find_entry(movie.id)
-    assert entry["detail_incomplete"] is True
-    assert catalogue.venues_from_entry(entry)[0].code == "ALLU"
-    assert catalogue.find_entry(failed_movie.id)["resolved_at"] is None
-    rows = explorer_snapshot.load()["movies"]
-    assert rows[movie.id]["missing_dates"] == ["20260926"]
-    assert failed_movie.id not in rows
-
-    # A partial read is provisional, not fresh: the next sync retries it as
-    # well as the failed film, though the detail TTL has not passed.
-    result = catalogue.sync_region("hyderabad")
-    assert result["failed"] == 1 and result["partial"] == 1
-    assert calls[3:] == [(movie.id, None), (movie.id, ["20260926"]), (failed_movie.id, None)]
-    entry = catalogue.store_snapshot(Snapshot(movie, [], []), mirror=False)
-    assert "detail_incomplete" not in entry
-
-
 def test_sync_stores_movies_and_records_success(provider_factory, monkeypatch):
     provider = provider_factory([QUICKBOOK_HYD])
     _patch_provider(monkeypatch, provider)
 
     result = catalogue.sync_region("hyderabad", mirror=False, detail=False)
 
-    assert result["ok"] and result["status"] is SyncStatus.OK
+    # The list alone is no full sync, and is not called one.
+    assert result["ok"] and result["status"] is SyncStatus.PARTIAL and not result["complete"]
     assert result["movies"] == 3
     entries = catalogue.list_entries("hyderabad")
     assert len(entries) == 3
     assert all(not catalogue.is_detailed(e) for e in entries)
 
     state = catalogue.sync_state("hyderabad")
-    assert state["status"] is SyncStatus.OK
+    assert state["status"] is SyncStatus.PARTIAL
     assert state["movie_count"] == 3
     assert state["at"] is not None
 
@@ -238,21 +193,6 @@ def test_an_empty_city_is_recorded_as_empty_not_blocked(provider_factory, monkey
     assert catalogue.sync_state("hyderabad")["status"] is SyncStatus.EMPTY
     assert SyncStatus.EMPTY.is_failure is False
     assert SyncStatus.BLOCKED.is_failure is True
-
-
-def test_one_movie_failing_detail_does_not_abort_the_sync(provider_factory, monkeypatch):
-    provider = provider_factory([
-        QUICKBOOK_HYD,
-        build_payload(ALLU_LIVE),       # Mandaadi Telugu: 2D …
-        build_payload(ALLU_LIVE),       #   … + EPIQ sibling
-        build_payload(ALLU_LIVE),       #   … + Dolby Cinema sibling
-        FakeResponse(408),              # Mandaadi Tamil unanswered (its sibling is never asked)
-        build_payload(ALLU_LIVE),       # Hanuman Ansh
-    ])
-    _patch_provider(monkeypatch, provider)
-    result = catalogue.sync_region("hyderabad", mirror=False, detail=True)
-    assert result["ok"] is True
-    assert result["detailed"] == 2 and result["failed"] == 1
 
 
 def test_sync_keeps_detail_it_already_has(provider_factory, monkeypatch):
@@ -416,59 +356,3 @@ def test_detail_is_re_read_when_the_listing_gains_a_sibling(provider_factory, mo
     english = next(e for e in catalogue.list_entries("hyderabad")
                    if catalogue.movie_from_entry(e).language == "English")
     assert len(catalogue.venues_from_entry(english)) == 4
-
-    # …and an unchanged listing keeps the detail it has (no re-read).
-    _patch_provider(monkeypatch, provider_factory([ENCORE]))
-    result = catalogue.sync_region("hyderabad", mirror=False, detail=True)
-    assert result["detailed"] == 0
-    assert len(catalogue.venues_from_entry(english)) == 4
-
-
-def test_stale_detail_is_re_read_on_the_next_sync(provider_factory, monkeypatch):
-    """Theatres come and go during the day; detail read once is not kept forever."""
-    from datetime import timedelta
-
-    from config.timezone import now_ist, to_iso
-    from config.store import load_catalogue, save_catalogue
-
-    _patch_provider(monkeypatch, provider_factory([QUICKBOOK_HYD] + hyd_detail(build_payload(ALLU_LIVE))))
-    catalogue.sync_region("hyderabad", mirror=False, detail=True)
-
-    # Fresh detail is kept: a listing-only sync re-reads nothing.
-    _patch_provider(monkeypatch, provider_factory([QUICKBOOK_HYD]))
-    assert catalogue.sync_region("hyderabad", mirror=False, detail=True)["detailed"] == 0
-
-    # Age one row past the TTL; only that row is re-read, with fresher data.
-    data = load_catalogue()
-    row = next(e for e in data["movies"] if catalogue.movie_from_entry(e).language == "Hindi")
-    row["resolved_at"] = to_iso(now_ist() - catalogue.DETAIL_TTL - timedelta(minutes=1))
-    save_catalogue(data, mirror=False)
-    assert catalogue.is_stale(row)
-
-    _patch_provider(monkeypatch, provider_factory([QUICKBOOK_HYD, build_payload([]), build_payload([])]))
-    result = catalogue.sync_region("hyderabad", mirror=False, detail=True)
-    assert result["detailed"] == 1 and result["failed"] == 0
-    hindi = next(e for e in catalogue.list_entries("hyderabad")
-                 if catalogue.movie_from_entry(e).language == "Hindi")
-    assert catalogue.venues_from_entry(hindi) == []          # today's read, not the old one
-    assert not catalogue.is_stale(hindi)
-
-@pytest.mark.parametrize(("failed", "partial"), [(0, 0), (42, 0), (2, 1)])
-def test_catalogue_cli_reports_detail_failures_without_failing_the_sync(monkeypatch, capsys, failed, partial):
-    import sync_catalogue
-
-    def sync(*args, **kwargs):
-        return {"status": SyncStatus.PARTIAL if failed or partial else SyncStatus.OK,
-                "ok": True, "movies": 45, "detailed": 45 - failed - partial,
-                "failed": failed, "partial": partial}
-
-    monkeypatch.setattr(sync_catalogue, "sync_region", sync)
-    assert sync_catalogue.main(["--city", "hyderabad"]) == 0
-    output = capsys.readouterr().out
-    assert f"{failed} failed" in output
-    assert f"{partial} partial" in output
-    warning = f"::warning::Hyderabad catalogue details could not be fully refreshed for {failed + partial} movie(s)."
-    if failed or partial:
-        assert warning in output
-    else:
-        assert "::warning::" not in output

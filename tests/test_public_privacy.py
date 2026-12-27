@@ -85,14 +85,14 @@ def test_the_public_files_do_not_tell_that_anybody_watches(monkeypatch, make_mon
     from monitor import catalogue
     from tests.test_catalogue import _patch_provider
     from tests.test_catalogue_rate_limit import films
-    from tests.test_catalogue_capacity_table import City
+    from tests.test_catalogue_incremental import World, show
 
-    city = City(films(make_monitor, 2), 20, 0.0)
-    city.on_sale = {m.event_code: ["20260925"] for m in city.movies}
+    movies = films(make_monitor, 2)
+    city = World(movies, {m.event_code: {"20260926": [show("AMB", "20260926")]} for m in movies})
     _patch_provider(monkeypatch, city)
-    catalogue.sync_region("hyderabad", budgeted=True)
+    catalogue.sync_region("hyderabad")
     record = json.dumps(catalogue.load_catalogue()["sync"])
-    assert "parts_total" in record and "watch" not in record and '"requests":' not in record
+    assert "required" in record and "watch" not in record and "monitor" not in record
 
 
 # ── when Gmail fails ───────────────────────────────────────────────────────

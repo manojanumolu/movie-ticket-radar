@@ -7,28 +7,24 @@ Every BookMyShow request must pass the one authoritative rate-limit gate,
 Only the worker's service account can reach it: the Firestore rules deny
 every client, Firestore has no per-document IAM, and the key is full admin.
 By policy (``tests/test_phase7_environments.py``) that key lives only in the
-``production`` environment's jobs — never in the catalogue sync, URL
-resolution or diagnostics workflows. So those workflows no longer talk to
-BookMyShow at all. They *request* the work, and the worker job — already
+``production`` environment's jobs — never in the URL resolution or
+diagnostics workflows. So those two no longer talk to BookMyShow at all. (The
+catalogue sync is a job of its own there, ``catalogue-sync.yml``, and has
+nothing to do with this file or with the worker.) They *request* the work, and the worker job — already
 authorised, already holding the gate — does it, through the same gate as
 every monitor check.
 
 The two halves
 --------------
-``request`` (in ``catalogue-sync.yml``, ``resolve-movie.yml``,
-``bms-diagnose.yml``; no secret, no environment) validates the dispatch's
+``request`` (in ``resolve-movie.yml``, ``bms-diagnose.yml``; no secret, no environment) validates the dispatch's
 inputs and commits one small file, ``data/bms_requests/<id>.json``, to
 ``main``. The workflow then dispatches the worker. The file is the durable
 request: a dispatch that GitHub's concurrency group supersedes loses
-nothing, because whichever worker run comes next finds the file. A
-scheduled catalogue sync needs no file at all: its "due" rule is a function
-of time and ``data/catalogue.json`` (``tools/catalogue_due.py``), which the
-runner evaluates itself.
+nothing, because whichever worker run comes next finds the file.
 
 ``serve`` (in the worker job, beside the monitor segment) finds pending
-requests and a due scheduled sync, and runs each one with the unchanged
-entry point — ``sync_catalogue.py``, ``resolve_movie.py``,
-``tools/bms_diagnose.py`` — in a separate clone of ``main`` (its own refs), as its
+requests and runs each one with the unchanged entry point —
+``resolve_movie.py``, ``tools/bms_diagnose.py`` — in a separate clone of ``main`` (its own refs), as its
 own process. Each entry point calls ``ratelimit.require`` first: the shared
 Firestore gate, or nothing is sent (exit 2). A 429 stops it and pauses the
 monitor checks too, and the other way round. Results (the catalogue files)
@@ -66,8 +62,7 @@ REQUESTS_DIR = "data/bms_requests"
 CATALOGUE_FILE = "data/catalogue.json"
 SHOWTIMES_FILE = "data/showtimes.json"
 #: The old workflows' timeouts: a task's budget, and the most it may run.
-BUDGET = {"catalogue": timedelta(minutes=25), "resolve": timedelta(minutes=10),
-          "diagnose": timedelta(minutes=15)}
+BUDGET = {"resolve": timedelta(minutes=10), "diagnose": timedelta(minutes=15)}
 #: The segment's length (bookmyshow-monitor.yml: --max-minutes 50) and the
 #: job's hard limit (timeout-minutes 65, less setup and the final commit).
 SEGMENT = timedelta(minutes=50)
@@ -83,14 +78,6 @@ PAUSED = 75
 #: was sent, the request is kept, and the run reports the failure.
 UNVERIFIED_EXIT_ENV = "TICKETRADAR_UNVERIFIED_EXIT_CODE"
 UNVERIFIED = 76
-#: ...and this when a catalogue sync kept partial work but did not finish
-#: (sync_catalogue.py): its output is committed, the request stays queued.
-INCOMPLETE_EXIT_ENV = "TICKETRADAR_INCOMPLETE_EXIT_CODE"
-INCOMPLETE = 77
-#: A catalogue request that did not finish is tried again no sooner than
-#: this, and given up (reported) after this many attempts.
-RETRY_GAP = timedelta(hours=1)
-MAX_ATTEMPTS = 4
 PUSH_ATTEMPTS = 3
 
 
@@ -145,11 +132,6 @@ def _text(value: str, *, limit: int, name: str) -> str:
 
 def validate(kind: str, fields: dict[str, object]) -> dict[str, object]:
     """The request's arguments, checked. Raises :class:`RequestError`."""
-    if kind == "catalogue":
-        city = _text(str(fields.get("city") or ""), limit=41, name="city")
-        if city and not _CITY.match(city):
-            raise RequestError("city is not a city slug")
-        return {"city": city, "probe": bool(fields.get("probe")), "no_detail": bool(fields.get("no_detail"))}
     if kind == "resolve":
         url = _text(str(fields.get("url") or ""), limit=400, name="url")
         refresh_all = bool(fields.get("refresh_all"))
@@ -172,15 +154,6 @@ def validate(kind: str, fields: dict[str, object]) -> dict[str, object]:
 
 def argv_for(kind: str, args: dict[str, object]) -> list[str]:
     """The unchanged entry point and its arguments, as the old workflows ran it."""
-    if kind == "catalogue":
-        if args.get("probe"):
-            return ["sync_catalogue.py", "--probe", "--city", str(args.get("city") or "hyderabad")]
-        out = ["sync_catalogue.py"]
-        if args.get("city"):
-            out += ["--city", str(args["city"])]
-        if args.get("no_detail"):
-            out.append("--no-detail")
-        return out
     if kind == "resolve":
         return ["resolve_movie.py", "--refresh-all"] if args.get("refresh_all") else ["resolve_movie.py", str(args["url"])]
     if kind == "diagnose":
@@ -195,9 +168,6 @@ class Request:
     kind: str
     args: dict
     requested_at: str = ""
-    #: Unfinished attempts so far, and when the last one ended (ISO, UTC).
-    attempts: int = 0
-    last_attempt_at: str = ""
 
     @property
     def path(self) -> str:
@@ -205,16 +175,7 @@ class Request:
 
     def to_json(self) -> str:
         body = {"id": self.id, "kind": self.kind, "args": self.args, "requested_at": self.requested_at}
-        if self.attempts:
-            body.update(attempts=self.attempts, last_attempt_at=self.last_attempt_at)
         return json.dumps(body, indent=2, sort_keys=True) + "\n"
-
-    def last_attempt(self) -> datetime | None:
-        try:
-            at = datetime.fromisoformat(self.last_attempt_at)
-        except ValueError:
-            return None
-        return at if at.tzinfo is not None else None
 
 
 def parse_request(text: str, name: str) -> Request:
@@ -226,14 +187,7 @@ def parse_request(text: str, name: str) -> Request:
     args = raw.get("args")
     if not isinstance(args, dict):
         raise RequestError("a request has no arguments")
-    attempts = raw.get("attempts", 0)
-    if isinstance(attempts, bool) or not isinstance(attempts, int) or not 0 <= attempts <= 100:
-        raise RequestError("attempts is not a small count")
-    last = raw.get("last_attempt_at") or ""
-    if not isinstance(last, str) or len(last) > 40:
-        raise RequestError("last_attempt_at is not a time")
-    return Request(id=name, kind=kind, args=validate(kind, args), requested_at=str(raw.get("requested_at") or ""),
-                   attempts=attempts, last_attempt_at=last)
+    return Request(id=name, kind=kind, args=validate(kind, args), requested_at=str(raw.get("requested_at") or ""))
 
 
 def pending(root: Path) -> list[Request]:
@@ -319,7 +273,7 @@ def request(kind: str, fields: dict[str, object], *, root: Path = ROOT, run_id: 
 # ── the runner (inside the worker job) ─────────────────────────────────────
 @dataclass
 class Runner:
-    """Runs requested and scheduled BookMyShow work beside a monitor segment."""
+    """Runs requested BookMyShow work beside a monitor segment."""
 
     workspace: Path                      # the worker's checkout (kept current by its pulls)
     worktree: Path                       # a separate clone of main, for this work only
@@ -333,7 +287,6 @@ class Runner:
     #: passed per command (never written to the clone's config).
     git_env: dict | None = None
     done: set[str] = field(default_factory=set)
-    scheduled_tried: bool = False
     failures: int = 0
     _clone_identity: tuple[int, int] | None = field(default=None, init=False, repr=False)
 
@@ -430,39 +383,18 @@ class Runner:
         git("clean", "-q", "-fd", "--", "data")
 
     # -- what is due -------------------------------------------------------
-    def _scheduled_due(self, root: Path) -> bool:
-        if self.scheduled_tried:
-            return False
-        sys.path.insert(0, str(ROOT / "tools"))
-        try:
-            import catalogue_due
-        finally:
-            sys.path.pop(0)
-        due, why = catalogue_due.is_due(root / CATALOGUE_FILE, "worker", self.clock())
-        if due:
-            print(f"[bms-requests] scheduled catalogue sync due — {why}", flush=True)
-        return due
-
     def next_task(self) -> Request | None:
-        """Requests first (oldest), then a due scheduled sync — evaluated on
-        what this process last saw, then confirmed on a fresh ``main``."""
-        candidates = [r for r in pending(self.workspace) + pending(self.worktree)
-                      if r.id not in self.done and self._ready(r)]
-        if not candidates and not self._scheduled_due(self.worktree):
+        """The oldest request, evaluated on what this process last saw, then
+        confirmed on a fresh ``main``."""
+        candidates = [r for r in pending(self.workspace) + pending(self.worktree) if r.id not in self.done]
+        if not candidates:
             return None
         self.refresh()
         for req in pending(self.worktree):
-            if req.id not in self.done and self._ready(req):
+            if req.id not in self.done:
                 return req
-        if self._scheduled_due(self.worktree):
-            return Request(id="", kind="catalogue", args={"city": "", "probe": False, "no_detail": False})
         self.done.update(r.id for r in candidates)        # already served (by an earlier run)
         return None
-
-    def _ready(self, req: Request) -> bool:
-        """An unfinished request waits ``RETRY_GAP`` after its last attempt."""
-        last = req.last_attempt() if req.attempts else None
-        return last is None or self.clock() - last >= RETRY_GAP
 
     # -- time --------------------------------------------------------------
     def stopped(self) -> bool:
@@ -490,7 +422,6 @@ class Runner:
         env["PYTHONUNBUFFERED"] = "1"
         env[PAUSE_EXIT_ENV] = str(PAUSED)
         env[UNVERIFIED_EXIT_ENV] = str(UNVERIFIED)
-        env[INCOMPLETE_EXIT_ENV] = str(INCOMPLETE)
         try:
             return subprocess.run([sys.executable, *argv], cwd=cwd, env=env, timeout=timeout).returncode
         except subprocess.TimeoutExpired:
@@ -499,7 +430,7 @@ class Runner:
 
     def run_one(self, req: Request) -> int:
         argv = argv_for(req.kind, req.args)
-        what = req.id or "scheduled"
+        what = req.id
         print(f"::group::BookMyShow {req.kind} ({what}): {' '.join(argv[:1])}", flush=True)
         code = (self.execute or self._execute)(argv, self.worktree, BUDGET[req.kind].total_seconds())
         print("::endgroup::", flush=True)
@@ -513,55 +444,25 @@ class Runner:
             else:
                 print(f"[bms-requests] BookMyShow {req.kind} ({what}) waits: the shared rate-limit pause "
                       "is in force; it stays queued", flush=True)
-            if req.id:
-                self.done.add(req.id)
-            else:
-                self.scheduled_tried = True
+            self.done.add(req.id)
             return code
         git = self._git()
-        if req.kind in ("catalogue", "resolve"):
+        if req.kind == "resolve":
             # Whatever was read is kept, finished or not.
             for path in (CATALOGUE_FILE, SHOWTIMES_FILE):
                 if (self.worktree / path).exists():
                     git("add", path)
-        # A catalogue sync that did not finish (or failed) is not counted
-        # done: its request stays queued for a later attempt.
-        unfinished = req.kind == "catalogue" and code != 0
-        kept = False
-        if req.id:
-            self.done.add(req.id)            # not again in this job, either way
-            if unfinished and req.attempts + 1 < MAX_ATTEMPTS:
-                retry = Request(id=req.id, kind=req.kind, args=req.args, requested_at=req.requested_at,
-                                attempts=req.attempts + 1, last_attempt_at=self.clock().isoformat())
-                (self.worktree / req.path).write_text(retry.to_json(), encoding="utf-8")
-                git("add", req.path)
-                kept = True
-            else:
-                git("rm", "-q", "--ignore-unmatch", req.path)
-        else:
-            self.scheduled_tried = True
-        message = {"catalogue": "chore: sync movie catalogue [skip ci]",
-                   "resolve": "chore: update movie catalogue [skip ci]",
+        self.done.add(req.id)                # not again in this job
+        git("rm", "-q", "--ignore-unmatch", req.path)
+        message = {"resolve": "chore: update movie catalogue [skip ci]",
                    "diagnose": "chore: complete a BookMyShow diagnostics request [skip ci]"}[req.kind]
-        if unfinished:
-            message = "chore: sync movie catalogue (incomplete; kept what was read) [skip ci]"
         pushed = push_commit(git, message, branch=self.branch, sleep=self.sleep)
-        if (code != 0 and code != INCOMPLETE) or not pushed:
+        if code != 0 or not pushed:
             self.failures += 1
             print(f"::error::BookMyShow {req.kind} ({what}) ended with exit code {code}"
-                  + ("" if pushed else "; its result could not be pushed")
-                  + ("; it stays queued" if kept else ""), flush=True)
-        elif code == INCOMPLETE:
-            print(f"::warning::BookMyShow {req.kind} ({what}) incomplete: what was read is kept; "
-                  + (f"the request stays queued (attempt {req.attempts + 1} of {MAX_ATTEMPTS})" if kept
-                     else "the slot stays due" if not req.id
-                     else f"given up after {MAX_ATTEMPTS} attempts"), flush=True)
+                  + ("" if pushed else "; its result could not be pushed"), flush=True)
         else:
             print(f"[bms-requests] BookMyShow {req.kind} ({what}) done", flush=True)
-        if req.id and unfinished and not kept:
-            self.failures += 1
-            print(f"::error::BookMyShow {req.kind} ({what}) did not finish after {MAX_ATTEMPTS} attempts; "
-                  "it is removed from the queue", flush=True)
         return code
 
     def serve(self) -> int:
@@ -583,7 +484,7 @@ class Runner:
                 continue
             if not self.may_start(task.kind):
                 if self.stopped():
-                    print(f"[bms-requests] BookMyShow {task.kind} ({task.id or 'scheduled'}) left for the "
+                    print(f"[bms-requests] BookMyShow {task.kind} ({task.id}) left for the "
                           "next run: its time budget does not fit in this one", flush=True)
                     break
                 # Not before the segment ends: wait for it (no fetching meanwhile).
@@ -591,32 +492,7 @@ class Runner:
                     self.sleep(POLL_SECONDS)
                 continue
             self.run_one(task)
-        self.pass_on()
         return 1 if self.failures else 0
-
-    def pass_on(self) -> None:
-        """At the end: what the segment's watches read, for the pages
-        (``monitor.handoff``). It requests nothing. One commit at most, and
-        none when there is no news. Never a failure of the run: what is lost
-        here is read again by a sync."""
-        answers = Path(os.environ.get("RUNNER_TEMP", "")) / "ticketradar-answers"
-        if not os.environ.get("RUNNER_TEMP") or not any(answers.glob("show-*.json")):
-            return
-        try:
-            self.refresh()
-            if (self.execute or self._execute)(["sync_catalogue.py", "--from-watches"], self.worktree, 120.0) != 0:
-                return
-            git = self._git()
-            for path in (CATALOGUE_FILE, SHOWTIMES_FILE):
-                if (self.worktree / path).exists():
-                    git("add", path)
-            if git("diff", "--cached", "--quiet", check=False).returncode == 0:
-                return
-            done = push_commit(git, "chore: showtimes the watches read [skip ci]", branch=self.branch, sleep=self.sleep)
-            print("[bms-requests] the watches' answers are written for the pages" if done else
-                  "::warning::the watches' answers could not be pushed; a sync reads them again", flush=True)
-        except Exception as exc:  # noqa: BLE001 - never worth the run
-            print(f"::warning::the watches' answers were not written for the pages ({type(exc).__name__})", flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -637,8 +513,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "request":
         fields = {name: os.environ.get(f"INPUT_{name.upper()}", "") for name in
                   ("city", "url", "group", "venue_url", "categories")}
-        for flag in ("probe", "no_detail", "refresh_all"):
-            fields[flag] = os.environ.get(f"INPUT_{flag.upper()}", "").lower() == "true"
+        fields["refresh_all"] = os.environ.get("INPUT_REFRESH_ALL", "").lower() == "true"
         token = os.environ.get("GH_TOKEN", "")
         try:
             request(args.kind, fields, run_id=os.environ.get("GITHUB_RUN_ID", "0"),
