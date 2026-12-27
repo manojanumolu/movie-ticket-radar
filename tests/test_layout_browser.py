@@ -32,6 +32,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("TR_BROWSER_TESTS") != "1",
 WIDTHS = (320, 360, 390, 412, 768, 1024, 1280, 1440, 1920)
 PAGES = ("Home", "Showtime Explorer", "My Monitors", "History", "Settings")
 FINISHED = 35
+POSTER = "https://in.bmscdn.com/events/moviecard/synthetic.jpg"
 
 
 def seed(folder) -> None:
@@ -42,7 +43,7 @@ def seed(folder) -> None:
         target = TheatreTarget("ALUC", "Allu Cinemas: Kokapet, Hyderabad", fmt="Dolby Cinema 3D")
         monitor = Monitor(MovieRef("bookmyshow", f"ET009{i:05d}", f"Synthetic Film With A Long Title {i}",
                                    "HYD", "hyderabad", language="English",
-                                   poster_url="https://in.bmscdn.com/events/moviecard/synthetic.jpg"),
+                                   poster_url=POSTER),
                           [target], interval_minutes=5, id=f"syn{i:09d}", owner_uid="uid-ravi",
                           created_at=now - timedelta(days=2),
                           monitor_until=now + timedelta(hours=9) if running else now - timedelta(hours=1 + i))
@@ -115,13 +116,14 @@ def test_no_page_overflows_at_any_width(chromium, seeded):  # noqa: F811
     assert problems == []
 
 
-def test_no_page_asks_bookmyshow_for_anything(chromium, seeded):  # noqa: F811
-    """Every monitor has a poster on BookMyShow's servers, and access is off
-    (as in the repository). A request there would be stopped here, and seen."""
+def test_no_page_asks_bookmyshow_for_anything_but_a_poster(chromium, seeded):  # noqa: F811
+    """Live checks are off (as in the repository). The reader's browser loads
+    the monitors' own poster, a public picture, and nothing else of
+    BookMyShow's. Every request there is stopped here, and seen."""
     context = chromium.new_context(viewport={"width": 1280, "height": 900})
     asked = []
-    context.route(re.compile(r"https?://[^/]*(bmscdn|bookmyshow)\."), lambda route: (asked.append(route.request.url),
-                                                                                    route.abort()))
+    context.route(re.compile(r"https?://[^/]*(bmscdn|bookmyshow)\."), lambda route: (
+        asked.append((route.request.resource_type, route.request.method, route.request.url)), route.abort()))
     tab = context.new_page()
     tab.viewport_name = "posters"
     sign_in(tab, seeded)
@@ -129,15 +131,15 @@ def test_no_page_asks_bookmyshow_for_anything(chromium, seeded):  # noqa: F811
         go(tab, name)
         tab.mouse.wheel(0, 20000)                            # lazy pictures too
         tab.wait_for_timeout(500)
-        assert asked == [], name
+        assert set(asked) <= {("image", "GET", POSTER)}, name
     go(tab, "My Monitors")
-    assert tab.locator(".tr-thumb svg").count() >= 1 and tab.locator('img[src*="bmscdn"]').count() == 0
+    assert tab.locator(f'.tr-thumb img[src="{POSTER}"]').count() >= 1
     go(tab, "Home")
     tab.get_by_role("button", name="View details").first.click()
     wait_for(tab, lambda t: t.get_by_role("dialog").count() == 1, 15, "the details")
     settled(tab)
     context.close()
-    assert asked == []
+    assert set(asked) == {("image", "GET", POSTER)}
 
 
 @pytest.mark.parametrize("width", [390, 1280])
