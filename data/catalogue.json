@@ -23839,31 +23839,15 @@
       "dimension": "2D"
     }
   ],
-  "updated_at": "2026-12-25T22:06:21.379593+05:30",
+  "updated_at": "2026-12-28T00:01:13.074608+05:30",
   "sync": {
     "hyderabad": {
-      "status": "OK",
-      "message": "",
-      "at": "2026-12-25T22:06:21.379571+05:30",
+      "status": "BLOCKED",
+      "message": "BookMyShow refused the request (HTTP 403). This is not a 'no tickets' answer.",
+      "at": "2026-12-28T00:01:13.074583+05:30",
       "movie_count": 28,
-      "request_budget": 18,
-      "rate_limited_at": "2026-12-23T19:47:37.325849+05:30",
-      "request_ceiling": 18,
-      "ceiling_clean_runs": 2,
-      "requests_turn": 0,
-      "requests_planned": 18,
-      "requests_sent": 18,
-      "requests_answered": 18,
-      "requests_reserved": 0,
-      "details_refreshed": 10,
-      "details_waiting": 5,
-      "details_overdue": 0,
-      "parts_total": 111,
-      "parts_unread": 1,
-      "parts_expired": 0,
-      "films_never_read": 0,
-      "parts_waiting": 10,
-      "outcome": "complete"
+      "outcome": "incomplete",
+      "stopped": "BookMyShow refused the request (HTTP 403). This is not a 'no tickets' answer."
     }
   }
 }
