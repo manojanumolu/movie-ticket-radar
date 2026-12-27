@@ -481,9 +481,8 @@ STALE_AFTER = timedelta(hours=12)
 
 
 def _reads_on(text: str) -> str:
-    """What the scheduled sync will do, or that it is switched off."""
-    return text if access.approved() else ("reading is switched off until access to BookMyShow is approved. "
-                                           "Check BookMyShow itself.")
+    """What the scheduled sync will do; without one, where to look instead."""
+    return text if access.approved() else "check BookMyShow for the current times."
 
 
 def _saved_freshness(days: list[S.MovieDay], at: datetime) -> tuple[str, str, str]:
@@ -514,8 +513,6 @@ def _saved_freshness(days: list[S.MovieDay], at: datetime) -> tuple[str, str, st
     if stale:
         hours = round((at - oldest).total_seconds() / 3600)
         parts.insert(0, f"Read about {hours} hours ago, so shows may have been added or removed since.")
-    if not access.approved():
-        parts.append("New reads are switched off until access to BookMyShow is approved.")
     detail = " ".join(["Not live. Times can change, so check BookMyShow before you go.", *parts])
     head = "Old saved showtimes" if stale else "Saved showtimes"
     return ("warn" if parts else "snap"), f"{head} · read {_read_when(oldest, at)}", detail

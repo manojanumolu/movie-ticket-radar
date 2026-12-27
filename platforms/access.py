@@ -1,10 +1,11 @@
-"""May this project ask BookMyShow anything? Not until the owner says so.
+"""Does this project ask BookMyShow anything? An internal switch.
 
 BookMyShow publishes no API for this. The app used to be answered because it
 posed as a browser; it no longer does (``platforms.http``), and whether an
 openly automated client may read these pages has not been established. Until
 it has, nothing is requested: the worker ends at once, the catalogue keeps
-what it has, monitors and history stay as they are, and the pages say so.
+what it has, and monitors and history stay as they are. The pages say that live
+checks are off where it matters (a monitor's card, Settings) and claim none.
 
 To allow requests, with BookMyShow's permission or terms that allow this use,
 set :data:`BOOKMYSHOW_APPROVED` to True in a reviewed change. The request
@@ -17,9 +18,9 @@ again. To start again, the owner sets :data:`RESUME_REFUSALS_UNTIL`, in a
 reviewed change too, to a moment at or after that refusal. It covers what was
 refused up to then and nothing later: a new refusal stops everything again.
 
-Posters are BookMyShow's too. The server never asks for one, but a page or a
-mail that names one makes the reader's browser ask for it, so
-:func:`image_url` leaves them out while the switch is off.
+Posters are pictures on BookMyShow's public image servers. This app never asks
+for one: a page or a mail names it, and the reader's browser loads it, as in
+the original app. :func:`image_url` lets no other address through.
 """
 
 from __future__ import annotations
@@ -32,10 +33,9 @@ BOOKMYSHOW_APPROVED = False
 #: "" (none), or a time with its zone, such as "2027-01-15T10:00:00+05:30".
 RESUME_REFUSALS_UNTIL = ""
 
-PAUSED = "BookMyShow checks are switched off until access to BookMyShow is approved"
-#: For the pages.
-NOTICE = ("BookMyShow checks are paused. TicketRadar is not asking BookMyShow for anything until access is "
-          "approved, so no alerts are sent. Your monitors and their history are kept.")
+PAUSED = "Live BookMyShow checks are off"
+#: For what a person just saved or extended.
+NOTICE = "Live checks are off right now, so it is not being checked and no alert is sent yet."
 
 
 def approved() -> bool:
@@ -45,15 +45,14 @@ def approved() -> bool:
 def image_url(url: str) -> str:
     """``url`` when a page or mail may show this image, else "" (then a drawn
     placeholder stands there). Only BookMyShow's own image servers, over
-    https, and only with BookMyShow switched on: these are the only images
-    from elsewhere that TicketRadar shows."""
+    https: these are the only images from elsewhere that TicketRadar shows."""
     try:
         parts = urlsplit((url or "").strip())
         host = (parts.hostname or "").lower()
         own = parts.scheme == "https" and parts.netloc.lower() == host and host.endswith(".bmscdn.com")
     except (AttributeError, ValueError):
         return ""
-    return url.strip() if own and approved() else ""
+    return url.strip() if own else ""
 
 
 def nothing_to_ask() -> bool:

@@ -1,11 +1,11 @@
-"""The catalogue's incremental refresh: one BookMyShow request at a time.
+"""The catalogue's record of what BookMyShow answered, one request at a time.
 
 One BookMyShow request answers for one *event* (a film's own event, or one
 premium-format sibling such as "4DX 3D") on one *date*, at every theatre of
 the city. That pair is the unit everything here is keyed by — a *part*:
 
-* **planned** one part at a time (:func:`due`), so a film with seven events
-  and three dates never has to fit in one run, and never takes a run whole;
+* **asked** one part at a time (:func:`unread_since`), and a full pass asks for
+  every part of every film (``monitor.catalogue.sync_region``);
 * **stored** as it is answered (:func:`merge`): it replaces that event's shows
   on that date and nothing else, so an interruption loses nothing and a read
   of tomorrow never touches what is known about today;
@@ -53,33 +53,12 @@ EXPIRES = timedelta(hours=30)
 #: How many of a film's dates on sale the catalogue covers.
 WINDOW_DATES = 3
 
-#: (may be read again after, wanted by) — the age of a stored part. The film's
-#: nearest date when it is today or tomorrow; every other date; an event that
-#: had no dates on sale when last read.
-NEAR = (timedelta(hours=12), timedelta(hours=20))
-LATER = (timedelta(hours=18), timedelta(hours=26))
-IDLE = (timedelta(hours=24), timedelta(hours=28))
-
-#: The queue (:func:`due`, :func:`choose`): a film nothing is known about; then
-#: nearest dates that are missing or too old to show; then the date that becomes
-#: a film's nearest at midnight, if it would be missing or too old by then;
-#: then nearest dates due a refresh and further dates never read; then the rest. Inside a tier the
-#: earliest deadline goes first, and a deadline never moves while its part
-#: waits. A further date becomes its film's nearest in a day or two; until
-#: then every :data:`FURTHER_EVERY`-th request goes to whichever further date
-#: has waited longest, so no tier can keep another out for ever.
-NEW_FILM, NEEDED, NEXT, DUE, REST = range(5)
-FURTHER_EVERY = 5
-
-#: How long after it is first wanted a part never read is due.
-UNREAD_FILM = timedelta(0)
-UNREAD_NEAR = timedelta(hours=2)
-UNREAD_LATER = timedelta(hours=8)
-
-#: A part whose own read failed waits this long, doubled per failure in a row.
-RETRY_BASE = timedelta(hours=2)
-RETRY_MAX = timedelta(hours=24)
-
+#: The catalogue's goal, as in September 2026: everything it covers is read
+#: again about every six hours. :data:`EXPIRES` is something else: until then a
+#: read that could not be renewed is still shown, with its age.
+TARGET = timedelta(hours=6)
+#: A second 404 for an event that held shows counts only this long after the first.
+GONE_AGAIN = timedelta(hours=1)
 #: BookMyShow's listing must leave out an event (or a film) for this long
 #: before what is stored for it is removed: one odd listing removes nothing.
 GONE_AFTER = timedelta(hours=6)
@@ -92,14 +71,11 @@ EITHER = "+"
 
 @dataclass(frozen=True)
 class Part:
-    """One request the catalogue wants: ``date`` "" is the platform's default
+    """One request: an event on a date. ``date`` "": the platform's default
     date, asked when the event's own dates are not known yet."""
 
-    movie_id: str
     event: str
     date: str
-    deadline: datetime
-    tier: int
 
     @property
     def key(self) -> str:
@@ -323,83 +299,31 @@ def _over_for_today(rec: dict[str, Any], event: str, at: datetime) -> bool:
     return bool(times) and all(t.isdigit() and len(t) == 4 and t < now for t in times)
 
 
-def _wait(info: dict[str, Any]) -> timedelta:
-    """How long a part whose own read failed waits before it is asked again."""
-    return min(RETRY_MAX, RETRY_BASE * 2 ** max(0, min(int(info.get("fails") or 1), 6) - 1))
+def _done_for_today(rec: dict[str, Any], event: str, date: str, at: datetime, within: timedelta) -> bool:
+    """Is there nothing left to learn from today's date? Its shows are over,
+    and the event's own list of dates is not older than ``within``: that list
+    comes with every answer, and may name a date nobody has read yet."""
+    listed = parse_iso((rec["events"].get(event) or {}).get("at"))
+    return (date == _day(at) and _over_for_today(rec, event, at)
+            and listed is not None and at - listed <= within)
 
 
-def due(rec: dict[str, Any], movie: MovieRef, at: datetime) -> list[Part]:
-    """The parts of this film worth a request now, the most urgent first.
-    Notes when each unread part was first wanted (``since``)."""
-    dates = window(rec, movie, at) or [""]
-    near = dates[0]
-    upcoming = dates[1] if near == _day(at) and len(dates) > 1 else None
-    midnight = (at + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    tomorrow = _day(at + timedelta(days=1))
-    never = not rec["events"]
-    out = []
-    for index, (event, date) in enumerate(parts_of(rec, movie, at)):
-        key = f"{event}{SEP}{date}"
-        info = rec["parts"].get(key) or {}
-        read_at = parse_iso(info.get("read_at"))
-        if read_at is not None:
-            idle = not date
-            if date == _day(at) and _over_for_today(rec, event, at):
-                continue                                   # nothing left to learn about today
-            again, by = (IDLE if idle and event != movie.event_code else
-                         NEAR if idle or (date == near and date <= tomorrow) else LATER)
-            if at - read_at < again:
-                continue
-            deadline = read_at + by
-            tier = (REST if date not in ("", near) or idle and event != movie.event_code
-                    else NEEDED if at - read_at > EXPIRES else DUE)
-        else:
-            since = parse_iso(info.get("since"))
-            if since is None:
-                since = at
-                rec["parts"][key] = {**info, "since": to_iso(at)}
-            own_event_first = never and index == 0
-            deadline = since + (UNREAD_FILM if own_event_first else
-                                UNREAD_NEAR if date in ("", near) else UNREAD_LATER)
-            tier = NEW_FILM if own_event_first else NEEDED if date in ("", near) else DUE
-        failed = parse_iso(info.get("failed_at"))
-        if failed is not None:
-            wait = _wait(info)
-            if at < failed + wait:
-                continue
-            deadline = max(deadline, failed + wait)
-        if date == upcoming and (read_at is None or midnight - read_at > EXPIRES):
-            tier = NEXT
-        out.append(Part(movie.id, event, date, deadline, tier))
-    for event, _ in events_of(movie):
-        out = _ask_the_event(rec, movie, event, out, at)
-    return sorted(out, key=lambda p: (p.tier, p.deadline))
-
-
-def _ask_the_event(rec: dict[str, Any], movie: MovieRef, event: str, parts: list[Part], at: datetime) -> list[Part]:
-    """After a 404 for one of an event's dates (:func:`not_found`), its own
-    page is asked for before any other of its dates: only that can say whether
-    the event is gone. While that request waits after a failure, the dates go
-    on as usual."""
-    asked = parse_iso((rec["events"].get(event) or {}).get("not_found"))
-    mine = [p for p in parts if p.event == event]
-    if asked is None or any(not p.date for p in mine):
-        return parts
-    info = rec["parts"].get(f"{event}{SEP}") or {}
-    failed_at = parse_iso(info.get("failed_at"))
-    if failed_at is not None and at < failed_at + _wait(info):
-        return parts
-    probe = Part(movie.id, event, "", min([asked, *(p.deadline for p in mine)]), min([DUE, *(p.tier for p in mine)]))
-    return [p for p in parts if p.event != event] + [probe]
-
-
-def choose(waiting: list[Part], nth: int) -> Part:
-    """The run's ``nth`` request (from 1), of ``waiting`` in queue order."""
-    if nth % FURTHER_EVERY == 0:
-        further = [p for p in waiting if p.tier in (NEXT, DUE, REST)]
-        if further and waiting[0].tier != NEW_FILM:
-            return min(further, key=lambda p: p.deadline)
-    return waiting[0]
+def unread_since(rec: dict[str, Any], movie: MovieRef, begun: datetime, at: datetime) -> list[Part]:
+    """What a full pass that began at ``begun`` has still to read of this film:
+    every event on every date the catalogue covers. Worked out anew after each
+    answer, which may name dates nobody knew of. After a 404 for one of an
+    event's dates (:func:`not_found`) its own page is asked instead of its
+    other dates: only that can say whether the event is gone."""
+    out: list[Part] = []
+    for event, date in parts_of(rec, movie, at):
+        read_at = parse_iso((rec["parts"].get(f"{event}{SEP}{date}") or {}).get("read_at"))
+        if read_at is not None and read_at >= begun:
+            continue
+        lost = parse_iso((rec["events"].get(event) or {}).get("not_found"))
+        part = Part(event, "") if lost is not None and lost >= begun else Part(event, date)
+        if part not in out:
+            out.append(part)
+    return out
 
 
 # ── storing an answer ──────────────────────────────────────────────────────
@@ -504,7 +428,7 @@ def merge(rec: dict[str, Any], event: str, date: str, snapshot: Snapshot,
             _disown(rec, event, old)
     if not settled:
         if date or not dates:
-            failed(rec, Part("", event, date, at, DUE), at)
+            failed(rec, Part(event, date), at)
             rec["parts"][f"{event}{SEP}{date}"].pop("blank", None)
     elif said == NOT_ON_SALE:
         rec["parts"].pop(f"{event}{SEP}{date}", None)      # not on sale: no part, no shows
@@ -541,12 +465,13 @@ def not_found(rec: dict[str, Any], part: Part, at: datetime) -> bool:
     """BookMyShow answered 404 for a sibling event. For one date, however
     often, that is only a failed read of that date: every stored show stays,
     as old as it is, and the event's own page is asked for next
-    (:func:`_ask_the_event`). A 404 for that page means the event is gone: at
+    (:func:`unread_since`). A 404 for that page means the event is gone: at
     once when it holds no shows, else the second time, hours apart, with no
     answer in between. Returns whether it is."""
     info = rec["events"].get(part.event)
     holds = any(part.event in str(r[8]).split(EITHER) for r in _rows(rec))
-    if not part.date and (not holds or (rec["parts"].get(part.key) or {}).get("blank")):
+    before = parse_iso((rec["parts"].get(part.key) or {}).get("blank"))
+    if not part.date and (not holds or before is not None and at - before >= GONE_AGAIN):
         merge_gone(rec, part.event, at)
         return True
     if info is None:
@@ -554,7 +479,7 @@ def not_found(rec: dict[str, Any], part: Part, at: datetime) -> bool:
     info["not_found"] = to_iso(at)
     failed(rec, part, at)
     if not part.date:
-        rec["parts"][part.key]["blank"] = to_iso(at)
+        rec["parts"][part.key]["blank"] = to_iso(before or at)
     return False
 
 
@@ -577,18 +502,20 @@ def failed(rec: dict[str, Any], part: Part, at: datetime) -> None:
 # ── what the record says ───────────────────────────────────────────────────
 def coverage(rec: dict[str, Any], movie: MovieRef, at: datetime) -> dict[str, int | bool]:
     """How much of what the catalogue covers for this film is known and
-    fresh, computed from the parts' own times at ``at``."""
+    fresh, computed from the parts' own times at ``at``. ``recent``: read
+    within :data:`TARGET`, the goal; ``expired``: too old to be shown."""
     parts = parts_of(rec, movie, at)
     near = (window(rec, movie, at) or [""])[0]
-    unread = expired = near_bad = 0
+    unread = expired = near_bad = recent = 0
     for event, date in parts:
         read_at = parse_iso((rec["parts"].get(f"{event}{SEP}{date}") or {}).get("read_at"))
-        bad = read_at is None or (at - read_at > EXPIRES
-                                  and not (date == _day(at) and _over_for_today(rec, event, at)))
+        done = _done_for_today(rec, event, date, at, EXPIRES)
+        bad = read_at is None or at - read_at > EXPIRES and not done
+        recent += read_at is not None and at - read_at <= TARGET
         unread += read_at is None
         expired += read_at is not None and bad
         near_bad += bad and date in ("", near)
-    return {"parts": len(parts), "unread": unread, "expired": expired,
+    return {"parts": len(parts), "unread": unread, "expired": expired, "recent": recent,
             "never": not rec["events"], "overdue": bool(near_bad)}
 
 
@@ -701,8 +628,6 @@ def _category_id(c: dict[str, Any]) -> tuple[str, str]:
     return str(c.get("area_code") or c.get("code") or ""), str(c.get("name") or "")
 
 
-__all__ = [
-    "EXPIRES", "FILM_GONE_AFTER", "GONE_AFTER", "Part", "WINDOW_DATES", "adopt", "blank", "catalogue_entry", "choose",
-    "coverage", "due", "events_of", "failed", "merge", "merge_gone", "named", "parts_of", "request_for", "row_of",
-    "tidy", "window",
-]
+__all__ = ["EXPIRES", "FILM_GONE_AFTER", "GONE_AFTER", "Part", "SEP", "TARGET", "WINDOW_DATES", "adopt", "blank",
+           "catalogue_entry", "coverage", "events_of", "failed", "merge", "named", "not_found", "parts_of", "request_for",
+           "tidy", "unread_since", "verdict", "window"]

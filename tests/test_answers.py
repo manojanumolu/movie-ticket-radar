@@ -12,7 +12,7 @@ from requests.adapters import BaseAdapter
 from requests.models import Response
 from urllib3.response import HTTPResponse
 
-from monitor import allowance, ratelimit
+from monitor import ratelimit
 from monitor.models import MovieRef
 from monitor.state import worker_store
 from platforms import answers, http
@@ -64,7 +64,6 @@ BLOCKED = {
 
 @pytest.fixture
 def clock(at, monkeypatch, tmp_path):
-    monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "ledger.json"))
 
     class Clock:
         now = at

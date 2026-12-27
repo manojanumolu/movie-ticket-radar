@@ -105,7 +105,7 @@ def allu_dolby(interval: int) -> Monitor:
 
 def _save(monitor: Monitor, *, mirror: bool = False) -> None:
     """As the app saves: a deployment's store takes a new monitor no other way."""
-    state_mod.save_admitted(monitor, lambda _stored: None, mirror=mirror)
+    state_mod.upsert_monitor(monitor, mirror=mirror)
 
 
 def repository_rules() -> str:
@@ -313,54 +313,10 @@ def _patient(method, url, token, body):
 
 
 # ── admission (``monitor.admission``) with the account's own token ─────────
-def _gate(running, new):
-    from monitor import admission, capacity
-
-    at = now_ist()
-    seen = admission.assess(running, new, at, lambda these: capacity.estimate(these, at, catalogue_parts=110))
-    return lambda stored: admission.admit(stored, new, seen, seen.key, at)
-
-
-def test_a_monitor_is_saved_changed_and_started_again_only_as_it_was_decided(signed_in_admin):
-    from monitor import admission
-
-    publish(repository_rules())
-    first, second = allu_dolby(5), allu_dolby(10)
-    gates = [_gate([], m) for m in (first, second)]                       # two tabs: neither knows of the other
-    state_mod.save_admitted(first, gates[0], mirror=False)
-    with pytest.raises(admission.Changed):
-        state_mod.save_admitted(second, gates[1], mirror=False)
-    assert stored(second.id) is None and stored(first.id)["interval_minutes"] == 5
-    before = stored(first.id)
-    assert state_mod.change_interval(first.id, 30, seen=5, admit=lambda _s: None, mirror=False) == "changed"
-    assert stored(first.id) == {**before, "interval_minutes": 30}         # that field and no other
-    assert state_mod.change_interval("0123456789ab", 30, seen=5, admit=lambda _s: None, mirror=False) == "missing"
-
-
-def test_what_another_process_saved_in_between_takes_ours_back(signed_in_admin, monkeypatch):
-    """The race that no lock of ours covers, against Firestore itself."""
-    from monitor import admission
-
-    publish(repository_rules())
-    ours, theirs = allu_dolby(5), allu_dolby(10)
-    real = state_mod.upsert_monitor
-
-    def meanwhile(monitor, **kw):
-        fs.FirestoreClient(PROJECT, lambda: "owner", transport=transport).set("monitors", theirs.id, theirs.to_dict())
-        return real(monitor, **kw)
-    monkeypatch.setattr(state_mod, "upsert_monitor", meanwhile)
-    with pytest.raises(admission.Changed):
-        state_mod.save_admitted(ours, _gate([], ours), mirror=False)
-    assert stored(ours.id) is None and stored(theirs.id) is not None
-
-
-def test_the_store_starts_nothing_undecided_and_writes_no_more_than_it_says(signed_in_admin):
+def test_the_store_writes_no_more_than_it_says(signed_in_admin):
     """Phase 9, with the account's own token and Firestore's own answers."""
     publish(repository_rules())
     monitor = allu_dolby(5)
-    with pytest.raises(state_mod.policy.MonitorNotAllowed):
-        state_mod.upsert_monitor(monitor, mirror=False)
-    assert stored(monitor.id) is None
     _save(monitor)
     before = stored(monitor.id)
     state_mod.record_first_check_problem(monitor.id, "no worker", mirror=False)
@@ -369,9 +325,12 @@ def test_the_store_starts_nothing_undecided_and_writes_no_more_than_it_says(sign
     assert {k: v for k, v in after.items() if k not in ("problem", "first_check_requested_at")} == {
         k: v for k, v in before.items() if k not in ("problem", "first_check_requested_at")}
     state_mod.stop_monitor(monitor.id, mirror=False)
-    with pytest.raises(state_mod.policy.MonitorNotAllowed):
-        state_mod.extend_monitor_by(monitor.id, 1, mirror=False)
     assert stored(monitor.id)["status"] == "STOPPED"
+    assert state_mod.change_interval(monitor.id, 10, seen=5, mirror=False) == "finished"
+    assert state_mod.extend_monitor_by(monitor.id, 1, mirror=False).outcome == "restarted"
+    assert stored(monitor.id)["status"] == "ACTIVE" and stored(monitor.id)["interval_minutes"] == 5
+    assert state_mod.change_interval(monitor.id, 10, seen=5, mirror=False) == "changed"
+    assert stored(monitor.id)["interval_minutes"] == 10
     # Gone and not ours are one answer to an account: 403. It is said as "missing", not as a failure.
     assert state_mod.extend_monitor_by("0123456789ab", 1, mirror=False).outcome == "missing"
     state_mod.record_first_check_problem("0123456789ab", "no worker", mirror=False)

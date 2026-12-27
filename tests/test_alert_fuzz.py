@@ -10,7 +10,7 @@ from datetime import timedelta
 import pytest
 
 from config.timezone import fmt_datetime
-from monitor import checker, reservations
+from monitor import checker
 from monitor import state as store
 from monitor.changes import ChangeKind
 from monitor.models import Availability, ReadFailure, Snapshot, Showtime, Venue
@@ -92,7 +92,6 @@ def test_every_mail_is_true_and_nothing_seen_is_lost(seed, at, make_monitor, mon
             assert report.failed == [] or look[0] in ("failed", "partial") or failing, report.failed
         except Died:
             carry, accepted = {}, True
-            reservations.reset()
             now[0] += timedelta(minutes=11)                    # the next runner; a live attempt is long over
         except OSError:
             accepted = False

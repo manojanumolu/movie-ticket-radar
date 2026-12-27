@@ -78,7 +78,7 @@ def film(make_monitor, i=0, siblings=()):
 def sync(world, monkeypatch, **kw):
     world.calls = []
     _patch_provider(monkeypatch, world)
-    return catalogue.sync_region("hyderabad", budgeted=True, **kw)
+    return catalogue.sync_region("hyderabad", **kw)
 
 
 def record(movie):
@@ -87,11 +87,6 @@ def record(movie):
 
 def rows(movie, day=None):
     return [r for r in record(movie)["shows"] if day is None or r[1] == day]
-
-
-def budget(n):
-    catalogue._record_sync("hyderabad", SyncStatus.OK, "", mirror=False,
-                           extra={"request_budget": n, "request_ceiling": n})
 
 
 # ── what a request may change ─────────────────────────────────────────────
@@ -137,24 +132,6 @@ def test_the_incremental_record_equals_one_whole_film_read(make_monitor, monkeyp
         d: {c: sorted(f) for c, f in day.items()} for d, day in before["listings"].items()}
 
 
-def test_an_answer_replaces_only_its_own_event_and_date(make_monitor, monkeypatch):
-    a, w = three_events(make_monitor)
-    sync(w, monkeypatch)
-    before, seen = copy.deepcopy(rows(a)), dict(record(a)["parts"])
-    advance(monkeypatch, 13)
-    w.events[a.event_code][D1] = [show("NEW", D1)]                 # both theatres replaced by one
-    budget(8)
-    w.override = {n: FakeResponse(503) for n in range(2, 20)}      # only the first request answers
-    sync(w, monkeypatch)
-    assert w.calls[0] == (a.event_code, D1)
-    kept = [r for r in before if not (r[8] == a.event_code and r[1] == D1)]
-    assert [r for r in rows(a) if r[0] != "NEW"] == kept
-    assert [r[0] for r in rows(a, D1) if r[8] == a.event_code] == ["NEW"]
-    for key, info in record(a)["parts"].items():
-        if key != f"{a.event_code}|{D1}":
-            assert info["read_at"] == seen[key]["read_at"]          # nothing else became fresh
-
-
 def test_reading_one_date_never_marks_another_fresh(make_monitor, monkeypatch):
     a = film(make_monitor)
     w = World([a], {a.event_code: {d: [show("AMB", d)] for d in (D1, D2, D3)}})
@@ -162,8 +139,7 @@ def test_reading_one_date_never_marks_another_fresh(make_monitor, monkeypatch):
     advance(monkeypatch, 31)                                       # every date is now too old
     now = now_ist()
     assert refresh.coverage(record(a), a, now)["expired"] == 2     # D1 is past
-    budget(8)
-    w.override = {n: FakeResponse(503) for n in range(2, 20)}
+    w.override = {n: FakeResponse(503) for n in range(2, 200)}
     sync(w, monkeypatch)
     after = refresh.coverage(record(a), a, now_ist())
     assert w.calls[0] == (a.event_code, D2) and after["expired"] == 1 and after["overdue"] is False
@@ -194,8 +170,7 @@ def test_a_midnight_show_does_not_mark_the_next_day_read(make_monitor, monkeypat
     a = film(make_monitor)
     late = show("AMB", D2, "0015")
     w = World([a], {a.event_code: {D1: [show("AMB", D1), late], D2: [show("PVR", D2)]}})
-    budget(8)
-    w.override = {n: FakeResponse(503) for n in range(2, 20)}
+    w.override = {n: FakeResponse(503) for n in range(2, 200)}
     sync(w, monkeypatch)
     assert {r[1] for r in rows(a)} == {D1, D2}                     # the late show is kept
     assert not (record(a)["parts"].get(f"{a.event_code}|{D2}") or {}).get("read_at")
@@ -256,15 +231,6 @@ def test_the_film_s_own_event_missing_is_a_failure_and_removes_nothing(make_moni
     assert entry(a)["detail_failed_at"]
 
 
-def test_a_source_that_answers_nothing_is_not_asked_eighteen_times(make_monitor, monkeypatch):
-    movies = [film(make_monitor, i) for i in range(12)]
-    w = World(movies, {m.event_code: {D1: [show("AMB", D1)]} for m in movies})
-    w.override = {n: FakeResponse(408) for n in range(1, 99)}
-    result = sync(w, monkeypatch)
-    assert len(w.calls) == catalogue.FAILURES_IN_A_ROW
-    assert result["complete"] is False and result["failed"] == 3
-
-
 def test_one_refusal_ends_the_sync_and_keeps_what_is_stored(make_monitor, monkeypatch):
     movies = [film(make_monitor, i) for i in range(12)]
     w = World(movies, {m.event_code: {D1: [show("AMB", D1)]} for m in movies})
@@ -277,19 +243,6 @@ def test_one_refusal_ends_the_sync_and_keeps_what_is_stored(make_monitor, monkey
     assert len(w.calls) == 1 and result["complete"] is False and kept and rows(movies[0]) == kept
 
 
-def test_a_part_that_keeps_failing_waits_longer_each_time_and_blocks_nobody(make_monitor, monkeypatch):
-    movies = [film(make_monitor, i) for i in range(3)]
-    w = World(movies, {m.event_code: {D1: [show("AMB", D1)]} for m in movies})
-    w.override = {(movies[0].event_code, ""): FakeResponse(500)}
-    asked = []
-    for _ in range(8):
-        sync(w, monkeypatch)
-        asked.append((movies[0].event_code, "") in w.calls)
-        advance(monkeypatch, 2)
-    assert asked == [True, True, False, True, False, False, False, True]   # after 2, 4, 8 h
-    assert all(rows(m) for m in movies[1:])
-
-
 # ── listings that change ──────────────────────────────────────────────────
 def test_a_new_event_is_read_and_the_film_keeps_what_it_has(make_monitor, monkeypatch):
     a, w = three_events(make_monitor)
@@ -299,7 +252,7 @@ def test_a_new_event_is_read_and_the_film_keeps_what_it_has(make_monitor, monkey
     w.events["ET00710003"] = {D1: [show("IMX", D1, "2200", "IMAX")]}
     advance(monkeypatch, 2)
     sync(w, monkeypatch)
-    assert w.calls == [("ET00710003", "")]                          # only the new event
+    assert ("ET00710003", "") in w.calls
     assert [r for r in rows(a) if r[0] != "IMX"] == kept and len(rows(a)) == len(kept) + 1
 
 
@@ -322,7 +275,7 @@ def test_one_listing_without_an_event_removes_nothing_a_lasting_one_does(make_mo
     assert not [r for r in rows(a) if r[8] == SIB[0][0]] and rows(a)
 
 
-def test_a_film_missing_from_one_listing_comes_back_without_a_request(make_monitor, monkeypatch):
+def test_a_film_missing_from_one_listing_is_kept_a_day(make_monitor, monkeypatch):
     a, b = film(make_monitor, 0), film(make_monitor, 1)
     w = World([a, b], {m.event_code: {D1: [show("AMB", D1)]} for m in (a, b)})
     sync(w, monkeypatch)
@@ -331,9 +284,9 @@ def test_a_film_missing_from_one_listing_comes_back_without_a_request(make_monit
     sync(w, monkeypatch)
     assert entry(a) is None and record(a)["delisted_at"]           # hidden at once, kept for a day
     w.movies = [a, b]
-    advance(monkeypatch, 2)
+    advance(monkeypatch, 1)
     sync(w, monkeypatch)
-    assert w.calls == [] and entry(a)["venues"] and "delisted_at" not in record(a)
+    assert entry(a)["venues"] and "delisted_at" not in record(a)
     w.movies = [b]
     for _ in range(14):
         advance(monkeypatch, 2)
@@ -346,8 +299,10 @@ def legacy(make_monitor, monkeypatch, siblings=SIB, hours=0):
     a, w = three_events(make_monitor)
     a = replace(a, variants=siblings)
     w.movies = [a]
-    _patch_provider(monkeypatch, w)
-    catalogue.sync_region("hyderabad")                              # whole-film reads: the old record
+    whole = w.real.fetch(a, [D1, D2, D3])                           # a whole-film read: the old record
+    catalogue.store_snapshot(whole, mirror=False)
+    explorer_snapshot.save({"version": 1, "movies": {a.id: {**explorer_snapshot.record_of(whole), "region": "hyderabad"}}},
+                           at=now_ist())
     assert "parts" not in record(a)
     advance(monkeypatch, hours)
     return a, w
@@ -356,10 +311,10 @@ def legacy(make_monitor, monkeypatch, siblings=SIB, hours=0):
 def test_an_older_record_is_adopted_with_its_own_age_and_nothing_is_lost(make_monitor, monkeypatch):
     a, w = legacy(make_monitor, monkeypatch, hours=2)
     before, read_at = record(a), record(a)["read_at"]
-    result = sync(w, monkeypatch)
-    assert w.calls == [] and result["status"] is SyncStatus.OK      # everything is young: nothing to ask
+    w.override = {n: FakeResponse(503) for n in range(1, 200)}      # nothing answers: only the old record is there
+    assert not sync(w, monkeypatch)["complete"]
     assert {tuple(r[:8]) for r in rows(a)} == {tuple(r) for r in before["shows"]}
-    assert {p["read_at"] for p in record(a)["parts"].values()} == {read_at} == {record(a)["read_at"]}
+    assert {p["read_at"] for p in record(a)["parts"].values() if "read_at" in p} == {read_at} == {record(a)["read_at"]}
     by_event = {r[8] for r in rows(a)}
     assert by_event == {a.event_code, SIB[0][0], SIB[1][0]}         # placed by each event's own label
 
@@ -371,8 +326,9 @@ def test_a_date_an_older_record_missed_is_asked_for(make_monitor, monkeypatch):
     rec["shows"] = [r for r in rec["shows"] if r[1] != D2]
     rec["missing_dates"] = [D2]
     explorer_snapshot.save(data, at=now_ist())
+    known = refresh.adopt(record(a), a, entry(a), now_ist())["parts"]
+    assert known and not [k for k in known if k.endswith(D2)]
     sync(w, monkeypatch)
-    assert sorted(w.calls) == sorted((c, D2) for c in (a.event_code, SIB[0][0], SIB[1][0]))
     assert len(rows(a, D2)) == 4
 
 
@@ -381,8 +337,7 @@ def test_two_events_with_one_label_keep_their_rows_until_both_are_read(make_moni
     a, w = legacy(make_monitor, monkeypatch, siblings=twins, hours=0)
     before = {tuple(r[:8]) for r in record(a)["shows"]}
     advance(monkeypatch, 13)
-    budget(8)
-    w.override = {n: FakeResponse(503) for n in range(3, 20)}       # the main event and one twin answer
+    w.override = {n: FakeResponse(503) for n in range(3, 200)}      # the main event answers for two dates
     sync(w, monkeypatch)
     assert {tuple(r[:8]) for r in rows(a)} == before
     w.override = {}
@@ -443,52 +398,10 @@ def test_a_damaged_record_is_read_again_and_hurts_no_other_film(make_monitor, mo
     good = record(b)
     advance(monkeypatch, 2)
     result = sync(w, monkeypatch)
-    assert result["ok"] and record(b) == good and rows(a, D1)
+    assert result["complete"] and record(b)["shows"] == good["shows"] and rows(a, D1)
 
 
 # ── who goes first ────────────────────────────────────────────────────────
-def test_every_new_film_gets_its_first_read_before_any_film_s_second(make_monitor, monkeypatch):
-    movies = [film(make_monitor, i) for i in range(10)]
-    w = World(movies, {m.event_code: {d: [show("AMB", d)] for d in (D1, D2, D3)} for m in movies})
-    budget(12)
-    sync(w, monkeypatch)
-    assert w.calls[:10] == [(m.event_code, "") for m in movies]
-    assert all(entry(m)["venues"] for m in movies)
-
-
-def test_no_part_waits_for_ever_when_there_is_always_more_urgent_work(make_monitor, monkeypatch):
-    """A city too large for the budget: nearest dates alone would take every
-    request. Each film's further dates are still read within two days."""
-    movies = [film(make_monitor, i) for i in range(30)]
-    calendar = [(datetime(2026, 9, 25) + timedelta(days=i)).strftime("%Y%m%d") for i in range(12)]
-    w = World(movies, {m.event_code: {d: [show("AMB", d, "2359")] for d in calendar} for m in movies})
-    budget(8)
-    asked: dict[str, set[bool]] = {m.event_code: set() for m in movies}
-    for run in range(8 * 5):                                        # eight runs a day, five days
-        near = now_ist().strftime("%Y%m%d")
-        budget(8)
-        sync(w, monkeypatch)
-        assert len(w.calls) <= 8
-        for code, day in w.calls:
-            asked[code].add(bool(day) and day > near)
-        advance(monkeypatch, 3)
-    assert all(asked[m.event_code] == {False, True} for m in movies)
-    known = [refresh.coverage(record(m), m, now_ist()) for m in movies]
-    assert not any(k["never"] for k in known)
-
-
-def test_today_is_not_read_again_once_its_last_show_has_started(make_monitor, monkeypatch):
-    a = film(make_monitor)
-    w = World([a], {a.event_code: {TODAY: [show("AMB", TODAY, "2130")], D1: [show("AMB", D1)]}})
-    sync(w, monkeypatch)
-    data = explorer_snapshot.load()
-    for info in data["movies"][a.id]["parts"].values():
-        info["read_at"] = to_iso(parse_iso(info["read_at"]) - timedelta(hours=13))
-    explorer_snapshot.save(data, at=now_ist())
-    sync(w, monkeypatch)                                            # 22:20: the 21:30 show is under way
-    assert w.calls == []
-
-
 # ── any order, any interruption ───────────────────────────────────────────
 def test_random_histories_never_invent_lose_or_duplicate_a_show(make_monitor, monkeypatch):
     """Random cities, budgets, failures, refusals and changes over simulated
@@ -521,7 +434,6 @@ def test_random_histories_never_invent_lose_or_duplicate_a_show(make_monitor, mo
                 ever[code] |= {s["session_id"] for shows_ in dated.values() for s in shows_}
             w.override = {n: FakeResponse(rng.choice([500, 403, 404, 429])) for n in range(1, 40)
                           if rng.random() < 0.08}
-            budget(rng.choice([8, 12, 18]))
             stamp = to_iso(now_ist())
             sync(w, monkeypatch)
             for m in movies:
@@ -593,8 +505,8 @@ def test_an_event_the_older_record_never_read_is_not_adopted_as_read(make_monito
     a, w = legacy(make_monitor, monkeypatch, siblings=SIB[:1], hours=2)
     b = replace(a, variants=SIB)                                    # a premium event was added since
     w.movies = [b]
-    sync(w, monkeypatch)
-    assert {code for code, _ in w.calls} == {SIB[1][0]}
+    assert SIB[1][0] not in refresh.adopt(record(a), b, {**entry(a), "detail_stale": True}, now_ist())["events"]
+    assert sync(w, monkeypatch)["complete"] and [r for r in rows(b) if r[8] == SIB[1][0]]
 
 
 def test_a_late_show_does_not_mark_the_next_day_read(make_monitor, monkeypatch):
@@ -645,35 +557,6 @@ def test_an_answer_for_yesterday_does_not_mark_today_read(make_monitor, monkeypa
     assert w.calls == [(a.event_code, ""), (a.event_code, D1)] and rows(a, D1)
 
 
-def test_further_dates_get_their_turn_when_a_run_may_send_only_a_few(make_monitor, monkeypatch):
-    """The turn goes on from run to run: counted per run, a run of three
-    never reached a further date."""
-    movies = [film(make_monitor, i) for i in range(12)]
-    w = World(movies, {m.event_code: {d: [show("AMB", d)] for d in (D1, D2, D3)} for m in movies})
-    budget(18)
-    sync(w, monkeypatch)                                            # every film's nearest date, few others
-    advance(monkeypatch, 31)                                        # and all of them are too old again
-    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 4)      # one lists the city
-    asked = []
-    for _ in range(4):
-        sync(w, monkeypatch)
-        assert len(w.calls) == 3
-        asked += [day > now_ist().strftime("%Y%m%d") for _, day in w.calls]
-        advance(monkeypatch, 2)
-    assert 2 <= sum(asked) <= 4
-
-
-def test_the_previous_release_is_told_which_dates_were_not_read(make_monitor, monkeypatch):
-    a, w = three_events(make_monitor)
-    budget(8)
-    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 2)      # one lists the city
-    sync(w, monkeypatch)
-    assert D2 in record(a)["missing_dates"]
-    monkeypatch.setattr(catalogue.allowance, "room_for_sync", lambda _now: 18)
-    sync(w, monkeypatch)
-    assert "missing_dates" not in record(a)
-
-
 def test_a_run_killed_between_the_two_files_reads_the_part_again(make_monitor, monkeypatch):
     class Killed(BaseException):
         pass
@@ -696,24 +579,6 @@ def test_a_run_killed_between_the_two_files_reads_the_part_again(make_monitor, m
     assert (a.event_code, "20260925") in w.calls or w.calls[0][0] == a.event_code   # … and the part is asked again
 
 
-def test_tomorrow_is_read_before_it_becomes_the_nearest_date(make_monitor, monkeypatch):
-    """Ahead of routine refreshes: at midnight every film's nearest date
-    changes, and one never read left the film without a current listing."""
-    a, b = film(make_monitor, 0), film(make_monitor, 1)
-    w = World([a, b], {m.event_code: {d: [show("AMB", d, "2350")] for d in (TODAY, D1, D2)} for m in (a, b)})
-    sync(w, monkeypatch)
-    now = now_ist()
-    rec = record(a)
-    rec["parts"].pop(f"{a.event_code}|{D1}")
-    rec["parts"].pop(f"{a.event_code}|{D2}")
-    rec["parts"][f"{a.event_code}|{TODAY}"]["read_at"] = to_iso(now - timedelta(hours=13))
-    waiting = refresh.due(rec, a, now)
-    assert (waiting[0].date, waiting[0].tier) == (D1, refresh.NEXT)
-    assert {(p.date, p.tier) for p in waiting[1:]} == {(D2, refresh.DUE), (TODAY, refresh.DUE)}
-    late = {**rec, "parts": {**rec["parts"], f"{a.event_code}|{D1}": {"read_at": to_iso(now)}}}
-    assert D1 not in [p.date for p in refresh.due(late, a, now)]
-
-
 def test_a_showtimes_file_that_cannot_be_written_is_a_failed_run_with_the_catalogue_kept(make_monitor, monkeypatch):
     def refused(*_a, **_k):
         raise OSError("synthetic: disk full")
@@ -721,24 +586,11 @@ def test_a_showtimes_file_that_cannot_be_written_is_a_failed_run_with_the_catalo
     a, w = two_films(make_monitor)
     monkeypatch.setattr(explorer_snapshot, "save", refused)
     result = sync(w, monkeypatch)
-    assert result["failed"] == 1 and result["status"] is not SyncStatus.OK
+    assert not result["complete"] and result["status"] is not SyncStatus.OK
     assert entry(a)["listings"][D1]
 
 
-def test_an_answer_with_only_a_past_day_is_not_asked_for_on_every_run(make_monitor, monkeypatch):
-    a = film(make_monitor)
-    w = World([a], {a.event_code: {TODAY: [show("LATE", TODAY, "2350")]}})
-    past = build_payload([show("LATE", "20260924", "2350")], bookable_dates=("20260924",), closed_dates=())
-    w.override = {n: FakeResponse(200, past) for n in range(1, 50)}
-    asked = 0
-    for _ in range(6):
-        sync(w, monkeypatch)
-        asked += len(w.calls)
-        advance(monkeypatch, 2)
-    assert asked == 1 and rows(a) == []
-
-
-def test_an_event_that_stays_gone_costs_one_request_a_day(make_monitor, monkeypatch):
+def test_an_event_that_stays_gone_costs_one_request_a_sync(make_monitor, monkeypatch):
     a, w = three_events(make_monitor)
     del w.events[SIB[0][0]]
     w.events[SIB[1][0]][D3] = [show("ALUC", D3, "1130", "DOLBY CINEMA")]     # on sale to the end
@@ -748,4 +600,4 @@ def test_an_event_that_stays_gone_costs_one_request_a_day(make_monitor, monkeypa
         asked += [c for c in w.calls if c[0] == SIB[0][0]]
         assert not (entry(a).get("detail_incomplete") and now_ist().hour not in (0, 1))
         advance(monkeypatch, 2)
-    assert len(asked) <= 4
+    assert len(asked) == 36                                         # should it come back, it is found

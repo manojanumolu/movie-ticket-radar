@@ -9,14 +9,12 @@ from datetime import timedelta
 
 import pytest
 
-from monitor import ratelimit
-from monitor.state import worker_store
 from platforms import access
 from platforms import request_gate as rg
 from platforms.base import PlatformRateLimited
 from tests.test_answers import page
 from tests.test_bookmyshow_pause_health import HeldWorld
-from tests.test_request_lifecycle import Killed, Site, world  # noqa: F401 - a fixture
+from tests.test_request_lifecycle import Site, world  # noqa: F401 - a fixture
 
 BLOCK = page("<title>Access Denied</title>")
 WELCOME = page("<html><title>Welcome</title>")
@@ -24,19 +22,16 @@ WELCOME = page("<html><title>Welcome</title>")
 
 def stop(world, kind):  # noqa: F811
     """What a runner leaves behind, met for real through the provider."""
-    answers = {"HTTP 403": 403, "HTTP 401": 401, "bot check": BLOCK, "web page": WELCOME, "lost request": Killed(),
-               "lost record": 200}
+    answers = {"HTTP 403": 403, "HTTP 401": 401, "bot check": BLOCK, "web page": WELCOME}
     site = Site(200)
     site.get = lambda *_a, **_k: _answer(answers[kind])
     for _ in range(rg.NOT_DATA_STOPS if kind == "web page" else 1):
         world.runner()
         try:
             world.read(site)
-        except (Exception, Killed):  # noqa: BLE001 - what it left behind is what counts
+        except Exception:  # noqa: BLE001 - what it left behind is what counts
             pass
         world.at += timedelta(minutes=30)
-    if kind == "lost record":
-        worker_store()._worker_file(ratelimit.COOLDOWN_DOC).unlink()
     world.runner()
     with pytest.raises(PlatformRateLimited):
         world.read(Site(200))
@@ -44,10 +39,10 @@ def stop(world, kind):  # noqa: F811
 
 
 def _answer(what):
-    return Site(what).get() if isinstance(what, (int, BaseException)) else what
+    return Site(what).get() if isinstance(what, int) else what
 
 
-KINDS = ["HTTP 403", "HTTP 401", "bot check", "web page", "lost request", "lost record"]
+KINDS = ["HTTP 403", "HTTP 401", "bot check", "web page"]
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -67,7 +62,7 @@ def test_the_owner_is_told_once_and_truly(world, kind):  # noqa: F811
     assert len(seen.mail) == 1 and seen.dispatches == []
     text = notice["title"] + notice["body"]
     assert "nothing starts again by itself" in text and "429" not in text + subject
-    if kind in ("web page", "lost request", "lost record"):       # nobody knows that it was refused
+    if kind == "web page":       # nobody knows that it was refused
         assert "refused" not in subject and "stopped" in subject and "may have refused" in text
     else:
         assert "BookMyShow refused a request" in subject and "may have" not in text
@@ -91,7 +86,7 @@ def test_only_the_owner_starts_it_again_and_with_one_request(world, monkeypatch,
     later = Site(200)
     with pytest.raises(PlatformRateLimited):
         world.read(later)
-    assert later.asked == 0 and world.open() == []
+    assert later.asked == 0
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -104,4 +99,4 @@ def test_after_the_owner_s_word_and_a_good_answer_checks_go_on(world, monkeypatc
         world.at += timedelta(minutes=10)
         world.runner()
         world.read(site)
-    assert site.asked == 3 and world.open() == []
+    assert site.asked == 3

@@ -64,7 +64,7 @@ def test_the_original_hero_platform_cards_and_wizard_are_drawn_with_a_monitor_ru
     assert "<span>Some stories</span><span>are worth</span><b>the wait</b>" in body
     # the Platform shelf with the real logo cards, in their original states
     assert '<span class="tr-eyebrow">Platform</span>' in body
-    assert 'alt="BookMyShow"' in body and "Connected" in body
+    assert 'alt="BookMyShow"' in body and "Not read yet" in body and "Connected" not in body
     assert 'alt="District by Zomato"' in body and 'alt="PVR Cinemas"' in body
     assert body.count("Coming soon") >= 2 and 'class="tr-platform live"' in body
     # the wizard is open, as it always was — even with a monitor running

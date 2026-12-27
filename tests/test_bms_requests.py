@@ -136,7 +136,7 @@ class World:
         """The runner's own subprocess, with BookMyShow and the store swapped."""
         env = {k: v for k, v in __import__("os").environ.items() if not k.startswith("GMAIL_")}
         env.update({br.PAUSE_EXIT_ENV: str(br.PAUSED), br.UNVERIFIED_EXIT_ENV: str(br.UNVERIFIED),
-                    br.INCOMPLETE_EXIT_ENV: str(br.INCOMPLETE), "PYTHONUNBUFFERED": "1"})
+                    "PYTHONUNBUFFERED": "1"})
         where = self.where if self.kind == "emulator" else str(self.gate_dir)
         return subprocess.run([sys.executable, str(Path(cwd) / "tests" / "bms_request_child.py"), self.kind,
                                where, str(self.script), str(self.log), *argv],
@@ -149,11 +149,9 @@ class World:
         return br.Runner(workspace=self.workspace, worktree=self.tmp / "bms-requests", stop_file=stop,
                          started=clock(), clock=clock, sleep=lambda _s: None, execute=self.execute)
 
-    def serve(self, *, scheduled: bool = True, **kw) -> tuple[int, br.Runner]:
+    def serve(self, **kw) -> tuple[int, br.Runner]:
         _git(self.workspace, "pull", "-q", "--ff-only", "origin", "main")    # the worker's own pull
         runner = self.runner(**kw)
-        if not scheduled:
-            runner.scheduled_tried = True       # this test is about the requests alone
         return runner.serve(), runner
 
     def on_main(self, path: str) -> str | None:
@@ -195,31 +193,6 @@ def _now() -> datetime:
 # ══════════════════════════════════════════════════════════════════════════
 # 1 · 2 · The scheduled catalogue sync
 # ══════════════════════════════════════════════════════════════════════════
-def test_1_a_scheduled_sync_during_a_shared_pause_sends_nothing_and_stays_due(world):
-    world.seed(_pause(_now() + timedelta(minutes=10)))
-    code, runner = world.serve()
-    assert code == 0 and world.sent() == []                     # held by the shared gate
-    assert runner.scheduled_tried and world.on_main(br.CATALOGUE_FILE) is None   # nothing recorded: still due
-
-
-def test_1b_a_scheduled_sync_runs_through_the_gate_and_commits_the_catalogue(world):
-    code, _ = world.serve()
-    assert code == 0 and world.sent()                            # the real sync, through the gate
-    catalogue = json.loads(world.on_main(br.CATALOGUE_FILE))
-    assert "Avengers: Doomsday" in json.dumps(catalogue)         # committed to main, as before
-    code, runner = world.serve()                                 # the same slot again: not due
-    assert len(world.sent()) and not runner.scheduled_tried
-
-
-def test_2_a_catalogue_sync_with_firestore_unavailable_fails_closed_and_keeps_the_request(world):
-    world.kind = "down"
-    req = world.request("catalogue", city="hyderabad", no_detail=True)
-    code, runner = world.serve()
-    assert code == 1 and runner.failures >= 1                    # reported, visibly
-    assert world.sent() == []                                    # nothing sent
-    assert req.id in world.requests_on_main()                    # kept for the next run
-
-
 # ══════════════════════════════════════════════════════════════════════════
 # 3 · 4 · URL resolution
 # ══════════════════════════════════════════════════════════════════════════
@@ -278,12 +251,12 @@ def _worker_reads(world: World, n: int, at: datetime, status: int = 200) -> list
     return out
 
 
-def test_7_the_worker_and_a_catalogue_sync_at_the_recovery_boundary_send_one_request(world):
+def test_7_the_worker_and_requested_work_at_the_recovery_boundary_send_one_request(world):
     """A prolonged pause has just ended. The worker's monitor reads (separate
-    processes) and the requested sync (another) all try at once: exactly one
+    processes) and the requested work (another) all try at once: exactly one
     request leaves — the probe — whoever takes it."""
     world.seed(_pause(_now() - timedelta(seconds=1), strikes=2, pause_s=240))
-    world.request("catalogue", city="hyderabad", no_detail=True)
+    world.request("resolve", url="ET00439706")
     ctx = multiprocessing.get_context("spawn")
     results = ctx.Queue()
     barrier = ctx.Barrier(1)                                     # kept referenced until the child has it
@@ -298,15 +271,12 @@ def test_7_the_worker_and_a_catalogue_sync_at_the_recovery_boundary_send_one_req
     assert world.stored().ramp_until is not None                 # the probe answered: paced recovery
 
 
-def test_8_a_429_met_by_the_requested_sync_holds_the_worker_and_the_next_request(world):
+def test_8_a_429_met_by_requested_work_holds_the_worker_and_the_next_request(world):
     world.answers(429)
-    first = world.request("catalogue", city="hyderabad", no_detail=True)
+    first = world.request("resolve", url="ET00439706")
     world.serve()
     assert len(world.sent()) == 1                                # the first 429: nothing more
-    # The sync failed (its listing met the 429): the request stays queued,
-    # one attempt recorded, retried no sooner than RETRY_GAP.
-    assert world.stored().until is not None and first.id in world.requests_on_main()
-    assert json.loads(world.on_main(first.path))["attempts"] == 1
+    assert world.stored().until is not None and first.id not in world.requests_on_main()     # done, and reported failed
     out = _worker_reads(world, 3, _now())                        # the worker's checks: held
     assert [r[2] for r in out] == [0, 0, 0] and {r[1] for r in out} == {"held"}
     second = world.request("resolve", url="ET00439706")
@@ -324,10 +294,9 @@ def test_8b_a_429_met_by_the_worker_holds_the_requested_work(world):
 
 def test_9_after_the_pause_expires_the_requested_work_recovers_through_the_probe(world):
     world.seed(_pause(_now() - timedelta(seconds=5)))           # a 2-minute pause, just over
-    req = world.request("catalogue", city="hyderabad", no_detail=True)
+    req = world.request("resolve", url="ET00439706")
     code, _ = world.serve()
     assert code == 0 and world.sent() and req.id not in world.requests_on_main()
-    assert "Avengers: Doomsday" in world.on_main(br.CATALOGUE_FILE)
     assert world.stored().ramp_until is not None or not world.stored().open
 
 
@@ -338,7 +307,7 @@ def _load(name):
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
 
 
-REQUESTERS = {"catalogue-sync.yml": ("sync", "catalogue"), "resolve-movie.yml": ("resolve", "resolve"),
+REQUESTERS = {"resolve-movie.yml": ("resolve", "resolve"),
               "bms-diagnose.yml": ("diagnose", "diagnose")}
 
 
@@ -389,7 +358,7 @@ def test_10c_the_requester_imports_no_bookmyshow_code():
     imported = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | {
         a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     assert imported <= {"__future__", "argparse", "base64", "json", "shutil", "stat", "os", "re", "subprocess", "sys", "time",
-                        "dataclasses", "datetime", "pathlib", "typing", "catalogue_due"}, imported
+                        "dataclasses", "datetime", "pathlib", "typing"}, imported
 
 
 def test_10d_the_runner_strips_mail_secrets_from_the_work(monkeypatch, tmp_path):
@@ -544,35 +513,17 @@ def test_11e_the_entry_points_without_the_runner_keep_their_exit_codes(world, mo
 # ══════════════════════════════════════════════════════════════════════════
 # 12 · Catalogue functionality, end to end
 # ══════════════════════════════════════════════════════════════════════════
-def test_12_a_persons_catalogue_request_is_synced_and_committed_like_before(world):
-    req = world.request("catalogue", city="hyderabad", no_detail=True)
-    assert req.id in world.requests_on_main()                    # the durable request
-    code, _ = world.serve()
-    assert code == 0 and world.sent()
-    assert req.id not in world.requests_on_main()                # completed
-    log = _git(world.origin, "log", "--format=%s", "main")
-    assert "chore: sync movie catalogue [skip ci]" in log         # the old commit message
-    assert "Avengers: Doomsday" in world.on_main(br.CATALOGUE_FILE)
-
-
-def test_12b_a_probe_request_changes_nothing_but_completes(world):
-    req = world.request("catalogue", city="hyderabad", probe=True)
-    world.serve(scheduled=False)
-    assert world.sent() and req.id not in world.requests_on_main()
-    assert world.on_main(br.CATALOGUE_FILE) is None
-
-
 def test_12c_a_superseded_dispatch_loses_nothing(world):
     """Two requests before any worker run (GitHub kept only the last
     dispatch): the next run serves both, oldest first."""
     a = world.request("resolve", url="ET00439706")
-    b = world.request("catalogue", city="hyderabad", no_detail=True)
+    b = world.request("resolve", url="ET00439706")
     world.serve()
     assert a.id not in world.requests_on_main() and b.id not in world.requests_on_main()
 
 
 def test_12d_a_task_that_does_not_fit_before_the_segment_ends_waits_for_the_next(world):
-    req = world.request("catalogue", city="hyderabad", no_detail=True)
+    req = world.request("resolve", url="ET00439706")
     _git(world.workspace, "pull", "-q", "--ff-only", "origin", "main")
     runner = world.runner(mode="stop")
     runner.started = runner.clock() - timedelta(minutes=40)       # 10 minutes of segment left
@@ -584,14 +535,14 @@ def test_12e_the_runner_never_touches_the_workers_checkout(world):
     _git(world.workspace, "pull", "-q", "--ff-only", "origin", "main")
     tracking = _git(world.workspace, "rev-parse", "refs/remotes/origin/main")
     head = _git(world.workspace, "rev-parse", "HEAD")
-    world.request("catalogue", city="hyderabad", no_detail=True)
+    world.request("resolve", url="ET00439706")
     runner = world.runner()
     assert runner.serve() == 0 and world.sent()
     # Neither the worker's branch nor its remote-tracking ref moved: the
     # runner fetches and pushes from its own clone (refs of its own).
     assert _git(world.workspace, "rev-parse", "HEAD") == head
     assert _git(world.workspace, "rev-parse", "refs/remotes/origin/main") == tracking
-    world.request("catalogue", city="hyderabad", no_detail=True)
+    world.request("resolve", url="ET00439706")
     world.serve()
     assert _git(world.workspace, "status", "--porcelain") == before
     assert not (world.tmp / "bms-requests").exists()                     # the worktree is removed
@@ -600,64 +551,8 @@ def test_12e_the_runner_never_touches_the_workers_checkout(world):
 # ══════════════════════════════════════════════════════════════════════════
 # An unfinished catalogue sync: kept output, request still owed, slot still due
 # ══════════════════════════════════════════════════════════════════════════
-def _due(world, now):
-    sys.path.insert(0, str(ROOT / "tools"))
-    try:
-        import catalogue_due
-    finally:
-        sys.path.pop(0)
-
-    path = world.tmp / "catalogue-on-main.json"
-    path.write_text(world.on_main(br.CATALOGUE_FILE) or "", encoding="utf-8")
-    return catalogue_due.is_due(path, "worker", now)
-
-
-def test_an_incomplete_sync_keeps_its_output_its_request_and_its_slot(world):
-    # Listing and the film's base event answer; its first sibling fails
-    # three times (503): the film is read only in part.
-    world.answers(200, 200, 503, 503, 503)
-    req = world.request("catalogue", city="hyderabad")
-    start = datetime.now(timezone.utc)
-    code, runner = world.serve(now=start)
-    first = len(world.sent())
-    assert code == 0 and runner.failures == 0                       # incomplete is not a failure…
-    assert req.id in world.requests_on_main()                        # …but not done either
-    kept = json.loads(world.on_main(req.path))
-    assert kept["attempts"] == 1 and kept["last_attempt_at"]
-    catalogue = json.loads(world.on_main(br.CATALOGUE_FILE))
-    assert catalogue["sync"]["hyderabad"]["outcome"] == "incomplete"
-    assert catalogue["movies"]                                       # what was read is kept
-    assert _due(world, start + timedelta(minutes=5))[0] is False     # an attempt this hour: not yet
-    assert _due(world, start + timedelta(minutes=70))[0] is True     # but the slot is still owed
-
-    world.answers()                                                  # BookMyShow answers everything now
-    code, _ = world.serve(now=start + timedelta(minutes=10))
-    assert len(world.sent()) == first and req.id in world.requests_on_main()   # inside RETRY_GAP: untouched
-
-    code, _ = world.serve(now=start + timedelta(minutes=70))
-    assert code == 0 and req.id not in world.requests_on_main()     # finished: consumed
-    catalogue = json.loads(world.on_main(br.CATALOGUE_FILE))
-    record = catalogue["sync"]["hyderabad"]
-    assert record["outcome"] == "complete"
-    # Judged in the same six-hour slot as the completed run (the record's
-    # own time: this test runs at whatever wall-clock time it is).
-    assert _due(world, datetime.fromisoformat(record["at"]) + timedelta(seconds=1))[0] is False
-
-
-def test_a_catalogue_request_that_never_finishes_is_given_up_and_reported(world):
-    world.answers(*([503] * 60))                                     # the listing never answers
-    req = world.request("catalogue", city="hyderabad", no_detail=True)
-    start = datetime.now(timezone.utc)
-    for attempt in range(br.MAX_ATTEMPTS):
-        code, runner = world.serve(now=start + attempt * (br.RETRY_GAP + timedelta(minutes=1)), scheduled=False)
-        assert runner.failures >= 1
-        on_main = req.id in world.requests_on_main()
-        assert on_main is (attempt + 1 < br.MAX_ATTEMPTS)
-    assert req.id not in world.requests_on_main()
-
-
 def test_a_finished_resolve_or_diagnose_request_is_consumed_as_before(world):
     world.answers(503, 503, 503)
     req = world.request("resolve", url="ET00439706")
-    world.serve(scheduled=False)
-    assert req.id not in world.requests_on_main()                    # only catalogue requests are retried
+    world.serve()
+    assert req.id not in world.requests_on_main()

@@ -99,7 +99,7 @@ def test_monitor_maintenance_is_manual_read_only_and_uses_only_the_worker_creden
 
 @pytest.mark.parametrize("name", sorted(set(WORKFLOWS) - {"bookmyshow-monitor.yml", "grant-admin.yml",
                                                           "rules-audit.yml", "monitor-maintenance.yml",
-                                                          "monitor-watchdog.yml",
+                                                          "monitor-watchdog.yml", "catalogue-sync.yml",
                                                           "monitor-supervisor.yml"}))
 def test_no_other_workflow_touches_a_production_secret_or_environment(name):
     for job_name, job in load(name)["jobs"].items():
@@ -136,4 +136,13 @@ def test_the_catalogue_workflows_keep_pushing_with_their_own_token():
     for name in ("catalogue-sync.yml", "resolve-movie.yml"):
         doc = load(name)
         assert doc["permissions"] == {"contents": "write"}, name
-        assert all("environment" not in job for job in doc["jobs"].values()), name
+
+
+def test_the_catalogue_sync_sees_the_shared_pause_and_no_mail_secret():
+    """It reads and writes one thing in Firestore: what BookMyShow refused."""
+    doc = load("catalogue-sync.yml")
+    (job,) = doc["jobs"].values()
+    assert job["environment"] == "production"
+    assert secrets_used(job) == {"FIREBASE_SERVICE_ACCOUNT", "FIREBASE_PROJECT_ID"}
+    holders = [s["name"] for s in job["steps"] if "FIREBASE_SERVICE_ACCOUNT" in (s.get("env") or {})]
+    assert holders == ["Probe listing strategies", "Sync catalogue"]

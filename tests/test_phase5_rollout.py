@@ -84,11 +84,11 @@ def test_extend_on_a_pre_limit_monitor_says_so_instead_of_reaching_the_rules(leg
     store.write_json(store.MONITORS_FILE, [stopped.to_dict()], mirror=False)
     app = _my_monitors()
     app.button(key=f"m_ext_{legacy.id}").click().run()
-    assert app.button(key=f"m_extok_{legacy.id}").disabled          # and offers no way to try
+    app.button(key=f"m_extok_{legacy.id}").click().run()
     assert not app.exception
     assert get_monitor(legacy.id).status is MonitorStatus.STOPPED, "not made running again"
     shown = " ".join(e.value for e in app.error) + " ".join(m.value for m in app.markdown)
-    assert "more than may ever be sent at once" in shown
+    assert "BookMyShow requests every check" in shown
 
 
 def test_an_ordinary_expired_monitor_still_extends(make_monitor):

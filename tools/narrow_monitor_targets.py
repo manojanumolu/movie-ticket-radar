@@ -23,9 +23,6 @@ Resume (``--resume``):
   * ``monitor_until`` is NOT changed (unlike the app's Extend by 24 hours),
     so the monitor still stops automatically at its existing end time;
   * refuses if that end time has already passed;
-  * refuses unless it is supported beside what runs now (``monitor.admission``),
-    like a monitor started in the app. The app can ask for a yes to less; a
-    log cannot.
 
 The workflow's log is public. It says how many targets there are and what was
 done; the ID, the theatres, the formats and the dates have a tag in their
@@ -78,29 +75,6 @@ def find(client, monitor_id: str) -> tuple[str, dict[str, Any]]:
     return monitor_id, doc
 
 
-def admitted(client, doc_id: str, doc: dict[str, Any], now: datetime) -> None:
-    """A monitor made to run again takes requests like a new one. Refused
-    unless the worker's own planner says it is supported beside its owner's
-    others, with what everybody else's take."""
-    from monitor import admission, capacity, reads
-    from monitor.checker import with_current_variants
-    from monitor.models import Monitor
-
-    again = Monitor.from_dict({**doc, "id": doc_id})
-    running = []
-    for other_id, other in client.query("monitors", equals={"status": "ACTIVE"}).items():
-        if other_id != doc_id:
-            running.append(Monitor.from_dict({**other, "id": other_id}))
-    running = [m for m in running if m.is_running(now)]
-    beside = reads.beside([*running, again], now, resolve=with_current_variants).get(again.owner_uid, 0)
-    seen = admission.assess([m for m in running if m.owner_uid == again.owner_uid], again, now,
-                            lambda these: capacity.estimate(these, now, resolve=with_current_variants,
-                                                            catalogue_parts=capacity.catalogue_parts(), elsewhere_per_hour=beside),
-                            resolve=with_current_variants)
-    if seen.verdict is not admission.Verdict.SUPPORTED:
-        raise Refused(f"it is {seen.verdict.value} beside what runs now; extend it in the app, which says what to expect")
-
-
 def narrowed(doc: dict[str, Any], keep: list[str]) -> dict[str, Any]:
     targets = list(doc.get("targets") or [])
     labels = [label(t) for t in targets]
@@ -141,7 +115,6 @@ def run(client, monitor_id: str, keep: list[str], *, resume: bool, apply: bool, 
     lines = ["BEFORE", *summary(doc_id, before)]
     if resume:
         after = resumed(before, now)
-        admitted(client, doc_id, after, now)
         allowed = {"status", "stopped_at", "stopped_reason"}
     else:
         if not keep:

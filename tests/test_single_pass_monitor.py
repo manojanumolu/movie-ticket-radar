@@ -66,7 +66,7 @@ ISSUES_GRANTED = ISSUES_BASELINE + (
 REQUESTS_START = b"      - name: Start requested BookMyShow work\n"
 REQUESTS_FINISH = b"      - name: Finish requested BookMyShow work\n"
 SEGMENT_STEP = b"      - name: Run monitor segment\n"
-REQUESTS_START_SHA256 = "c08f37712d07f4ff5cb22acc7506d791222d36638fc048f941249775f8e75370"
+REQUESTS_START_SHA256 = "3b51e8a1b7acfb5785386622a5f64c974e2b39dad7a2754a9431fd6e545338ea"
 REQUESTS_FINISH_SHA256 = "02a34a6028d773d8538f737522ba80e388f5a9bcbefc09a1b6c6b7157ed45e16"
 
 
@@ -125,14 +125,14 @@ def test_the_monitor_workflow_is_the_proven_baseline_segment_loop():
         assert removed not in run["env"]
 
 
-def test_no_second_scheduler_for_the_monitor_and_catalogue_unchanged():
+def test_no_second_scheduler_and_the_catalogue_on_its_original_one():
     scheduled = {}
     for path in WORKFLOWS.glob("*.yml"):
         wf = load(path.name)
         if "schedule" in (wf["on"] or {}):
             scheduled[path.name] = [c["cron"] for c in wf["on"]["schedule"]]
     assert scheduled == {"bookmyshow-monitor.yml": ["*/5 * * * *"],
-                         "catalogue-sync.yml": ["17 1,3,5,7,9,11,13,15,17,19,21,23 * * *", "17 0,2,4,6,8,10,12,14,16,18,20,22 * * *"],
+                         "catalogue-sync.yml": ["0 1,7,13,19 * * *"],
                          # Read-only: it checks the worker is checking, it checks no monitor.
                          "monitor-watchdog.yml": ["11,41 * * * *"],
                          # Backstop for a worker that died before its last step; it

@@ -19,17 +19,16 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 
 from config.locations import DEFAULT_LOCATION, enabled_locations, get_location
 from config.timezone import fmt_datetime, now_ist
-from monitor.catalogue import DETAIL_LIMIT, SyncStatus, absorb, sync_region
+from monitor.catalogue import SyncStatus, sync_region
 from platforms import get_provider
 
-#: Set by tools/bms_requests.py: the exit code meaning "kept partial work,
-#: not finished" (a request stays queued, the slot stays due).
-INCOMPLETE_EXIT_ENV = "TICKETRADAR_INCOMPLETE_EXIT_CODE"
+#: The exit code of a sync that kept what it read and is not complete. The
+#: workflow run is then red: nobody takes it for a finished one.
+INCOMPLETE = 3
 
 
 def probe(city: str, platform: str) -> int:
@@ -56,32 +55,47 @@ def probe(city: str, platform: str) -> int:
     return 0
 
 
+def show(city: str, report) -> None:
+    """The reconciliation of one city's sync, and every film that is missing."""
+    print(f"\n  {city}: full catalogue sync — {'COMPLETE' if report.complete else 'NOT COMPLETE'}"
+          + (f" (goes on with the pass of {report.pass_started_at[:16]})" if report.resumed else ""))
+    print(f"  {'Metric':<28}{'Expected':>10}{'Actual':>10}")
+    for name, expected, actual in report.table():
+        print(f"  {name:<28}{expected!s:>10}{actual!s:>10}")
+    print(f"  {report.requests} request(s) in this run, {report.retried} of them a retry; "
+          f"{report.stale} read(s) keep an older answer, {report.missing} have none")
+    for film in report.incomplete:
+        print(f"    - {film['title'] or film['id']}: {film.get('kind', 'not read')} — {film['why']}"
+              + (f" [{len(film['missing'])} read(s): {', '.join(film['missing'][:6])}"
+                 f"{'…' if len(film['missing']) > 6 else ''}]" if film.get("missing") else ""))
+    if report.stopped:
+        print(f"::warning::{city}: BookMyShow was not asked further — {report.stopped}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sync the city movie catalogue")
     parser.add_argument("--city", default="", help="city slug (default: every enabled city)")
     parser.add_argument("--platform", default="bookmyshow")
     parser.add_argument("--no-detail", action="store_true",
                         help="only list movies; skip per-movie theatre/format reads")
-    parser.add_argument("--limit", type=int, default=DETAIL_LIMIT,
-                        help="max movies to resolve detail for in one run")
     parser.add_argument("--probe", action="store_true",
                         help="report what every listing strategy does, then exit")
-    parser.add_argument("--from-watches", action="store_true",
-                        help="write what this runner's watches read for the pages; requests nothing")
     args = parser.parse_args(argv)
 
-    if args.from_watches:
-        # No request, so no gate: only answers that are here already.
-        for city in enabled_locations():
-            absorb(city.slug, args.platform)
-        return 0
-
     if args.platform == "bookmyshow":
-        # Every BookMyShow request of this run goes through the one shared
-        # cooldown (monitor.ratelimit); without it nothing is requested.
+        # What BookMyShow said to any of our workflows — a pause (HTTP 429 and
+        # its Retry-After) or a refusal — holds here too (monitor.ratelimit).
+        # Nothing else is shared with the monitor.
         from monitor import ratelimit
+        from platforms import access
 
-        ratelimit.require("catalogue sync")
+        try:
+            ratelimit.require("catalogue sync")
+        except SystemExit as held:
+            if held.code or not access.approved():
+                raise                        # not verified (2), or live checks are switched off (0)
+            print("::error::catalogue sync NOT complete: BookMyShow refuses requests for now, so none was sent")
+            return INCOMPLETE
 
     if args.probe:
         return probe(args.city or DEFAULT_LOCATION, args.platform)
@@ -93,65 +107,28 @@ def main(argv: list[str] | None = None) -> int:
     results = []
     for city in cities:
         print(f"── {city.label} ──")
-        result = sync_region(
-            city.slug,
-            args.platform,
-            mirror=False,          # the workflow commits data/ once, at the end
-            detail=not args.no_detail,
-            detail_limit=args.limit,
-            budgeted=True,         # request budget + cooldown (monitor.catalogue.plan_budget)
-        )
+        # mirror=False: the workflow commits data/ once, at the end.
+        result = sync_region(city.slug, args.platform, mirror=False, detail=not args.no_detail)
         results.append((city, result))
-        print()
-
-    ok = [r for _, r in results if r["ok"]]
-    for city, result in results:
-        status = result["status"]
-        if status in (SyncStatus.OK, SyncStatus.PARTIAL):
-            failed, partial = result.get("failed", 0), result.get("partial", 0)
-            throttled, deferred = bool(result.get("throttled")), result.get("deferred", 0)
-            print(f"  {city.name}: {result['movies']} movie(s), "
-                  f"{result.get('detailed', 0)} detailed, {partial} partial, {failed} failed"
-                  + (f", rate limited (HTTP 429): {deferred} refresh(es) skipped" if throttled else ""))
-            if "budget" in result:
-                print(f"  {city.name}: request budget {result['budget']}, {result['planned']} planned; "
-                      f"{result['waiting']} refresh(es) waiting their turn, {result['overdue']} overdue")
-            if result.get("held"):
-                print(f"::warning::{city.name} catalogue refresh was held by the shared BookMyShow rate-limit "
-                      f"gate; {deferred} movie refresh(es) wait for the next sync.")
-            if result.get("overdue"):
-                print(f"::warning::{city.name}: {result['overdue']} movie(s) have theatre/format details "
-                      "older than 30 h or none yet; the app may show out-of-date theatres or formats for them.")
-            if failed or partial or deferred or throttled:
-                print(f"::warning::{city.name} catalogue details could not be fully refreshed "
-                      f"for {failed + partial + deferred} movie(s)."
-                      + (f" BookMyShow rate-limited the refresh (HTTP 429); the detail pass stopped and "
-                         f"skipped {deferred} movie refresh(es)." if throttled else "")
-                      + " See the log for per-movie errors.")
+        if result.get("report") is not None:
+            show(city.name, result["report"])
         else:
-            print(f"  {city.name}: {status.value} — {result.get('message', '')}")
+            print(f"  {city.name}: {result['status'].value} — {result.get('message', '')}")
 
-    if not ok:
+    if not any(r["ok"] for _, r in results):
         # A failed sync leaves the previous catalogue in place, so the app
         # keeps working on yesterday's data. Fail the job so it's visible.
         print("::error::every city failed to sync; the existing catalogue was left unchanged")
         return 1
-    incomplete = [city.name for city, result in results
-                  if not result["ok"] or result.get("complete") is False]
-    if incomplete:
-        # What was read is kept (the caller commits it), but this is not a
-        # finished sync: a request stays queued and the slot stays due.
-        print(f"::warning::catalogue sync incomplete for {', '.join(incomplete)}: what was read is kept; "
-              "the rest is retried by a later run")
-        return incomplete_exit_code()
+    if args.no_detail:
+        return 0
+    left = [city.name for city, r in results if not r.get("complete") and r["status"] is not SyncStatus.EMPTY]
+    if left:
+        print(f"::error::catalogue sync NOT complete for {', '.join(left)}: what was read is kept, and the next "
+              "run goes on where this one stopped")
+        return INCOMPLETE
+    print("::notice::catalogue sync complete: every listed film was read")
     return 0
-
-
-def incomplete_exit_code() -> int:
-    """The exit code of a sync that kept partial work: the requesting runner
-    names it (``TICKETRADAR_INCOMPLETE_EXIT_CODE``); otherwise 3."""
-    raw = os.environ.get(INCOMPLETE_EXIT_ENV, "")
-    return int(raw) if raw.isdigit() and 0 < int(raw) < 256 else 3
 
 
 if __name__ == "__main__":

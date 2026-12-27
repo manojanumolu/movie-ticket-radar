@@ -41,13 +41,6 @@ def isolated_marker_state(tmp_path, monkeypatch):
     # The shared gate's job-local spool of unpublished 429s: per test, never
     # the runner's real RUNNER_TEMP (child processes inherit it).
     monkeypatch.setenv("TICKETRADAR_GATE_SPOOL", str(tmp_path / "gate-spool.json"))
-    # The runner's request allowance: off unless a test turns it on, also when
-    # the suite itself runs in Actions.
-    monkeypatch.setenv("TICKETRADAR_ALLOWANCE_LEDGER", "off")
-    from monitor import allowance
-
-    monkeypatch.setattr(allowance, "SYNC_WAIT_S", 0.0)          # never sleep for the monitors' leave
-    monkeypatch.setattr(allowance, "TURN_S", 0.0)               # nor for more of it
 
 
 @pytest.fixture(autouse=True)
@@ -87,12 +80,6 @@ def fresh_bookmyshow_cooldown(monkeypatch):
     # gate over the test's own isolated store, sleeping virtually (its
     # pacing waits advance its clock instead of the test's wall time).
     ratelimit.reset_memory()
-    # The shared count of requests (18 in ten minutes) is always on in the
-    # code. A test about something else may send more: it counts only where
-    # the test also turns the runner's ledger on.
-    real = ratelimit.SharedGate._count
-    monkeypatch.setattr(ratelimit.SharedGate, "_count", lambda self, now, planned: (
-        real(self, now, planned) if os.environ.get("TICKETRADAR_ALLOWANCE_LEDGER") != "off" else None))
     ratelimit.install().virtual_sleep = True
     yield
     ratelimit.reset_memory()                     # back to the fail-closed default
@@ -184,24 +171,13 @@ def pinned_clock(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def no_reservation_remembered():
-    """The worker's memory of who has room (``monitor.reservations``) ends
-    with its process; so it does with a test."""
-    from monitor import reservations
+def no_film_remembered():
+    """What the last check of a film saw (``monitor.reads``) ends with the
+    worker's process; so it does with a test."""
+    from monitor import reads
 
-    reservations.reset()
+    reads._last.clear()
     yield
-    reservations.reset()
-
-
-@pytest.fixture
-def let_in(monkeypatch):
-    """Everybody has a reservation: for tests that count what something else
-    reads, writes or puts off. What this costs itself is counted in
-    ``test_reservations``."""
-    from monitor import reservations
-
-    monkeypatch.setattr(reservations, "decide", lambda running, *_a, **_k: reservations.Given())
 
 
 @pytest.fixture(autouse=True)

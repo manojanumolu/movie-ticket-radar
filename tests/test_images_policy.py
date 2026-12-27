@@ -1,6 +1,6 @@
-"""Posters lie on BookMyShow's own servers, so loading one is a request to
-BookMyShow, sent by every visitor's browser and every mail program. While
-access is not approved nobody is given an address to load."""
+"""A poster is a picture on BookMyShow's public image servers, loaded by the
+reader's own browser as in the original app, whether live checks are on or
+off. No other address is ever handed out, and the app itself loads none."""
 
 from __future__ import annotations
 
@@ -26,15 +26,16 @@ def approved(request, monkeypatch):
     return request.param
 
 
-def test_a_poster_is_given_out_only_while_access_is_approved(approved):
-    assert access.image_url(POSTER) == (POSTER if approved else "")
+def test_only_bookmyshow_s_own_pictures_are_given_out(approved):
+    assert access.image_url(POSTER) == POSTER
     assert not any(map(access.image_url, EVIL))
 
 
 @pytest.mark.parametrize("draw", ["poster_tile", "selected_movie_card", "thumb", "email"])
-def test_every_card_and_mail_shows_its_placeholder_instead(approved, monkeypatch, make_monitor, draw):
+def test_every_card_and_mail_shows_the_poster_and_nothing_from_elsewhere(approved, monkeypatch, make_monitor, draw):
     seen = []
     monkeypatch.setattr(C, "html", seen.append)
+    assert "evil" not in C.thumb(EVIL[1]) and "<img" not in C.thumb(EVIL[1])      # the drawn placeholder
     if draw == "thumb":
         seen.append(C.thumb(POSTER))
     elif draw == "selected_movie_card":
@@ -49,7 +50,7 @@ def test_every_card_and_mail_shows_its_placeholder_instead(approved, monkeypatch
         seen.append(email._html(eyebrow="TICKETS ARE LIVE", title="t", lede="l", venue="v", fmt="2D", city="c", date_label="d",
                                 times=["9:30 AM"], detected=now_ist(), booking_url="", monitor=monitor))
     html = "".join(seen)
-    assert html and (POSTER in html) == approved and ("bmscdn" in html) == approved
+    assert POSTER in html
 
 
 def test_no_page_writes_an_image_address_of_its_own():
@@ -67,7 +68,7 @@ def test_no_page_writes_an_image_address_of_its_own():
         assert (ROOT / name).read_text(encoding="utf-8").count("access.image_url(") == 1
 
 
-def test_the_explorer_hands_no_poster_on_either(approved, monkeypatch):
+def test_the_explorer_uses_the_same_rule():
     from explorer import source
 
     assert source.image_url is access.image_url

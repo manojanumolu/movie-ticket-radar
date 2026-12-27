@@ -200,25 +200,11 @@ class SharedFetch:
     #: against this read anyway (``select_for_fetch``), so that from the
     #: next interval on they are due together with the rest.
     riders: list[str] = field(default_factory=list)
-    #: Events of other screens were left out of this read (``monitor.reads``).
-    narrowed: bool = False
-    #: The read this one was cut down from (``monitor.reads.aimed``).
-    whole: "SharedFetch | None" = None
-    #: ``(event, date)`` of it that are not asked either.
-    skip: frozenset[tuple[str, str]] = frozenset()
-    #: ``(event, date)`` of it that were not on sale: its version's answer for
-    #: another date will say whether they are now (``monitor.handoff.Tick``).
-    last: frozenset[tuple[str, str]] = frozenset()
 
     @property
     def requests(self) -> int:
-        """What it is expected to cost."""
-        asked: dict[str, list[bool]] = {}
-        for code in (self.movie.event_code, *self.movie.variant_codes):
-            for day in self.key.date_codes or ("",):
-                if (code, day) not in self.skip:
-                    asked.setdefault(code, []).append((code, day) in self.last)
-        return sum(max(1, shut.count(False)) for shut in asked.values())
+        """What it is expected to cost: every version on every date."""
+        return (1 + len(self.movie.variant_codes)) * max(1, len(self.key.date_codes))
 
     @property
     def subscribers(self) -> tuple[str, ...]:

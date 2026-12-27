@@ -4,8 +4,6 @@ before. Offline."""
 from __future__ import annotations
 
 import sys
-from copy import deepcopy
-from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -13,15 +11,12 @@ import pytest
 
 from config import publiclog
 from config.timezone import now_ist
-from monitor import admission, capacity, policy
 from monitor import state as store
-from monitor.admission import Verdict
 from monitor.changes import apply_outcome
 from monitor.evidence import Answer, answer
-from monitor.models import Availability, CheckOutcome, TargetResult
+from monitor.models import Availability, CheckOutcome, Monitor, TargetResult
 from monitor.state import PARTLY, MonitorState, Scope
-from tests.test_admission import PARTS, estimate_of, one
-from tests.test_event_reads import DAY, NEXT
+from tests.test_event_reads import ALLU, DAY, film
 from tests.test_isolation import PROJECT, cloud  # noqa: F401 - fixture
 from ui import components as C
 from ui import detail
@@ -96,45 +91,14 @@ def deployment(cloud):  # noqa: F811
     return cloud
 
 
-def test_the_store_itself_starts_no_monitor_that_was_not_admitted(deployment, monkeypatch):
-    at = now_ist()
-    new = one(at, 1)
-    with pytest.raises(policy.MonitorNotAllowed):
-        store.upsert_monitor(new, mirror=False)
-    assert not deployment.docs.get("monitors")
-    store.save_admitted(new, lambda _stored: None, mirror=False)
-    # What asks for no more is saved as before; the page may have changed the cached record itself.
-    kept = store.load_monitors()[0]
-    kept.clear_problem()
-    store.upsert_monitor(kept, mirror=False)
-    for more in ({"interval_minutes": 2}, {"date_codes": [DAY, NEXT]}):
-        with pytest.raises(policy.MonitorNotAllowed):
-            store.upsert_monitor(replace(kept, **more), mirror=False)
-    kept.interval_minutes = 2
-    with monkeypatch.context() as cached:
-        cached.setattr(store, "load_monitors", lambda: [kept])                # the page's own list, changed in place
-        with pytest.raises(policy.MonitorNotAllowed):
-            store.upsert_monitor(kept, mirror=False)
-    store.invalidate_cache()
-    store.stop_monitor("m1", mirror=False)
-    with pytest.raises(policy.MonitorNotAllowed):
-        store.extend_monitor_by("m1", 1, mirror=False)
-    store.invalidate_cache()
-    assert not store.load_monitors()[0].is_running()
-    with pytest.raises(policy.MonitorNotAllowed):
-        store.extend_monitor("m1", mirror=False)
-    store.invalidate_cache()
-    assert store.extend_monitor_by("m1", 1, mirror=False, admit=lambda _s: None).outcome == "restarted"
-    assert store.extend_monitor_by("m1", 1, mirror=False).outcome == "extended"        # running: no more than before
-
-
 def test_a_first_check_that_cannot_start_is_noted_and_nothing_else_is_written(cloud):  # noqa: F811
     """The whole monitor was written again: it undid what was changed in
     between and brought back one deleted in another tab, unasked."""
     cloud.as_user("u")
     at = now_ist()
-    new = one(at, 1)
-    store.save_admitted(new, lambda _stored: None, mirror=False)
+    new = Monitor(id="m1", movie=film((), "ET00731000"), targets=[ALLU], interval_minutes=5,
+                  monitor_until=at + timedelta(days=2), notify_email="w@example.com", owner_uid="u", date_codes=[DAY])
+    store.upsert_monitor(new, mirror=False)
     cloud.docs["monitors"]["m1"]["interval_minutes"] = 30                  # meanwhile, elsewhere
     store.record_first_check_problem("m1", "no worker", mirror=False)
     kept = cloud.docs["monitors"]["m1"]
@@ -143,50 +107,12 @@ def test_a_first_check_that_cannot_start_is_noted_and_nothing_else_is_written(cl
     store.record_first_check_problem("m1", "no worker", mirror=False)
     assert not cloud.docs["monitors"]
     page = Path("app.py").read_text(encoding="utf-8")
-    assert "upsert_monitor(" not in page and "save_monitors(" not in page
+    assert page.count("upsert_monitor(") == 1 and "save_monitors(" not in page
 
 
 def test_restarting_one_that_is_gone_says_so(cloud):  # noqa: F811
     cloud.as_user("u")
     assert store.extend_monitor_by("0123456789ab", 1, mirror=False).outcome == "missing"
-
-
-def test_a_longer_interval_is_not_refused_for_a_film_too_large_to_check(at):
-    huge = one(at, 1, dates=[f"202609{d}" for d in range(10, 31)])
-
-    def never(_these):
-        raise AssertionError("not needed")
-    slower = admission.assess([huge], replace(huge, interval_minutes=30), at, never)
-    assert slower.verdict is Verdict.DEGRADED and "at once" in slower.why[0]
-    assert admission.assess([huge], replace(huge, interval_minutes=2), at, never).verdict is Verdict.UNSUPPORTED
-
-
-def test_what_was_accepted_with_limits_is_shown_with_them_afterwards(at, monkeypatch):
-    """At saving it said "once all the show dates are on sale …"; My Monitors
-    then said nothing, as if all were well."""
-    import app as page
-
-    watch, said = one(at, 1, dates=(DAY, NEXT)), []
-    monkeypatch.setattr(page, "_estimate", lambda these, own, opened=False: estimate_of(partial=30 if opened else 0))
-    monkeypatch.setattr(page.st, "warning", said.append)
-    page.overload_note([replace(watch, monitor_until=now_ist() + timedelta(days=1))])
-    assert len(said) == 1 and "once all the show dates are on sale" in said[0] and "with limits" in said[0]
-    seen = admission.assess([], watch, at, lambda _t: estimate_of(), opened=lambda _t: estimate_of(partial=30))
-    assert seen.verdict is Verdict.DEGRADED and seen.why[0].split("sale, ")[1].split(" may")[0].startswith("more than 10")
-
-
-def test_an_expired_monitor_gives_its_room_back(at):
-    running = [one(at, i, every=2, events=6, dates=(DAY, NEXT)) for i in range(4)]
-    new = one(at, 7)
-
-    def estimate(these, when):
-        return capacity.estimate(these, when, catalogue_parts=PARTS)
-    assert admission.assess(running, new, at, lambda t: estimate(t, at)).verdict is not Verdict.SUPPORTED
-    later = at + timedelta(days=3)
-    renewed = replace(new, monitor_until=later + timedelta(days=1))
-    before = deepcopy([m.to_dict() for m in running])
-    assert admission.assess(running, renewed, later, lambda t: estimate(t, later)).verdict is Verdict.SUPPORTED
-    assert [m.to_dict() for m in running] == before
 
 
 # ── the public log ─────────────────────────────────────────────────────────

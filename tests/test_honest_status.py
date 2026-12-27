@@ -184,63 +184,17 @@ def test_part_unread(entry, dates, unread):
 
 
 # ── pace ──────────────────────────────────────────────────────────────────
-def test_the_expected_pace_is_said_only_when_it_is_slower(make_monitor, at):
-    m = make_monitor(interval=5, until=at + timedelta(days=1), targets=[ALLU])
-    m = replace(m, movie=replace(m.movie, variants=()), date_codes=["20260926"])
-    others = [replace(m, id=f"o{i}", movie=replace(m.movie, event_code=f"ET9{i}")) for i in range(8)]
-    assert reads.expected_minutes(m, [], at) is None
-    assert reads.expected_minutes(m, others[:4], at) is None                       # five films and a city listing: 36 in 30 min
-    assert reads.expected_minutes(m, others[:5], at) == 6                          # six: 42 for room of 36
-    assert reads.expected_minutes(m, others, at) == 8                              # nine: 60
-    assert reads.expected_minutes(m, [m], at) is None                              # itself is not another monitor
-    stopped = [replace(o, status=MonitorStatus.STOPPED) for o in others]
-    assert reads.expected_minutes(m, stopped, at) is None
-    assert "About every 8 min" in detail.markup(m, state(at), at=at, pace=8)
-    assert "Expected pace" not in detail.markup(m, state(at), at=at)
-
-
-def test_how_late_a_show_under_another_listing_can_be_noticed_is_said(make_monitor, at, monkeypatch):
-    m = make_monitor(interval=5, until=at + timedelta(days=1), targets=[ALLU])
-    m = replace(m, movie=replace(m.movie, variants=()), date_codes=["20260926"])
-    many = replace(m, movie=replace(m.movie, variants=tuple((f"ET{i}", f"{n} 3D") for i, n in enumerate(
-        ("4DX", "IMAX", "Dolby Cinema", "EPIQ", "ICE", "Barco")))))
-    films = [replace(many, id=f"o{i}", movie=replace(many.movie, event_code=f"ET9{i}", variants=tuple(
-        (f"ET9{i}{k}", name) for k, (_, name) in enumerate(many.movie.variants)))) for i in range(5)]
-    assert reads.refresh_minutes(m, [], at) == 0                                   # one listing: always read
-    assert reads.refresh_minutes(many, [], at) == 10
-    assert reads.refresh_minutes(many, films[:1], at) == 30
-    assert reads.refresh_minutes(many, films, at) == 90                            # no room: an hour and a half or more
-    assert "Read about every 20 min" in detail.markup(many, state(at), at=at, others=20)
-    assert "Read about every 90 min or more" in detail.markup(many, state(at), at=at, others=90)
-    said = []
-    for kind in ("error", "warning", "info"):
-        monkeypatch.setattr(flow.st, kind, lambda text, kind=kind: said.append((kind, text)))
-    flow.pace_note(5, None, 0, 0)
-    assert said == []
-    flow.pace_note(5, 8, 0, 90)
-    assert [k for k, _ in said] == ["warning", "info"]
-    assert "every 8 minutes, not every 5" in said[0][1] and "about every 90 minutes or more" in said[1][1]
-
-
-def test_a_monitor_no_run_could_ever_check_is_named_as_one(make_monitor, at):
-    m = make_monitor(interval=5, until=at + timedelta(days=1), targets=[ALLU])
-    m = replace(m, movie=replace(m.movie, variants=()), date_codes=[f"202609{d:02d}" for d in range(1, 19)])
-    assert reads.too_large(m) == 0                                                 # 18 of 18
-    m = replace(m, date_codes=[*m.date_codes, "20260919"])
-    assert reads.too_large(m) == 19
-    page = detail.markup(m, state(at), at=at, pace=30, too_large=19)
-    assert "Cannot be checked" in page and "needs 19 BookMyShow requests" in page and "Expected pace" not in page
-
-
 # ── diagnostics ───────────────────────────────────────────────────────────
-def test_a_finished_batch_is_not_a_full_catalogue():
-    rows = dict(H.diagnostics({"outcome": "complete", "requests_planned": 12, "requests_sent": 9,
-                               "requests_answered": 8, "requests_reserved": 6},
+def test_a_finished_sync_is_not_an_up_to_date_catalogue():
+    rows = dict(H.diagnostics({"outcome": "incomplete", "eligible": 45, "synced": 40, "partial": 3, "failed": 1,
+                               "not_attempted": 1, "required": 183, "read": 170, "stopped": "HTTP 429",
+                               "completed_at": "2026-11-27T15:09:07+05:30"},
                               H.Health(films=40, never=9, overdue=20, parts=100, unread=30, expired=20)))
-    assert rows["Last batch"] == "Finished what it planned" and rows["Films up to date now"] == "11 of 40"
-    assert rows["Requests planned / sent / answered"] == "12 / 9 / 8" and rows["Planned but not sent"] == "3"
-    assert rows["Date pages read recently"] == "50 of 100" and rows["Kept for or used by monitors"] == "6"
-    assert "not recorded" in dict(H.diagnostics({}, H.Health()))["Requests planned / sent / answered"]
+    assert rows["Last full sync"] == "Not complete" and rows["Films fully synced"] == "40 of 45"
+    assert rows["Films in part / failed / not reached"] == "3 / 1 / 1" and rows["Date pages read in that sync"] == "170 of 183"
+    assert rows["Stopped because"] == "HTTP 429" and rows["Last complete sync"] == "2026-11-27 15:09"
+    assert rows["Films up to date now"] == "11 of 40" and rows["Date pages not too old to show"] == "50 of 100"
+    assert dict(H.diagnostics({}, H.Health()))["Last full sync"] == "Not recorded"
 
 
 # ── finished monitors ─────────────────────────────────────────────────────

@@ -34,7 +34,6 @@ from __future__ import annotations
 import contextlib
 import json
 import secrets
-import threading
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -2101,7 +2100,6 @@ def upsert_monitor(monitor: Monitor, *, mirror: bool = True) -> list[Monitor]:
     monitors = load_monitors()
     _assert_may_create_or_keep(monitor, monitors)
     _assert_interval_allowed(monitor)
-    _assert_admitted(monitor, monitors)
     if _signed_in_scope() is not None and monitor.is_running():
         # Refused with a reason, not silently shortened: this is the
         # person's own choice being saved.
@@ -2127,73 +2125,7 @@ def upsert_monitor(monitor: Monitor, *, mirror: bool = True) -> list[Monitor]:
     return monitors
 
 
-#: ``admit(monitors as stored)`` raises when the change may not be made
-#: beside them (``monitor.admission.admit``).
-Admit = Callable[[list[Monitor]], None]
-
-#: The app is one process: its sessions decide and write one after another.
-_ADMITTING = threading.RLock()
-#: ``held``: this thread is writing what was admitted.
-_admission = threading.local()
-
-NOT_ADMITTED = "Not saved: it was not estimated what this monitor would take. Please try again."
-
-
-def _assert_admitted(monitor: Monitor, monitors: list[Monitor] = ()) -> None:
-    """In a deployment a person's monitor starts, or asks for more than it did,
-    only by way of :func:`_admitted`. Whatever page or tool calls the store
-    some other way is refused here, not served without a decision. The worker
-    and the command line have no signed-in scope and start none."""
-    scope = _signed_in_scope()
-    if scope is None or not scope.deployment or not monitor.is_running() or getattr(_admission, "held", False):
-        return
-    stored = next((m for m in monitors if m.id == monitor.id), None)
-    if stored is monitor:                           # the page changed the cached record itself
-        stored = next((m for m in _backend().load_monitors() if m.id == monitor.id), None)
-    if stored is None or not stored.is_running() or monitor.interval_minutes < stored.interval_minutes or any(
-            stored.to_dict().get(k) != monitor.to_dict().get(k) for k in WATCH_IDENTITY_FIELDS):
-        raise policy.MonitorNotAllowed(NOT_ADMITTED)
-
-
-def _admitted(admit: Admit, write: Callable[[], Any], undo: Callable[[], None]) -> Any:
-    """``write()``, if ``admit`` agrees to it for the monitors as they are
-    stored now, and still does afterwards.
-
-    Within this process, and with the JSON store on this machine, nothing can
-    come between the two. Another process on Firestore can: whoever then finds
-    a monitor beside its own that was not there when it decided takes its own
-    change back. When two find each other both do. Nothing is saved then and
-    both people are asked again, which is better than both being saved on a
-    decision that knew of one."""
-    with _ADMITTING, _backend().taking_turns():
-        invalidate_cache("monitors")
-        admit(load_monitors())
-        _admission.held = True
-        try:
-            out = write()
-        finally:
-            _admission.held = False
-        invalidate_cache("monitors")
-        try:
-            now = load_monitors()
-        except (fs.FirestoreError, StoreWriteError) as exc:
-            print(f"[state] saved, and not looked at again: {type(exc).__name__}", flush=True)
-            return out
-        try:
-            admit(now)
-        except Exception:
-            undo()
-            invalidate_cache("monitors")
-            raise
-        return out
-
-
-def save_admitted(monitor: Monitor, admit: Admit, *, mirror: bool = True) -> None:
-    """Save a new monitor, admitted beside the others (``monitor.admission``)."""
-    _admitted(admit, lambda: upsert_monitor(monitor, mirror=mirror), lambda: delete_monitor(monitor.id, mirror=mirror))
-
-
-def change_interval(monitor_id: str, minutes: int, *, seen: int, admit: Admit, mirror: bool = True) -> str:
+def change_interval(monitor_id: str, minutes: int, *, seen: int, mirror: bool = True) -> str:
     """Set another interval on a running monitor, and change nothing else
     about it. ``seen``: the interval the person was shown. Returns "changed",
     "missing", "finished", or "other" when it was not that any more."""
@@ -2210,10 +2142,11 @@ def change_interval(monitor_id: str, minutes: int, *, seen: int, admit: Admit, m
             policy.assert_affordable(planned)
         return {"interval_minutes": minutes}
 
-    def back(monitor: Monitor) -> dict[str, Any] | None:
-        return {"interval_minutes": seen} if monitor.interval_minutes == minutes else None
-    _admitted(admit, lambda: _backend().update_monitor_fields(monitor_id, decide, mirror=mirror),
-              lambda: _backend().update_monitor_fields(monitor_id, back, mirror=mirror) if said[-1:] == ["changed"] else None)
+    invalidate_cache("monitors")
+    try:
+        _backend().update_monitor_fields(monitor_id, decide, mirror=mirror)
+    finally:
+        invalidate_cache("monitors")
     return said[-1] if said else "missing"
 
 
@@ -2420,17 +2353,13 @@ def extend_monitor(monitor_id: str, hours: int = 24, *, mirror: bool = True) -> 
         # rules refuse to make such a monitor running again, so say why here
         # (as a message) rather than let Firestore's refusal reach the page.
         policy.assert_affordable(target)
-        if not target.is_running():
-            again = deepcopy(target)
-            again.extend(hours)
-            _assert_admitted(again)
     target.extend(hours)
     save_monitors(monitors, mirror=mirror, changed=[target])
     return target
 
 
 def extend_monitor_by(monitor_id: str, days: int, *, seen_until: datetime | None = None,
-                      at: datetime | None = None, mirror: bool = True, admit: Admit | None = None) -> Extension:
+                      at: datetime | None = None, mirror: bool = True) -> Extension:
     """Extend a monitor by ``days`` (one of :data:`EXTENSION_DAYS`), from its
     current end or from now, whichever is later.
 
@@ -2440,9 +2369,6 @@ def extend_monitor_by(monitor_id: str, days: int, *, seen_until: datetime | None
     starts a check, as the 24-hour extension always did). Decided against
     the store's current record, never the page's copy; ``seen_until`` is the
     end time the person confirmed, so a repeated confirmation is a no-op.
-
-    ``admit``: a finished one that starts again takes requests like a new one
-    and is admitted like one. One that runs already takes no more than before.
     """
     if days not in EXTENSION_DAYS:
         raise ValueError(f"an extension is {', '.join(map(str, EXTENSION_DAYS))} days")
@@ -2457,30 +2383,11 @@ def extend_monitor_by(monitor_id: str, days: int, *, seen_until: datetime | None
         if _signed_in_scope() is not None:
             policy.assert_until_allowed(new_until, at)
             policy.assert_affordable(monitor)
-            if not was_running:
-                restarted = deepcopy(monitor)
-                restarted.extend(24 * days, at)
-                _assert_admitted(restarted)
-
-    def extend() -> Extension:
-        return _backend().extend_monitor_until(monitor_id, hours=24 * days, seen_until=seen_until,
-                                               at=at, guard=guard, mirror=mirror)
 
     invalidate_cache("monitors")
     try:
-        before = None if admit is None else deepcopy(get_monitor(monitor_id))
-        if before is None or before.is_running(at):
-            return extend()
-        was, done = before.to_dict(), []
-
-        def back(monitor: Monitor) -> dict[str, Any] | None:
-            if monitor.monitor_until != done[0].until:
-                return None                       # somebody has changed it since: theirs stands
-            return {key: was.get(key) for key in EXTEND_RESTART_FIELDS}
-        return _admitted(
-            admit, lambda: done.append(extend()) or done[0],
-            lambda: _backend().update_monitor_fields(monitor_id, back, mirror=mirror)
-            if done[0].outcome == "restarted" else None)
+        return _backend().extend_monitor_until(monitor_id, hours=24 * days, seen_until=seen_until,
+                                               at=at, guard=guard, mirror=mirror)
     finally:
         invalidate_cache("monitors")
 
@@ -2768,7 +2675,7 @@ def _share(raw: Any, most: float) -> float:
 PARTLY = "can't say what is or isn't listed"
 
 
-#: "Waiting for room" is said anew every ten minutes (``reservations.AGAIN``);
+#: "Waiting for room" is said anew every ten minutes (until 27 Dec 2026);
 #: older than this it explains nothing.
 HELD_FOR = timedelta(minutes=25)
 
@@ -2798,13 +2705,13 @@ class MonitorState:
     #: checks asked that got no answer: running averages of the last dozen or so.
     pace: float = 0.0
     unanswered: float = 0.0
-    #: Why it is not checked although it runs (``monitor.reservations``), or
+    #: Why it is not checked although it runs (until 27 Dec 2026), or
     #: at which interval it is for now, and when that was last looked at.
     held: str = ""
     held_minutes: int = 0
     held_at: datetime | None = None
     #: Requests an hour that other people's watches took when it was last
-    #: checked (``reads.beside``); None: not known.
+    #: checked (until 27 Dec 2026); None: not known.
     beside: int | None = None
     #: The last email delivery failure, until a send succeeds. Retried
     #: automatically; surfaced as a problem so it is never silent.
@@ -2938,7 +2845,7 @@ class MonitorState:
 
 
 def waits_for_room(state: Any, at: datetime) -> bool:
-    """Not checked, and the worker has said so of late (``monitor.reservations``).
+    """Not checked, and the worker has said so of late (until 27 Dec 2026).
     Then no check is overdue; when it has not, the worker itself may be gone."""
     said = getattr(state, "held_at", None)
     return bool(getattr(state, "held", "")) and not getattr(state, "held_minutes", 0) and said is not None and (

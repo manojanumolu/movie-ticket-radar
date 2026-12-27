@@ -3,18 +3,15 @@ listed. The synthetic BookMyShow knows the truth. Offline."""
 
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta
-from types import SimpleNamespace
 
 import pytest
 
 from config.timezone import IST, now_ist
-from monitor import capacity, discovery, reads
+from monitor import discovery
 from monitor.evidence import Answer, answer
 from monitor.models import Availability, Monitor
-from monitor.sharing import group_for_fetch
 from monitor.state import MonitorState, load_state
 from platforms.base import PlatformError
 from platforms.bookmyshow import BookMyShowProvider
@@ -29,21 +26,6 @@ START = datetime(2026, 9, 25, 22, 20, tzinfo=IST)
 def known(city, monitor):  # noqa: F811
     state = load_state()[monitor.id]
     return state, answer(monitor, state, monitor.targets[0].key, state.last_check_at)
-
-
-def test_a_version_whose_read_failed_is_not_one_read_now(city):  # noqa: F811
-    """It is known from its last read, and that one is ten minutes old. Counted
-    as read now, the answer was called confirmed, and tickets were on sale."""
-    monitor = watch(city)
-    run(city, 1, minutes=9)
-    city.shows[FOURDX] = [show()]                             # tickets, under another version
-    city.answers = {code: FakeResponse(503) for code in (MAIN, *(c for c, _ in NAMES)) if code != DOLBY}
-    run(city, 1, minutes=4)
-    state, said = known(city, monitor)
-    assert state.consecutive_errors == 0 and said.kind is not Answer.EMPTY
-    assert said.read_at < state.last_check_at - timedelta(minutes=2)
-    now, earlier, unknown = state.coverage
-    assert (now, unknown) == (1, 0) and earlier == 6
 
 
 # ── the list of versions has an age of its own ─────────────────────────────
@@ -194,53 +176,3 @@ def _watch(i, every=5, events=6):
     names = tuple((f"ET0073{i}{k:03d}", label) for k, (_, label) in enumerate(NAMES[:events]))
     return Monitor(id=f"m{i}", movie=film(names, f"ET0073{i}999"), targets=[ALLU], interval_minutes=every,
                    monitor_until=START + timedelta(days=2), notify_email="w@example.com", owner_uid="u", date_codes=[DAY])
-
-
-@pytest.mark.parametrize("free, read", [(1, True), (0, False)])
-@pytest.mark.parametrize("when", [None, 200])
-def test_a_version_never_read_or_long_overdue_gets_one_request_without_room_to_spare(free, read, when):
-    monitor = _watch(1)
-    group = group_for_fetch([monitor])[0]
-    late = "ET00731005"
-    parts = {f"{c}|{DAY}": (START - timedelta(minutes=5)).isoformat() for c in (
-        monitor.movie.event_code, *monitor.movie.variant_codes) if c != late}
-    if when:
-        parts[f"{late}|{DAY}"] = (START - timedelta(minutes=when)).isoformat()
-    got = reads.choose(group, {reads.film_key(group): {"parts": parts, "tight": True}}, START, extra=lambda _k: 0,
-                       relied=timedelta(minutes=90), free_now=lambda: free)
-    assert (late in (got.movie.event_code, *got.movie.variant_codes)) is read
-
-
-def test_more_than_there_is_room_for_is_shared_evenly_and_no_film_twice_running():
-    watches = [_watch(i) for i in range(8)]
-    slower = reads.Slower(times=3.0)
-    state, order, now = {}, [], START
-    for minute in range(120):
-        now = START + timedelta(minutes=minute)
-        due = [m for m in watches if m.id not in state or now - state[m.id].last_check_at >= timedelta(minutes=5)]
-        for m in reads.turns(due, watches, state, now, slower):
-            state[m.id] = SimpleNamespace(last_check_at=now)
-            order.append(m.id)
-    counts = Counter(order)
-    assert len(counts) == 8 and max(counts.values()) - min(counts.values()) <= 1
-    assert all(a != b for a, b in zip(order, order[1:]))
-    # Three films at a quarter of an hour: one every five minutes, never two at once.
-    few, state, times = watches[:3], {}, []
-    for minute in range(120):
-        now = START + timedelta(minutes=minute)
-        due = [m for m in few if m.id not in state or now - state[m.id].last_check_at >= timedelta(minutes=5)]
-        for m in reads.turns(due, few, state, now, slower):
-            state[m.id] = SimpleNamespace(last_check_at=now)
-            times.append(minute)
-    assert min(b - a for a, b in zip(times[3:], times[4:])) >= 4
-    # With nobody slowed down everybody due is checked.
-    assert reads.turns(watches, watches, {}, now, reads.Slower()) == watches
-
-
-def test_the_estimate_says_how_long_something_new_goes_unseen():
-    one, many = capacity.estimate([_watch(1)], START), capacity.estimate([_watch(i) for i in range(6)], START)
-    assert 0 < one.new_version[0] <= one.new_version[1] and 0 < one.noticed[0] <= one.noticed[1]
-    assert many.new_version[0] > one.new_version[0] and many.noticed[0] > one.noticed[0]
-    assert one.watches["m1"].whole_minutes >= one.watches["m1"].minutes
-    unreleased = capacity.estimate([replace(_watch(1), date_codes=[DAY, NEXT])], START, shut=lambda _c, day: day == NEXT)
-    assert unreleased.sent_per_hour <= capacity.estimate([_watch(1)], START).sent_per_hour + 2

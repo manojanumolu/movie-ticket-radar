@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 from config import readonly
-from monitor import allowance, checker, dispatch, ratelimit, worker
+from monitor import checker, dispatch, ratelimit, worker
 from monitor.models import Snapshot
 from monitor.state import Scope, load_state, set_scope_provider, upsert_monitor, worker_store
 from platforms import PLATFORMS, access
@@ -229,9 +229,8 @@ def test_an_unsaved_refusal_is_kept_for_the_next_process_even_when_its_record_is
 # ── every way of asking ───────────────────────────────────────────────────
 @pytest.mark.parametrize("name", list(ENTRY_POINTS))
 @pytest.mark.parametrize("status, switch, sent", [(401, True, 1), (403, True, 1), (403, False, 0), (200, False, 0)])
-def test_every_way_of_asking_is_counted_stopped_and_switched(at, monkeypatch, tmp_path, listing_url, name, status,
+def test_every_way_of_asking_is_stopped_and_switched(at, monkeypatch, tmp_path, listing_url, name, status,
                                                              switch, sent):
-    monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "ledger.json"))       # the real count
     monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", switch)
     clock, site = Clock(at), Site(status)
     provider = BookMyShowProvider(session=site, sleeper=lambda _s: None)
@@ -243,26 +242,9 @@ def test_every_way_of_asking_is_counted_stopped_and_switched(at, monkeypatch, tm
         except PlatformError:
             pass
         clock.at += timedelta(days=20)
-    counted = (worker_store().load_worker_doc(allowance.REQUESTS_DOC) or {"sent": []})["sent"]
-    assert site.asked == len(counted) == sent
+    assert site.asked == sent
     stopped = worker_store().load_worker_doc(ratelimit.COOLDOWN_DOC)
     assert bool(stopped and stopped["refused_at"]) == switch
-
-
-@pytest.mark.parametrize("name", list(ENTRY_POINTS))
-def test_every_way_of_asking_counts_what_it_sends(at, monkeypatch, tmp_path, listing_url, name):
-    """Retries too: a server error is asked again."""
-    monkeypatch.setenv(allowance.LEDGER_ENV, str(tmp_path / "ledger.json"))
-    site = Site(503)
-    process(Clock(at))
-    provider = BookMyShowProvider(session=site, sleeper=lambda _s: None)
-    monkeypatch.setattr(checker, "get_provider", lambda _p: provider)
-    try:
-        ENTRY_POINTS[name](provider, listing_url)
-    except PlatformError:
-        pass
-    assert site.asked > 1
-    assert site.asked == len(worker_store().load_worker_doc(allowance.REQUESTS_DOC)["sent"])
 
 
 def test_whatever_happens_in_any_order_a_refusal_stays_and_a_429_never_becomes_one(at):

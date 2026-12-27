@@ -481,7 +481,7 @@ def test_login_page_renders_while_unauthenticated(visitor):
     assert {t.key for t in app.text_input} == {"auth_email", "auth_password"}
     assert {b.key for b in app.button} >= {"auth_signin", "auth_forgot", "auth_google", "auth_to_signup"}
     text = body(app)
-    for piece in ("Never Miss", "TICKETS", "DETECTED", "Don't have an account?", "Monitoring 24 / 7",
+    for piece in ("Never Miss", "TICKETS", "DETECTED", "Don't have an account?", "Theatre by Theatre",
                   "Secure & Private", "GOOD<br>MOVIES<br>FIND<br>YOU"):
         assert piece in text, piece
     labels = {b.label for b in app.button}

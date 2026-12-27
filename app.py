@@ -27,10 +27,8 @@ page's GitHub probe is cached. Nothing here makes a BookMyShow request.
 
 from __future__ import annotations
 
-import copy
 import os
 import threading
-from dataclasses import replace
 
 import streamlit as st
 
@@ -63,12 +61,9 @@ from config.store import (  # noqa: E402
 )
 from datetime import datetime, timedelta  # noqa: E402
 from config.timezone import fmt_datetime, fmt_time, now_ist, parse_iso  # noqa: E402
-from monitor import admission  # noqa: E402
-from monitor import capacity  # noqa: E402
 from monitor import catalogue  # noqa: E402
 from monitor import dispatch as dispatcher  # noqa: E402
 from monitor import policy  # noqa: E402
-from monitor import reads  # noqa: E402
 from monitor.models import ANY_FORMAT, Monitor, MonitorStatus, TheatreTarget  # noqa: E402
 from monitor import state as state_store  # noqa: E402
 from monitor.state import (  # noqa: E402
@@ -454,17 +449,13 @@ def account_bar(settings: dict | None = None) -> None:
 def start_monitor(interval: int, until, email: str, start_now: bool,
                   date_codes: list[str] | None = None,
                   settings: dict | None = None,
-                  categories: list[str] | None = None, show_time: str = "", accepted: str = "") -> None:
+                  categories: list[str] | None = None, show_time: str = "") -> None:
     """Save a monitor and get its first check moving.
 
     ``settings`` is the page's already-loaded settings. It is passed in rather
     than read again: this runs in the middle of the same script run that
     loaded them, and on Firestore reading them a second time is another
     network round trip for data already in hand.
-
-    ``accepted``: what the person said yes to on the page
-    (``admission.Assessment.key``). The store refuses the monitor when it
-    needs a yes and this is none, or when the other monitors have changed.
     """
     # Where the alert goes is not the page's to say: the signed-in account's
     # verified address, from Firebase's record. Whatever ``email`` the form
@@ -569,8 +560,8 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
     # clears it.
     home.busy("Saving your monitor")
     try:
-        state_store.save_admitted(monitor, gate(monitor, accepted), mirror=mirrored())
-    except (MonitorLimitError, policy.MonitorNotAllowed, admission.NotAdmitted) as exc:
+        state_store.upsert_monitor(monitor, mirror=mirrored())
+    except (MonitorLimitError, policy.MonitorNotAllowed) as exc:
         # Refused in the store, before anything was written — the button
         # above is only a courtesy; this is the guard.
         flash("error", str(exc))
@@ -588,8 +579,7 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
     # A signed-in person's monitor is never committed to the repository (it
     # is public), so no commit starts the worker: the dispatch below does.
     mirror = {"committed": False, "error": ""}
-    record_history(monitor, "CREATED", "Monitor created." + (
-        " You accepted that it works with limits." if accepted else ""), mirror=mirrored())
+    record_history(monitor, "CREATED", "Monitor created.", mirror=mirrored())
 
     # 2. Make sure a check is actually on its way. The commit above triggers
     #    the workflow by itself; a workflow_dispatch is tried as well when the
@@ -617,7 +607,8 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
              f"combination(s), every {interval} minutes, until {fmt_datetime(until)}"
              + (f", shows on {monitor.date_range_label}" if monitor.date_range_label else "") + ".")
     if paused:
-        flash("warning", f"Saved, but not being checked yet. {where} {access.NOTICE}")
+        what = where[0].lower() + where[1:]
+        flash("info", f"Monitor saved: {what} {access.NOTICE}")
     elif started_by:
         flash("success", where + " First check is starting now.")
     elif start_now:
@@ -851,8 +842,8 @@ def rail(monitors: list[Monitor], states: dict[str, MonitorState], history: list
     state = states.get(monitor.id, MonitorState())
     C.html(
         '<div class="tr-rail-title">'
-        '<span class="tr-dot ok live big"></span>'
-        '<span>Active monitor</span>'
+        f'<span class="tr-dot {"grey" if C.checks_paused(monitor) else "ok live big"}"></span>'
+        f'<span>{"Saved" if C.checks_paused(monitor) else "Active"} monitor</span>'
         f'<span class="tr-count">{len(active)}</span></div>'
     )
     live_monitor_panel(monitor, state)
@@ -897,7 +888,8 @@ def page_home(monitors, states, history, settings) -> None:
             drain_flash()
 
             C.rule("Platform")
-            C.platform_selector(PLATFORMS, "bookmyshow", cv.view(city.slug).theatre_count, city.name)
+            C.platform_selector(PLATFORMS, "bookmyshow", cv.view(city.slug).theatre_count, city.name,
+                                listings=catalogue_health.listings_age(cv.view(city.slug)))
 
         if live_monitor is not None:
             with st.container(key="trlive"):
@@ -909,8 +901,6 @@ def page_home(monitors, states, history, settings) -> None:
             rail(monitors, states, history)
             home.rail_foot()
 
-        if not access.approved():
-            st.warning(access.NOTICE)
         with st.container(key="trwizard"):
             wizard(monitors, settings=settings)
 
@@ -918,130 +908,17 @@ def page_home(monitors, states, history, settings) -> None:
             home.foot()
 
 
-_estimates: dict = {}
-
-
-def _conditions(own) -> tuple[int | None, float, int]:
-    """What the estimate cannot see in the monitors themselves: how large the
-    catalogue is, how often BookMyShow has not answered this account's
-    monitors ``own`` of late, and how many requests an hour other people's
-    take (a number the worker leaves with each check)."""
-    states, at = [state_store.get_monitor_state(m.id) for m in own], now_ist()
-    missed = [ms.unanswered for ms in states if ms.check_count]
-    beside = [ms.beside for ms in states if ms.beside is not None and ms.last_check_at is not None
-              and at - ms.last_check_at < timedelta(hours=3)]
-    return capacity.catalogue_parts(), round(sum(missed) / len(missed), 1) if missed else 0.0, max(beside, default=0)
-
-
-def _estimate(monitors, own, *, opened: bool = False):
-    """``capacity.estimate`` for ``monitors``, this account's. ``own``: those
-    running now. ``opened``: as if every show date were on sale already."""
-    at = now_ist()
-    shut = capacity.not_on_sale(at)
-    # The dates that cost nothing yet; the estimate is another one when they change.
-    waits: set[tuple[str, str]] = set()
-    for m in () if opened else monitors:
-        film = cv.current_film(m.movie)
-        waits |= {(code, day) for code in (film.event_code, *film.variant_codes) for day in m.date_codes if shut(code, day)}
-    parts, fails, beside = _conditions(own)
-    # Played through anew only when something in it changed: a page is drawn
-    # again at every click.
-    key = (parts, fails, beside, tuple(sorted(waits)), *sorted((m.id, m.interval_minutes, tuple(m.date_codes), cv.current_film(m.movie),
-                                          tuple((t.venue_code, t.fmt) for t in m.targets)) for m in monitors))
-    return _remember(key, lambda: capacity.estimate(monitors, at, resolve=cv.current_film, catalogue_parts=parts,
-                                                    elsewhere_per_hour=beside, fails=fails,
-                                                    shut=lambda code, day: (code, day) in waits))
-
-
-def assessed(monitors, proposed: Monitor):
-    """``admission.assess`` for a new monitor, one started again, or one with
-    another interval, beside this account's."""
-    running = [m for m in monitors if m.is_running()]
-    titles = {m.id: m.movie.title for m in running}
-    return admission.assess(running, proposed, now_ist(), lambda these: _estimate(these, running),
-                            opened=lambda these: _estimate(these, running, opened=True),
-                            name=lambda i: titles.get(i, "another monitor"), resolve=cv.current_film)
-
-
-def admission_panel(monitors, proposed: Monitor, *, saving: str = "Save") -> tuple[bool, str]:
-    """Says what to expect and asks where a yes is needed. ``(may it be saved
-    now, what the yes was to)``."""
-    seen = assessed(monitors, proposed)
-    running = [m for m in monitors if m.is_running() and m.id != proposed.id]
-    titles = {m.id: m.movie.title for m in running}
-    instead = []
-    if seen.verdict is not admission.Verdict.SUPPORTED and seen.known:
-        intervals = policy.ADMIN_INTERVALS if auth_session.is_admin() else policy.MEMBER_INTERVALS
-        try:
-            instead = admission.alternatives(running, proposed, lambda m: assessed(monitors, m), intervals,
-                                             name=lambda i: titles.get(i, "another monitor"), at=now_ist())
-        except Exception as exc:  # noqa: BLE001 - a suggestion is never worth the page
-            print(f"[app] no suggestion: {type(exc).__name__}", flush=True)
-    may = flow.admission_note(seen, titles, instead, saving=saving)
-    return may, seen.key if may and seen.asks else ""
-
-
-def gate(proposed: Monitor, yes: str):
-    """``admit`` for the store: decided anew for what is saved, and compared
-    there with the monitors as they are stored."""
-    now = load_monitors()
-    # A new one is known to the page's estimate under the plan's name.
-    decided = assessed(now, proposed if any(m.id == proposed.id for m in now) else replace(proposed, id="planned"))
-    return lambda stored: admission.admit(stored, proposed, decided, yes, now_ist())
-
-
-def _remember(key, work):
-    if key not in _estimates:
-        while len(_estimates) >= 96:
-            _estimates.pop(next(iter(_estimates)))
-        _estimates[key] = work()
-    return _estimates[key]
-
-
-def overload_note(monitors) -> None:
-    """On My Monitors: how all that runs is served together, when that is not
-    what is declared. Decided anew each time: a film may have got new versions."""
-    running = [m for m in monitors if m.is_running()]
-    if not running:
-        return
-    try:
-        titles = {m.id: m.movie.title for m in running}
-        verdict, why = admission.standing(_estimate(running, running), _estimate(running, running, opened=True),
-                                          name=lambda i: titles.get(i, "another monitor"))
-        if verdict is not admission.Verdict.SUPPORTED:
-            st.warning(("**More is watched than can be checked well.** " if verdict is admission.Verdict.UNSUPPORTED else
-                        "**Your monitors run with limits.** ") + "As an estimate, " + flow._plain("; ".join(why)) + ". Fewer show "
-                       "dates, fewer films or longer intervals help. Nothing is changed or stopped by itself.")
-    except Exception as exc:  # noqa: BLE001 - an estimate is never worth the page
-        print(f"[app] no capacity estimate: {type(exc).__name__}", flush=True)
-
-
 def achieved_pace(monitor: Monitor, monitors) -> int | None:
-    """Minutes between checks when that is more than the chosen interval: as
-    they were, once there have been a dozen, else as the request limit is
-    expected to allow. None when the interval is kept, or it is not known."""
+    """Minutes between checks as they really were, once there have been a
+    dozen, when that is more than the chosen interval; else None."""
     try:
         state = state_store.get_monitor_state(monitor.id)
         if state.pace and state.check_count >= 12:
             return round(state.pace) if state.pace > monitor.interval_minutes * C.PACE_SLACK else None
-        return reads.expected_minutes(monitor, monitors, now_ist(), resolve=cv.current_film)
+        return None
     except Exception as exc:  # noqa: BLE001 - an estimate; a card without it is still right
         print(f"[app] no pace estimate: {type(exc).__name__}", flush=True)
         return None
-
-
-def _planned(interval: int, dates: list[str]) -> Monitor | None:
-    """The monitor being set up, as far as it bears on requests."""
-    movie = cv.movie(st.session_state.get("movie_id", ""), st.session_state.get("location", ""))
-    if movie is None:
-        return None
-    formats = st.session_state.get("formats", {})
-    known = {v.code for v in cv.selected_venues(st.session_state.get("movie_id", ""), st.session_state.get("location", ""),
-                                                st.session_state.get("theatres", []))}
-    targets = [TheatreTarget(venue_code=code, venue_name=code, area="", fmt=fmt)
-               for code in st.session_state.get("theatres", []) if code in known for fmt in formats.get(code) or [ANY_FORMAT]]
-    return Monitor(movie=movie, targets=targets, interval_minutes=interval, date_codes=list(dates), id="planned",
-                   monitor_until=now_ist() + timedelta(hours=2))
 
 
 def wizard(monitors, *, settings: dict) -> None:
@@ -1101,20 +978,14 @@ def wizard(monitors, *, settings: dict) -> None:
                 st.info(state_store.CREATE_MESSAGE)
             elif at_limit:
                 st.warning(state_store.LIMIT_MESSAGE.format(limit=state_store.ACTIVE_MONITOR_LIMIT))
-            planned = _planned(interval, dates)
-            if planned is not None and not reads.too_large(planned, resolve=cv.current_film):
-                flow.pace_note(interval, None, 0, reads.refresh_minutes(planned, monitors, now_ist(), resolve=cv.current_film))
-            # Nothing to estimate yet: Start then says what is missing.
-            admitted, accepted = (admission_panel(monitors, planned) if planned is not None and may_create and not at_limit
-                                  else (True, ""))
             cta, helper = st.columns([2.2, 1], gap="medium")
             with cta:
-                if st.button("Start monitoring", type="primary", disabled=at_limit or not may_create or not admitted,
+                if st.button("Start monitoring", type="primary", disabled=at_limit or not may_create,
                              use_container_width=True, key="start", icon=":material/play_arrow:",
                              help="Save this monitor. The first check runs right away, then on the "
                                   "schedule you chose, until the end time."):
                     start_monitor(interval, until, email, start_now, dates,
-                                  settings=settings, categories=categories, show_time=show_time, accepted=accepted)
+                                  settings=settings, categories=categories, show_time=show_time)
             with helper:
                 C.html(
                     f'<div class="tr-cta-help">{C.icon("bolt", 15, "#E8B25C")}<span>You\'ll get an email the second '
@@ -1186,21 +1057,17 @@ def cancel_extend() -> None:
     st.session_state[EXTEND_KEY] = None
 
 
-def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | None = None, accepted: str = "") -> None:
+def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | None = None) -> None:
     """The confirmed extension. A running monitor gets a later end time and
     nothing else — it is not restarted and no worker is started. A finished
     one is made active again and a check is started, as before.
 
     ``seen_until`` is the end time the confirmation showed: if the store's
-    is different by now (a double click, another tab), nothing is changed.
-    One that starts again takes requests like a new one and is admitted like
-    one (``accepted``: as in :func:`start_monitor`)."""
+    is different by now (a double click, another tab), nothing is changed."""
     st.session_state[EXTEND_KEY] = None
     try:
-        monitor = next((m for m in load_monitors() if m.id == monitor_id), None)
-        admit = None if monitor is None or monitor.is_running() else gate(started_again(monitor, days), accepted)
-        result = extend_monitor_by(monitor_id, days, seen_until=seen_until, mirror=mirrored(), admit=admit)
-    except (MonitorLimitError, policy.MonitorNotAllowed, admission.NotAdmitted) as exc:
+        result = extend_monitor_by(monitor_id, days, seen_until=seen_until, mirror=mirrored())
+    except (MonitorLimitError, policy.MonitorNotAllowed) as exc:
         flash("error", str(exc))
         return
     except (FirestoreError, state_store.StoreWriteError) as exc:
@@ -1220,7 +1087,7 @@ def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | Non
         return
     until = fmt_datetime(result.until)
     if not access.approved():
-        flash("warning", f"Extended by {_days(days)}, until {until} IST. {access.NOTICE}")
+        flash("info", f"Extended by {_days(days)}, until {until} IST. {access.NOTICE}")
         return
     if result.outcome == "extended":
         flash("success", f"Extended by {_days(days)} — now monitoring until {until} IST. "
@@ -1238,12 +1105,6 @@ def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | Non
               "could not be started right away. Use \"Run a ticket check now\" in Settings to start one.")
 
 
-def started_again(monitor: Monitor, days: int) -> Monitor:
-    again = copy.deepcopy(monitor)
-    again.extend(24 * days)
-    return again
-
-
 def extend_panel(monitor: Monitor, monitors) -> None:
     """Choose 1–5 days, see the exact new end time, then confirm."""
     if st.session_state.get(EXTEND_KEY) != monitor.id:
@@ -1253,7 +1114,7 @@ def extend_panel(monitor: Monitor, monitors) -> None:
     options = list(EXTENSION_DAYS)
     with st.container(border=True, key=f"trcard_ext_{monitor.id}"):
         st.markdown(
-            f"**Status:** {('Active — checking now' if access.approved() else 'Active — checks paused') if running else 'Finished (' + monitor.status.value.lower() + ')'}  \n"
+            f"**Status:** {('Active — checking now' if access.approved() else 'Saved — live checks are off') if running else 'Finished (' + monitor.status.value.lower() + ')'}  \n"
             f"**Current end time:** {fmt_datetime(monitor.monitor_until)} IST")
         days = st.radio("Extend by", options, index=0, horizontal=True, format_func=_days,
                         key=f"m_extdays_{monitor.id}")
@@ -1261,7 +1122,9 @@ def extend_panel(monitor: Monitor, monitors) -> None:
         allowed = policy.until_allowed(new_until, at)
         st.markdown(f"**New end time:** {fmt_datetime(new_until)} IST"
                     + ("" if running else " (counted from the moment you confirm)"))
-        if running:
+        if not access.approved():
+            st.caption("Only the end time moves. Live checks are off right now, so no check starts.")
+        elif running:
             st.caption("This monitor keeps running exactly as it is — no restart, no extra check, "
                        "same movie, theatre, date and email. Only the end time moves.")
         else:
@@ -1269,11 +1132,10 @@ def extend_panel(monitor: Monitor, monitors) -> None:
         if not allowed:
             st.warning(f"A monitor can run for at most {policy.MAX_MONITOR_DAYS} days from now — "
                        "choose fewer days.")
-        admitted, accepted = (True, "") if running else admission_panel(monitors, started_again(monitor, days), saving="Start")
         a, b, _ = st.columns([1.4, 1, 1.6], gap="small")
         a.button(f"Confirm: extend by {_days(days)}", key=f"m_extok_{monitor.id}", type="primary",
-                 use_container_width=True, disabled=not allowed or not admitted, on_click=do_extend_monitor,
-                 args=(monitor.id, days, monitor.monitor_until, accepted))
+                 use_container_width=True, disabled=not allowed, on_click=do_extend_monitor,
+                 args=(monitor.id, days, monitor.monitor_until))
         b.button("Cancel", key=f"m_extno_{monitor.id}", use_container_width=True, on_click=cancel_extend)
 
 
@@ -1289,16 +1151,11 @@ def cancel_interval() -> None:
     st.session_state[INTERVAL_KEY] = None
 
 
-def do_change_interval(monitor_id: str, minutes: int, seen: int, accepted: str = "") -> None:
+def do_change_interval(monitor_id: str, minutes: int, seen: int) -> None:
     st.session_state[INTERVAL_KEY] = None
     try:
-        monitor = next((m for m in load_monitors() if m.id == monitor_id), None)
-        if monitor is None:
-            flash("error", "That monitor no longer exists, so nothing was changed.")
-            return
-        said = state_store.change_interval(monitor_id, minutes, seen=seen, mirror=mirrored(),
-                                           admit=gate(replace(monitor, interval_minutes=minutes), accepted))
-    except (policy.MonitorNotAllowed, admission.NotAdmitted, ValueError) as exc:
+        said = state_store.change_interval(monitor_id, minutes, seen=seen, mirror=mirrored())
+    except (policy.MonitorNotAllowed, ValueError) as exc:
         flash("error", str(exc))
         return
     except (FirestoreError, state_store.StoreWriteError) as exc:
@@ -1314,8 +1171,8 @@ def do_change_interval(monitor_id: str, minutes: int, seen: int, accepted: str =
 
 
 def interval_panel(monitor: Monitor, monitors) -> None:
-    """Another interval for a running monitor: choose, see what it means for
-    all of them, then confirm. Until then nothing is changed."""
+    """Another interval for a running monitor: choose, then confirm. Until
+    then nothing is changed."""
     if st.session_state.get(INTERVAL_KEY) != monitor.id:
         return
     options = list(policy.ADMIN_INTERVALS if auth_session.is_admin() else policy.MEMBER_INTERVALS)
@@ -1328,12 +1185,10 @@ def interval_panel(monitor: Monitor, monitors) -> None:
                            index=options.index(monitor.interval_minutes) if monitor.interval_minutes in options else None,
                            key=f"m_intsel_{monitor.id}")
         same = minutes in (None, monitor.interval_minutes)
-        admitted, accepted = (False, "") if same else admission_panel(
-            monitors, replace(monitor, interval_minutes=minutes), saving="Change")
         a, b, _ = st.columns([1.4, 1, 1.6], gap="small")
         a.button("Confirm" if same else f"Confirm: every {minutes} minutes", key=f"m_intok_{monitor.id}", type="primary", use_container_width=True,
-                 disabled=same or not admitted, on_click=do_change_interval,
-                 args=(monitor.id, minutes, monitor.interval_minutes, accepted))
+                 disabled=same, on_click=do_change_interval,
+                 args=(monitor.id, minutes, monitor.interval_minutes))
         b.button("Cancel", key=f"m_intno_{monitor.id}", use_container_width=True, on_click=cancel_interval)
 
 
@@ -1429,8 +1284,6 @@ def page_monitors(monitors, states) -> None:
     C.hero("My Monitors", "Everything you've asked us to watch.",
            "Active alerts first, then the ones that finished.")
     drain_flash()
-    if not access.approved():
-        st.warning(access.NOTICE)
     if not monitors:
         st.session_state[DELETE_ALL_KEY] = False
         C.empty_card()
@@ -1442,7 +1295,7 @@ def page_monitors(monitors, states) -> None:
 
     head, clear = st.columns([3, 1], gap="small", vertical_alignment="center")
     with head:
-        C.rule(f"Active · {len(active)}")
+        C.rule(f"{'Saved' if active and all(map(C.checks_paused, active)) else 'Active'} · {len(active)}")
     with clear:
         # "All" means all of this account's monitors, active and finished:
         # the confirmation below says how many, and does the deleting.
@@ -1452,7 +1305,6 @@ def page_monitors(monitors, states) -> None:
     delete_all_panel(monitors)
     if not active:
         C.empty_card("Nothing is being watched right now. Set one up from Home.")
-    note = st.empty()                    # said above the cards, worked out after they are drawn
     for monitor in active:
         state = states.get(monitor.id, MonitorState())
         with st.container(key=f"trcard_mon_{monitor.id}"):
@@ -1473,8 +1325,6 @@ def page_monitors(monitors, states) -> None:
             st.button(f"Show {min(FINISHED_PAGE, len(finished) - shown)} more finished", key="m_more_finished",
                       use_container_width=True, icon=":material/expand_more:",
                       on_click=st.session_state.__setitem__, args=(FINISHED_KEY, shown + FINISHED_PAGE))
-    with note:
-        overload_note(active)
 
 
 def page_history(history, monitors) -> None:
@@ -1482,7 +1332,7 @@ def page_history(history, monitors) -> None:
            "Every release, stop and expiry, newest first.")
     drain_flash()
     if not history:
-        C.empty_card("Nothing yet — history fills up once a monitor runs.")
+        C.empty_card("History fills up once a monitor is set or finds something.", title="Nothing here yet")
         return
     C.history_rows(history, limit=50, languages=languages_of(monitors))
 
@@ -1535,13 +1385,15 @@ def page_settings(settings) -> None:
         state = view.sync
         known = catalogue_health.health(view)
         C.catalogue_banner(*catalogue_health.banner(state, known), flow.ago(state["at"]), len(view.movies))
+        C.status_line(*catalogue_health.goal_line(known))
         # When the next automatic sync is expected: read from the workflow's
         # crons and its due rule, display only (ui/catalogue_schedule.py).
         try:
             moment = now_ist()
             upcoming = schedule.next_sync(catalogue.load_catalogue().get("sync"), moment)
             for kind, text in (schedule.lines(upcoming, moment) if access.approved()
-                               else [("info", "Next catalogue sync: none — " + access.PAUSED + ".")]):
+                               else [("info", access.PAUSED + ". What was read before is kept and shown with its age; "
+                                          "saved monitors are not checked meanwhile.")]):
                 C.status_line(kind, text)
         except Exception:  # noqa: BLE001 - a display aid must never break the Settings page
             C.status_line("info", "Next catalogue sync: not available right now.")
