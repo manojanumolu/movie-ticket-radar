@@ -401,31 +401,6 @@ def test_16_both_production_watches_keep_their_intervals_and_share_reads(monkeyp
     assert [(m, minutes(at, w)) for w, m, _ in sent] == [(allu.id, 5)]      # ALLU's alert only
 
 
-def test_16_the_alignment_hold_and_expedited_discovery_work_together(monkeypatch, at):
-    """PR #12's bounded hold: ALLU due 40 s before Prasads waits for it; the
-    released tick lists the city (expedited) and makes one shared read."""
-    bms = BookMyShow(monkeypatch)
-    allu, prasads = watch(at), watch(at, PRASADS_PCX, interval=10)
-    state_mod.save_monitors([allu, prasads], mirror=False)
-    unresolved = lambda target: {target.key: TargetState(availability=Availability.SHOW_NOT_AVAILABLE)}  # noqa: E731
-    state_mod.save_state({
-        allu.id: MonitorState(last_check_at=at - timedelta(minutes=5), targets=unresolved(ALLU_DOLBY)),
-        prasads.id: MonitorState(last_check_at=at - timedelta(minutes=10) + timedelta(seconds=40),
-                                 targets=unresolved(PRASADS_PCX)),
-    }, mirror=False)
-    bms.publish_dolby()
-    horizon = at + timedelta(minutes=45)
-    held = tick(at, align_before=horizon)
-    assert held.alignment_wait and held.checked == [] and bms.tick_counts() == (0, [])
-    released = tick(at + timedelta(seconds=40), align_before=horizon)
-    listings, requests = bms.tick_counts()
-    assert sorted(released.checked) == sorted([allu.id, prasads.id])
-    assert released.fetches == 1 and released.sharing.shared_fetches == 1
-    assert listings == 1 and released.discovery.expedited == ["hyderabad"]
-    assert requests.count(DOLBY) == 1 and len(requests) == 6
-    assert allu_state(allu.id) is Availability.AVAILABLE
-
-
 # ══════════════════════════════════════════════════════════════════════════
 # A failed save is retried, and nothing unsaved is alerted on
 # ══════════════════════════════════════════════════════════════════════════

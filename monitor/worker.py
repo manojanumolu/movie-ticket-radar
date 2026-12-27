@@ -239,7 +239,6 @@ def report_did_work(report: RunReport) -> bool:
 def seconds_until_next_due(at: datetime, poll_seconds: int, *,
                            monitors: list[Monitor] | None = None,
                            state: dict[str, MonitorState] | None = None,
-                           alignment_wait: tuple[str, datetime] | None = None,
                            paused_until: datetime | None = None) -> float | None:
     """How long to sleep: until the earliest due monitor, capped at the poll.
 
@@ -269,17 +268,11 @@ def seconds_until_next_due(at: datetime, poll_seconds: int, *,
     for m in monitors:
         ms = state.get(m.id)
         nxt = ms.next_check_at(m.interval_minutes) if ms is not None else None
-        if alignment_wait and m.id == alignment_wait[0]:
-            nxt = alignment_wait[1]
         due_in = 0.0 if nxt is None else (nxt - at).total_seconds()
         soonest = due_in if soonest is None else min(soonest, due_in)
     soonest = soonest if soonest is not None else 0.0
     if paused_until is not None and paused_until > at:
         soonest = max(soonest, (paused_until - at).total_seconds())
-    if alignment_wait:
-        # Re-read active monitors on the normal poll even during a hold.
-        # An overdue wake needs no extra sleep.
-        return max(0.0, min(soonest, float(poll_seconds)))
     # Wake exactly on the interval when it is close. is_due()'s tolerance
     # exists for scheduler jitter; a segment has none, so it must not land a
     # poll inside the tolerance window and run 30s early every time.
@@ -986,8 +979,6 @@ def run_loop(
 
     started = clock()
     deadline = started + timedelta(minutes=max_minutes)
-    # Keep a normal poll's margin for work and handover after an aligned tick.
-    align_before = None if dry_run else deadline - timedelta(seconds=poll_seconds)
     loop = LoopReport(started_at=started)
     print(f"[worker] segment start {fmt_datetime(started)} IST · up to {max_minutes} min · "
           f"poll {poll_seconds}s · git={'on' if use_git else 'off'} · chain={'on' if chain else 'off'}")
@@ -1052,7 +1043,7 @@ def run_loop(
                     known_active=known_active,
                     carry=carry,
                     dry_run=dry_run,
-                    align_before=align_before,
+                    exact_due=not dry_run,
                 )
             except Exception as exc:  # noqa: BLE001 - a tick is a unit of failure
                 # The tick did not finish: the store was unreachable, or
@@ -1101,7 +1092,6 @@ def run_loop(
 
             wait = seconds_until_next_due(clock(), poll_seconds,
                                           monitors=report.monitors, state=report.state,
-                                          alignment_wait=report.alignment_wait,
                                           paused_until=report.rate_limited_until)
             if wait is None and report.deferred:
                 # Monitors whose owners could not be looked up this tick are not

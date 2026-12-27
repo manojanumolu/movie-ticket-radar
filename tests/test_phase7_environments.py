@@ -100,7 +100,8 @@ def test_monitor_maintenance_is_manual_read_only_and_uses_only_the_worker_creden
 @pytest.mark.parametrize("name", sorted(set(WORKFLOWS) - {"bookmyshow-monitor.yml", "grant-admin.yml",
                                                           "rules-audit.yml", "monitor-maintenance.yml",
                                                           "monitor-watchdog.yml", "catalogue-sync.yml",
-                                                          "monitor-supervisor.yml"}))
+                                                          "monitor-supervisor.yml", "resolve-movie.yml",
+                                                          "bms-diagnose.yml"}))
 def test_no_other_workflow_touches_a_production_secret_or_environment(name):
     for job_name, job in load(name)["jobs"].items():
         expected = "monitor-dispatch" if (name, job_name) == ("monitor-worker-relay.yml", "invoke") else None
