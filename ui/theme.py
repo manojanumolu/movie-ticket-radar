@@ -1285,7 +1285,6 @@ hr { border-color: var(--tr-border) !important; margin:1.2rem 0 !important; }
   box-shadow: inset 0 1px 0 rgba(255,255,255,.10), 0 24px 50px -26px rgba(62,213,152,.35), var(--tr-shadow);
 }
 .tr-monitor.waiting { border-color:rgba(232,178,92,.28); background: linear-gradient(180deg,rgba(232,178,92,.07),rgba(255,255,255,.015)), var(--tr-surface); }
-.tr-monitor.saved { border-color:var(--tr-border); background: linear-gradient(180deg,rgba(255,255,255,.03),rgba(255,255,255,.015)), var(--tr-surface); }
 .tr-monitor.bad { border-color:rgba(255,92,92,.3); background: linear-gradient(180deg,rgba(255,92,92,.07),rgba(255,255,255,.015)), var(--tr-surface); }
 .tr-monitor .head { display:flex; gap:14px; min-width:0; }
 .tr-thumb {

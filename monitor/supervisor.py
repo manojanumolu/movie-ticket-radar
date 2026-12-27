@@ -790,13 +790,9 @@ def _operator() -> str:
 
 def main() -> int:
     from config import publiclog
-    from platforms import access
 
     publiclog.protect()
 
-    if access.nothing_to_ask():
-        print(f"::notice::[supervisor] {access.PAUSED}; there are no checks to watch over")
-        return 0
     from monitor.watchdog import _read_cooldown, _read_store
 
     token, repo = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY")

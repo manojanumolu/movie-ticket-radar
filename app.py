@@ -81,7 +81,6 @@ from monitor.state import (  # noqa: E402
 )
 from notifications.email import NotificationError, is_configured, send_account_test_email  # noqa: E402
 from platforms import PLATFORMS, is_enabled  # noqa: E402
-from platforms import access  # noqa: E402
 from ui import account  # noqa: E402
 from ui import avatar  # noqa: E402
 from ui import live_poll  # noqa: E402
@@ -550,8 +549,6 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
     #    worker reads it from there; with the JSON store it is mirrored to
     #    the repo, and that commit is itself what starts the worker (the
     #    workflow listens for pushes to data/monitors.json).
-    paused = not access.approved()
-    start_now = start_now and not paused
     if start_now:
         monitor.first_check_requested_at = now_ist()
     # Saving, mirroring and asking the worker to start take a second or
@@ -606,10 +603,7 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
     where = (f"Watching **{monitor.movie.title}** across {len(targets)} theatre/format "
              f"combination(s), every {interval} minutes, until {fmt_datetime(until)}"
              + (f", shows on {monitor.date_range_label}" if monitor.date_range_label else "") + ".")
-    if paused:
-        what = where[0].lower() + where[1:]
-        flash("info", f"Monitor saved: {what} {access.NOTICE}")
-    elif started_by:
+    if started_by:
         flash("success", where + " First check is starting now.")
     elif start_now:
         flash("error", where + " PROBLEM: the first check could not be started — see the "
@@ -842,8 +836,8 @@ def rail(monitors: list[Monitor], states: dict[str, MonitorState], history: list
     state = states.get(monitor.id, MonitorState())
     C.html(
         '<div class="tr-rail-title">'
-        f'<span class="tr-dot {"grey" if C.checks_paused(monitor) else "ok live big"}"></span>'
-        f'<span>{"Saved" if C.checks_paused(monitor) else "Active"} monitor</span>'
+        '<span class="tr-dot ok live big"></span>'
+        '<span>Active monitor</span>'
         f'<span class="tr-count">{len(active)}</span></div>'
     )
     live_monitor_panel(monitor, state)
@@ -1086,9 +1080,6 @@ def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | Non
               "open Extend again if you want more time.")
         return
     until = fmt_datetime(result.until)
-    if not access.approved():
-        flash("info", f"Extended by {_days(days)}, until {until} IST. {access.NOTICE}")
-        return
     if result.outcome == "extended":
         flash("success", f"Extended by {_days(days)} — now monitoring until {until} IST. "
               "It kept running: no restart, nothing else changed.")
@@ -1114,7 +1105,7 @@ def extend_panel(monitor: Monitor, monitors) -> None:
     options = list(EXTENSION_DAYS)
     with st.container(border=True, key=f"trcard_ext_{monitor.id}"):
         st.markdown(
-            f"**Status:** {('Active — checking now' if access.approved() else 'Saved — live checks are off') if running else 'Finished (' + monitor.status.value.lower() + ')'}  \n"
+            f"**Status:** {'Active — checking now' if running else 'Finished (' + monitor.status.value.lower() + ')'}  \n"
             f"**Current end time:** {fmt_datetime(monitor.monitor_until)} IST")
         days = st.radio("Extend by", options, index=0, horizontal=True, format_func=_days,
                         key=f"m_extdays_{monitor.id}")
@@ -1122,9 +1113,7 @@ def extend_panel(monitor: Monitor, monitors) -> None:
         allowed = policy.until_allowed(new_until, at)
         st.markdown(f"**New end time:** {fmt_datetime(new_until)} IST"
                     + ("" if running else " (counted from the moment you confirm)"))
-        if not access.approved():
-            st.caption("Only the end time moves. Live checks are off right now, so no check starts.")
-        elif running:
+        if running:
             st.caption("This monitor keeps running exactly as it is — no restart, no extra check, "
                        "same movie, theatre, date and email. Only the end time moves.")
         else:
@@ -1295,7 +1284,7 @@ def page_monitors(monitors, states) -> None:
 
     head, clear = st.columns([3, 1], gap="small", vertical_alignment="center")
     with head:
-        C.rule(f"{'Saved' if active and all(map(C.checks_paused, active)) else 'Active'} · {len(active)}")
+        C.rule(f"Active · {len(active)}")
     with clear:
         # "All" means all of this account's monitors, active and finished:
         # the confirmation below says how many, and does the deleting.
@@ -1391,9 +1380,7 @@ def page_settings(settings) -> None:
         try:
             moment = now_ist()
             upcoming = schedule.next_sync(catalogue.load_catalogue().get("sync"), moment)
-            for kind, text in (schedule.lines(upcoming, moment) if access.approved()
-                               else [("info", access.PAUSED + ". What was read before is kept and shown with its age; "
-                                          "saved monitors are not checked meanwhile.")]):
+            for kind, text in schedule.lines(upcoming, moment):
                 C.status_line(kind, text)
         except Exception:  # noqa: BLE001 - a display aid must never break the Settings page
             C.status_line("info", "Next catalogue sync: not available right now.")

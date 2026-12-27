@@ -279,15 +279,16 @@ def test_a_film_missing_from_one_listing_is_kept_a_day(make_monitor, monkeypatch
     a, b = film(make_monitor, 0), film(make_monitor, 1)
     w = World([a, b], {m.event_code: {D1: [show("AMB", D1)]} for m in (a, b)})
     sync(w, monkeypatch)
-    w.movies = [b]
+    w.movies, page = [b], w.events.pop(a.event_code)                # taken off: no list names it, and it has no page
     advance(monkeypatch, 2)
     sync(w, monkeypatch)
     assert entry(a) is None and record(a)["delisted_at"]           # hidden at once, kept for a day
-    w.movies = [a, b]
+    w.movies, w.events[a.event_code] = [a, b], page
     advance(monkeypatch, 1)
     sync(w, monkeypatch)
     assert entry(a)["venues"] and "delisted_at" not in record(a)
     w.movies = [b]
+    del w.events[a.event_code]
     for _ in range(14):
         advance(monkeypatch, 2)
         sync(w, monkeypatch)

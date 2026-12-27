@@ -228,10 +228,8 @@ def test_an_unsaved_refusal_is_kept_for_the_next_process_even_when_its_record_is
 
 # ── every way of asking ───────────────────────────────────────────────────
 @pytest.mark.parametrize("name", list(ENTRY_POINTS))
-@pytest.mark.parametrize("status, switch, sent", [(401, True, 1), (403, True, 1), (403, False, 0), (200, False, 0)])
-def test_every_way_of_asking_is_stopped_and_switched(at, monkeypatch, tmp_path, listing_url, name, status,
-                                                             switch, sent):
-    monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", switch)
+@pytest.mark.parametrize("status", [401, 403])
+def test_every_way_of_asking_is_stopped_by_a_refusal(at, monkeypatch, tmp_path, listing_url, name, status):
     clock, site = Clock(at), Site(status)
     provider = BookMyShowProvider(session=site, sleeper=lambda _s: None)
     monkeypatch.setattr(checker, "get_provider", lambda _p: provider)
@@ -242,9 +240,9 @@ def test_every_way_of_asking_is_stopped_and_switched(at, monkeypatch, tmp_path, 
         except PlatformError:
             pass
         clock.at += timedelta(days=20)
-    assert site.asked == sent
+    assert site.asked == 1
     stopped = worker_store().load_worker_doc(ratelimit.COOLDOWN_DOC)
-    assert bool(stopped and stopped["refused_at"]) == switch
+    assert stopped and stopped["refused_at"]
 
 
 def test_whatever_happens_in_any_order_a_refusal_stays_and_a_429_never_becomes_one(at):
@@ -289,15 +287,11 @@ class Other:
         return "https://example.com/"
 
 
-@pytest.mark.parametrize("why", ["refused", "switched off"])
-def test_a_stopped_bookmyshow_does_not_stop_another_site(refused, make_monitor, monkeypatch, why):
+def test_a_stopped_bookmyshow_does_not_stop_another_site(refused, make_monitor, monkeypatch):
     clock, site = refused
-    if why == "switched off":
-        monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", False)
     other = Other()
     monkeypatch.setattr("platforms.PLATFORMS", [replace(p, enabled=True) if p.slug == other.slug else p
                                                 for p in PLATFORMS])
-    assert not access.nothing_to_ask()
     providers = {other.slug: other, "bookmyshow": BookMyShowProvider(session=site, sleeper=lambda _s: None)}
     monkeypatch.setattr(checker, "get_provider", providers.__getitem__)
     bms = make_monitor(interval=5, until=clock.at + timedelta(days=1))
@@ -315,32 +309,12 @@ def test_a_stopped_bookmyshow_does_not_stop_another_site(refused, make_monitor, 
     assert states[pvr.id].check_count >= 2 and not getattr(states.get(bms.id), "check_count", 0)
 
 
-def test_only_bookmyshow_s_own_checks_cannot_be_asked_for(monkeypatch, make_monitor, at):
-    monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", False)
-    started = []
-    monkeypatch.setattr(dispatch.store, "request_check_now", lambda *a, **_k: started.append(a) or (True, ""))
-    set_scope_provider(lambda: Scope("", "uid-admin", lambda: "t", firestore_enabled=False, admin=True))
-    try:
-        for platform, allowed in (("bookmyshow", False), ("pvr_inox", True)):
-            m = make_monitor(interval=5, until=at + timedelta(days=1))
-            m.movie = replace(m.movie, platform=platform)
-            monkeypatch.setattr(dispatch.state, "get_monitor", lambda _id, m=m: m)
-            if allowed:
-                dispatch.check_now(m.id)
-            else:
-                with pytest.raises(dispatch.DispatchNotAllowed):
-                    dispatch.check_now(m.id)
-    finally:
-        set_scope_provider(None)
-    assert len(started) == 1
-
-
-# ── nothing but a reviewed change to the code switches it on ──────────────
-def test_no_workflow_input_or_variable_can_switch_it_on():
+# ── nothing but a reviewed change to the code ends a refusal ──────────────
+def test_no_workflow_input_or_variable_can_end_a_refusal():
     source = (ROOT / "platforms/access.py").read_text(encoding="utf-8")
-    assert "\nBOOKMYSHOW_APPROVED = False\n" in source and '\nRESUME_REFUSALS_UNTIL = ""\n' in source
+    assert '\nRESUME_REFUSALS_UNTIL = ""\n' in source
     assert "environ" not in source and "getenv" not in source
-    names = re.compile(r"(BOOKMYSHOW_APPROVED|RESUME_REFUSALS_UNTIL)['\"]?\s*[=,:](?!=)")
+    names = re.compile(r"(RESUME_REFUSALS_UNTIL)['\"]?\s*[=,:](?!=)")
     for folder in (".github", "monitor", "platforms", "tools", "ui", "config", "explorer"):
         for path in (ROOT / folder).rglob("*"):
             if path.suffix in (".py", ".yml", ".yaml", ".sh") and path != ROOT / "platforms/access.py":

@@ -189,7 +189,7 @@ def test_an_empty_listing_keeps_every_stored_film(make_monitor, monkeypatch):
             return []
 
     result = sync(Empty(), monkeypatch)
-    assert result["status"] is SyncStatus.EMPTY
+    assert result["status"] is SyncStatus.ERROR
     assert {m.id: entry(m) for m in movies} == before
 
 

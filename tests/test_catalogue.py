@@ -186,11 +186,11 @@ def test_a_blocked_sync_records_blocked_and_keeps_the_old_catalogue(provider_fac
     assert catalogue.sync_state("hyderabad")["status"] is SyncStatus.BLOCKED
 
 
-def test_an_empty_city_is_recorded_as_empty_not_blocked(provider_factory, monkeypatch):
+def test_an_empty_list_of_films_is_recorded_as_a_fault_not_as_blocked(provider_factory, monkeypatch):
     _patch_provider(monkeypatch, provider_factory([build_quickbook([])]))
     result = catalogue.sync_region("hyderabad", mirror=False, detail=False)
-    assert result["status"] is SyncStatus.EMPTY
-    assert catalogue.sync_state("hyderabad")["status"] is SyncStatus.EMPTY
+    assert result["status"] is SyncStatus.ERROR and not result["ok"]
+    assert catalogue.sync_state("hyderabad")["status"] is SyncStatus.ERROR
     assert SyncStatus.EMPTY.is_failure is False
     assert SyncStatus.BLOCKED.is_failure is True
 

@@ -192,14 +192,14 @@ def test_a_blocked_catalogue_never_reads_as_no_movies(provider_factory, monkeypa
     assert "No movies listed right now" not in body
 
 
-def test_an_empty_city_says_so_plainly(provider_factory, monkeypatch):
+def test_an_empty_list_of_films_is_said_to_be_a_fault(provider_factory, monkeypatch):
     from tests.conftest import build_quickbook
 
     monkeypatch.setattr(catalogue, "get_provider", lambda slug: provider_factory([build_quickbook([])]))
     catalogue.sync_region("hyderabad", mirror=False, detail=False)
 
     body = text(run(step=2, location="hyderabad"))
-    assert "No movies listed right now" in body
+    assert "Couldn't load the catalogue" in body and "came back empty" in body       # a fault, not "nothing on"
     assert "bot check refused the request" not in body
 
 

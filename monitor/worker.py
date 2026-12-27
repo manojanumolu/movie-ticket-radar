@@ -63,7 +63,6 @@ from monitor.state import (
     load_monitors_for_checking,
     load_state,
 )
-from platforms import access
 
 DEFAULT_MAX_MINUTES = 50
 DEFAULT_POLL_SECONDS = 30
@@ -992,12 +991,6 @@ def run_loop(
     loop = LoopReport(started_at=started)
     print(f"[worker] segment start {fmt_datetime(started)} IST · up to {max_minutes} min · "
           f"poll {poll_seconds}s · git={'on' if use_git else 'off'} · chain={'on' if chain else 'off'}")
-
-    if access.nothing_to_ask():
-        # No successor and no catalogue sync: the schedule looks in again.
-        loop.stopped_reason = "BookMyShow access is not approved"
-        print(f"::notice::{access.PAUSED}. Nothing was requested; monitors and history are unchanged.", flush=True)
-        return loop
 
     # Before any work: which store, and what is in it. Raises inside Actions
     # rather than monitoring production against the legacy JSON files.

@@ -49,8 +49,8 @@ def test_only_a_complete_sync_is_called_one():
     assert "Last complete catalogue sync: none recorded yet." in text(s.next_sync({"hyderabad": begun}, now), now)
     kept = {**begun, "completed_at": "2026-12-04T06:40:00+05:30"}
     assert "Last complete catalogue sync: 6:40 AM IST" in text(s.next_sync({"hyderabad": kept}, now), now)
-    older = {"status": "OK", "at": "2026-11-27T15:09:07+05:30"}                # from before they were marked
-    assert "3:09 PM IST, Fri 27 Nov" in text(s.next_sync({"hyderabad": older}, now), now)
+    older = {"status": "OK", "at": "2026-11-27T15:09:07+05:30"}                # from before full syncs were marked: a batch
+    assert "none recorded yet" in text(s.next_sync({"hyderabad": older}, now), now)
     assert s.last_complete({"a": None, "b": {"status": "OK", "at": "soon"}}) is None
 
 

@@ -48,7 +48,6 @@ from content import explorer_dialogues, format_directory as fmtdir
 from ui import crafts, radar
 from ui import home as home_ui
 from ui import widget_state
-from platforms import access
 from ui.theme import sheet
 
 MODES = {
@@ -480,11 +479,6 @@ def _read_when(moment: datetime | None, at: datetime) -> str:
 STALE_AFTER = timedelta(hours=12)
 
 
-def _reads_on(text: str) -> str:
-    """What the scheduled sync will do; without one, where to look instead."""
-    return text if access.approved() else "check BookMyShow for the current times."
-
-
 def _saved_freshness(days: list[S.MovieDay], at: datetime) -> tuple[str, str, str]:
     """The strip where only saved showtimes are shown: when they were read,
     and which part of the selection they do not cover — not read yet, too old
@@ -497,9 +491,9 @@ def _saved_freshness(days: list[S.MovieDay], at: datetime) -> tuple[str, str, st
             newest = max((d.read_at for d in old if d.read_at), default=None)
             return ("warn", "Saved showtimes are out of date",
                     f"Last read {_read_when(newest, at)}. They are too old to show; "
-                    + _reads_on("the scheduled catalogue sync will read them again."))
+                    + "the scheduled catalogue sync will read them again.")
         return ("wait", "Not read yet", "This date hasn't been read yet; "
-                + _reads_on("the scheduled catalogue sync reads the nearest dates first, a few at a time."))
+                "the scheduled catalogue sync reads every film's first three dates on sale.")
     oldest = min((d.read_at for d in shown if d.read_at), default=None)
     parts = []
     if any(d.missing for d in shown):

@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from config.timezone import to_ist
-from monitor.catalogue import SyncStatus
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "catalogue-sync.yml"
@@ -59,10 +58,10 @@ def last_complete(records: Any) -> datetime | None:
     for record in (records or {}).values() if isinstance(records, dict) else ():
         if not isinstance(record, dict):
             continue
-        # A record from before full syncs were marked: its own time, if it was OK.
-        stamp = record.get("completed_at") or (record.get("at") if record.get("status") == SyncStatus.OK.value else None)
+        # Only a sync that read everything writes it. "OK" in an older record
+        # said that a small batch had ended.
         try:
-            at = datetime.fromisoformat(str(stamp))
+            at = datetime.fromisoformat(str(record.get("completed_at")))
         except (TypeError, ValueError):
             continue
         if at.tzinfo is not None:

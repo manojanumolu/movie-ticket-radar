@@ -23,7 +23,6 @@ from config.store import load_catalogue
 from explorer import snapshot as explorer_snapshot
 from monitor import catalogue, ratelimit
 from monitor.catalogue import SyncStatus
-from platforms import access
 from platforms.bookmyshow import BookMyShowProvider
 from platforms.request_gate import Cooldown
 from tests.city import EVENTS, FILMS, READS, SHOWS, Site
@@ -123,7 +122,7 @@ def test_one_run_syncs_every_film_of_the_city_and_proves_it(site, capsys):
     assert_all_is_stored(site)
     assert sum(len(rows_of(f)) for f in site.data["films"]) == SHOWS
     # The reconciliation, as printed and as recorded.
-    for line in ("Eligible films 45 45", "Films attempted 45 45", "Films fully synced 45 45", "Films partially synced 0 0",
+    for line in ("Films left out of the list 0 0", "Eligible films 45 45", f"{len({d for _, d in site.required()})} date(s), 68 version(s), 4388 show(s)", "Films attempted 45 45", "Films fully synced 45 45", "Films partially synced 0 0",
                  "Failed films 0 0", "Films not reached 0 0", "Event-and-date reads 183 183", "Missing required details 0 0",
                  "Overall completion 100% 100%"):
         assert line in " ".join(out.split()), line
@@ -329,6 +328,8 @@ def test_new_films_versions_and_dates_are_found(site, monkeypatch):
 def test_a_film_no_longer_listed_leaves_the_catalogue(site, monkeypatch):
     sync()
     gone = site.data["films"].pop()
+    for e in gone["events"]:
+        del site.events[e["code"]]                                          # BookMyShow has no page for it any more
     again(site)
     advance(monkeypatch, 6)
     assert sync()["complete"] and entry_of(gone) is None and len(catalogue.list_entries("hyderabad")) == FILMS - 1
@@ -369,10 +370,112 @@ def test_after_a_pause_the_whole_city_is_read_at_the_gate_s_own_pace(site):
     assert_all_is_stored(site)
 
 
-def test_switched_off_asks_nothing_and_says_so(site, monkeypatch, capsys):
-    monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", False)
-    ratelimit.reset_memory()
-    with pytest.raises(SystemExit) as ended:
-        sync_catalogue.main([])
-    assert ended.value.code == 0 and site.asked == [] and site.listings == 0
-    assert "Nothing was requested" in capsys.readouterr().out and "complete" not in capsys.readouterr().out
+# ── C1 to C4 of the audit of 27 December ──────────────────────────────────
+def record():
+    return load_catalogue()["sync"]["hyderabad"]
+
+
+@pytest.mark.parametrize("stored", [True, False], ids=["films known", "nothing known yet"])
+def test_c1_an_empty_list_of_films_is_never_a_complete_sync(site, monkeypatch, capsys, stored):
+    if stored:
+        sync()
+        advance(monkeypatch, 6)
+        again(site)
+    before = load_catalogue().get("movies")
+    site.data["films"][:] = []
+    assert sync_catalogue.main([]) != 0
+    out = capsys.readouterr().out
+    assert "sync complete" not in out and "::error::" in out and "came back empty" in out
+    assert record()["status"] == "ERROR" and record()["outcome"] == "incomplete" and site.asked == []
+    assert load_catalogue().get("movies", []) == (before or [])
+
+
+@pytest.mark.parametrize("left", [5, 30])
+def test_c2_a_shortened_list_is_not_100_percent_and_loses_no_film(site, monkeypatch, capsys, left):
+    sync()
+    advance(monkeypatch, 6)
+    again(site)
+    del site.data["films"][left:]                                           # the pages of the others still answer
+    assert sync_catalogue.main([]) == sync_catalogue.INCOMPLETE
+    out, last = capsys.readouterr().out, record()
+    assert last["status"] == "PARTIAL" and last["list_short"] and last["percent"] < 100
+    assert (last["listed"], last["unlisted"], last["eligible"]) == (left, FILMS - left, FILMS)
+    assert len(catalogue.list_entries("hyderabad")) == FILMS and len(site.asked) == READS     # the others were asked for too
+    assert "too short" in out and "100%       99%" in out and "sync complete" not in out
+    assert last["completed_at"].startswith("2026-11-27T09")
+
+
+def test_c2_a_list_of_half_the_films_is_short_although_the_others_are_gone(site, monkeypatch):
+    sync()
+    gone = site.data["films"][20:]
+    del site.data["films"][20:]
+    for film in gone:
+        for e in film["events"]:
+            del site.events[e["code"]]
+    for _ in range(3):                                                       # and stays short, however often it is said
+        advance(monkeypatch, 6)
+        result = sync()
+        assert not result["complete"] and result["report"].list_short and record()["expected_films"] == FILMS
+    advance(monkeypatch, 24 * 7)                                             # a week on it is what the city has
+    for film in site.data["films"]:
+        for e in film["events"]:
+            e["dates"] = [f"202612{d:02d}" for d in range(5, 8)]
+            e["shows"] = [["ACAS", d, "2200", "10:00 PM", 0, f"{e['code']}{d}", 0] for d in e["dates"]]
+    assert sync()["complete"]
+
+
+def test_c2_a_few_films_left_out_of_the_list_are_read_all_the_same(site, monkeypatch):
+    sync()
+    advance(monkeypatch, 6)
+    again(site)
+    out = [site.data["films"].pop() for _ in range(2)]
+    result = sync()
+    assert result["complete"] and result["report"].unlisted == 2 and result["report"].eligible == FILMS
+    assert all(entry_of(f)["venues"] for f in out) and len(site.asked) == READS
+
+
+def test_c3_the_pages_name_the_last_full_sync_not_a_later_failure_nor_an_old_batch(site, monkeypatch):
+    from ui import catalogue_health, catalogue_schedule, catalogue_view
+
+    old = {"status": "OK", "outcome": "complete", "at": "2026-11-25T22:06:21+05:30", "requests_sent": 18}
+    assert catalogue_schedule.last_complete({"hyderabad": old}) is None
+    rows = dict(catalogue_health.diagnostics(old, catalogue_health.Health()))
+    assert rows["Last sync run"] == "Not recorded" and rows["Last full sync that was complete"] == "none recorded"
+    sync()
+    good = site.get
+    site.get = lambda *a, **k: FakeResponse(503)
+    advance(monkeypatch, 6)
+    sync()
+    rows = dict(catalogue_health.diagnostics(record(), catalogue_health.Health()))
+    assert rows["Last sync run"] == "Not complete" and "HTTP 503" in rows["Stopped because"]
+    assert rows["Last full sync that was complete"] == "2026-11-27 09:00"
+    assert catalogue_schedule.last_complete(load_catalogue()["sync"]).isoformat() == "2026-11-27T09:00:00+05:30"
+    assert catalogue_health.listings_age(catalogue_view.view("hyderabad"))[1] == "Updated 6h ago"      # not "just now"
+    site.get = good
+    advance(monkeypatch, 6)
+    sync()
+    assert record()["completed_at"].startswith("2026-11-27T21:00")
+
+
+@pytest.mark.parametrize("between", ["error", "empty", "refused again"])
+def test_c4_a_refused_pass_is_still_gone_on_with_after_a_failed_list(site, monkeypatch, between):
+    site.answer = lambda e, d, nth: FakeResponse(429) if len(site.asked) == 100 else None
+    sync()
+    assert "HTTP 429" in record()["stopped"] and "HTTP 429" in record()["open_reason"]
+    begun = record()["open_pass"]
+    again(site)
+    site.answer, good, films = (lambda *_a: None), site.get, site.data["films"]
+    if between == "empty":
+        site.data["films"] = []
+    else:
+        site.get = lambda *a, **k: FakeResponse(429 if between == "refused again" else 503)
+    advance(monkeypatch, 5)
+    sync()
+    now = record()
+    assert now["outcome"] == "incomplete" and now["stopped"] and "HTTP 429" in now["open_reason"]       # both are told
+    assert now["open_pass"] == begun and ("empty" in now["stopped"]) == (between == "empty")
+    site.get, site.data["films"] = good, films
+    advance(monkeypatch, 5)
+    result = sync()
+    assert result["complete"] and result["report"].resumed and len(site.asked) == READS - 99
+    assert not record().get("open_pass") and not record().get("open_reason")

@@ -102,7 +102,7 @@ def test_the_stored_catalogue_is_shown_with_its_real_age(monkeypatch):
     now = catalogue_health.health(view)
     assert now.films == 28 and now.recent == 0                         # eight hours after the last read
     assert catalogue_health.goal_line(now)[0] == "info" and "0 of" in catalogue_health.goal_line(now)[1]
-    assert catalogue_health.listings_age(view) == ("neutral", "Updated 7h ago")           # the sync ended after its last read
+    assert catalogue_health.listings_age(view) == ("neutral", "Updated 8h ago")           # its last read
     # Two days on nothing is called up to date, a film whose last show today
     # has begun included.
     monkeypatch.setattr(suite, "SUITE_NOW", (suite.SUITE_NOW + timedelta(days=2)).replace(hour=23, minute=55))
