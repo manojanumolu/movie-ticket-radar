@@ -331,7 +331,7 @@ def test_a_film_missing_from_one_listing_comes_back_without_a_request(make_monit
     sync(w, monkeypatch)
     assert entry(a) is None and record(a)["delisted_at"]           # hidden at once, kept for a day
     w.movies = [a, b]
-    advance(monkeypatch, 2)
+    advance(monkeypatch, 1)
     sync(w, monkeypatch)
     assert w.calls == [] and entry(a)["venues"] and "delisted_at" not in record(a)
     w.movies = [b]
@@ -486,7 +486,7 @@ def test_today_is_not_read_again_once_its_last_show_has_started(make_monitor, mo
         info["read_at"] = to_iso(parse_iso(info["read_at"]) - timedelta(hours=13))
     explorer_snapshot.save(data, at=now_ist())
     sync(w, monkeypatch)                                            # 22:20: the 21:30 show is under way
-    assert w.calls == []
+    assert w.calls == [(a.event_code, D1)]                          # tomorrow is due again, today is over
 
 
 # ── any order, any interruption ───────────────────────────────────────────
@@ -735,10 +735,10 @@ def test_an_answer_with_only_a_past_day_is_not_asked_for_on_every_run(make_monit
         sync(w, monkeypatch)
         asked += len(w.calls)
         advance(monkeypatch, 2)
-    assert asked == 1 and rows(a) == []
+    assert asked == 3 and rows(a) == []                             # every four hours, not every sync
 
 
-def test_an_event_that_stays_gone_costs_one_request_a_day(make_monitor, monkeypatch):
+def test_an_event_that_stays_gone_is_not_asked_for_at_every_sync(make_monitor, monkeypatch):
     a, w = three_events(make_monitor)
     del w.events[SIB[0][0]]
     w.events[SIB[1][0]][D3] = [show("ALUC", D3, "1130", "DOLBY CINEMA")]     # on sale to the end
@@ -748,4 +748,4 @@ def test_an_event_that_stays_gone_costs_one_request_a_day(make_monitor, monkeypa
         asked += [c for c in w.calls if c[0] == SIB[0][0]]
         assert not (entry(a).get("detail_incomplete") and now_ist().hour not in (0, 1))
         advance(monkeypatch, 2)
-    assert len(asked) <= 4
+    assert len(asked) <= 13                                         # of 36 syncs in three days

@@ -3,6 +3,7 @@ asked of it, and nothing stored is touched."""
 
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -61,11 +62,24 @@ def test_the_supervisor_and_the_watchdog_stay_quiet(module, monkeypatch, capsys)
     assert "no checks to watch over" in capsys.readouterr().out
 
 
-def test_the_page_says_so():
+def test_no_page_asks_for_approval_or_claims_live_checks():
     from tests.test_app import APP, TIMEOUT, AppTest
 
     app = AppTest.from_file(APP, default_timeout=TIMEOUT).run()
-    assert not app.exception and any(access.NOTICE in w.value for w in app.warning)
+    assert not app.exception and not app.warning
+    _nothing_unwanted(app)
+
+
+#: The pages are a ticket monitor's, not an approval form's; and nothing is
+#: called live, online or connected that is not.
+UNWANTED = re.compile(r"approv|permission|checks are paused|Connected|RADAR ONLINE|24 ?/ ?7|real-?time|MONITORING ACTIVE|"
+                      r"Checking for tickets|still being checked", re.I)
+
+
+def _nothing_unwanted(app):
+    shown = [x.value for kind in ("markdown", "caption", "warning", "info", "error", "success") for x in getattr(app, kind)]
+    found = [m[0] for value in shown for m in [UNWANTED.search(re.sub(r"<style.*?</style>|<[^>]*>", "", value, flags=re.S))] if m]
+    assert not found, found
 
 
 @pytest.fixture
@@ -92,18 +106,21 @@ def test_a_new_watch_is_saved_and_nobody_is_told_it_is_being_checked(listed, mon
     [monitor] = load_monitors()
     assert monitor.is_running() and not monitor.problem and monitor.first_check_requested_at is None
     assert not any("starting now" in x.value for x in app.success)
-    assert any("Saved, but not being checked yet" in x.value for x in app.warning)
-    for page in ("Home", "My Monitors"):
+    assert "Monitor saved" in text(app) and access.NOTICE in text(app)
+    for page in ("Home", "My Monitors", "Showtime Explorer", "History", "Settings"):
         app = run(page)
-        assert not app.exception and any(access.NOTICE in w.value for w in app.warning)
+        assert not app.exception and not app.warning
+        _nothing_unwanted(app)
         assert "next scheduled run" not in text(app) and "any moment now" not in text(app)
+        if page in ("Home", "My Monitors"):
+            assert "Saved — live checks are off" in text(app) and "not scheduled" in text(app)
 
 
 def test_no_check_and_no_sync_can_be_started_by_hand(monkeypatch):
     monkeypatch.setattr(store, "dispatch_workflow", lambda *_a, **_k: pytest.fail("a worker was started"))
     monkeypatch.setattr(dispatch, "_scope", lambda: SimpleNamespace(uid="uid-test-1", admin=True))
     for start in (dispatch.check_now, lambda: dispatch.refresh_catalogue("hyderabad")):
-        with pytest.raises(dispatch.DispatchNotAllowed, match="switched off"):
+        with pytest.raises(dispatch.DispatchNotAllowed, match="are off"):
             start()
 
 

@@ -16,7 +16,8 @@ the gate decides that (`monitor/ratelimit.py`).
    for an hour, and for up to 90 minutes when more is watched than there is
    room for. A version nobody has read yet, or that is overdue by a tenth, gets
    one request of the check even when nothing is to spare.
-3. **The catalogue's sync**, in a turn of at most 20 minutes per worker run.
+3. **The catalogue's sync**, in a turn of at most 20 minutes per worker run, with
+   at most 9 requests in ten minutes and 12 in thirty beside watches.
    Its first two requests come before number 2. One that ended only for want
    of room goes on in the next run.
 4. **Reads that can wait**: other versions again, at most every ten minutes.
@@ -107,17 +108,19 @@ Every new watch, every finished one that is started again and every other
 interval is estimated together with the account's running watches before it is
 saved. Nothing of it asks BookMyShow for anything.
 
+What the catalogue would get is told and decides nothing: no watch is refused, or
+asked about, for its sake.
+
 | What a supported watch can count on | Beyond this it is refused |
 | --- | --- |
 | checked within a tenth of its interval | checked less than half as often as set, and not every ten minutes |
 | at most 10 in 100 checks answered only in part | more than 50 in 100 |
 | never more than an hour without a whole answer (two intervals, for slow ones) | three hours |
-| 60 % of the catalogue up to date | less than 15 % |
 | a version BookMyShow adds is read within 45 minutes | |
 
 - **Supported**: all of it holds for every watch, with the estimate's known
   error taken against it (5 more partial checks in 100, a wait half as long
-  again, 10 points of freshness, 15 minutes), and holds as well once all the
+  again, 15 minutes), and holds as well once all the
   dates watched are on sale. A date not on sale yet costs next to nothing.
 - **Degraded**: anything between, a running watch that would get noticeably
   less, or nothing known. Saved after the person ticked that they understand

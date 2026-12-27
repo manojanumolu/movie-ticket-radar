@@ -56,7 +56,7 @@ SAMPLER = r"""
     const main = document.querySelector('[data-testid="stMain"]'); if (!main) return false;
     const w = document.createTreeWalker(main, NodeFilter.SHOW_TEXT);
     while (w.nextNode()) { const n = w.currentNode;
-      if (/Never Miss|Welcome back|RADAR ONLINE|Forgot password|Continue with Google|Create account/i.test(n.textContent) && shown(n.parentElement)) return true; }
+      if (/Never Miss|Welcome back|MOVIE RADAR|Forgot password|Continue with Google|Create account/i.test(n.textContent) && shown(n.parentElement)) return true; }
     for (const i of main.querySelectorAll('input')) if (/@example\.com/.test(i.value) && shown(i)) return true;
     return false; };
   const pageText = () => {       // visible text in the main pane, the account chip aside

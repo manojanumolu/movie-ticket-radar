@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from typing import Callable, Iterable
 
 from monitor import reads
-from monitor.allowance import CAP, HORIZON, LIMITS, TURN_FLOOR, spare
+from monitor.allowance import BESIDE_WATCHES, CAP, HORIZON, LIMITS, TURN_FLOOR, spare
 from monitor.models import ANY_FORMAT, Monitor
 from monitor.sharing import SharedFetch, select_for_fetch
 
@@ -35,10 +35,10 @@ WARM_UP, COUNTED = timedelta(minutes=100), timedelta(minutes=200)
 #: A worker run in minutes; until when in it a sync may begin, how long its turn
 #: is, how long after its last one, and the most it sends (``tools/bms_requests.py``,
 #: ``tools/catalogue_due.py``, ``monitor.catalogue``).
-RUN, SYNC_BEGINS, TURN, SYNC_AGAIN, SYNC_BUDGET, SLOT = 50, 25, 20, 25, 18, 120
+RUN, SYNC_BEGINS, TURN, SYNC_AGAIN, SYNC_BUDGET = 50, 25, 20, 25, CAP
 #: Hours a read of the catalogue is of use, on average: some are of a date that is
 #: over the same day. And hours until all of it is wanted once more.
-OF_USE, WANTED_AGAIN = 30.0, 13.0
+OF_USE, WANTED_AGAIN = 30.0, 5.0
 #: The most of the catalogue that is fresh at any time: dates go on sale all day.
 FRESH_AT_BEST = 85
 #: More than this between the two ends, and the pages say "between".
@@ -145,6 +145,7 @@ def play(running: list[Monitor], at: datetime, *, resolve: reads.Resolve | None 
                for m in running]
     resolve = None
     sent: list[datetime] = []
+    by_sync: list[datetime] = []
     state: dict[str, SimpleNamespace] = {}
     seen: dict[str, dict] = {}
     checks: dict[str, list[tuple[datetime, bool]]] = {m.id: [] for m in running}
@@ -180,8 +181,8 @@ def play(running: list[Monitor], at: datetime, *, resolve: reads.Resolve | None 
         if began is None and minute % RUN <= SYNC_BEGINS and minute - ended >= SYNC_AGAIN:
             began, turn_sent, sync_left = minute, 0, SYNC_BUDGET
         elif began is not None and (minute - began >= TURN or sync_left < 1):
-            # One that sent all it may has done its two-hour slot.
-            began, ended = None, minute if sync_left else (minute // SLOT + 1) * SLOT - SYNC_AGAIN
+            # One that sent all it may goes on in the next run while more is due.
+            began, ended = None, minute
         turning = began is not None
         due = [m for m in running if m.id not in state or now - state[m.id].last_check_at >= timedelta(
             minutes=m.interval_minutes)]
@@ -244,8 +245,10 @@ def play(running: list[Monitor], at: datetime, *, resolve: reads.Resolve | None 
                 checks[m.id].append((now, whole))
         if turning:
             ahead = reads.ahead(running, state, now, seen, resolve=resolve, slower=slower)
-            while sync_left > 0 and spare(sent, ahead, now) > 0:
+            while sync_left > 0 and spare(sent, ahead, now) > 0 and not (ahead and any(
+                    sum(t > now - window for t in by_sync) >= most for window, most in BESIDE_WATCHES)):
                 send(now)
+                by_sync.append(now)
                 turn_sent, sync_left = turn_sent + 1, sync_left - 1
                 synced += now >= first
     hours = COUNTED / timedelta(hours=1)

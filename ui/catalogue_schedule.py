@@ -196,7 +196,8 @@ def lines(info: NextSync | None, now: datetime) -> list[tuple[str, str]]:
     out.append(("ok" if info.last_success else "info",
                 f"Last successful catalogue sync: {clock(info.last_success, now)}" if info.last_success
                 else "Last successful catalogue sync: none recorded yet."))
-    out.append(("info", "Every two hours, on GitHub's scheduler, which can run late or skip a run — "
+    out.append(("info", "A full refresh is meant to take about six hours, in small syncs on GitHub's scheduler, "
+                        "which can run late or skip a run — "
                         "this is separate from ticket-monitor checks."))
     return out
 

@@ -239,7 +239,7 @@ def test_a_finished_batch_is_not_a_full_catalogue():
                               H.Health(films=40, never=9, overdue=20, parts=100, unread=30, expired=20)))
     assert rows["Last batch"] == "Finished what it planned" and rows["Films up to date now"] == "11 of 40"
     assert rows["Requests planned / sent / answered"] == "12 / 9 / 8" and rows["Planned but not sent"] == "3"
-    assert rows["Date pages read recently"] == "50 of 100" and rows["Kept for or used by monitors"] == "6"
+    assert rows["Date pages not too old to show"] == "50 of 100" and rows["Kept for or used by monitors"] == "6"
     assert "not recorded" in dict(H.diagnostics({}, H.Health()))["Requests planned / sent / answered"]
 
 

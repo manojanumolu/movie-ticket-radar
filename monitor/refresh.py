@@ -53,12 +53,17 @@ EXPIRES = timedelta(hours=30)
 #: How many of a film's dates on sale the catalogue covers.
 WINDOW_DATES = 3
 
+#: The catalogue's goal, as in September 2026: everything it covers is read
+#: again about every six hours. :data:`EXPIRES` is something else: until then a
+#: read that could not be renewed is still shown, with its age.
+TARGET = timedelta(hours=6)
 #: (may be read again after, wanted by) — the age of a stored part. The film's
 #: nearest date when it is today or tomorrow; every other date; an event that
-#: had no dates on sale when last read.
-NEAR = (timedelta(hours=12), timedelta(hours=20))
-LATER = (timedelta(hours=18), timedelta(hours=26))
-IDLE = (timedelta(hours=24), timedelta(hours=28))
+#: had no dates on sale when last read. A sync comes every hour or two, so a
+#: part is due some time before its six hours are over.
+NEAR = (timedelta(hours=4), TARGET)
+LATER = (timedelta(hours=4, minutes=30), TARGET)
+IDLE = (timedelta(hours=5), TARGET)
 
 #: The queue (:func:`due`, :func:`choose`): a film nothing is known about; then
 #: nearest dates that are missing or too old to show; then the date that becomes
@@ -74,7 +79,7 @@ FURTHER_EVERY = 5
 #: How long after it is first wanted a part never read is due.
 UNREAD_FILM = timedelta(0)
 UNREAD_NEAR = timedelta(hours=2)
-UNREAD_LATER = timedelta(hours=8)
+UNREAD_LATER = timedelta(hours=3)      # before anything is read a second time (NEAR)
 
 #: A part whose own read failed waits this long, doubled per failure in a row.
 RETRY_BASE = timedelta(hours=2)
@@ -323,6 +328,15 @@ def _over_for_today(rec: dict[str, Any], event: str, at: datetime) -> bool:
     return bool(times) and all(t.isdigit() and len(t) == 4 and t < now for t in times)
 
 
+def _done_for_today(rec: dict[str, Any], event: str, date: str, at: datetime, within: timedelta) -> bool:
+    """Is there nothing left to learn from today's date? Its shows are over,
+    and the event's own list of dates is not older than ``within``: that list
+    comes with every answer, and may name a date nobody has read yet."""
+    listed = parse_iso((rec["events"].get(event) or {}).get("at"))
+    return (date == _day(at) and _over_for_today(rec, event, at)
+            and listed is not None and at - listed <= within)
+
+
 def _wait(info: dict[str, Any]) -> timedelta:
     """How long a part whose own read failed waits before it is asked again."""
     return min(RETRY_MAX, RETRY_BASE * 2 ** max(0, min(int(info.get("fails") or 1), 6) - 1))
@@ -344,8 +358,8 @@ def due(rec: dict[str, Any], movie: MovieRef, at: datetime) -> list[Part]:
         read_at = parse_iso(info.get("read_at"))
         if read_at is not None:
             idle = not date
-            if date == _day(at) and _over_for_today(rec, event, at):
-                continue                                   # nothing left to learn about today
+            if _done_for_today(rec, event, date, at, TARGET):
+                continue
             again, by = (IDLE if idle and event != movie.event_code else
                          NEAR if idle or (date == near and date <= tomorrow) else LATER)
             if at - read_at < again:
@@ -577,18 +591,20 @@ def failed(rec: dict[str, Any], part: Part, at: datetime) -> None:
 # ── what the record says ───────────────────────────────────────────────────
 def coverage(rec: dict[str, Any], movie: MovieRef, at: datetime) -> dict[str, int | bool]:
     """How much of what the catalogue covers for this film is known and
-    fresh, computed from the parts' own times at ``at``."""
+    fresh, computed from the parts' own times at ``at``. ``recent``: read
+    within :data:`TARGET`, the goal; ``expired``: too old to be shown."""
     parts = parts_of(rec, movie, at)
     near = (window(rec, movie, at) or [""])[0]
-    unread = expired = near_bad = 0
+    unread = expired = near_bad = recent = 0
     for event, date in parts:
         read_at = parse_iso((rec["parts"].get(f"{event}{SEP}{date}") or {}).get("read_at"))
-        bad = read_at is None or (at - read_at > EXPIRES
-                                  and not (date == _day(at) and _over_for_today(rec, event, at)))
+        done = _done_for_today(rec, event, date, at, EXPIRES)
+        bad = read_at is None or at - read_at > EXPIRES and not done
+        recent += read_at is not None and at - read_at <= TARGET
         unread += read_at is None
         expired += read_at is not None and bad
         near_bad += bad and date in ("", near)
-    return {"parts": len(parts), "unread": unread, "expired": expired,
+    return {"parts": len(parts), "unread": unread, "expired": expired, "recent": recent,
             "never": not rec["events"], "overdue": bool(near_bad)}
 
 

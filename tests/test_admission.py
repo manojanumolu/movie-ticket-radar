@@ -101,10 +101,12 @@ def estimate_of(partial=0, minutes=5.0, whole=10.0, sync=20.0, new=20.0, later=N
     ({}, Verdict.SUPPORTED),
     # Within the targets by its own numbers, and not with its known error against it.
     ({"partial": 7}, Verdict.DEGRADED), ({"whole": 45}, Verdict.DEGRADED), ({"new": 35}, Verdict.DEGRADED),
-    ({"minutes": 5.9}, Verdict.DEGRADED), ({"sync": 4.1}, Verdict.DEGRADED), ({"later": 2}, Verdict.DEGRADED),
+    ({"minutes": 5.9}, Verdict.DEGRADED),
+    # What the catalogue gets is told, and decides nothing.
+    ({"sync": 4.1}, Verdict.SUPPORTED), ({"later": 2}, Verdict.SUPPORTED), ({"sync": .5}, Verdict.SUPPORTED),
     # Refused by its plain numbers only.
     ({"partial": 49}, Verdict.DEGRADED), ({"partial": 51}, Verdict.UNSUPPORTED), ({"minutes": 10}, Verdict.DEGRADED),
-    ({"minutes": 10.1}, Verdict.UNSUPPORTED), ({"whole": 186}, Verdict.UNSUPPORTED), ({"sync": .5}, Verdict.UNSUPPORTED)])
+    ({"minutes": 10.1}, Verdict.UNSUPPORTED), ({"whole": 186}, Verdict.UNSUPPORTED)])
 def test_the_error_of_the_estimate_is_taken_against_the_watch(what, verdict):
     assert admission.judge(estimate_of(**what))[0] is verdict
 
@@ -133,8 +135,8 @@ def test_what_is_not_known_is_not_promised(at):
         raise OSError("the store is down")
     seen = admission.assess([], one(at, 1), at, broken)
     assert seen.verdict is Verdict.DEGRADED and seen.asks and not seen.known and "could not be estimated" in seen.why[0]
-    unknown = judged(at, [], one(at, 1), catalogue_parts=None)
-    assert unknown.verdict is Verdict.DEGRADED and "not known" in unknown.why[0]
+    unknown = judged(at, [], one(at, 1), catalogue_parts=None)         # the catalogue's size: not promised either
+    assert unknown.verdict is Verdict.SUPPORTED and unknown.fresh is None
     with pytest.raises(admission.NotAdmitted):
         admission.admit([], one(at, 1), None, "", at)
 
@@ -217,7 +219,7 @@ def test_what_is_offered_was_tried_and_is_better(at):
     # The shortest interval that does, and it holds when it is chosen.
     assert "every 5 minutes instead of 2" in offered[0].text
     assert judged(at, running, replace(new, interval_minutes=5)).verdict is Verdict.SUPPORTED
-    others, both = [one(at, i, events=1) for i in range(3)], one(at, 7, events=2, dates=(DAY, NEXT))
+    others, both = [one(at, i, events=2) for i in range(4)], one(at, 7, events=2, dates=(DAY, NEXT))
     fewer = admission.alternatives(others, both, lambda m: judged(at, others, m), (2, 5), at=at)
     assert [(a.change, a.verdict) for a in fewer] == [("dates", Verdict.SUPPORTED)]
     again = one(at, 1, every=2, events=1)

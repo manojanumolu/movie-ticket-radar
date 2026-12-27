@@ -71,12 +71,15 @@ FAILURES_IN_A_ROW = 3
 BUDGET_START = 18
 BUDGET_STEP = 8
 BUDGET_MIN = 8
-#: Hard cap, whatever the learning says: BookMyShow answers about 20
-#: showtime requests sent close together and refuses the next for a day
-#: (``monitor.allowance``, which the monitors beside the sync share). On
-#: 23 Dec 2026 clean runs had probed the learned limit up to 22 and brought
-#: on a 24-hour pause.
-BUDGET_MAX = allowance.CAP
+#: Hard cap for one run, whatever the learning says: what the shared limits
+#: allow in half an hour. How many go out *close together* is not decided here:
+#: BookMyShow answers about 20 in a row and refuses the next for a day, so the
+#: shared gate (``monitor.allowance``) lets no more than 18 out in any ten
+#: minutes, the monitors' included, and a run sends its second half after a
+#: wait. That is for a runner with nothing to watch: beside watches a run stays
+#: at ``allowance.CAP``. With 18 for every run (24 Dec 2026) a full pass of about 110 reads
+#: took a day, not the six hours it is meant to.
+BUDGET_MAX = dict(allowance.LIMITS)[allowance.HORIZON]
 
 #: After a refusal the budget is set to what that run had answered — the
 #: limit BookMyShow just showed (runs #239, #242: 21 and 20 detail requests
@@ -88,6 +91,9 @@ CEILING_HOLD = 4
 #: refusing (``next_budget``).
 REFUSAL_MARGIN = 2
 CEILING_PROBE = 2
+#: What a refusal taught is kept this long. Afterwards the budget grows from
+#: where it is, step by step, as if never refused; a new refusal teaches anew.
+CEILING_KEPT = timedelta(days=3)
 
 #: After a refusal, the next scheduled run inside this window reads only the
 #: city listing (one request), not details: the same workload is not
@@ -468,8 +474,9 @@ def _record_sync(region_slug: str, status: SyncStatus, message: str = "",
     }
     record.update({k: previous[k] for k in CARRIED if previous.get(k) is not None})
     record.update({k: v for k, v in (extra or {}).items() if v is not None})
-    if extra is not None and "rate_limited_at" in extra and extra["rate_limited_at"] is None:
-        record.pop("rate_limited_at", None)
+    for name in ("rate_limited_at", "request_ceiling"):              # None: over, not merely unsaid
+        if extra is not None and name in extra and extra[name] is None:
+            record.pop(name, None)
     catalogue.setdefault("sync", {})[region_slug] = record
     catalogue["updated_at"] = to_iso(now_ist())
     save_catalogue(catalogue, mirror=mirror, platform=platform)
@@ -691,11 +698,17 @@ def _sync_region(region_slug: str, platform: str, provider, started: datetime, b
     # six at once spent most of the turn: beside many watches they never come.
     room = (allowance.room_for_sync(started, **({"worth": 1} if turn is not None and allowance.TURN_S else {}))
             if budget and platform == "bookmyshow" else None)
+    if budget and platform == "bookmyshow" and allowance.watched(now_ist()):
+        # Beside watches a run sends no more than it always did: the watches'
+        # checks come first. What stays due goes on in the next run. The same
+        # where nothing plans the ten minutes (no ledger): one burst, not two.
+        budget = min(budget, allowance.CAP)
     if room:
         room -= 1                                    # the city listing is one of the requests
     reserved = allowance.CAP - room if room is not None else None
-    limited = room is not None and room < budget
-    if limited and allowance.TURN_S and turn is not None:
+    # Beside monitors, less room than a runner that sends nothing else has.
+    limited = room is not None and room < min(budget, allowance.CAP - 1)
+    if room is not None and room < budget and allowance.TURN_S and turn is not None:
         say(f"room for {room} request(s) beside the running monitors now; more as it comes, until "
             f"{to_iso(turn)[11:16]}")
     elif limited:
@@ -931,6 +944,9 @@ def _sync_region(region_slug: str, platform: str, provider, started: datetime, b
             ceiling = int(previous["request_ceiling"]) if previous.get("request_ceiling") is not None else None
             clean_runs = int(previous.get("ceiling_clean_runs") or 0)
         except (TypeError, ValueError):
+            ceiling, clean_runs = None, 0
+        refused_at = parse_iso(previous.get("rate_limited_at"))
+        if refused_at is not None and finished - refused_at > CEILING_KEPT:
             ceiling, clean_runs = None, 0
         if budget and (throttled or not limited):
             following, ceiling, clean_runs = next_budget(
@@ -1313,6 +1329,7 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
         "parts_total": sum(k["parts"] for k in known),
         "parts_unread": sum(k["unread"] for k in known),
         "parts_expired": sum(k["expired"] for k in known),
+        "parts_recent": sum(k["recent"] for k in known),
         "films_never_read": sum(bool(k["never"]) for k in known),
         "parts_waiting": len(still_due),
         "requests_turn": (turn + out.used) % refresh.FURTHER_EVERY,
@@ -1320,7 +1337,8 @@ def _read_parts(provider, region_slug: str, entries: list[dict[str, Any]], *, bu
     if not saved[0]:
         out.failed += 1
     say(f"coverage: {out.totals['parts_total'] - out.totals['parts_unread'] - out.totals['parts_expired']} of "
-        f"{out.totals['parts_total']} film/event/date reads are fresh; {out.totals['parts_waiting']} due")
+        f"{out.totals['parts_total']} film/event/date reads can be shown, {out.totals['parts_recent']} were read in the last "
+        f"{int(refresh.TARGET.total_seconds() // 3600)} h; {out.totals['parts_waiting']} due")
     return out
 
 

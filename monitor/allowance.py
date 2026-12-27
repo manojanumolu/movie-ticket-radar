@@ -68,6 +68,11 @@ TURN_S = 1200.0
 TURN_FLOOR = 2
 #: ``TICKETRADAR_ALLOWANCE_LEDGER`` (or, in Actions, a file in RUNNER_TEMP); "off" for none.
 LEDGER_ENV = "TICKETRADAR_ALLOWANCE_LEDGER"
+#: Beside running watches the sync takes at most half of any ten minutes and a
+#: third of any thirty: a check needs more than planned the moment tickets, a new
+#: version or a new watch turn up, and must not wait then, or be answered only
+#: in part, for what the catalogue has just used up.
+BESIDE_WATCHES = ((LIMITS[0][0], CAP // 2), (HORIZON, dict(LIMITS)[HORIZON] // 3))
 #: How long a runner's ledger is worth taking over: a whole segment and more.
 KEPT = timedelta(minutes=90)
 #: The worker document that carries what each film's events held to the next runner.
@@ -209,7 +214,13 @@ def _times(led: dict) -> list[datetime]:
 
 
 def _room(led: dict, role: str, now: datetime) -> int:
-    return spare(_times(led), (led["ahead"] or []) if role == SYNC else [], now)
+    if role != SYNC:
+        return spare(_times(led), [], now)
+    if not led["ahead"]:
+        return spare(_times(led), [], now)
+    had = [t for t, who in led["sent"] if who == SYNC]
+    share = min(most - sum(t > now - window for t in had) for window, most in BESIDE_WATCHES)
+    return max(0, min(share, spare(_times(led), led["ahead"], now)))
 
 
 def _planned(now: datetime) -> datetime:
@@ -353,6 +364,15 @@ def room_for_sync(now: datetime, *, sleeper: Callable[[float], None] = time.slee
             return room
         sleeper(5.0)
         waited += 5.0
+
+
+def watched(now: datetime) -> bool:
+    """Are there watches on this runner? Yes when it is not known."""
+    try:
+        led = _read(now)
+    except Exception:  # noqa: BLE001 - spend() would hold every request
+        return True
+    return led is None or led["ahead"] is None or bool(led["ahead"])
 
 
 def events(now: datetime) -> dict[str, dict] | None:

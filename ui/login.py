@@ -64,8 +64,8 @@ VERIFIED_KEY = "auth_verified_banner"
 
 #: The four promises under the headline, in the design's order.
 PROMISES = [
-    ("bolt", "Real-time", "Monitoring"),
-    ("bell", "Instant", "Email Alerts"),
+    ("bolt", "Your Own", "Interval"),
+    ("bell", "Ticket", "Email Alerts"),
     ("clapper", "All Premium", "Theatres"),
     ("people", "For True", "Movie Lovers"),
 ]
@@ -163,8 +163,8 @@ html, body, [data-testid="stAppViewContainer"], .stApp {
 .tr-auth-lockup .name em { font-style:normal; color:var(--tr-accent); }
 .tr-auth-lockup .sub { font-family:var(--tr-mono); font-size:9.5px; letter-spacing:.32em; color:var(--tr-text-3); margin-top:6px; }
 .tr-auth-status { display:flex; align-items:center; gap:18px; font-family:var(--tr-mono); font-size:10.5px; letter-spacing:.22em; color:var(--tr-text-3); }
-.tr-auth-status .live { display:inline-flex; align-items:center; gap:8px; color:#9FEBC9; }
-.tr-auth-status .live i { width:7px; height:7px; border-radius:50%; background:#3ED598; box-shadow:0 0 0 3px rgba(62,213,152,.18), 0 0 12px rgba(62,213,152,.8); animation: tr-auth-live 2.2s ease-in-out infinite; }
+.tr-auth-status .live { display:inline-flex; align-items:center; gap:8px; color:var(--tr-text-2); }
+.tr-auth-status .live i { width:7px; height:7px; border-radius:50%; background:#FF5573; }
 .tr-auth-status .sep { width:1px; height:12px; background:rgba(255,255,255,.14); }
 
 /* ── the cinematic zone ────────────────────────────────────────────── */
@@ -456,7 +456,6 @@ a.tr-auth-google:focus-visible { outline: 2px solid rgba(255,255,255,.35); outli
 @keyframes tr-auth-breathe { 0%,100% { opacity:.8; transform:scale(1); } 50% { opacity:1; transform:scale(1.06); } }
 @keyframes tr-auth-deal { from { opacity:0; transform: rotate(var(--rot)) translateY(34px); } to { opacity:1; transform: rotate(var(--rot)) translateY(0); } }
 @keyframes tr-auth-sheen { 0%, 70% { transform: translateX(-60%); } 100% { transform: translateX(60%); } }
-@keyframes tr-auth-live { 0%,100% { opacity:1; } 50% { opacity:.45; } }
 __RADAR__
 __CRAFTS__
 @media (prefers-reduced-motion: reduce) {
@@ -569,8 +568,8 @@ def _topbar() -> str:
         <div><div class="name">Ticket<em>Radar</em></div><div class="sub">MOVIES • ALERTS • YOU FIRST</div></div>
       </div>
       <div class="tr-auth-status">
-        <span class="live"><i></i>RADAR ONLINE</span><span class="sep"></span>
-        <span class="city">HYDERABAD</span><span class="sep"></span><span>24 / 7</span>
+        <span class="live"><i></i>MOVIE RADAR</span><span class="sep"></span>
+        <span class="city">HYDERABAD</span><span class="sep"></span><span>TICKET ALERTS</span>
       </div>
     </div>"""
 
@@ -712,7 +711,7 @@ def _visual() -> str:
       <div class="tr-auth-copy">
         <div class="eyebrow">HYDERABAD · EVERY SCREEN · EVERY RELEASE</div>
         <h1>Never Miss<br>the <em>Moment</em></h1>
-        <p class="lede">We watch the ticket counters so you don't have to. The moment a show opens at your theatre, the alert is already in your inbox.</p>
+        <p class="lede">Pick the film, the theatre and the screen. TicketRadar is there to watch the ticket counter and email you when a show opens.</p>
         <div class="tr-auth-feats">{_feats()}</div>
       </div>
       {_seats()}
@@ -726,7 +725,7 @@ def _mobile_head() -> str:
       {radar.svg(size=124, state="scanning", cls="mini", label="TicketRadar radar, scanning")}
       <div class="eyebrow">HYDERABAD · EVERY RELEASE</div>
       <h1>Never Miss<br>the <em>Moment</em></h1>
-      <p class="lede">Instant email alerts the moment tickets go live.</p>
+      <p class="lede">Pick a film and a theatre, and get an email when tickets open.</p>
       {_phone_strip()}
       {crafts.strip()}
     </div>"""
@@ -744,7 +743,7 @@ def _brand() -> str:
 def _bottom() -> str:
     return f"""<div class="tr-auth-bottom">
       <div class="items">
-        <span class="item">{_icon("signal", 17)}Monitoring 24 / 7</span>
+        <span class="item">{_icon("signal", 17)}Theatre by Theatre</span>
         <span class="item">{_icon("shield", 17)}Secure &amp; Private</span>
         <span class="item">{_icon("heart", 17)}Built for Movie Lovers</span>
       </div>

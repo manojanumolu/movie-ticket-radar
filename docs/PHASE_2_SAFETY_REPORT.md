@@ -80,7 +80,7 @@ the stop. A refusal inside well-formed listing data would not be recognised.
 | Retries (network errors, 5xx) | each one is a request of its own | yes, each | yes |
 | Redirects | not followed | the first request | yes |
 | Supervisor, watchdog | have no way to ask BookMyShow | – | end at once |
-| Posters | the visitor's browser or mail program | no | yes: no address is given out |
+| Posters | the visitor's browser or mail program | no | no: public pictures, as in the original app |
 | "Book" links | a person's click | no | no |
 
 The limits, for all workers together: 18 requests in any ten minutes and 36
@@ -92,8 +92,9 @@ a new target, or any code could switch a workflow on.
 
 ### Images
 
-BookMyShow's posters are shown only while access is approved, on the cards,
-in the Explorer and in mails; otherwise the drawn film strip is shown. All
+BookMyShow's posters are shown on the cards, in the Explorer and in mails,
+loaded by the reader's own browser from BookMyShow's public image servers; no
+other address is let through, and the app itself loads none. All
 other pictures are files of this repository. There is no image proxy. Outside
 this project's control: mails already sent (they hold the poster's address),
 Google Fonts and Google sign-in, which the pages load from Google.
@@ -141,7 +142,7 @@ In [SCHEDULING.md](SCHEDULING.md), with the measurements.
 | 7 | A 403 whose body broke off counted as a lost connection | 3, not recorded | 1, recorded |
 | 8 | Record of refusals missing: taken for a fresh start | 1 | 0 |
 | 9 | A worker that had just read "no pause" sent after another's refusal | possible | not possible |
-| 10 | Posters loaded from BookMyShow with access off | every page and mail | none |
+| 10 | Posters loaded from BookMyShow with access off | every page and mail | none; shown again since the September design was restored |
 | 11 | Supervisor started runs of a switched-off workflow | 2 a run | 0, and says why |
 | 12 | Green runs without a check not seen as a loop | 2 more a run | stopped at 3 |
 | 13 | "We retry automatically" and a next check after a refusal | shown | "stopped" |

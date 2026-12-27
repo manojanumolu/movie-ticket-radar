@@ -51,8 +51,13 @@ film with 7 events and 3 dates (21 requests) did not fit in a run of 18.
 | 1 | A film nothing is known about: one request, its nearest date |
 | 2 | Nearest dates that are missing or too old to show |
 | 3 | The date that becomes a film's nearest at midnight, if it would be missing or too old then |
-| 4 | Nearest dates due a refresh (after 12 h) and further dates never read |
-| 5 | Everything else (after 18 h; an event with no dates on sale, 24 h) |
+| 4 | Nearest dates due a refresh (after 4 h) and further dates never read |
+| 5 | Everything else (after 4½ h; an event with no dates on sale, 5 h) |
+
+The goal is the one of September 2026: everything is read again about every six
+hours (`refresh.TARGET`). The 30 hours above are something else: until then a
+read that could not be renewed is still shown, with its age. Settings says how
+much was read in the last six hours.
 
 Inside a tier the earliest deadline goes first, and a deadline does not move
 while its part waits. Every fifth request goes to the further date that has
@@ -65,9 +70,9 @@ doubled for each failure in a row, up to 24 h.
 | Setting | Value | Meaning |
 |---|---|---|
 | `BUDGET_START` | 18 | Requests a run may plan, the first time. |
-| `BUDGET_MAX` | 18 (`allowance.CAP`) | The safety ceiling, shared with the monitors on the runner. |
+| `BUDGET_MAX` | 36, or 18 (`allowance.CAP`) beside running monitors | The safety ceiling of one run. Never more than 18 in any ten minutes: the second half goes out after a wait. |
 | `BUDGET_MIN` | 8 | The smallest plan after refusals. |
-| On a 429 | the ceiling drops below what was answered | Learnt from the refusal, and tried again upwards only after clean runs. |
+| On a 429 | the ceiling drops below what was answered | Learnt from the refusal, and tried again upwards only after clean runs. Forgotten after three days without another refusal. |
 | `RATE_LIMIT_COOLDOWN` | 2 h | On top of the shared pause, which follows `Retry-After`. |
 
 The adapter (`platforms/`) is unchanged: the sync asks it for one event at a
@@ -137,6 +142,26 @@ The status is PARTIAL, with a plain message, when any of these is true:
 
 Otherwise it is OK. The app reads only `status` and `message`, as before.
 
+## How near it comes to six hours
+
+Offline, one simulated day, 28 films with about 110 listings, the real worker
+and sync against a synthetic BookMyShow; "before" is main at `1c93c6d`:
+
+| Running | Read within 6 h, before | now | Checks of the monitors |
+|---|---|---|---|
+| Nothing | 33 % | 95 % | |
+| One film with 7 versions, every 5 min | 30 % | 66 % | 288 of 288, none late, as before |
+| The same on 3 dates | 29 % | 66 % | 288 of 288, none late, as before |
+| Five films, every 5 min | 13 % | 18 % | as before: they need the limit themselves |
+
+A run that leaves something due goes on in the next worker run, 25 minutes
+later at the earliest, not in the next two-hour slot; one that the monitors left
+next to nothing waits longer
+(`tools/catalogue_due.py`). The table counts on a worker run following another.
+With nothing to monitor GitHub started about ten a day in December: 360
+requests a day where a full pass every six hours takes about 440, so about
+seven and a half hours a pass.
+
 ## What this cannot promise
 
 BookMyShow's limit is not published and changed without notice on 27 Nov.
@@ -171,7 +196,8 @@ another branch adds to the same count. These are our own limits, not published
 ones.
 
 - Monitors come first. The worker writes down when its next checks fall due,
-  and the sync may send only what leaves room for them. It waits up to 12
+  and the sync may send only what leaves room for them: at most 9 in any ten
+  minutes and 12 in any thirty (`allowance.BESIDE_WATCHES`). It waits up to 12
   minutes for such a moment, and refreshes the city listing even without one.
 - Every check reads the events that hold what the monitors wait for; the
   film's other events are read when there is room, the longest unread first

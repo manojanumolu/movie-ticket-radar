@@ -648,7 +648,7 @@ def test_my_monitors_and_history_show_only_the_signed_in_persons_records(cloud, 
     app = sign_in(app, "sita@example.com", "Interval99")
     assert app.session_state["auth_user"].uid == "uid-sita"
     assert "Ravi's Film" not in body(page(app, "My Monitors"))
-    assert "Nothing yet" in body(page(app, "History")) and "Ravi's Film" not in body(app)
+    assert "Nothing here yet" in body(page(app, "History")) and "Ravi's Film" not in body(app)
     assert "Ravi's Film" not in body(page(app, "Home"))
 
     app.button(key="auth_signout").click().run()

@@ -59,7 +59,6 @@ class Targets:
     slower: float = 1.1             # the interval kept, as a multiple of the one set
     partial: float = 10             # checks in 100 answered only in part
     whole: float = 60               # minutes at the longest without a whole answer
-    fresh: float = 60               # of the catalogue, in 100
     new_version: float = 45         # minutes until a version BookMyShow adds is first read
 
 
@@ -67,12 +66,14 @@ class Targets:
 TARGETS = Targets()
 #: Beyond any of these it is no service: checked less than half as often as set
 #: (and not even every ten minutes), most checks partial, hours without a whole
-#: answer, a catalogue that is as good as blank.
-HARDLY = Targets(slower=2.0, partial=50, whole=180, fresh=15, new_version=180)
+#: answer.
+HARDLY = Targets(slower=2.0, partial=50, whole=180, new_version=180)
 HARDLY_MINUTES = 10
 #: How wrong the estimate has been against the simulated worker, taken against
 #: the watch: points of 100, minutes, and for the longest wait a factor.
-ERROR = Targets(slower=1.0, partial=5, whole=1.5, fresh=10, new_version=15)
+ERROR = Targets(slower=1.0, partial=5, whole=1.5, new_version=15)
+#: ...and of the catalogue's share that is up to date, which is only told.
+FRESH_ERROR = 10
 #: The longest wait is never put lower than this: it is one bad moment in a day.
 WAIT_AT_LEAST = 30.0
 #: Nor a new version's: once tickets were found the list of versions is read
@@ -189,13 +190,14 @@ def _short(e: Expected) -> bool:
 def _freshness(estimate: Estimate) -> tuple[int | None, int | None]:
     """The plain number, and the careful one."""
     plain, later = estimate.fresh_percent(), estimate.fresh_percent(later=True)
-    return plain, None if plain is None else max(0, min(plain, later) - round(ERROR.fresh))
+    return plain, None if plain is None else max(0, min(plain, later) - FRESH_ERROR)
 
 
 def judge(estimate: Estimate, *, name: Callable[[str], str] = lambda _id: "a monitor",
           mine: str = "") -> tuple[Verdict, tuple[str, ...]]:
-    """The set of watches as a whole, and why, in words."""
-    plain, fresh = _freshness(estimate)
+    """The set of watches as a whole, and why, in words. Only what the watches
+    themselves get decides: the catalogue takes what they leave, and no watch
+    is refused, or asked about, for its sake."""
     new = _until_read(estimate)
 
     def who(ids: list[str]) -> str:
@@ -205,8 +207,6 @@ def judge(estimate: Estimate, *, name: Callable[[str], str] = lambda _id: "a mon
     why = []
     if hardly:
         why.append(f"there is not enough room to check {who(hardly)} in any useful way")
-    if plain is not None and estimate.watches and plain < HARDLY.fresh:
-        why.append("the lists of theatres and showtimes would hardly be read any more")
     if why:
         return Verdict.UNSUPPORTED, tuple(why)
     careful = {i: expected(p) for i, p in estimate.watches.items()}
@@ -219,10 +219,6 @@ def judge(estimate: Estimate, *, name: Callable[[str], str] = lambda _id: "a mon
         why.append(f"more than {TARGETS.partial:g} in 100 checks of {who(part)} may be answered only in part")
     if long:
         why.append(f"{who(long)} may go more than {TARGETS.whole:g} minutes without a complete answer")
-    if estimate.watches and fresh is None:
-        why.append("it is not known how much there is to read for the lists of theatres and showtimes")
-    elif estimate.watches and fresh < TARGETS.fresh:
-        why.append(f"less than {TARGETS.fresh:g} in 100 of the lists of theatres and showtimes may be up to date")
     if new > TARGETS.new_version:
         why.append(f"a version of the film that BookMyShow adds may go unseen for more than {TARGETS.new_version:g} minutes")
     return (Verdict.DEGRADED if why else Verdict.SUPPORTED), tuple(why)

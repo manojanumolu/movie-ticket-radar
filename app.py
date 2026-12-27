@@ -617,7 +617,8 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
              f"combination(s), every {interval} minutes, until {fmt_datetime(until)}"
              + (f", shows on {monitor.date_range_label}" if monitor.date_range_label else "") + ".")
     if paused:
-        flash("warning", f"Saved, but not being checked yet. {where} {access.NOTICE}")
+        what = where[0].lower() + where[1:]
+        flash("info", f"Monitor saved: {what} {access.NOTICE}")
     elif started_by:
         flash("success", where + " First check is starting now.")
     elif start_now:
@@ -851,8 +852,8 @@ def rail(monitors: list[Monitor], states: dict[str, MonitorState], history: list
     state = states.get(monitor.id, MonitorState())
     C.html(
         '<div class="tr-rail-title">'
-        '<span class="tr-dot ok live big"></span>'
-        '<span>Active monitor</span>'
+        f'<span class="tr-dot {"grey" if C.checks_paused(monitor) else "ok live big"}"></span>'
+        f'<span>{"Saved" if C.checks_paused(monitor) else "Active"} monitor</span>'
         f'<span class="tr-count">{len(active)}</span></div>'
     )
     live_monitor_panel(monitor, state)
@@ -897,7 +898,8 @@ def page_home(monitors, states, history, settings) -> None:
             drain_flash()
 
             C.rule("Platform")
-            C.platform_selector(PLATFORMS, "bookmyshow", cv.view(city.slug).theatre_count, city.name)
+            C.platform_selector(PLATFORMS, "bookmyshow", cv.view(city.slug).theatre_count, city.name,
+                                listings=catalogue_health.listings_age(cv.view(city.slug)))
 
         if live_monitor is not None:
             with st.container(key="trlive"):
@@ -909,8 +911,6 @@ def page_home(monitors, states, history, settings) -> None:
             rail(monitors, states, history)
             home.rail_foot()
 
-        if not access.approved():
-            st.warning(access.NOTICE)
         with st.container(key="trwizard"):
             wizard(monitors, settings=settings)
 
@@ -1001,7 +1001,7 @@ def _remember(key, work):
 def overload_note(monitors) -> None:
     """On My Monitors: how all that runs is served together, when that is not
     what is declared. Decided anew each time: a film may have got new versions."""
-    running = [m for m in monitors if m.is_running()]
+    running = [m for m in monitors if m.is_running() and not C.checks_paused(m)]
     if not running:
         return
     try:
@@ -1220,7 +1220,7 @@ def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | Non
         return
     until = fmt_datetime(result.until)
     if not access.approved():
-        flash("warning", f"Extended by {_days(days)}, until {until} IST. {access.NOTICE}")
+        flash("info", f"Extended by {_days(days)}, until {until} IST. {access.NOTICE}")
         return
     if result.outcome == "extended":
         flash("success", f"Extended by {_days(days)} — now monitoring until {until} IST. "
@@ -1253,7 +1253,7 @@ def extend_panel(monitor: Monitor, monitors) -> None:
     options = list(EXTENSION_DAYS)
     with st.container(border=True, key=f"trcard_ext_{monitor.id}"):
         st.markdown(
-            f"**Status:** {('Active — checking now' if access.approved() else 'Active — checks paused') if running else 'Finished (' + monitor.status.value.lower() + ')'}  \n"
+            f"**Status:** {('Active — checking now' if access.approved() else 'Saved — live checks are off') if running else 'Finished (' + monitor.status.value.lower() + ')'}  \n"
             f"**Current end time:** {fmt_datetime(monitor.monitor_until)} IST")
         days = st.radio("Extend by", options, index=0, horizontal=True, format_func=_days,
                         key=f"m_extdays_{monitor.id}")
@@ -1261,7 +1261,9 @@ def extend_panel(monitor: Monitor, monitors) -> None:
         allowed = policy.until_allowed(new_until, at)
         st.markdown(f"**New end time:** {fmt_datetime(new_until)} IST"
                     + ("" if running else " (counted from the moment you confirm)"))
-        if running:
+        if not access.approved():
+            st.caption("Only the end time moves. Live checks are off right now, so no check starts.")
+        elif running:
             st.caption("This monitor keeps running exactly as it is — no restart, no extra check, "
                        "same movie, theatre, date and email. Only the end time moves.")
         else:
@@ -1429,8 +1431,6 @@ def page_monitors(monitors, states) -> None:
     C.hero("My Monitors", "Everything you've asked us to watch.",
            "Active alerts first, then the ones that finished.")
     drain_flash()
-    if not access.approved():
-        st.warning(access.NOTICE)
     if not monitors:
         st.session_state[DELETE_ALL_KEY] = False
         C.empty_card()
@@ -1442,7 +1442,7 @@ def page_monitors(monitors, states) -> None:
 
     head, clear = st.columns([3, 1], gap="small", vertical_alignment="center")
     with head:
-        C.rule(f"Active · {len(active)}")
+        C.rule(f"{'Saved' if active and all(map(C.checks_paused, active)) else 'Active'} · {len(active)}")
     with clear:
         # "All" means all of this account's monitors, active and finished:
         # the confirmation below says how many, and does the deleting.
@@ -1482,7 +1482,7 @@ def page_history(history, monitors) -> None:
            "Every release, stop and expiry, newest first.")
     drain_flash()
     if not history:
-        C.empty_card("Nothing yet — history fills up once a monitor runs.")
+        C.empty_card("History fills up once a monitor is set or finds something.", title="Nothing here yet")
         return
     C.history_rows(history, limit=50, languages=languages_of(monitors))
 
@@ -1535,13 +1535,15 @@ def page_settings(settings) -> None:
         state = view.sync
         known = catalogue_health.health(view)
         C.catalogue_banner(*catalogue_health.banner(state, known), flow.ago(state["at"]), len(view.movies))
+        C.status_line(*catalogue_health.goal_line(known))
         # When the next automatic sync is expected: read from the workflow's
         # crons and its due rule, display only (ui/catalogue_schedule.py).
         try:
             moment = now_ist()
             upcoming = schedule.next_sync(catalogue.load_catalogue().get("sync"), moment)
             for kind, text in (schedule.lines(upcoming, moment) if access.approved()
-                               else [("info", "Next catalogue sync: none — " + access.PAUSED + ".")]):
+                               else [("info", access.PAUSED + ". What was read before is kept and shown with its age; "
+                                          "saved monitors are not checked meanwhile.")]):
                 C.status_line(kind, text)
         except Exception:  # noqa: BLE001 - a display aid must never break the Settings page
             C.status_line("info", "Next catalogue sync: not available right now.")

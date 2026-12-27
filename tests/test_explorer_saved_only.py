@@ -146,7 +146,7 @@ def test_old_saved_showtimes_are_called_old(denied):
     assert kind == "warn" and head.startswith("Old saved showtimes · read") and "about 13 hours ago" in detail
 
 
-def test_while_reading_is_switched_off_no_state_promises_a_read(denied, monkeypatch):
+def test_while_live_checks_are_off_no_state_promises_a_read_or_asks_for_approval(denied, monkeypatch):
     monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", False)
     save(FILM, {(CODE, TOMORROW): 2}, [("AMBH", TOMORROW, "1900", "2D", CODE)])
     states = [strip(TOMORROW), strip(TODAY)]
@@ -155,8 +155,8 @@ def test_while_reading_is_switched_off_no_state_promises_a_read(denied, monkeypa
     assert [head.split(" ·")[0] for _, head, _ in states] == [
         "Saved showtimes", "Not read yet", "Saved showtimes are out of date"]
     for kind, _, detail in states:
-        assert kind in ("warn", "wait") and "switched off until access to BookMyShow is approved" in detail
-        assert "scheduled" not in detail and "again" not in detail
+        assert kind in ("snap", "warn", "wait") and "check BookMyShow" in detail
+        assert not any(word in detail for word in ("scheduled", "again", "approv", "switched off"))
 
 
 # ── the page ──────────────────────────────────────────────────────────────

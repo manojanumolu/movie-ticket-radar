@@ -25,7 +25,7 @@ import pytest
 
 import tests.conftest as suite
 from explorer import snapshot as explorer_snapshot
-from monitor import catalogue, refresh
+from monitor import allowance, catalogue, refresh
 from monitor.catalogue import SyncStatus
 from monitor.models import Snapshot, Venue
 from platforms.base import PlatformError
@@ -261,16 +261,16 @@ def test_a_newly_listed_film_is_read_first_even_on_a_small_budget(make_monitor, 
     assert p.reads[0] == "Newcomer"
 
 
-def test_a_complete_film_is_not_re_read_until_it_is_twelve_hours_old(make_monitor, monkeypatch):
+def test_a_complete_film_is_read_again_within_six_hours_and_not_at_every_sync(make_monitor, monkeypatch):
     movies = films(make_monitor, 4)
     p = Counted(movies)
     sync(p, monkeypatch)
     assert len(p.reads) == 4
-    advance(monkeypatch, 6)                                          # the next slot
+    advance(monkeypatch, 2)                                          # the next slot
     sync(p, monkeypatch)
-    assert p.reads == []                                             # nothing unchanged is fetched again
+    assert p.reads == []                                             # nothing just read is fetched again
     assert record()["status"] == "OK"
-    advance(monkeypatch, 6)
+    advance(monkeypatch, 3)                                          # five hours old: before the six are over
     sync(p, monkeypatch)
     assert sorted(p.reads) == sorted(m.title for m in movies)
 
@@ -367,7 +367,7 @@ def test_the_pace_between_films_is_slower_than_the_old_one():
     assert catalogue.RATE_LIMIT_COOLDOWN < timedelta(hours=6)        # the next slot always resumes
     assert refresh.EXPIRES == catalogue.DETAIL_OVERDUE == explorer_snapshot.MAX_AGE
     for again, by in (refresh.NEAR, refresh.LATER, refresh.IDLE):    # asked for well before it expires
-        assert catalogue.DETAIL_TTL <= again < by < refresh.EXPIRES
+        assert timedelta(hours=3) < again < by == refresh.TARGET == catalogue.DETAIL_TTL == timedelta(hours=6)
     assert suite.SUITE_NOW                                           # the suite's clock drives every age here
 
 
@@ -614,15 +614,23 @@ def test_twelve_syncs_on_the_production_catalogue_reach_every_film_fairly(make_m
 def test_no_run_ever_plans_past_the_hard_cap():
     """23 Dec 2026: clean runs had probed the learned limit up to 22,
     BookMyShow refused the 21st detail request and paused for 24 hours. The
-    cap holds whatever the learning, the ceiling or a stored record says."""
-    assert catalogue.BUDGET_MAX == 18
+    cap holds whatever the learning, the ceiling or a stored record says: 36
+    in a run, of which the shared limits let 18 out in any ten minutes."""
+    assert catalogue.BUDGET_MAX == 36 and allowance.CAP == 18
     limit, ceiling, clean = catalogue.next_budget(26, 24, throttled=True, waiting=31, accepted=21)
-    assert limit <= 18 and ceiling <= 18
-    for _ in range(40):                                              # clean runs that keep probing
+    assert (limit, ceiling) == (19, 19)                              # under what was answered
+    for _ in range(60):                                              # clean runs that keep probing
         limit, ceiling, clean = catalogue.next_budget(limit, limit, throttled=False, waiting=20,
                                                       ceiling=ceiling, clean_runs=clean)
-        assert limit <= 18
-    assert catalogue.next_budget(18, 18, throttled=False, waiting=5)[0] == 18      # never refused
+        assert limit <= 36
+    assert catalogue.next_budget(36, 36, throttled=False, waiting=5)[0] == 36      # never refused
     at = catalogue.now_ist()
-    stored = {"request_budget": 22, "request_ceiling": 22, "at": (at - timedelta(hours=3)).isoformat()}
-    assert catalogue.plan_budget(stored, at)[0] == 18                 # the 23 Dec record, read back
+    stored = {"request_budget": 90, "request_ceiling": 90, "at": (at - timedelta(hours=3)).isoformat()}
+    assert catalogue.plan_budget(stored, at)[0] == 36
+
+
+def test_a_run_sends_one_burst_where_nobody_plans_the_ten_minutes(make_monitor, monkeypatch):
+    """No ledger (or watches beside it): 18, whatever the stored budget is."""
+    catalogue._record_sync("hyderabad", SyncStatus.OK, "", mirror=False, extra={"request_budget": 36})
+    p = Counted(films(make_monitor, 30))
+    assert sync(p, monkeypatch)["budget"] == 18 and len(p.reads) == 18

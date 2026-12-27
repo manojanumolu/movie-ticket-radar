@@ -30,6 +30,7 @@ class Health:
     parts: int = 0          # event-and-date pages the catalogue covers
     unread: int = 0
     expired: int = 0
+    recent: int = 0         # read within the six hours that are the goal
 
     @property
     def current(self) -> int:
@@ -37,7 +38,7 @@ class Health:
 
 
 def measure(entries: list[dict[str, Any]], data: dict[str, Any], at: datetime) -> Health:
-    films = never = overdue = parts = unread = expired = 0
+    films = never = overdue = parts = unread = expired = recent = 0
     records = data.get("movies") or {}
     for entry in entries:
         films += 1
@@ -45,15 +46,16 @@ def measure(entries: list[dict[str, Any]], data: dict[str, Any], at: datetime) -
         try:
             known = refresh.coverage(refresh.adopt(records.get(movie.id), movie, entry, at), movie, at)
         except (AttributeError, KeyError, TypeError, ValueError):       # a damaged row is unknown, not a crash
-            known = {"parts": 1, "unread": 1, "expired": 0, "never": True, "overdue": True}
+            known = {"parts": 1, "unread": 1, "expired": 0, "recent": 0, "never": True, "overdue": True}
         parts += known["parts"]
         unread += known["unread"]
         expired += known["expired"]
+        recent += known["recent"]
         if known["never"] and not entry.get("resolved_at"):
             never += 1
         elif known["overdue"]:
             overdue += 1
-    return Health(films, never, overdue, parts, unread, expired)
+    return Health(films, never, overdue, parts, unread, expired, recent)
 
 
 _held: tuple[Any, Any, Health] | None = None
@@ -73,6 +75,36 @@ def health(view, at: datetime | None = None) -> Health:
             data = {}
         held = _held = (view, key, measure(view.entries, data, at))
     return held[2]
+
+
+#: What a full refresh is meant to take, in hours.
+GOAL = int(refresh.TARGET.total_seconds() // 3600)
+#: The share of the listings that has to be that recent to call it met.
+MET = .9
+
+
+def listings_age(view, at: datetime | None = None) -> tuple[str, str]:
+    """(css, text) for the platform card: when the city was last read. Green
+    only while the listings behind it meet the goal too: a sync that ended is
+    not yet a catalogue that is up to date."""
+    read, at = view.sync["at"], at or now_ist()
+    if read is None:
+        return "neutral", "Not read yet"
+    hours = (at - read).total_seconds() / 3600
+    if hours < 48:
+        when = "Updated just now" if hours < 1 else f"Updated {int(hours)}h ago"
+    else:
+        when = f"Listings from {read.day} {read.strftime('%b')}"
+    now = health(view, at)
+    return ("ok" if hours <= GOAL and now.recent >= MET * now.parts > 0 else "neutral"), when
+
+
+def goal_line(now: Health) -> tuple[str, str]:
+    """(kind, text): how much of the catalogue meets the six-hour goal now."""
+    if not now.parts:
+        return "info", "No theatre or showtime listing has been read yet."
+    return ("ok" if now.recent >= MET * now.parts else "info",
+            f"{now.recent} of {now.parts} listings were read in the last {GOAL} hours, the goal for a full refresh.")
 
 
 def _films(n: int) -> str:
@@ -117,9 +149,10 @@ def diagnostics(record: dict[str, Any], now: Health) -> list[tuple[str, str]]:
         ("Last HTTP 429", str(record.get("rate_limited_at") or "none recorded")[:16].replace("T", " ")),
         ("Films up to date now", f"{now.current} of {now.films}"),
         ("Films out of date / never read", f"{now.overdue} / {now.never}"),
-        ("Date pages read recently", f"{now.parts - now.unread - now.expired} of {now.parts}"),
+        (f"Date pages read in the last {GOAL} hours", f"{now.recent} of {now.parts}"),
+        ("Date pages not too old to show", f"{now.parts - now.unread - now.expired} of {now.parts}"),
         ("Date pages too old / not read", f"{now.expired} / {now.unread}"),
     ]
 
 
-__all__ = ["Health", "banner", "diagnostics", "health", "measure"]
+__all__ = ["GOAL", "Health", "banner", "diagnostics", "goal_line", "health", "listings_age", "measure"]

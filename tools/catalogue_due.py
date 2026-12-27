@@ -7,10 +7,12 @@ or a monitor segment's dispatch — is due when both hold:
 
 * the newest *completed* city sync (``sync.<city>.at`` with a status other
   than ERROR or BLOCKED) is older than the start of the current slot (the
-  latest 01, 07, 13 or 19 UTC hour), and
+  latest odd UTC hour), and
 * the newest attempt of any outcome is at least ``MIN_GAP`` old.
 
-So one slot never syncs twice; a late cron run that synced the previous slot
+A sync that read all it might send while more of the catalogue is due is not
+the end of its pass: the next worker run goes on with it, ``UNFINISHED_GAP``
+later. Otherwise one slot never syncs twice; a late cron run that synced the previous slot
 does not take the next slot's sync away; a slot whose attempt failed (the
 listing refused, say) is tried again at its next opportunity, not before an
 hour has passed; and a missing or unreadable file never stops the sync.
@@ -42,6 +44,9 @@ MIN_GAP = timedelta(minutes=45)
 #: of them: with the gap above every third run had none, and those are the
 #: times the catalogue needs it most. The request limits hold all the same.
 UNFINISHED_GAP = timedelta(minutes=25)
+#: ...unless the monitors left it next to nothing: with fewer requests than this
+#: they need the limit themselves, and it does not come back so soon.
+STARVED = 4
 
 
 #: Statuses of an attempt that read nothing: it does not complete its slot.
@@ -93,9 +98,23 @@ def _ran_out_of_room(path: Path) -> bool:
     """Did every city's newest attempt read what it could and end for want of
     room (``outcome_why``), not because BookMyShow failed or refused?"""
     try:
-        records = (json.loads(path.read_text(encoding="utf-8")).get("sync") or {}).values()
+        records = list((json.loads(path.read_text(encoding="utf-8")).get("sync") or {}).values())
+        if any(type(r.get("requests_sent")) is int and r["requests_sent"] < STARVED for r in records):
+            return False
         return any(r.get("outcome_why") == "no room" for r in records) and all(
             completed(r) or r.get("outcome_why") == "no room" for r in records)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _behind(path: Path) -> bool:
+    """Did a city's newest sync do all it might send, with more still due? One
+    run cannot read the whole catalogue: a pass goes on in the next worker
+    run, not in the next slot, or six hours become a day."""
+    try:
+        records = (json.loads(path.read_text(encoding="utf-8")).get("sync") or {}).values()
+        return any(r.get("outcome") == "complete" and type(r.get("parts_waiting")) is int
+                   and r["parts_waiting"] > 0 for r in records)
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -138,10 +157,11 @@ def is_due(path: Path, event: str, now: datetime | None = None) -> tuple[bool, s
     done, tried = sync_times(path)
     now = now or datetime.now(timezone.utc)
     start = slot_start(now)
-    if done is not None and done >= start:
+    behind = _behind(path)
+    if done is not None and done >= start and not behind:
         return False, (f"last sync {now - done} ago, inside the slot that began {start:%H:%M}Z; "
                        "this slot is already synced")
-    gap = UNFINISHED_GAP if done is not None and _ran_out_of_room(path) else MIN_GAP
+    gap = UNFINISHED_GAP if behind or _ran_out_of_room(path) else MIN_GAP
     if tried is not None and now - tried < gap:
         return False, f"last attempt only {now - tried} ago (< {gap}); not reading BookMyShow again yet"
     cooled = cooldown_until(path)
@@ -150,6 +170,8 @@ def is_due(path: Path, event: str, now: datetime | None = None) -> tuple[bool, s
                        "and a run before then would read nothing but the listing")
     if done is None:
         return True, "no readable completed sync"
+    if done >= start:
+        return True, f"last sync {now - done} ago left part of the catalogue due; this run goes on with it"
     return True, f"last sync {now - done} ago, before the slot that began {start:%H:%M}Z"
 
 

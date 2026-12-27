@@ -77,7 +77,7 @@ def checks_now(monitor: Monitor, state: MonitorState, at, pace: int | None = Non
     already read. A wait for the request limit is not stored anywhere; it is
     concluded from ``pace`` (``reads.expected_minutes``) and worded so."""
     if C.checks_paused(monitor):
-        return "Paused — BookMyShow access is not approved", "amber"
+        return "Saved — live checks are off", ""
     if waits_for_room(state, at):
         return f"Not being checked yet. {state.held}", "amber"
     if state.held_minutes:
@@ -87,7 +87,7 @@ def checks_now(monitor: Monitor, state: MonitorState, at, pace: int | None = Non
     if state.consecutive_errors and is_rate_limited(state.last_error):
         return "BookMyShow asked for a pause (HTTP 429) — availability unknown until it ends", "amber"
     if state.is_blocked:
-        return "Stopped — BookMyShow refused a check and is not asked again until the owner allows it", "amber"
+        return "Stopped — BookMyShow refused a check and is not asked again for now", "amber"
     if state.is_partial:
         return "Read in part — the film's other listings follow as the request limit allows", "amber"
     if state.consecutive_errors:
