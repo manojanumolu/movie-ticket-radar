@@ -60,8 +60,8 @@ def test_whole_names_only_and_nothing_outside_actions(in_actions, capsys, monkey
 def test_the_counts_hold_numbers_only(tmp_path, monkeypatch):
     monkeypatch.setenv("TICKETRADAR_ANSWERS", str(tmp_path))
     metrics.add("sent", 3)
-    metrics.add("deferred")
-    assert {k: v for k, v in metrics.total().items() if v} == {"sent": 3, "deferred": 1}
+    metrics.add("blocked")
+    assert {k: v for k, v in metrics.total().items() if v} == {"sent": 3, "blocked": 1}
     raw, = (json.loads(p.read_text()) for p in tmp_path.glob("count-*.json"))
     assert set(raw) <= set(metrics.NAMES) and all(type(v) is int for v in raw.values())
     with pytest.raises(KeyError):
