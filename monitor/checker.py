@@ -1456,7 +1456,7 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         report.fetches += 1
         report.budgeted_requests += group.requests
         _warn_if_listing_vanished(group, listing, state)
-        if listing.ok and group.movie.platform == "bookmyshow":
+        if listing is not None and listing.ok and group.movie.platform == "bookmyshow":
             listing = replace(listing, snapshot=reads.doubt_one_slip(group, listing.snapshot))
         read = read_codes(group.movie)
         for monitor in group.monitors:
