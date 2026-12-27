@@ -65,8 +65,7 @@ def test_nothing_can_switch_a_workflow_on():
 
 #: Every workflow that is started by a clock or by another run, and what it
 #: is allowed to start.
-STARTS = {"bookmyshow-monitor.yml": {"monitor-supervisor.yml"},
-          "resolve-movie.yml": {"bookmyshow-monitor.yml"}, "bms-diagnose.yml": {"bookmyshow-monitor.yml"}}
+STARTS = {"bookmyshow-monitor.yml": {"monitor-supervisor.yml"}}
 
 
 def test_the_workflows_that_start_others_are_known():

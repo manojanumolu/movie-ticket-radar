@@ -2675,11 +2675,6 @@ def _share(raw: Any, most: float) -> float:
 PARTLY = "can't say what is or isn't listed"
 
 
-#: "Waiting for room" is said anew every ten minutes (until 27 Dec 2026);
-#: older than this it explains nothing.
-HELD_FOR = timedelta(minutes=25)
-
-
 @dataclass
 class MonitorState:
     """Run bookkeeping for one monitor."""
@@ -2705,14 +2700,6 @@ class MonitorState:
     #: checks asked that got no answer: running averages of the last dozen or so.
     pace: float = 0.0
     unanswered: float = 0.0
-    #: Why it is not checked although it runs (until 27 Dec 2026), or
-    #: at which interval it is for now, and when that was last looked at.
-    held: str = ""
-    held_minutes: int = 0
-    held_at: datetime | None = None
-    #: Requests an hour that other people's watches took when it was last
-    #: checked (until 27 Dec 2026); None: not known.
-    beside: int | None = None
     #: The last email delivery failure, until a send succeeds. Retried
     #: automatically; surfaced as a problem so it is never silent.
     last_email_error: str = ""
@@ -2796,9 +2783,6 @@ class MonitorState:
             **({"listed_at": to_iso(self.listed_at)} if self.listed_at else {}),
             **({"pace": self.pace} if self.pace else {}),
             **({"unanswered": self.unanswered} if self.unanswered else {}),
-            **({"beside": self.beside} if self.beside is not None else {}),
-            **({"held": self.held, "held_at": to_iso(self.held_at)} if self.held else {}),
-            **({"held_minutes": self.held_minutes} if self.held and self.held_minutes else {}),
             **({"prepared_alert": self.prepared_alert} if self.prepared_alert else {}),
             **({"failing_since": to_iso(self.failing_since)} if self.failing_since else {}),
             **({"episode_failures": self.episode_failures} if self.episode_failures else {}),
@@ -2825,10 +2809,6 @@ class MonitorState:
             listed_at=parse_iso(raw.get("listed_at")),
             pace=_share(raw.get("pace"), 1e4),
             unanswered=_share(raw.get("unanswered"), 1.0),
-            beside=raw["beside"] if type(raw.get("beside")) is int and 0 <= raw["beside"] <= 9999 else None,
-            held=str(raw.get("held", "") or ""),
-            held_at=parse_iso(raw.get("held_at")),
-            held_minutes=raw["held_minutes"] if type(raw.get("held_minutes")) is int else 0,
             prepared_alert=str(raw.get("prepared_alert", "") or ""),
             failing_since=parse_iso(raw.get("failing_since")),
             episode_failures=int(raw.get("episode_failures", 0) or 0),
@@ -2842,14 +2822,6 @@ class MonitorState:
         )
         state.mark_clean()
         return state
-
-
-def waits_for_room(state: Any, at: datetime) -> bool:
-    """Not checked, and the worker has said so of late (until 27 Dec 2026).
-    Then no check is overdue; when it has not, the worker itself may be gone."""
-    said = getattr(state, "held_at", None)
-    return bool(getattr(state, "held", "")) and not getattr(state, "held_minutes", 0) and said is not None and (
-        timedelta(minutes=-1) <= at - said <= HELD_FOR)
 
 
 def load_state() -> dict[str, MonitorState]:

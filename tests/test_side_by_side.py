@@ -18,7 +18,7 @@ import yaml
 from monitor.models import Monitor, MonitorStatus, MovieRef, TheatreTarget
 from platforms.request_gate import Cooldown
 from tests.city import FILMS, READS, SHOWS, Site
-from tests.test_bms_requests import _git, template  # noqa: F401 - a fixture
+from tests.origin import _git, template  # noqa: F401 - a fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"

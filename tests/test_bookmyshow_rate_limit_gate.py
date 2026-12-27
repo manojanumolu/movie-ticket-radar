@@ -907,18 +907,10 @@ def test_15d_no_file_outside_the_gated_ones_names_bookmyshow_and_sends_http():
 
 
 def test_15f_a_github_actions_job_without_the_worker_store_fails_closed(monkeypatch, at, capsys):
-    """The URL resolution and diagnostics workflows hold no
-    production credential (``tests/test_phase7_environments.py``), so in
-    Actions they have only the runner's own local files — never the shared
-    pause. They, and a catalogue sync without its credential, fail closed: nothing is sent to BookMyShow."""
-    import yaml
-
+    """Without its credential a job has only the runner's own local files,
+    never the shared pause. It fails closed: nothing is sent to BookMyShow."""
     import sync_catalogue
 
-    for name in ("resolve-movie.yml", "bms-diagnose.yml"):
-        text = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
-        assert "FIREBASE_SERVICE_ACCOUNT" not in text, name
-        assert all("environment" not in job for job in yaml.safe_load(text)["jobs"].values()), name
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     session = FakeSession([build_payload([])] * 5)
     monkeypatch.setattr("monitor.catalogue.get_provider",

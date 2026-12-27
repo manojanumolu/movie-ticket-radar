@@ -21,7 +21,6 @@ from platforms.bookmyshow import BookMyShowProvider
 from tests.conftest import FakeResponse, build_payload
 from tests.test_catalogue_rate_limit import films
 from tests.test_event_reads import DAY, MAIN, NAMES, NEXT, city, film, run, show, watch  # noqa: F401 - a fixture
-from tools import bms_requests
 
 ALLU = TheatreTarget("ALUC", "Allu Cinemas", "Kokapet", "Dolby Cinema")
 
@@ -185,10 +184,6 @@ def test_the_catalogue_is_parsed_once_while_it_does_not_change(world, monkeypatc
         ["ET00999902", "IMAX 3D"])
     store.save_catalogue(data, mirror=False)
     assert checker.with_current_variants(alone).variant_codes == ("ET00999901", "ET00999902")       # seen at once
-
-
-# ── the runner's last act ──────────────────────────────────────────────────
-from tests.test_bms_requests import World, template  # noqa: E402,F401 - a fixture
 
 
 # ── what the card says ─────────────────────────────────────────────────────

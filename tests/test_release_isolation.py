@@ -12,7 +12,6 @@ RUNTIME = (
     "notifications", "platforms", "static", "ui", "run_monitor.py", "sync_catalogue.py",
     "resolve_movie.py", "firestore.rules", "requirements.txt", "ci/requirements-worker.lock",
     "tools/grant_admin.py", "tools/rules_audit.py", "tools/bms_diagnose.py", "tools/pvr_diagnose.py",
-    "tools/bms_requests.py",
     ".github/workflows/bookmyshow-monitor.yml", ".github/workflows/catalogue-sync.yml",
     ".github/workflows/grant-admin.yml", ".github/workflows/rules-audit.yml",
     ".github/workflows/bms-diagnose.yml", ".github/workflows/pvr-diagnose.yml",
@@ -102,9 +101,8 @@ TWO_MINUTE_INTERVAL = ["monitor/policy.py", "monitor/ratelimit.py"]
 #: too (tools/bms_diagnose.py).
 RATE_LIMIT_GATE = ["platforms/base.py", "platforms/bookmyshow.py", "platforms/http.py", "resolve_movie.py",
                    "platforms/request_gate.py", "tools/bms_diagnose.py",
-                   # The credential-free workflows request BookMyShow work; the
-                   # worker job does it through the shared gate.
-                   "tools/bms_requests.py", ".github/workflows/bms-diagnose.yml",
+                   # Jobs of their own that read the shared cooldown.
+                   ".github/workflows/bms-diagnose.yml",
                    ".github/workflows/resolve-movie.yml"]
 #: A monitor the store refuses to save is reported as not saved (14 Dec 2026).
 MONITOR_SAVE_ERRORS = ["ui/save_errors.py"]
@@ -183,8 +181,7 @@ def test_only_test_ci_can_change_on_release():
     # monitor-watchdog.yml: the read-only monitoring watchdog (monitor/watchdog.py).
     # monitor-supervisor.yml: the handover supervisor (monitor/supervisor.py).
     # dependency-audit.yml: the vulnerability audit, moved out of tests.yml; no secrets.
-    # bms-diagnose.yml, resolve-movie.yml: credential-free requesters; the worker job does their BookMyShow work
-    # through the shared rate-limit gate (tools/bms_requests.py).
+    # bms-diagnose.yml, resolve-movie.yml: jobs of their own that read the shared cooldown first.
     assert changed == [".github/workflows/bms-diagnose.yml", ".github/workflows/bookmyshow-monitor.yml",
                        ".github/workflows/catalogue-sync.yml", ".github/workflows/dependency-audit.yml",
                        ".github/workflows/monitor-maintenance.yml", ".github/workflows/monitor-supervisor.yml",

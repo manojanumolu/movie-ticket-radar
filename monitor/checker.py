@@ -1333,11 +1333,6 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
         if force or monitor.id in naturally_due:
             due.append(monitor)
 
-    for monitor in running:
-        if state[monitor.id].held:              # no monitor waits for room any more
-            state[monitor.id].held, state[monitor.id].held_minutes, state[monitor.id].held_at = "", 0, None
-            dirty = not dry_run or dirty
-
     if align_before is not None and not force and not monitor_id:
         report.alignment_wait = _wait_for_matching_watch(running, due, state, at, align_before)
         if report.alignment_wait:

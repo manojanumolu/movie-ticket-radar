@@ -138,11 +138,21 @@ def test_the_catalogue_workflows_keep_pushing_with_their_own_token():
         assert doc["permissions"] == {"contents": "write"}, name
 
 
-def test_the_catalogue_sync_sees_the_shared_pause_and_no_mail_secret():
-    """It reads and writes one thing in Firestore: what BookMyShow refused."""
-    doc = load("catalogue-sync.yml")
+@pytest.mark.parametrize("name, steps", [
+    ("catalogue-sync.yml", ["Probe listing strategies", "Sync catalogue"]),
+    ("resolve-movie.yml", ["Resolve"]), ("bms-diagnose.yml", ["Diagnose"])])
+def test_each_job_that_asks_bookmyshow_sees_the_shared_pause_and_no_mail_secret(name, steps):
+    """It reads and writes one thing in Firestore: what BookMyShow refused.
+    By hand or by its own clock, never on a pull request."""
+    doc = load(name)
     (job,) = doc["jobs"].values()
     assert job["environment"] == "production"
     assert secrets_used(job) == {"FIREBASE_SERVICE_ACCOUNT", "FIREBASE_PROJECT_ID"}
-    holders = [s["name"] for s in job["steps"] if "FIREBASE_SERVICE_ACCOUNT" in (s.get("env") or {})]
-    assert holders == ["Probe listing strategies", "Sync catalogue"]
+    assert [s["name"] for s in job["steps"] if "FIREBASE_SERVICE_ACCOUNT" in (s.get("env") or {})] == steps
+    assert set(doc.get("on", doc.get(True))) <= {"workflow_dispatch", "schedule"}
+
+
+def test_the_monitor_job_does_nobody_elses_work():
+    job = load("bookmyshow-monitor.yml")["jobs"]["check"]
+    runs = " ".join(s.get("run", "") for s in job["steps"])
+    assert not any(x in runs for x in ("sync_catalogue", "resolve_movie", "bms_"))

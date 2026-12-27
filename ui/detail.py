@@ -263,7 +263,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None) -> str:
     if running:
         doing = {"available": "TICKETS FOUND", "sold_out": "WATCHING FOR A REOPEN", "waiting": "WAITING FOR FIRST CHECK",
                  "problem": "NEEDS ATTENTION", "blocked": "CHECKS STOPPED", "partial": "PARTLY CHECKED", "error": "RETRYING",
-                 "stale": "CHECKS DELAYED", "held": "WAITING FOR ROOM"}.get(phase.key, "SCANNING")
+                 "stale": "CHECKS DELAYED"}.get(phase.key, "SCANNING")
         marks = [f"LIVE MONITOR · {doing}"]
         if state.success_count:
             marks.append(f"CHECK #{state.success_count}")

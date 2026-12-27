@@ -513,19 +513,9 @@ def require(name: str) -> SharedGate:
         end = f" (until {until.isoformat()})" if gate_ends(gate) else ""
         print(f"::{'notice' if verified else 'error'}::{name}: BookMyShow is not being asked now — {reason}"
               f"{end}. Nothing was requested.", flush=True)
-        # A pause in force is a normal skip; an unreachable shared state is
-        # a failure the run must show (it fails closed). The worker's request
-        # runner (tools/bms_requests.py) asks for a distinct code for a pause,
-        # so it keeps the request for later instead of counting it done.
-        if not verified:
-            try:
-                raise SystemExit(int(os.environ.get("TICKETRADAR_UNVERIFIED_EXIT_CODE") or 2))
-            except ValueError:
-                raise SystemExit(2) from None
-        try:
-            raise SystemExit(int(os.environ.get("TICKETRADAR_PAUSE_EXIT_CODE") or 0))
-        except ValueError:
-            raise SystemExit(0) from None
+        # A pause in force is a skip; an unreachable shared state is a failure
+        # the run must show (it fails closed).
+        raise SystemExit(0 if verified else 2)
     return gate
 
 

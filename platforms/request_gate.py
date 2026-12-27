@@ -34,11 +34,9 @@ The app's live Explorer (Streamlit)            ``_send``, then               den
                                                (re-checked after its queue)  it serves the sync snapshot
 =============================================  ===========================  ==========================
 
-(*) In production the catalogue sync is a job of its own that holds the service
-account reaching the shared cooldown (``tests/test_phase7_environments.py``).
-The other two workflows (resolve-movie, bms-diagnose) hold no secret: they
-record a request on ``main`` and start the worker, whose request runner (``tools/bms_requests.py``) runs the unchanged
-entry point as its own process beside the monitor segment. Run anywhere
+(*) In production each is a job of its own that holds the service account
+reaching the shared cooldown (``tests/test_phase7_environments.py``); none
+runs inside the monitor's job. Run anywhere
 without the shared store (a credential-free Actions job, whose local files
 are never the shared pause), they fail closed: exit 2, nothing sent.
 

@@ -438,4 +438,4 @@ def test_no_monitor_waits_for_another(city):
     checked = checks(city)
     run(city, 2)
     assert len(checked) == 10 and all(max(gaps(v)) <= 5.7 for v in checked.values())
-    assert all(s.success_count == s.check_count and not s.held for s in load_state().values())
+    assert all(s.success_count == s.check_count for s in load_state().values())

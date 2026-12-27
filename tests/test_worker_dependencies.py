@@ -44,8 +44,8 @@ def programs() -> list[str]:
         if "requirements-worker.lock" in text and flow.name != "dependency-audit.yml":
             found |= set(re.findall(r"python3? ((?:[\w-]+/)*[\w-]+\.py)", text))
             found |= {m.replace(".", "/") + ".py" for m in re.findall(r"python3? -m ([a-z_]+(?:\.[a-z_]+)+)", text)}
-    # What bms_requests.py starts beside the segment.
-    return sorted(found | {"sync_catalogue.py", "resolve_movie.py", "tools/bms_diagnose.py"})
+    assert {"sync_catalogue.py", "resolve_movie.py", "tools/bms_diagnose.py"} <= found
+    return sorted(found)
 
 
 def test_the_worker_lock_is_the_app_requirements_without_the_page():

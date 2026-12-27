@@ -59,37 +59,6 @@ ISSUES_GRANTED = ISSUES_BASELINE + (
     b"  issues: write     # email safeguard: a ticket alert Gmail could not confirm goes to a GitHub issue\n")
 
 
-#: The fourth authorized difference: the runner for BookMyShow work the
-#: credential-free workflows request (tools/bms_requests.py), started before
-#: the segment and finished after it — so that work passes the shared
-#: rate-limit gate this job alone can reach. Pinned byte for byte.
-REQUESTS_START = b"      - name: Start requested BookMyShow work\n"
-REQUESTS_FINISH = b"      - name: Finish requested BookMyShow work\n"
-SEGMENT_STEP = b"      - name: Run monitor segment\n"
-REQUESTS_START_SHA256 = "3b51e8a1b7acfb5785386622a5f64c974e2b39dad7a2754a9431fd6e545338ea"
-REQUESTS_FINISH_SHA256 = "02a34a6028d773d8538f737522ba80e388f5a9bcbefc09a1b6c6b7157ed45e16"
-
-
-def _without_request_runner(current: bytes) -> bytes:
-    import hashlib
-
-    start, segment = current.index(REQUESTS_START), current.index(SEGMENT_STEP)
-    finish, publication = current.index(REQUESTS_FINISH), current.index(b"      - name: Commit state\n")
-    assert start < segment < finish < publication
-    assert hashlib.sha256(current[start:segment]).hexdigest() == REQUESTS_START_SHA256
-    assert hashlib.sha256(current[finish:publication]).hexdigest() == REQUESTS_FINISH_SHA256
-    return current[:start] + current[segment:finish] + current[publication:]
-
-
-def test_the_request_runner_gets_the_gate_credential_and_nothing_else():
-    job = load("bookmyshow-monitor.yml")["jobs"]["check"]
-    [start] = [s for s in job["steps"] if s.get("name") == "Start requested BookMyShow work"]
-    assert set(start["env"]) == {"FIREBASE_PROJECT_ID", "FIREBASE_SERVICE_ACCOUNT", "TZ"}     # no mail, no token
-    assert "tools/bms_requests.py serve" in start["run"] and "${{" not in start["run"]
-    [finish] = [s for s in job["steps"] if s.get("name") == "Finish requested BookMyShow work"]
-    assert "env" not in finish and finish["continue-on-error"] is True
-
-
 SUPERVISED_OUTPUT = b"""    outputs:
       supervised: ${{ steps.supervise.outputs.dispatched }}
 
@@ -106,7 +75,7 @@ def test_the_monitor_workflow_is_the_proven_baseline_segment_loop():
     # a lost runner, tests/test_supervisor.py) and the final Git publication
     # step. Everything else before publication is fixed.
     publication = b"      - name: Commit state\n"
-    current = _without_request_runner((WORKFLOWS / "bookmyshow-monitor.yml").read_text(encoding="utf-8").encode())
+    current = (WORKFLOWS / "bookmyshow-monitor.yml").read_text(encoding="utf-8").encode()
     assert current.count(SUPERVISED_OUTPUT) == 1
     current = current.replace(SUPERVISED_OUTPUT, b"")
     assert publication in current and publication in baseline

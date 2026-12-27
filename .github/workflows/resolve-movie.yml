@@ -3,9 +3,7 @@ name: Resolve movie
 # Reads a BookMyShow listing and writes the movie, its theatres and the
 # formats they're actually running into data/catalogue.json.
 #
-# Use it when BookMyShow's bot check blocks your browser's host (Streamlit
-# Cloud IPs and some home connections get a Cloudflare 403). An Actions runner
-# usually gets through, so this is the fallback path the app offers.
+# By hand only. A job of its own: it takes no part in the monitor's.
 
 on:
   workflow_dispatch:
@@ -29,33 +27,60 @@ permissions:
 
 jobs:
   resolve:
-    # The resolution runs in the worker job, through the one shared
-    # BookMyShow rate-limit gate (tools/bms_requests.py); this workflow holds
-    # no production secret. It records the request on main and starts the
-    # worker, whose run commits the catalogue as before.
+    # The production environment (main only) for one thing: a refusal or a
+    # Retry-After that BookMyShow gave any of our requests is recorded in
+    # Firestore, and this job must see it and keep to it. No mail secret.
+    environment: production
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write   # the request file
-      actions: write    # start the worker job
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0
-          persist-credentials: false   # the push below gets the token for itself only
 
-      - name: Request the resolution
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install --require-hashes -r ci/requirements-worker.lock
+
+      - name: Resolve
         env:
-          GH_TOKEN: ${{ github.token }}   # to push the request, never stored
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          TZ: Asia/Kolkata
           INPUT_REFRESH_ALL: ${{ inputs.refresh_all }}
           INPUT_URL: ${{ inputs.url }}
-        run: python3 tools/bms_requests.py request resolve
-
-      - name: Start the worker
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/bookmyshow-monitor.yml/dispatches" \
-            -f ref=main -f "inputs[force]=false" -f "inputs[dry_run]=false" -f "inputs[monitor_id]=" --silent
-          echo "Worker started: the resolution runs there, through the shared BookMyShow rate-limit gate."
+          if [ "$INPUT_REFRESH_ALL" = "true" ]; then
+            python resolve_movie.py --refresh-all
+          elif [ -n "$INPUT_URL" ]; then
+            python resolve_movie.py "$INPUT_URL"
+          else
+            echo "::error::give a url, or tick refresh_all"
+            exit 1
+          fi
+
+      - name: Commit catalogue
+        if: ${{ !cancelled() }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/catalogue.json
+          if [ -f data/showtimes.json ]; then git add data/showtimes.json; fi
+          if git diff --cached --quiet; then
+            echo "Catalogue unchanged"
+            exit 0
+          fi
+          git commit -m "chore: update movie catalogue [skip ci]"
+          for attempt in 1 2 3; do
+            if git pull --rebase -X ours origin "${GITHUB_REF_NAME}" && git push; then
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            sleep $((attempt * 5))
+          done
+          echo "::error::could not push catalogue"
+          exit 1

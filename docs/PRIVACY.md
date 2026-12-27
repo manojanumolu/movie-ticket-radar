@@ -22,8 +22,8 @@ Tags, references and hashes are made with a key only the worker's jobs have
 run to run: a reader can see that *something* is still watched, not what.
 
 **Still public, on purpose:** when runs happen, how many watches a run
-checked, and what an administrator asks for by hand (`data/bms_requests/`
-holds the link or city given to "Resolve movie" and the diagnostics).
+checked, and the link or city an administrator gives "Resolve movie" and the
+diagnostics (in that run's log).
 
 **Still in the files, for the owner to decide:** `AGENTS.md`,
 `monitor/failure_alerts.py`, `monitor/discovery.py`, and reports under
