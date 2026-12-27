@@ -591,7 +591,7 @@ def catalogue_banner(status, message: str, when: str, count: int) -> None:
         "OK": ("ok", "✓", "Catalogue loaded",
                f"{count} movie(s) from BookMyShow · catalogue last synced {when}"),
         "PARTIAL": ("warn", "!", "Catalogue details incomplete",
-                    f"{count} movie(s) from BookMyShow. Last sync {when}."),
+                    f"{count} movie(s) from BookMyShow. Last sync run {when}."),
         "EMPTY": ("warn", "◎", "No movies listed right now",
                   f"BookMyShow answered, and had nothing on for this city · checked {when}"),
         "BLOCKED": ("bad", "!", "Couldn&rsquo;t reach BookMyShow",
@@ -739,9 +739,6 @@ def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = No
         return Phase("stopped", "STOPPED", "neutral", False)
     if monitor.status is MonitorStatus.EXPIRED or monitor.is_expired(at):
         return Phase("expired", "EXPIRED", "warn", False)
-    if checks_paused(monitor):
-        # Nothing checks it: it is neither active, delayed nor waiting for one.
-        return Phase("off", "SAVED", "neutral", False)
     if waits_for_room(state, at):
         return Phase("held", "WAITING FOR ROOM", "warn", False)
     if checks_overdue(monitor, state, at):
@@ -851,15 +848,8 @@ def problem_card(problems: list[tuple[str, str]]) -> None:
     )
 
 
-def checks_paused(monitor: Monitor) -> bool:
-    """Is nothing of this monitor checked, for live checks are off?"""
-    return monitor.movie.platform == "bookmyshow" and not access.approved()
-
-
 def next_check_text(monitor: Monitor, state: MonitorState, at: datetime) -> tuple[str, str]:
     """(value, css) for the "Next check" metric. Never pretends to be exact."""
-    if checks_paused(monitor):
-        return "not scheduled", "soft"
     if state.is_blocked:
         return "stopped", "bad"
     if waits_for_room(state, at):
@@ -907,12 +897,6 @@ def still_watching(monitor: Monitor, state: MonitorState) -> str:
 
 
 def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> str:
-    if phase.key == "off":
-        last = last_successful_check(state, at)
-        return ('<div class="tr-note"><span class="tr-dot grey"></span>'
-                '<div><div class="t">Saved — live checks are off</div>'
-                f'<div class="s">{"Last checked " + e(fmt_datetime(last)) if last else "Not checked yet"} · '
-                "nothing is known about tickets meanwhile</div></div></div>")
     checks = f"checked {state.success_count} time{'s' if state.success_count != 1 else ''}"
     if phase.key == "problem":
         return ('<div class="tr-note bad"><span style="color:#FF6B85;font-size:14px;">!</span>'
@@ -981,7 +965,7 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
     phase = phase_for(monitor, state, at=at)
     next_value, next_class = next_check_text(monitor, state, at)
     card_class = {"waiting": " waiting", "held": " waiting", "stale": " waiting", "error": " bad", "blocked": " bad",
-                  "problem": " bad", "off": " saved"}.get(phase.key, "")
+                  "problem": " bad"}.get(phase.key, "")
     dates = monitor.date_range_label
     dates_metric = (
         f'<div class="tr-metric wide"><div class="k">Show dates</div><div class="v">{e(dates)}</div></div>'
@@ -1050,11 +1034,6 @@ def target_row_markup(monitor: Monitor, state: MonitorState, target, finished: s
         sub = f"{target.fmt} · {len(times)} showtime{'s' if len(times) != 1 else ''}"
         right = f'<div class="r ok">✓ {e(label)}</div>'
         row_cls = " ok"
-    elif checks_paused(monitor):
-        sub = f"{target.fmt} · " + ("not checked yet" if state.last_check_at is None
-                                    else answer_note(monitor, state, target.key))
-        right = '<div class="r">Saved</div>'
-        row_cls = ""
     elif availability is Availability.UNKNOWN:
         sub = f"{target.fmt} · waiting for first check" if state.last_check_at is None \
             else f"{target.fmt} · {answer_note(monitor, state, target.key)}"

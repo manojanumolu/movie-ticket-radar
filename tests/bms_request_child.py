@@ -71,9 +71,7 @@ def main() -> None:
     import platforms.bookmyshow as bms
     import requests
 
-    from platforms import access
 
-    access.BOOKMYSHOW_APPROVED = True          # off in the code itself until approved
     fake = BookMyShow()
     bms.build_session = lambda *a, **k: fake
     import platforms

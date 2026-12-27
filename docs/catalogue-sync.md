@@ -21,7 +21,9 @@ Those were added in December 2026 and removed on 27 December.
 
 ## How a run goes
 
-1. **The list of films.** If it cannot be read, nothing is changed.
+1. **The list of films.** If it cannot be read, or is empty, the run fails and
+   nothing is changed. A stored film that the list leaves out although it has
+   dates on sale is asked for by itself: only BookMyShow's own answer removes it.
 2. **Every film**, never-read ones first, then the one read longest ago. One
    BookMyShow request answers for one *event* (the film's own, or a premium one
    such as "4DX 3D") on one *date*, for every theatre. The first answer names
@@ -47,7 +49,11 @@ is green. Anything else is PARTIAL, never 100 %, and the job ends red (exit code
   ...
 ```
 
-and names each film that is missing something, which reads, and why:
+**A list that is too short** is never complete either: when it leaves out more
+than 2 films and more than a tenth of all that BookMyShow still sells, or names
+fewer than half of those the city had within the last week.
+
+The log names each film that is missing something, which reads, and why:
 
 - *not available at BookMyShow*: it answered, and has no such page or date;
 - *no answer from BookMyShow*: errors, timeouts;
@@ -63,8 +69,9 @@ age, `missing` ones have none.
 ## Going on after an interruption
 
 A pass that was cut short (killed, timed out, refused, or with films never
-reached) is gone on with by the next run, for 12 hours: what it had read is not
-asked again. A pass that reached every film and has single reads missing is
+reached) is gone on with by the next run, for 12 hours, also when a run in between
+could not read the list of films: what it had read is not asked again
+(`open_pass`, and why it stopped, `open_reason`). A pass that reached every film and has single reads missing is
 over; the next run reads everything anew.
 
 ## When BookMyShow refuses

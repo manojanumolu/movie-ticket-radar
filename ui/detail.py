@@ -72,8 +72,6 @@ def _fact(label: str, value: str, cls: str = "", icon: str = "") -> str:
 def checks_now(monitor: Monitor, state: MonitorState, at) -> tuple[str, str]:
     """(text, css): what the checks are doing, from the record the page has
     already read."""
-    if C.checks_paused(monitor):
-        return "Saved — live checks are off", ""
     if state.last_check_at is None:
         return "Waiting for the first check", "amber"
     if state.consecutive_errors and is_rate_limited(state.last_error):

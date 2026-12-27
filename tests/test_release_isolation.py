@@ -122,9 +122,9 @@ CATALOGUE_RECOVERY = ["monitor/refresh.py", "monitor/reads.py", "ui/catalogue_he
 #: no longer installed on the runner that holds the production credentials
 #: (tests/test_worker_dependencies.py). No other pin changed.
 WORKER_WITHOUT_PAGE_PACKAGES = ["ci/requirements-worker.lock"]
-#: The switch that keeps every BookMyShow request off until access is approved,
+#: What ends a refusal, and which images may be shown (platforms/access.py),
 #: the pages' requirements without the browser-imitating client (curl_cffi), and
-#: the page's "check now", which starts no worker while requests are off.
+#: the page's "check now" (monitor/dispatch.py).
 ACCESS_SWITCH = ["monitor/dispatch.py", "platforms/access.py", "requirements.txt"]
 #: A dry run records the requests it really sent, and a refusal it met.
 DRY_RUN_COUNTS = ["config/readonly.py"]

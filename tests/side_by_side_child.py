@@ -49,11 +49,9 @@ def main() -> int:
     role, shared = sys.argv[1], Path(sys.argv[2])
     from config import timezone as tz
     from monitor import checker, discovery, ratelimit, state
-    from platforms import access
     from platforms.bookmyshow import BookMyShowProvider
     from tests.city import Site
 
-    access.BOOKMYSHOW_APPROVED = True          # off in the code itself
     state._JsonStore._worker_file = lambda _self, name: shared / f"worker_runtime.{name}.local.json"
     site, progress = Site(), Progress(shared)
     now = [site.at]

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from config.timezone import now_ist
+from config.timezone import now_ist, parse_iso
 from explorer import snapshot as snap_store
 from monitor import catalogue, refresh
 
@@ -31,6 +31,7 @@ class Health:
     unread: int = 0
     expired: int = 0
     recent: int = 0         # read within the six hours that are the goal
+    newest: datetime | None = None      # the latest read of anything
 
     @property
     def current(self) -> int:
@@ -55,7 +56,10 @@ def measure(entries: list[dict[str, Any]], data: dict[str, Any], at: datetime) -
             never += 1
         elif known["overdue"]:
             overdue += 1
-    return Health(films, never, overdue, parts, unread, expired, recent)
+    ids = {catalogue.movie_from_entry(e).id for e in entries}
+    reads = [parse_iso(p.get("read_at")) for i, r in records.items() if i in ids and isinstance(r, dict)
+             for p in (r.get("parts") if isinstance(r.get("parts"), dict) else {}).values() if isinstance(p, dict)]
+    return Health(films, never, overdue, parts, unread, expired, recent, max((t for t in reads if t), default=None))
 
 
 _held: tuple[Any, Any, Health] | None = None
@@ -84,10 +88,12 @@ MET = .9
 
 
 def listings_age(view, at: datetime | None = None) -> tuple[str, str]:
-    """(css, text) for the platform card: when the city was last read. Green
-    only while the listings behind it meet the goal too: a sync that ended is
-    not yet a catalogue that is up to date."""
-    read, at = view.sync["at"], at or now_ist()
+    """(css, text) for the platform card: when the city was last read in full,
+    or, before any full sync, when anything of it was last read. A run that
+    failed makes nothing younger. Green only while the listings behind it meet
+    the goal too."""
+    at = at or now_ist()
+    read = view.sync.get("completed_at") or health(view, at).newest
     if read is None:
         return "neutral", "Not read yet"
     hours = (at - read).total_seconds() / 3600
@@ -118,6 +124,8 @@ def banner(state: dict[str, Any], now: Health) -> tuple[str, str]:
     if status not in ("OK", "PARTIAL"):
         return status, state["message"]
     parts = [_STORED_COUNT.sub("", state["message"] or "").strip()]
+    if "completed_at" in state and state["completed_at"] is None:
+        parts.append("No full sync is recorded yet.")
     if now.overdue:
         parts.append(f"{_films(now.overdue)} last read more than 30 hours ago or only in part.")
     if now.never:
@@ -141,13 +149,14 @@ def diagnostics(record: dict[str, Any], now: Health) -> list[tuple[str, str]]:
         return f"{_n(record, name)} of {_n(record, whole)}" if isinstance(record.get(whole), int) else "not recorded"
 
     return [
-        ("Last full sync", {"complete": "Complete", "incomplete": "Not complete", "running": "Begun, not ended"}
-         .get(str(record.get("outcome")), "Not recorded")),
+        ("Last sync run", {"complete": "Complete", "incomplete": "Not complete", "running": "Begun, not ended"}
+         .get(str(record.get("outcome")) if "stopped" in record or record.get("outcome") == "running" else "",
+              "Not recorded")),
         ("Films fully synced", of("synced", "eligible")),
         ("Films in part / failed / not reached", " / ".join(_n(record, k) for k in ("partial", "failed", "not_attempted"))),
         ("Date pages read in that sync", of("read", "required")),
-        ("Stopped because", str(record.get("stopped") or "it did not stop early")[:160]),
-        ("Last complete sync", str(record.get("completed_at") or "none recorded")[:16].replace("T", " ")),
+        ("Stopped because", str(record.get("stopped") or ("it did not stop early" if "stopped" in record else "not recorded"))[:160]),
+        ("Last full sync that was complete", str(record.get("completed_at") or "none recorded")[:16].replace("T", " ")),
         ("Films up to date now", f"{now.current} of {now.films}"),
         ("Films out of date / never read", f"{now.overdue} / {now.never}"),
         (f"Date pages read in the last {GOAL} hours", f"{now.recent} of {now.parts}"),

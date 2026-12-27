@@ -86,21 +86,6 @@ def test_the_two_watchers_only_run_their_own_module(name):
     assert runs[1:] == [f"python -m monitor.{name.split('-')[1][:-4]}"] and runs[0].startswith("pip install")
 
 
-@pytest.mark.parametrize("module", ["supervisor", "watchdog"])
-def test_a_watcher_does_nothing_while_access_is_off(module, monkeypatch, capsys):
-    """The switch as it is in the repository: no store, no GitHub, no mail."""
-    import importlib
-
-    from platforms import access
-
-    monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", False)
-    watcher = importlib.import_module(f"monitor.{module}")
-    for name in ("github", "_read_store", "supervise", "run"):
-        if hasattr(watcher, name):
-            monkeypatch.setattr(watcher, name, lambda *_a, **_k: pytest.fail("it did something"))
-    assert watcher.main() == 0 and access.PAUSED in capsys.readouterr().out
-
-
 def test_neither_watcher_can_reach_bookmyshow():
     """They ask the store and GitHub. Neither has a provider to ask with."""
     for name in ("supervisor", "watchdog"):

@@ -65,7 +65,7 @@ from typing import Callable
 
 from config import readonly
 from monitor import metrics
-from platforms import access, request_gate as rg
+from platforms import request_gate as rg
 from platforms.base import PlatformRateLimited
 from platforms.request_gate import (  # noqa: F401 - re-exported: one vocabulary for callers
     BASE_COOLDOWN,
@@ -311,9 +311,6 @@ class SharedGate:
         return self._refuse(now, now + UNVERIFIED_RETRY, reason)
 
     # -- per tick ----------------------------------------------------------
-    def _switched_off(self, now: datetime) -> tuple[datetime, str] | None:
-        return None if access.approved() else (now + rg.RETRY_AFTER_MAX, access.PAUSED)
-
     def begin(self, now: datetime | None = None) -> tuple[datetime, str] | None:
         """Start a tick that may read BookMyShow: flush any pending 429, and
         prove the shared document can be written (a permit) — a store that
@@ -321,8 +318,6 @@ class SharedGate:
         reason)`` when requests are held, else None."""
         with self._lock:
             now = now or self.now()
-            if self._switched_off(now):
-                return self._switched_off(now)
             try:
                 self._flush()
                 if readonly.active():
@@ -343,8 +338,6 @@ class SharedGate:
         ``force`` it reads the store; without, it uses the last view (safe:
         a hold check never authorises anything)."""
         now = now or self.now()
-        if self._switched_off(now):
-            return self._switched_off(now)
         if self._pending:
             return now + UNVERIFIED_RETRY, f"{self._unsaved()} is not yet in the shared cooldown"
         if force or self.last_view is None:
@@ -363,8 +356,6 @@ class SharedGate:
         with self._lock:
             for _ in range(DECIDE_ROUNDS):
                 now = self.now()
-                if self._switched_off(now):
-                    raise self._refuse(now, *self._switched_off(now))
                 try:
                     self._flush()
                     view = self._read()
@@ -410,8 +401,6 @@ class SharedGate:
             return
         with self._lock:
             now = self.now()
-            if self._switched_off(now):
-                raise self._refuse(now, *self._switched_off(now))
             if self._pending:
                 raise self._refuse(now, now + UNVERIFIED_RETRY,
                                    f"{self._unsaved()} is not yet in the shared cooldown")
@@ -503,7 +492,7 @@ def current_hold(at: datetime) -> tuple[datetime, str] | None:
     read): used to *skip* work early, never to authorise a request."""
     gate = rg.request_gate()
     if isinstance(gate, SharedGate):
-        if gate.last_view is None and not gate._pending and access.approved():
+        if gate.last_view is None and not gate._pending:
             return None
         return gate.hold(at)
     hold = getattr(gate, "hold", None)
@@ -520,7 +509,7 @@ def require(name: str) -> SharedGate:
     held = gate.begin()
     if held is not None:
         until, reason = held
-        verified = not access.approved() or (gate.last_view is not None and not gate._pending)
+        verified = gate.last_view is not None and not gate._pending
         end = f" (until {until.isoformat()})" if gate_ends(gate) else ""
         print(f"::{'notice' if verified else 'error'}::{name}: BookMyShow is not being asked now — {reason}"
               f"{end}. Nothing was requested.", flush=True)
@@ -541,9 +530,9 @@ def require(name: str) -> SharedGate:
 
 
 def gate_ends(gate: SharedGate) -> bool:
-    """Does what holds this gate end by itself? Not without approval, and not
-    after a refusal: only the owner ends those."""
-    return access.approved() and not (gate.last_view is not None and gate.last_view.refused_at is not None)
+    """Does what holds this gate end by itself? Not after a refusal: only the
+    owner ends that."""
+    return not (gate.last_view is not None and gate.last_view.refused_at is not None)
 
 
 def reset_memory() -> None:

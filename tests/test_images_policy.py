@@ -20,19 +20,13 @@ EVIL = ("http://in.bmscdn.com/x.jpg", "https://evil.example/x.jpg", "javascript:
         "https://in.bmscdn.com.evil.example/x.jpg", "https://in.bmscdn.com@evil.example/x.jpg", None, "https://[")
 
 
-@pytest.fixture(params=[False, True], ids=["access off", "access on"])
-def approved(request, monkeypatch):
-    monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", request.param)
-    return request.param
-
-
-def test_only_bookmyshow_s_own_pictures_are_given_out(approved):
+def test_only_bookmyshow_s_own_pictures_are_given_out():
     assert access.image_url(POSTER) == POSTER
     assert not any(map(access.image_url, EVIL))
 
 
 @pytest.mark.parametrize("draw", ["poster_tile", "selected_movie_card", "thumb", "email"])
-def test_every_card_and_mail_shows_the_poster_and_nothing_from_elsewhere(approved, monkeypatch, make_monitor, draw):
+def test_every_card_and_mail_shows_the_poster_and_nothing_from_elsewhere(monkeypatch, make_monitor, draw):
     seen = []
     monkeypatch.setattr(C, "html", seen.append)
     assert "evil" not in C.thumb(EVIL[1]) and "<img" not in C.thumb(EVIL[1])      # the drawn placeholder

@@ -23,7 +23,7 @@ import sys
 
 from config.locations import DEFAULT_LOCATION, enabled_locations, get_location
 from config.timezone import fmt_datetime, now_ist
-from monitor.catalogue import SyncStatus, sync_region
+from monitor.catalogue import sync_region
 from platforms import get_provider
 
 #: The exit code of a sync that kept what it read and is not complete. The
@@ -68,6 +68,10 @@ def show(city: str, report) -> None:
         print(f"    - {film['title'] or film['id']}: {film.get('kind', 'not read')} — {film['why']}"
               + (f" [{len(film['missing'])} read(s): {', '.join(film['missing'][:6])}"
                  f"{'…' if len(film['missing']) > 6 else ''}]" if film.get("missing") else ""))
+    print(f"  {report.dates} date(s), {report.versions} version(s), {report.shows} show(s) stored for these films")
+    if report.list_short:
+        print(f"::warning::{city}: the list of films is too short to be all of them: {report.listed} in it, "
+              f"{report.unlisted} more still on sale")
     if report.stopped:
         print(f"::warning::{city}: BookMyShow was not asked further — {report.stopped}")
 
@@ -87,13 +91,12 @@ def main(argv: list[str] | None = None) -> int:
         # its Retry-After) or a refusal — holds here too (monitor.ratelimit).
         # Nothing else is shared with the monitor.
         from monitor import ratelimit
-        from platforms import access
 
         try:
             ratelimit.require("catalogue sync")
         except SystemExit as held:
-            if held.code or not access.approved():
-                raise                        # not verified (2), or live checks are switched off (0)
+            if held.code:
+                raise                        # the shared record could not be read: nothing was sent
             print("::error::catalogue sync NOT complete: BookMyShow refuses requests for now, so none was sent")
             return INCOMPLETE
 
@@ -122,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.no_detail:
         return 0
-    left = [city.name for city, r in results if not r.get("complete") and r["status"] is not SyncStatus.EMPTY]
+    left = [city.name for city, r in results if not r.get("complete")]
     if left:
         print(f"::error::catalogue sync NOT complete for {', '.join(left)}: what was read is kept, and the next "
               "run goes on where this one stopped")

@@ -190,11 +190,11 @@ def test_a_finished_sync_is_not_an_up_to_date_catalogue():
                                "not_attempted": 1, "required": 183, "read": 170, "stopped": "HTTP 429",
                                "completed_at": "2026-11-27T15:09:07+05:30"},
                               H.Health(films=40, never=9, overdue=20, parts=100, unread=30, expired=20)))
-    assert rows["Last full sync"] == "Not complete" and rows["Films fully synced"] == "40 of 45"
+    assert rows["Last sync run"] == "Not complete" and rows["Films fully synced"] == "40 of 45"
     assert rows["Films in part / failed / not reached"] == "3 / 1 / 1" and rows["Date pages read in that sync"] == "170 of 183"
-    assert rows["Stopped because"] == "HTTP 429" and rows["Last complete sync"] == "2026-11-27 15:09"
+    assert rows["Stopped because"] == "HTTP 429" and rows["Last full sync that was complete"] == "2026-11-27 15:09"
     assert rows["Films up to date now"] == "11 of 40" and rows["Date pages not too old to show"] == "50 of 100"
-    assert dict(H.diagnostics({}, H.Health()))["Last full sync"] == "Not recorded"
+    assert dict(H.diagnostics({}, H.Health()))["Last sync run"] == "Not recorded"
 
 
 # ── finished monitors ─────────────────────────────────────────────────────

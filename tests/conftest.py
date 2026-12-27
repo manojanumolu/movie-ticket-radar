@@ -71,11 +71,7 @@ def fresh_bookmyshow_cooldown(monkeypatch):
     """Each test starts as a new worker process would: no HTTP 429 pause in
     memory (the shared document lives in the test's own data directory)."""
     from monitor import ratelimit
-    from platforms import access
 
-    # Requests are off in the code itself until the owner approves access
-    # (platforms/access.py; tests/test_bookmyshow_access.py).
-    monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", True)
     # Each test is a fresh process that may talk to BookMyShow: the shared
     # gate over the test's own isolated store, sleeping virtually (its
     # pacing waits advance its clock instead of the test's wall time).

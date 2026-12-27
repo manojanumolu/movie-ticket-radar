@@ -16,7 +16,6 @@ import tests.conftest as suite
 from config.timezone import IST, now_ist, to_iso
 from explorer import snapshot as snap, source as S
 from monitor import catalogue, refresh
-from platforms import access
 from platforms.request_gate import DeniedGate, set_request_gate
 from tests.test_showtime_explorer import (  # noqa: F401 - fixture
     ENTRIES, TODAY, TOMORROW, body, ok, page_env, pick_movie, ramayana, run,
@@ -146,8 +145,7 @@ def test_old_saved_showtimes_are_called_old(denied):
     assert kind == "warn" and head.startswith("Old saved showtimes · read") and "about 13 hours ago" in detail
 
 
-def test_while_live_checks_are_off_no_state_promises_a_read_or_asks_for_approval(denied, monkeypatch):
-    monkeypatch.setattr(access, "BOOKMYSHOW_APPROVED", False)
+def test_an_unread_or_old_date_says_what_the_sync_will_do(denied):
     save(FILM, {(CODE, TOMORROW): 2}, [("AMBH", TOMORROW, "1900", "2D", CODE)])
     states = [strip(TOMORROW), strip(TODAY)]
     save(FILM, {(CODE, TOMORROW): 31})
@@ -155,8 +153,8 @@ def test_while_live_checks_are_off_no_state_promises_a_read_or_asks_for_approval
     assert [head.split(" ·")[0] for _, head, _ in states] == [
         "Saved showtimes", "Not read yet", "Saved showtimes are out of date"]
     for kind, _, detail in states:
-        assert kind in ("snap", "warn", "wait") and "check BookMyShow" in detail
-        assert not any(word in detail for word in ("scheduled", "again", "approv", "switched off"))
+        assert kind in ("snap", "warn", "wait") and "approv" not in detail and "a few at a time" not in detail
+    assert all("scheduled catalogue sync" in detail for _, _, detail in states[1:])
 
 
 # ── the page ──────────────────────────────────────────────────────────────
