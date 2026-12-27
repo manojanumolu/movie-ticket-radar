@@ -32,24 +32,15 @@ from tests.test_bookmyshow_rate_limit_gate import seed
 from tests.test_catalogue import _patch_provider
 
 
-class QuickJson:
-    """The same files on one line each: the writer's indentation costs a
-    second for every five answers. The first test below keeps the real one."""
-
-    def __getattr__(self, name):
-        return getattr(json, name)
-
-    def dumps(self, payload, **kw):
-        return json.dumps(payload, ensure_ascii=False)
-
-
 @pytest.fixture
 def site(monkeypatch, request):
-    from config import store
-
-    if "proves_it" not in request.node.name:
-        monkeypatch.setattr(store, "json", QuickJson())
     site = Site()
+    if not any(name in request.node.name for name in ("proves_it", "size_it_says")):
+        # What may go wrong has nothing to do with how many shows there are:
+        # all films, events and dates, with a few shows each.
+        for _film, event in site.events.values():
+            few = Counter()
+            event["shows"] = [s for s in event["shows"] if not few.update([s[1]]) and few[s[1]] <= 3]
     monkeypatch.setattr(suite, "SUITE_NOW", site.at)
     provider = BookMyShowProvider(session=site, sleeper=lambda _s: None)
     _patch_provider(monkeypatch, provider)
@@ -112,7 +103,7 @@ def assert_all_is_stored(site):
             wanted = film["prices"].get(v["code"]) or [["GOLD", "200.00"]]
             assert {(c["name"], float(c["price"])) for c in v["categories"]} >= {(n, float(p)) for n, p in wanted if p}
         assert not entry.get("detail_incomplete") and not entry.get("pending_dates") and entry["resolved_at"]
-    assert total == SHOWS
+    assert total == sum(len(e["shows"]) for _f, e in site.events.values())
 
 
 # ── the whole city ────────────────────────────────────────────────────────
@@ -130,6 +121,7 @@ def test_one_run_syncs_every_film_of_the_city_and_proves_it(site, capsys):
     asked = [(e, d or first[e]) for e, d in site.asked]
     assert Counter(asked) == Counter(site.required()) and site.listings == 1
     assert_all_is_stored(site)
+    assert sum(len(rows_of(f)) for f in site.data["films"]) == SHOWS
     # The reconciliation, as printed and as recorded.
     for line in ("Eligible films 45 45", "Films attempted 45 45", "Films fully synced 45 45", "Films partially synced 0 0",
                  "Failed films 0 0", "Films not reached 0 0", "Event-and-date reads 183 183", "Missing required details 0 0",

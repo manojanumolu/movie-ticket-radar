@@ -105,7 +105,7 @@ def allu_dolby(interval: int) -> Monitor:
 
 def _save(monitor: Monitor, *, mirror: bool = False) -> None:
     """As the app saves: a deployment's store takes a new monitor no other way."""
-    state_mod.save_admitted(monitor, lambda _stored: None, mirror=mirror)
+    state_mod.upsert_monitor(monitor, mirror=mirror)
 
 
 def repository_rules() -> str:
@@ -313,13 +313,10 @@ def _patient(method, url, token, body):
 
 
 # ── admission (``monitor.admission``) with the account's own token ─────────
-def test_the_store_starts_nothing_undecided_and_writes_no_more_than_it_says(signed_in_admin):
+def test_the_store_writes_no_more_than_it_says(signed_in_admin):
     """Phase 9, with the account's own token and Firestore's own answers."""
     publish(repository_rules())
     monitor = allu_dolby(5)
-    with pytest.raises(state_mod.policy.MonitorNotAllowed):
-        state_mod.upsert_monitor(monitor, mirror=False)
-    assert stored(monitor.id) is None
     _save(monitor)
     before = stored(monitor.id)
     state_mod.record_first_check_problem(monitor.id, "no worker", mirror=False)
@@ -328,9 +325,12 @@ def test_the_store_starts_nothing_undecided_and_writes_no_more_than_it_says(sign
     assert {k: v for k, v in after.items() if k not in ("problem", "first_check_requested_at")} == {
         k: v for k, v in before.items() if k not in ("problem", "first_check_requested_at")}
     state_mod.stop_monitor(monitor.id, mirror=False)
-    with pytest.raises(state_mod.policy.MonitorNotAllowed):
-        state_mod.extend_monitor_by(monitor.id, 1, mirror=False)
     assert stored(monitor.id)["status"] == "STOPPED"
+    assert state_mod.change_interval(monitor.id, 10, seen=5, mirror=False) == "finished"
+    assert state_mod.extend_monitor_by(monitor.id, 1, mirror=False).outcome == "restarted"
+    assert stored(monitor.id)["status"] == "ACTIVE" and stored(monitor.id)["interval_minutes"] == 5
+    assert state_mod.change_interval(monitor.id, 10, seen=5, mirror=False) == "changed"
+    assert stored(monitor.id)["interval_minutes"] == 10
     # Gone and not ours are one answer to an account: 403. It is said as "missing", not as a failure.
     assert state_mod.extend_monitor_by("0123456789ab", 1, mirror=False).outcome == "missing"
     state_mod.record_first_check_problem("0123456789ab", "no worker", mirror=False)

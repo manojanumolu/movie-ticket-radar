@@ -186,7 +186,7 @@ def test_finished_monitors_come_ten_at_a_time(chromium, seeded):  # noqa: F811
 
 
 @pytest.mark.parametrize("width", [390, 1280])
-def test_another_interval_says_what_to_expect_before_anything_changes(chromium, seeded, width):  # noqa: F811
+def test_another_interval_is_chosen_then_confirmed(chromium, seeded, width):  # noqa: F811
     shots = os.environ.get("TR_BROWSER_SHOTS")
     context = chromium.new_context(viewport={"width": 1280, "height": 900}, device_scale_factor=2 if shots else 1)
     tab = context.new_page()
@@ -201,9 +201,9 @@ def test_another_interval_says_what_to_expect_before_anything_changes(chromium, 
     confirm = tab.locator(f".st-key-m_intok_{running} button")
     assert confirm.is_disabled()
     tab.locator(f".st-key-m_intsel_{running} label", has_text="30 min").click()
-    wait_for(tab, lambda t: t.get_by_text("What to expect:").count() == 1, 20, "what to expect")
+    wait_for(tab, lambda t: confirm.is_enabled(), 20, "the choice")
     settled(tab)
-    assert tab.get_by_text("not a guarantee").count() == 1 and confirm.is_enabled()
+    assert "every 30 minutes" in confirm.inner_text()
     problems = audit(tab, f"interval at {width}")
     if shots:
         tab.locator(f".st-key-trcard_int_{running}").screenshot(path=os.path.join(shots, f"interval-{width}.png"))
