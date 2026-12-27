@@ -29,7 +29,7 @@ class HttpSession(Protocol):
 
 class _Session(requests.Session):
     """One call, one request. A redirect is not followed: each step would be
-    a request nobody counted (``monitor.allowance``), perhaps to another
+    a request that never passed the gate, perhaps to another
     site. It is an answer that cannot be used, never "no tickets"."""
 
     def request(self, method, url, *args, **kwargs):
