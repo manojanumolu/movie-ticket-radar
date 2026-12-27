@@ -26,6 +26,16 @@ def test_the_tests_workflow_keeps_every_functional_job_and_audits_nothing():
     assert "pip-audit" not in TESTS
 
 
+def test_a_slow_runner_does_not_cut_the_suites_off():
+    """On 27 December 2026 a job was cancelled at 20 minutes with 81 % passed
+    and nothing failed: the same suite takes 10 to 20, depending on the
+    runner. A test that hangs is ended by its own limit, not by the job's."""
+    jobs = yaml.safe_load(TESTS)["jobs"]
+    for name in ("pytest", "candidate-pytest"):
+        assert jobs[name]["timeout-minutes"] >= 30, name
+        assert re.search(r"python -m pytest -q --timeout=300\b", jobs[name]["steps"][-1]["run"]), name
+
+
 def test_the_audit_covers_both_locks_and_cannot_be_green_with_an_open_advisory():
     flow = yaml.safe_load(AUDIT)
     assert set(flow["jobs"]) == {"worker-dependency-audit", "app-dependency-audit"}
