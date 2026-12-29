@@ -1,0 +1,71 @@
+"""Offline checks for the personal catalogue and hosted publication boundary."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+import personal_catalogue
+from tools import catalogue_publish
+
+
+def test_incomplete_catalogue_never_publishes(tmp_path, monkeypatch):
+    monkeypatch.setenv("TICKETRADAR_PUBLISH_ENABLED", "1")
+    monkeypatch.setenv("TICKETRADAR_PUBLISH_TOKEN", "test-only")
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(personal_catalogue.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(personal_catalogue.ratelimit, "require", lambda reason: None)
+    calls = []
+    monkeypatch.setattr(personal_catalogue, "sync_region", lambda *a, **kw: calls.append((a, kw)) or {"complete": False})
+    monkeypatch.setattr(personal_catalogue, "publish_current", lambda: pytest.fail("published incomplete data"))
+    assert personal_catalogue.main(["--authorized", "--publish"]) == 3
+    assert calls == [(("hyderabad", "bookmyshow"), {"mirror": False, "incremental": True})]
+
+
+def test_publication_requires_complete_city_and_both_json_files(tmp_path):
+    (tmp_path / "catalogue.json").write_text(json.dumps({"sync": {"hyderabad": {
+        "status": "PARTIAL", "outcome": "incomplete"}}}))
+    (tmp_path / "showtimes.json").write_text("{}")
+    with pytest.raises(ValueError, match="not complete"):
+        catalogue_publish.validated_pair(tmp_path)
+    (tmp_path / "catalogue.json").write_text(json.dumps({"sync": {"hyderabad": {
+        "status": "OK", "outcome": "complete"}}}))
+    assert set(catalogue_publish.validated_pair(tmp_path)) == set(catalogue_publish.FILES)
+    (tmp_path / "showtimes.json").write_text("invalid")
+    with pytest.raises(json.JSONDecodeError):
+        catalogue_publish.validated_pair(tmp_path)
+
+
+def test_publication_creates_one_data_only_commit():
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, method, url, json=None, timeout=None):
+            self.calls.append((method, url.rsplit("/", 1)[-1], json))
+            class Response:
+                content = b"{}"
+                def raise_for_status(self):
+                    pass
+                def json(self):
+                    return payload
+            if method == "GET" and "ref/heads" in url:
+                payload = {"object": {"sha": "old"}}
+            elif method == "GET":
+                payload = {"tree": {"sha": "oldtree"}}
+            elif "blobs" in url:
+                payload = {"sha": f"blob{len(self.calls)}"}
+            elif "trees" in url:
+                payload = {"sha": "newtree"}
+            elif "commits" in url:
+                payload = {"sha": "newcommit"}
+            else:
+                payload = {}
+            return Response()
+
+    session = Session()
+    assert catalogue_publish.publish_pair(session, {"catalogue.json": b"{}", "showtimes.json": b"{}"}) == "newcommit"
+    tree = next(data for method, _, data in session.calls if method == "POST" and "tree" in data)
+    assert [row["path"] for row in tree["tree"]] == ["data/catalogue.json", "data/showtimes.json"]
+    update = session.calls[-1]
+    assert update[0] == "PATCH" and update[2] == {"sha": "newcommit", "force": False}

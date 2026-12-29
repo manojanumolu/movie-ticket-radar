@@ -6,8 +6,9 @@ name: Catalogue sync
 # This is the backend half of the location-first flow. The Streamlit app never
 # calls BookMyShow to build its movie grid; it reads what this job committed.
 #
-# One run is one full sync: every film the city lists, every event of it, on
-# its first three dates on sale (monitor/catalogue.py, sync_region). It is a
+# One run reconciles every film the city lists and its first three dates on
+# sale, reusing valid event/date answers younger than six hours
+# (monitor/catalogue.py, sync_region). It is a
 # job of its own, on its own runner and in its own concurrency group: it
 # neither starts, waits for, nor slows the monitor, and needs none running.
 #
@@ -89,7 +90,7 @@ jobs:
             [ -n "$INPUT_CITY" ] && args+=(--city "$INPUT_CITY")
             [ "$INPUT_NO_DETAIL" = "true" ] && args+=(--no-detail)
           fi
-          python sync_catalogue.py "${args[@]}"
+          python sync_catalogue.py --incremental "${args[@]}"
 
       - name: Commit catalogue
         # Complete or not: what was read is kept. Probe runs change nothing,
