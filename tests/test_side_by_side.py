@@ -4,6 +4,7 @@ Offline: a local bare repository and a synthetic BookMyShow."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -82,6 +83,11 @@ def run_both(tmp_path: Path, origin: Path, **env) -> tuple[dict, dict]:
             drive, tail = os.path.splitdrive(python)
             if drive:
                 python = f"/{drive[0].lower()}{tail.replace(os.sep, '/')}"
+    bash = shutil.which("bash")
+    if os.name == "nt" and shutil.which("git"):
+        bundled = Path(shutil.which("git")).resolve().parent.parent / "bin" / "bash.exe"
+        if bundled.is_file():
+            bash = str(bundled)
     python_cmd = shlex.quote(python)
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "FIREBASE_", "GMAIL_", "TICKETRADAR_"))}
     clean |= {"GITHUB_REF_NAME": "main", "TICKETRADAR_LOCAL_JSON_STORE": "1", "PYTHONUNBUFFERED": "1",
@@ -95,10 +101,17 @@ def run_both(tmp_path: Path, origin: Path, **env) -> tuple[dict, dict]:
         child = f"{python_cmd} tests/side_by_side_child.py {shlex.quote(role)} {shlex.quote(str(shared))}"
         # As the job does: the commit step runs whatever the sync ended with.
         script = child if role == "monitor" else f"{child}; code=$?\n( set -e\n{commit}\n) || exit 99\nexit $code"
-        procs[role] = subprocess.Popen(["bash", "-c", script], cwd=checkout, text=True, stdout=subprocess.PIPE,
+        procs[role] = subprocess.Popen([bash or "bash", "-c", script], cwd=checkout, text=True, stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT,
                                        env=clean | {"TICKETRADAR_GATE_SPOOL": str(tmp_path / f"{role}.spool")})
-    out = {role: p.communicate(timeout=200)[0] for role, p in procs.items()}
+    # Drain both pipes while the two children wait for each other's markers.
+    # A full Windows pipe can otherwise stop a worker before its next marker.
+    # This scenario performs dozens of actual local commits and pushes. Git
+    # for Windows starts several processes per commit during the simulated hour.
+    limit = 900 if os.name == "nt" else 200
+    with ThreadPoolExecutor(max_workers=len(procs)) as pool:
+        pending = {role: pool.submit(proc.communicate, timeout=limit) for role, proc in procs.items()}
+        out = {role: task.result()[0] for role, task in pending.items()}
     return {role: p.returncode for role, p in procs.items()}, out
 
 
@@ -143,7 +156,7 @@ def test_a_refusal_met_by_the_sync_holds_the_monitor_and_nothing_is_lost(main_br
     assert 1 <= state["wait2"]["check_count"] < 25                                  # no request after the refusal
 
 
-# ── the workflows themselves ──────────────────────────────────────────────
+# â”€â”€ the workflows themselves â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 def test_the_two_workflows_have_nothing_in_common_but_the_repository():
     sync, monitor = workflow("catalogue-sync.yml"), workflow("bookmyshow-monitor.yml")
     assert sync["on"]["schedule"] == [{"cron": "0 1,7,13,19 * * *"}]
