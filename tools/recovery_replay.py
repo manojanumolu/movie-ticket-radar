@@ -8,6 +8,30 @@ import tempfile
 import zipfile
 
 
+def replay_intervals(at):
+    """Compare each historical due predicate on the same ideal one-minute clock."""
+    from datetime import timedelta
+    from statistics import median, quantiles
+    from monitor.state import MonitorState
+
+    for count in (1, 2, 3, 5):
+        intervals = (5, 2, 10, 5, 5)[:count]
+        watches = [MonitorState() for _ in intervals]
+        samples = [[] for _ in intervals]
+        for minute in range(50):
+            when = at + timedelta(minutes=minute)
+            for watch, interval, observations in zip(watches, intervals, samples):
+                if watch.is_due(interval, when):
+                    observations.append(minute)
+                    watch.last_check_at = when
+        for interval, observations in zip(intervals, samples):
+            assert observations == list(range(0, 50, interval)), observations
+        first = samples[0]
+        gaps = [b - a for a, b in zip(first, first[1:])]
+        assert (median(gaps), quantiles(gaps, n=100)[94], max(gaps)) == (5, 5, 5)
+        print("watches", count, "due", sum(map(len, samples)), "five-minute gaps", min(gaps), max(gaps))
+
+
 def child():
     import socket
     import time
@@ -40,6 +64,7 @@ def child():
                      for d in dates for v in ("ALUC", "SECOND")]
             return Snapshot(movie, [Venue(v, v) for v in ("ALUC", "SECOND")], shows, days)
 
+    replay_intervals(cat.now_ist())
     site = Fixture()
     cat.get_provider = lambda slug: site
     outcome = cat.sync_region("hyderabad", mirror=False, on_progress=lambda msg: None)

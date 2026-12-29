@@ -25,6 +25,20 @@ All tests used offline fixtures or demo emulators. No live email, BookMyShow or 
 
 Run counts overlap. The first full pass used a checkout during ongoing edits. Two local JSON files received test fixtures during that run. I saved the test-only diff locally, restored both from the unchanged starting tree, and checked data/ in the recovery, verification and candidate checkouts. The owner checkout was isolated throughout. An earlier overlapping broad attempt terminated on the test timeout and is excluded from the counts.
 
-The 126 skips comprise 60 opt-in browser checks, 64 emulator cases and two POSIX-specific cases. The emulator rerun used the candidate and included three extra recovery tests. The Windows run does not exercise POSIX time zone switching or the POSIX file lock. A recreated python 3.12 environment is available inside .recovery/RadarOffline. Invoke its Scripts/python.exe with -m for all tools.
+The 126 skips comprise 60 opt-in browser checks, 64 emulator cases and two POSIX-specific cases. The emulator rerun used the candidate and included three extra recovery tests. The Windows run skips POSIX time zone switching and the POSIX file lock. A relocated Python 3.12 environment is available inside .recovery/RadarOffline. Invoke its Scripts/python.exe with -m for all tools.
 
-The full pass preceded the final incremental expiry fix, the registry revert and test harness changes. The following focused runs supersede those individual results. The separate runs are not a second full run.
+The full pass preceded the final incremental expiry fix, the registry revert and test harness changes. Focused reruns for those changes are recorded below. The separate runs are not a second full run.
+
+## Release isolation
+
+Both original release guards read files from the Git commit. Replacing the two registry files in the old candidate checkout left its base revision pointing at the earlier commit. That focused check reported 23 passes and two guard failures. I regenerated the detached candidate from f2e3d2a5 with tools/materialize_worker_candidate.py at ../RadarOverlay. Its release isolation, single-pass monitor, recovery unit tests and expiry boundary passed 23 of 23 with exit 0. The existing Provider protocol and registered platforms are unchanged relative to main. The 300-second Windows workflow reruns timed out during real local Git work. The detailed results below use the longer harness allowance for these cases.
+
+Use the script tools/recovery_replay.py to repeat the cross-version comparison. The final run checked the original due logic as well as the city catalogue. Identical ideal tick times exercise the versions without creating provider traffic. The historical simulator uses trusted revisions from the clone and temporary local stores.
+
+## Deployment limits
+
+The live workflow status was inspected as a read-only snapshot on 29 December. No credentials, private mail recipients or monitor IDs were exported in this report. Local profile data and dashboard histories may be different today. A workflow can be disabled while a saved watch remains active, and the observed production watchdog specifically counted zero running watches at its most recent evaluation.
+
+The city fixture is a fixed synthetic release window. A city refresh calls the listing even when every film is cached. Never infer that those films remain unchanged without an independent listing refresh. For an imminent opening keep a separate active release watch. Monitoring cannot reconstruct a short sale during a blocking response, sleep or a gap between samples.
+
+On this Windows host, Git Bash is supplied by Git for Windows. The interpreter path contains spaces in some installations, so the tests ask cygpath to translate it before quotation. The local workflow tests use a synthetic origin and clone into separate temporary checkouts. The two simultaneous processes remain subject to the same refusal and Retry-After rules. Pulling and pushing current data in these tests only touches a temporary local repository.

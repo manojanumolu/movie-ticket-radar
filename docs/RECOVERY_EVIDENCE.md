@@ -54,6 +54,8 @@ Use Python 3.12 with ci/requirements-dev.lock. Run python tools/recovery_history
 | e0f7655 | 4/5 | 9 | 0 | PARTIAL |
 | 639e96b and recovered normal pass | 4/5 | 11 | 2 | PARTIAL |
 
+The replay also invokes each revision's actual MonitorState.is_due for 50 simulated minutes on identical one-minute ticks. The one, two, three and five watch workloads used the first N intervals in [5, 2, 10, 5, 5]. All nine trees produced 10, 35, 40 and 60 due decisions respectively. All five-minute simulated gaps were five minutes. This tests the due condition alone. The historical workflow, handover, external pacing and access restrictions determine when it can run.
+
 The historical replay compares catalogue behavior. It does not reproduce authenticated traffic, historical worker runtimes or provider capacity. The recovered worker measurements below use current fixtures and the real scheduler on a simulated clock.
 
 ## Results and remaining limits
