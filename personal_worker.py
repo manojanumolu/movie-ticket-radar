@@ -11,6 +11,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--authorized", action="store_true", help="confirm operator and provider approval")
     parser.add_argument("--minutes", type=int, default=60)
+    parser.add_argument("--control-id", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if not args.authorized or os.environ.get("GITHUB_ACTIONS") or not 1 <= args.minutes <= 1440:
         parser.error("Personal machine only. Requires --authorized and 1 to 1440 minutes.")
@@ -22,10 +23,16 @@ def main(argv=None):
                 ratelimit.require("personal worker")
             except SystemExit as held:
                 return held.code or 3
-            result = worker.run_loop(max_minutes=args.minutes, use_git=False, chain=False)
+            options = {}
+            if args.control_id:
+                from tools.personal_control import stop_requested
+                options["should_stop"] = lambda: stop_requested(args.control_id)
+            result = worker.run_loop(max_minutes=args.minutes, use_git=False, chain=False, **options)
             print(result.summary())
             if result.failed_ticks or result.stopped_reason in ("segment error", "store refused the worker"):
                 return 1
+            if result.stopped_reason == "local stop requested":
+                return 0
             if not result.checks:
                 print("No checks completed. No availability confirmed.")
                 return 3

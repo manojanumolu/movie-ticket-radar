@@ -65,3 +65,19 @@ def test_future_timestamp_does_not_mask_a_missing_read(at):
     assert refresh.unread_since(rec, film, at, at)
     assert refresh.coverage(rec, film, at)["recent"] == 0
     assert catalogue.is_stale({"resolved_at": stamp}, at=at)
+
+
+def test_preview_respects_stop_and_rejects_second_process(monkeypatch, tmp_path):
+    from tools import personal_control as c
+    monkeypatch.setattr(c, "CONTROL", tmp_path)
+    monkeypatch.setattr(c, "OWNER", tmp_path / "owner")
+    monkeypatch.setattr(c, "STOP", tmp_path / "stop")
+    with pytest.raises(SystemExit):
+        c.main(["start"])
+    c.OWNER.write_text("a")
+    assert not c.stop_requested("a") and c.stop_requested("b")
+    c.STOP.touch()
+    assert c.stop_requested("a")
+    c.OWNER.unlink()
+    assert c.main(["status"]) == 0
+    assert c.main(["stop"]) == 0
