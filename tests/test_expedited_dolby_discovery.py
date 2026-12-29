@@ -2462,3 +2462,25 @@ def test_brief_dolby_window_after_failed_read_and_worker_restart(monkeypatch, at
     fresh.dolby_on_sale = False
     tick(at + timedelta(minutes=15), sent)
     assert len(sent) == 1
+
+
+def test_archived_allu_event_is_not_a_dolby_opening(monkeypatch, at):
+    """Replay archived venue facts. Only the subsequent Dolby release is simulated."""
+    from tests.city import Site
+
+    city = Site()
+    film, edition = city.events["ET00526306"]
+    rows = [city._show(film, row) for row in edition["shows"] if row[0] == "ALUC"]
+    assert film["title"] == "Avengers: Doomsday" and len(rows) == 7
+    assert all(row["fmt"] == "Laser 4K Atmos" for row in rows)
+    monkeypatch.setitem(LIVE, "ET00526306", rows)
+    site = BookMyShow(monkeypatch)
+    event = watch(at)
+    event.movie = replace(event.movie, variants=(*event.movie.variants, ("ET00526306", edition["format"])))
+    upsert_monitor(event, mirror=False)
+    sent = []
+    tick(at, sent)
+    assert "ET00526306" in site.requests and not sent
+    site.publish_dolby()
+    tick(at + timedelta(minutes=5), sent)
+    assert [change.fmt for _, _, change in sent] == ["Dolby Cinema"]
