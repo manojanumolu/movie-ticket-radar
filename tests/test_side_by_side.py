@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 from datetime import timedelta
@@ -66,16 +68,31 @@ def run_both(tmp_path: Path, origin: Path, **env) -> tuple[dict, dict]:
     """Start both at once. ``({role: exit code}, {role: output})``."""
     shared = tmp_path / "shared"
     shared.mkdir()
+    python = sys.executable
+    if os.name == "nt":
+        git = shutil.which("git")
+        cygpath = shutil.which("cygpath")
+        if cygpath is None and git is not None:
+            candidate = Path(git).resolve().parent.parent / "usr" / "bin" / "cygpath.exe"
+            if candidate.is_file():
+                cygpath = str(candidate)
+        if cygpath is not None:
+            python = subprocess.check_output([cygpath, "-u", python], text=True).strip()
+        else:
+            drive, tail = os.path.splitdrive(python)
+            if drive:
+                python = f"/{drive[0].lower()}{tail.replace(os.sep, '/')}"
+    python_cmd = shlex.quote(python)
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "FIREBASE_", "GMAIL_", "TICKETRADAR_"))}
     clean |= {"GITHUB_REF_NAME": "main", "TICKETRADAR_LOCAL_JSON_STORE": "1", "PYTHONUNBUFFERED": "1",
               "TICKETRADAR_STATE_DIR": str(tmp_path / "markers"), **env}
     commit = next(s["run"] for s in workflow("catalogue-sync.yml")["jobs"]["sync"]["steps"] if s.get("name") == "Commit catalogue")
-    commit = commit.replace("python -c", f"{sys.executable} -c")
+    commit = commit.replace("python -c", f"{python_cmd} -c")
     procs = {}
     for role in ("sync", "monitor"):
         checkout = tmp_path / role
         _git(tmp_path, "clone", "-q", str(origin), str(checkout))
-        child = f"{sys.executable} tests/side_by_side_child.py {role} {shared}"
+        child = f"{python_cmd} tests/side_by_side_child.py {shlex.quote(role)} {shlex.quote(str(shared))}"
         # As the job does: the commit step runs whatever the sync ended with.
         script = child if role == "monitor" else f"{child}; code=$?\n( set -e\n{commit}\n) || exit 99\nexit $code"
         procs[role] = subprocess.Popen(["bash", "-c", script], cwd=checkout, text=True, stdout=subprocess.PIPE,
