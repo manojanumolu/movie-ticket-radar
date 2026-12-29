@@ -8,6 +8,7 @@ monitor state, credentials, or other local files.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -39,10 +40,34 @@ def validated_pair(data_dir: Path = DATA_DIR) -> dict[str, bytes]:
     return bodies
 
 
-def publish_pair(session, bodies: dict[str, bytes]) -> str:
+def _blob_sha(body: bytes) -> str:
+    return hashlib.sha1(f"blob {len(body)}\0".encode("ascii") + body).hexdigest()
+
+
+def remote_pair_shas(session) -> dict[str, str]:
+    return {name: _api(session, "GET", f"contents/data/{name}?ref={BRANCH}")["sha"]
+            for name in FILES}
+
+
+def require_remote_baseline(data_dir: Path = DATA_DIR) -> dict[str, str]:
+    """Refuse a stale local checkout before it makes any provider request."""
+    token = os.environ.get("TICKETRADAR_PUBLISH_TOKEN")
+    if not token:
+        raise RuntimeError("Catalogue publication requires TICKETRADAR_PUBLISH_TOKEN")
+    with _authorized_session(token) as session:
+        remote = remote_pair_shas(session)
+    local = {name: _blob_sha((data_dir / name).read_bytes()) for name in FILES}
+    if local != remote:
+        raise RuntimeError("Local catalogue differs from hosted main; reconcile the public pair first")
+    return remote
+
+
+def publish_pair(session, bodies: dict[str, bytes], *, expected_remote: dict[str, str]) -> str:
     """Create a data-only commit; reject a concurrent branch advance."""
     if set(bodies) != set(FILES):
         raise ValueError("Exactly the public catalogue pair is required")
+    if remote_pair_shas(session) != expected_remote:
+        raise RuntimeError("Hosted catalogue advanced during sync; publication refused")
     head = _api(session, "GET", f"git/ref/heads/{BRANCH}")["object"]["sha"]
     parent = _api(session, "GET", f"git/commits/{head}")
     blobs = {}
@@ -67,15 +92,20 @@ def publish_pair(session, bodies: dict[str, bytes]) -> str:
     return commit
 
 
-def publish_current(data_dir: Path = DATA_DIR) -> str:
+def _authorized_session(token: str):
+    session = requests.Session()
+    session.headers.update({"Authorization": f"Bearer {token}",
+                            "Accept": "application/vnd.github+json",
+                            "X-GitHub-Api-Version": "2022-11-28"})
+    return session
+
+
+def publish_current(*, expected_remote: dict[str, str], data_dir: Path = DATA_DIR) -> str:
     if os.environ.get("TICKETRADAR_PUBLISH_ENABLED") != "1":
         raise RuntimeError("Catalogue publication requires TICKETRADAR_PUBLISH_ENABLED=1")
     token = os.environ.get("TICKETRADAR_PUBLISH_TOKEN")
     if not token:
         raise RuntimeError("Catalogue publication requires TICKETRADAR_PUBLISH_TOKEN")
     bodies = validated_pair(data_dir)
-    with requests.Session() as session:
-        session.headers.update({"Authorization": f"Bearer {token}",
-                                "Accept": "application/vnd.github+json",
-                                "X-GitHub-Api-Version": "2022-11-28"})
-        return publish_pair(session, bodies)
+    with _authorized_session(token) as session:
+        return publish_pair(session, bodies, expected_remote=expected_remote)

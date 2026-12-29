@@ -14,6 +14,7 @@ def test_incomplete_catalogue_never_publishes(tmp_path, monkeypatch):
     monkeypatch.setenv("TICKETRADAR_PUBLISH_TOKEN", "test-only")
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setattr(personal_catalogue.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(personal_catalogue, "require_remote_baseline", lambda: {"catalogue.json": "a", "showtimes.json": "b"})
     monkeypatch.setattr(personal_catalogue.ratelimit, "require", lambda reason: None)
     calls = []
     monkeypatch.setattr(personal_catalogue, "sync_region", lambda *a, **kw: calls.append((a, kw)) or {"complete": False})
@@ -49,7 +50,9 @@ def test_publication_creates_one_data_only_commit():
                     pass
                 def json(self):
                     return payload
-            if method == "GET" and "ref/heads" in url:
+            if method == "GET" and "contents/data" in url:
+                payload = {"sha": "a" if "catalogue.json" in url else "b"}
+            elif method == "GET" and "ref/heads" in url:
                 payload = {"object": {"sha": "old"}}
             elif method == "GET":
                 payload = {"tree": {"sha": "oldtree"}}
@@ -64,8 +67,45 @@ def test_publication_creates_one_data_only_commit():
             return Response()
 
     session = Session()
-    assert catalogue_publish.publish_pair(session, {"catalogue.json": b"{}", "showtimes.json": b"{}"}) == "newcommit"
+    baseline = {"catalogue.json": "a", "showtimes.json": "b"}
+    assert catalogue_publish.publish_pair(session, {"catalogue.json": b"{}", "showtimes.json": b"{}"},
+                                          expected_remote=baseline) == "newcommit"
     tree = next(data for method, _, data in session.calls if method == "POST" and "tree" in data)
     assert [row["path"] for row in tree["tree"]] == ["data/catalogue.json", "data/showtimes.json"]
     update = session.calls[-1]
     assert update[0] == "PATCH" and update[2] == {"sha": "newcommit", "force": False}
+
+
+def test_remote_advance_refuses_publication_before_commit():
+    class Session:
+        def request(self, method, url, json=None, timeout=None):
+            class Response:
+                content = b"{}"
+                def raise_for_status(self):
+                    pass
+                def json(self):
+                    return {"sha": "changed"}
+            assert method == "GET" and "contents/data" in url
+            return Response()
+
+    with pytest.raises(RuntimeError, match="advanced during sync"):
+        catalogue_publish.publish_pair(Session(), {"catalogue.json": b"{}", "showtimes.json": b"{}"},
+                                       expected_remote={"catalogue.json": "old", "showtimes.json": "old"})
+
+
+def test_stale_local_pair_blocks_collection(tmp_path, monkeypatch):
+    for name in catalogue_publish.FILES:
+        (tmp_path / name).write_bytes(b"{}")
+    monkeypatch.setenv("TICKETRADAR_PUBLISH_TOKEN", "test-only")
+
+    class Session:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return False
+
+    monkeypatch.setattr(catalogue_publish, "_authorized_session", lambda token: Session())
+    monkeypatch.setattr(catalogue_publish, "remote_pair_shas", lambda session: {
+        "catalogue.json": "newer", "showtimes.json": "newer"})
+    with pytest.raises(RuntimeError, match="Local catalogue differs"):
+        catalogue_publish.require_remote_baseline(tmp_path)

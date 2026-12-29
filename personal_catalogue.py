@@ -11,7 +11,7 @@ from pathlib import Path
 from config.filelock import LockTimeout, locked
 from monitor import ratelimit
 from monitor.catalogue import sync_region
-from tools.catalogue_publish import publish_current
+from tools.catalogue_publish import publish_current, require_remote_baseline
 
 
 def main(argv=None):
@@ -27,6 +27,7 @@ def main(argv=None):
         parser.error("TICKETRADAR_PUBLISH_TOKEN required")
     try:
         with locked(Path.home() / ".ticket-radar-personal-catalogue", timeout=0.1):
+            baseline = require_remote_baseline()
             try:
                 ratelimit.require("personal catalogue")
             except SystemExit as held:
@@ -35,7 +36,7 @@ def main(argv=None):
             if not result.get("complete"):
                 print("Catalogue incomplete; hosted copy retained")
                 return 3
-            commit = publish_current()
+            commit = publish_current(expected_remote=baseline)
             print(f"Catalogue published at {commit}")
             return 0
     except LockTimeout:
