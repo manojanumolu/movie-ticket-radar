@@ -967,6 +967,10 @@ def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun
         say(f"::warning::BookMyShow's list names {report.listed} film(s), where {expected} were known, and leaves "
             f"out {report.unlisted} it still sells: it cannot be trusted to name them all")
     # Counted from what is stored now.
+    # Cached answers can cross the freshness boundary during a long pass.
+    # Report coverage at reconciliation, without extending any read's lifetime.
+    if incremental:
+        cutoff = at - refresh.TARGET + timedelta(microseconds=1)
     oldest = None
     report.cached = len(cached.intersection(films))
     report.needed = report.eligible - report.cached

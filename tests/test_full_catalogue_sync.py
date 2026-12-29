@@ -496,3 +496,20 @@ def test_incremental_reuses_only_recent_parts_and_exposes_counts(site, monkeypat
     advance(monkeypatch, 5)
     result = catalogue.sync_region("hyderabad", incremental=True)["report"]
     assert result.complete and result.cached == 0 and result.requests == READS
+
+
+def test_incremental_expires_cached_answers_while_a_pass_is_running(site, monkeypatch):
+    assert sync()["complete"]
+    again(site)
+    advance(monkeypatch, 5)
+
+    original = catalogue.refresh.unread_since
+
+    def cross_boundary(*args, **kw):
+        monkeypatch.setattr(catalogue.refresh, "unread_since", original)
+        advance(monkeypatch, 1)
+        return original(*args, **kw)
+
+    monkeypatch.setattr(catalogue.refresh, "unread_since", cross_boundary)
+    result = catalogue.sync_region("hyderabad", incremental=True)
+    assert result["report"].stale and not result["complete"]
