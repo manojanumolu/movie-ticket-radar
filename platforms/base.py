@@ -68,8 +68,6 @@ class Platform:
     name: str
     enabled: bool = False
     city: str = ""
-    # Interface capabilities only. Enablement and access permission are separate.
-    capabilities: tuple[str, ...] = ()
 
 
 class Provider(Protocol):

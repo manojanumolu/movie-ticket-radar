@@ -23,11 +23,9 @@ _PROVIDERS: dict[str, Provider] = {
 #: Shown on the platform selector; only ``enabled`` ones can be picked,
 #: offered in the wizard, or checked by the worker.
 PLATFORMS: list[Platform] = [
-    Platform("bookmyshow", "BookMyShow", enabled=True, city="Hyderabad",
-             capabilities=("city", "event_dates", "formats", "booking_url")),
+    Platform("bookmyshow", "BookMyShow", enabled=True, city="Hyderabad"),
     Platform("district", "District", enabled=False),
-    Platform("pvr_inox", "PVR INOX", enabled=False, city="Hyderabad",
-             capabilities=("city", "city_snapshots", "booking_url")),
+    Platform("pvr_inox", "PVR INOX", enabled=False, city="Hyderabad"),
     Platform("cinepolis", "Cinépolis", enabled=False),
 ]
 
