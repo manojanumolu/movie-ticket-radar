@@ -33,6 +33,10 @@ class Health:
     recent: int = 0         # read within the six hours that are the goal
     newest: datetime | None = None      # the latest read of anything
 
+    fresh_films: int = 0
+    partial_films: int = 0
+    stale_films: int = 0
+
     @property
     def current(self) -> int:
         return self.films - self.never - self.overdue
@@ -40,6 +44,7 @@ class Health:
 
 def measure(entries: list[dict[str, Any]], data: dict[str, Any], at: datetime) -> Health:
     films = never = overdue = parts = unread = expired = recent = 0
+    fresh = partial = stale = 0
     records = data.get("movies") or {}
     for entry in entries:
         films += 1
@@ -48,6 +53,9 @@ def measure(entries: list[dict[str, Any]], data: dict[str, Any], at: datetime) -
             known = refresh.coverage(refresh.adopt(records.get(movie.id), movie, entry, at), movie, at)
         except (AttributeError, KeyError, TypeError, ValueError):       # a damaged row is unknown, not a crash
             known = {"parts": 1, "unread": 1, "expired": 0, "recent": 0, "never": True, "overdue": True}
+        fresh += bool(known["parts"] and known["recent"] == known["parts"])
+        partial += 0 < known["recent"] < known["parts"]
+        stale += known["parts"] > known["recent"] + known["unread"]
         parts += known["parts"]
         unread += known["unread"]
         expired += known["expired"]
@@ -59,7 +67,8 @@ def measure(entries: list[dict[str, Any]], data: dict[str, Any], at: datetime) -
     ids = {catalogue.movie_from_entry(e).id for e in entries}
     reads = [parse_iso(p.get("read_at")) for i, r in records.items() if i in ids and isinstance(r, dict)
              for p in (r.get("parts") if isinstance(r.get("parts"), dict) else {}).values() if isinstance(p, dict)]
-    return Health(films, never, overdue, parts, unread, expired, recent, max((t for t in reads if t), default=None))
+    return Health(films, never, overdue, parts, unread, expired, recent, max((t for t in reads if t and t <= at), default=None),
+                  fresh, partial, stale)
 
 
 _held: tuple[Any, Any, Health] | None = None
@@ -166,3 +175,47 @@ def diagnostics(record: dict[str, Any], now: Health) -> list[tuple[str, str]]:
 
 
 __all__ = ["GOAL", "Health", "banner", "diagnostics", "goal_line", "health", "listings_age", "measure"]
+
+
+def monitor_line(monitor, state, at):
+    """Only persisted successes establish a check time. Attempts still determine the next due time."""
+    from config.timezone import fmt_datetime
+
+    success = state.last_success_at
+    last = fmt_datetime(success) if success and success <= at else "unconfirmed"
+    due = state.next_check_at(monitor.interval_minutes)
+    reason = ("provider blocked" if state.last_error_kind == "BLOCKED" else
+              "check failed" if state.consecutive_errors else
+              "no confirmed check" if last == "unconfirmed" else
+              "check overdue" if due and due < at else "waiting for next check")
+    expected = fmt_datetime(due) if due and due < monitor.monitor_until else (
+        "due now" if not due else "after monitor ends")
+    gap = f"{state.success_gap_minutes:g} min" if state.success_gap_minutes else "unmeasured"
+    mail = "delivery error" if state.last_email_error else "no delivery error recorded"
+    return (f"{monitor.movie.title} | {reason} | last success {last} | next due {expected} | "
+            f"requested {monitor.interval_minutes} min | last success gap {gap} | email {mail}")
+
+
+def collection_panel(view, monitors, states, at):
+    import streamlit as st
+    from config.timezone import fmt_datetime
+    from monitor.state import MonitorState
+
+    known = health(view, at)
+    record = view.sync
+    active = [m for m in monitors if m.is_running(at)]
+    def stamp(key):
+        value = record.get(key)
+        return fmt_datetime(value) if value and value <= at else "unconfirmed"
+
+    st.caption(f"IST | Last complete catalogue {stamp('completed_at')} | Last recorded attempt {stamp('at')}")
+    st.caption(f"All dates fresh {known.fresh_films}/{known.films} | Partly fresh {known.partial_films} | "
+               f"With stale data {known.stale_films} | Unread event dates {known.unread}")
+    if record.get("status") == catalogue.SyncStatus.BLOCKED:
+        st.warning("Last catalogue attempt blocked. A provider refusal requires owner review. "
+                   "Cached listings cannot confirm current availability.")
+    elif record.get("status") != catalogue.SyncStatus.OK or not known.films or known.fresh_films < known.films:
+        st.caption("Catalogue freshness incomplete. Missing listings cannot confirm sold-out shows.")
+    st.caption(f"Active monitors {len(active)} | Live provider and workflow status unknown")
+    for monitor in active:
+        st.text(monitor_line(monitor, states.get(monitor.id) or MonitorState(), at))

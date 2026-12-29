@@ -235,6 +235,7 @@ def test_a_refusal_stops_the_run_and_says_what_is_missing(site, status, name):
     site.answer = lambda e, d, nth: FakeResponse(status) if len(site.asked) == 22 else None
     result = sync()
     report = result["report"]
+    assert (report.answers, report.refusals, report.local_holds) == (21, 1, 0)
     assert len(site.asked) == 22                                          # not one request more, and no retry
     assert not result["complete"] and result["status"] is SyncStatus.PARTIAL and report.read == 21 and report.stopped
     assert report.synced + report.partial + report.failed + report.not_attempted == FILMS and report.not_attempted > 30
@@ -479,3 +480,19 @@ def test_c4_a_refused_pass_is_still_gone_on_with_after_a_failed_list(site, monke
     result = sync()
     assert result["complete"] and result["report"].resumed and len(site.asked) == READS - 99
     assert not record().get("open_pass") and not record().get("open_reason")
+
+
+def test_incremental_reuses_only_recent_parts_and_exposes_counts(site, monkeypatch):
+    result = catalogue.sync_region("hyderabad", incremental=True)["report"]
+    assert result.complete and result.refreshed == result.needed == FILMS
+    assert result.answers == result.requests == READS
+    assert result.oldest_read_at and not result.refusals
+    again(site)
+    advance(monkeypatch, 1)
+    result = catalogue.sync_region("hyderabad", incremental=True)["report"]
+    assert result.complete and result.cached == FILMS
+    assert result.needed == result.attempted == result.requests == result.refreshed == 0
+    assert not site.asked
+    advance(monkeypatch, 5)
+    result = catalogue.sync_region("hyderabad", incremental=True)["report"]
+    assert result.complete and result.cached == 0 and result.requests == READS

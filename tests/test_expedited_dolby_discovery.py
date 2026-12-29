@@ -2441,3 +2441,24 @@ def test_d3_the_new_dolby_event_is_checked_in_the_check_that_discovers_it(monkey
     listings, requests = bms.tick_counts()
     assert report.discovery.updated and DOLBY in requests       # discovered and read in one tick
     assert [minutes(at, w) for w, _, _ in sent] == [5]
+
+
+def test_brief_dolby_window_after_failed_read_and_worker_restart(monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    monitor = watch(at)
+    upsert_monitor(monitor, mirror=False)
+    sent = []
+    tick(at, sent)
+    assert not sent
+    from platforms.base import PlatformError
+    bms.listing_error = PlatformError("temporary outage")
+    tick(at + timedelta(minutes=5), sent)
+    assert not sent
+    # A new provider process reads the persisted monitor and event family.
+    fresh = BookMyShow(monkeypatch)
+    fresh.publish_dolby()
+    tick(at + timedelta(minutes=10), sent)
+    assert len(sent) == 1 and sent[0][2].fmt == "Dolby Cinema"
+    fresh.dolby_on_sale = False
+    tick(at + timedelta(minutes=15), sent)
+    assert len(sent) == 1
