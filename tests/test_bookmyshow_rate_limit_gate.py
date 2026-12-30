@@ -861,6 +861,7 @@ HTTP_SITES = {
     "tools/grant_admin.py": "not BookMyShow: Firebase Auth",
     "tools/refresh_disposable_list.py": "not BookMyShow: a public block list",
     "tools/dependency_fixes.py": "not BookMyShow: PyPI, from the credential-free dependency audit",
+    "tools/catalogue_publish.py": "not BookMyShow: the GitHub API, guarded by explicit personal publication opt-in",
     "worker_candidate/overlay/monitor/catalogue_refresh.py": "not BookMyShow: raw.githubusercontent.com",
 }
 _HTTP = ("requests.get", "requests.post", "requests.request", "requests.Session", "urlopen", "httpx",
