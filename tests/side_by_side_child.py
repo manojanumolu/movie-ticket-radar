@@ -51,6 +51,7 @@ def main() -> int:
     from monitor import checker, discovery, ratelimit, state
     from platforms.bookmyshow import BookMyShowProvider
     from tests.city import Site
+    from tests.conftest import as_pages
 
     state._JsonStore._worker_file = lambda _self, name: shared / f"worker_runtime.{name}.local.json"
     site, progress = Site(), Progress(shared)
@@ -70,7 +71,7 @@ def main() -> int:
     def sleep(seconds: float) -> None:
         now[0] += timedelta(seconds=seconds)
 
-    provider = BookMyShowProvider(session=site, sleeper=sleep)
+    provider = BookMyShowProvider(session=as_pages(site), sleeper=sleep)
     ratelimit.install().virtual_sleep = True
     refuse_at = int(os.environ.get("REFUSE_AT", "0"))
 

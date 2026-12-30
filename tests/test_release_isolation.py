@@ -128,6 +128,9 @@ ACCESS_SWITCH = ["monitor/dispatch.py", "platforms/access.py", "requirements.txt
 DRY_RUN_COUNTS = ["config/readonly.py"]
 #: What BookMyShow's answers mean: a refusal, a wait, no data.
 ANSWERS = ["platforms/answers.py"]
+#: Showtimes come from the booking page, whose categories carry no area
+#: numbers: a verified auditorium's are known by their exact names (31 Dec 2026).
+BOOKING_PAGE = ["config/seat_sections.py"]
 #: One answer for the watches of one tick.
 ANSWERS_SHARED = ["monitor/handoff.py"]
 #: What an answer is worth, what became of
@@ -156,7 +159,7 @@ def test_production_runtime_files_match_the_baseline():
                              + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD + TWO_MINUTE_INTERVAL
                              + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING
                              + CATALOGUE_RECOVERY + WORKER_WITHOUT_PAGE_PACKAGES
-                             + ACCESS_SWITCH + DRY_RUN_COUNTS + ANSWERS + ANSWERS_SHARED
+                             + ACCESS_SWITCH + DRY_RUN_COUNTS + ANSWERS + ANSWERS_SHARED + BOOKING_PAGE
                              + EVIDENCE + QUIET_TOOLS + TRUTHFUL_LOGIN + NODE_24_ACTIONS), changed
 
 

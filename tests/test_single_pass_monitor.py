@@ -242,6 +242,13 @@ RATE_LIMIT_METHODS = {"_answer", "_shut", "answers_for", "_unsettled", "read_kep
                       "_listing_browse_html", "_listing_explore_api"}
 
 
+#: The booking page (31 Dec 2026) is the third: it is what is read, and it
+#: carries the shows and their categories in new places. How a status, a
+#: category, a theatre and a date are read stays as it was.
+BOOKING_PAGE_METHODS = {"showtimes_in_page", "_shows_of", "_sheet_categories", "_numbered", "_theatre_list_problem",
+                        "_parse_showtimes", "resolve"}
+
+
 def test_the_bookmyshow_adapter_parses_exactly_as_the_baseline():
     """Beyond the authorised changes, nothing about the adapter differs."""
     import ast
@@ -268,9 +275,10 @@ def test_the_bookmyshow_adapter_parses_exactly_as_the_baseline():
                                                cwd=root, encoding="utf-8"))
     after = functions((root / "platforms" / "bookmyshow.py").read_text(encoding="utf-8"))
     differ = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
-    assert {name.split(".")[-1] for name in differ} <= RATE_LIMIT_METHODS, sorted(differ)
+    assert {name.split(".")[-1] for name in differ} <= RATE_LIMIT_METHODS | BOOKING_PAGE_METHODS, sorted(differ)
     for pinned in ("BookMyShowProvider._snapshot", "BookMyShowProvider._parse_shows",
-                   "BookMyShowProvider._movies_from_quickbook", "region_for", "validate_showtimes_payload"):
+                   "BookMyShowProvider._movies_from_quickbook", "region_for", "validate_showtimes_payload",
+                   "BookMyShowProvider._availability", "BookMyShowProvider._parse_dates", "parse_seat_categories"):
         assert pinned in after and before[pinned] == after[pinned], pinned
 
 

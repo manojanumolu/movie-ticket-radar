@@ -18,7 +18,7 @@ from monitor import failure_alerts
 from monitor.models import Availability
 from monitor.state import invalidate_cache, load_state, upsert_monitor
 from notifications.email import DeliveryUncertain, NotificationError
-from tests.conftest import FakeResponse
+from tests.conftest import FakeResponse, as_pages
 from tests.test_expedited_dolby_discovery import (  # noqa: F401 - fixtures are used by name
     ALLU_DOLBY,
     DOLBY,
@@ -67,8 +67,8 @@ class Refusing:
 @pytest.fixture
 def bms(monkeypatch):
     b = BookMyShow(monkeypatch)
-    b.refusing = Refusing(b.provider._session)
-    b.provider._session = b.refusing
+    b.refusing = Refusing(b.provider._session._inner)
+    b.provider._session = as_pages(b.refusing)
     return b
 
 

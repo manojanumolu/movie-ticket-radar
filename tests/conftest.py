@@ -817,6 +817,12 @@ class _PageSession:
         return _AsPage(answer, showtimes_page(listing, event, date, region))
 
 
+def as_pages(session):
+    """``session``, answering for booking pages. For a fake that a fixture
+    does not reach: one in another process, or put in place afterwards."""
+    return session if isinstance(session, _PageSession) else _PageSession(session)
+
+
 @pytest.fixture(autouse=True)
 def listings_come_in_pages(monkeypatch):
     from platforms.bookmyshow import BookMyShowProvider
@@ -825,6 +831,6 @@ def listings_come_in_pages(monkeypatch):
 
     def init(self, *args, **kwargs):
         made(self, *args, **kwargs)
-        self._session = _PageSession(self._session)
+        self._session = as_pages(self._session)
 
     monkeypatch.setattr(BookMyShowProvider, "__init__", init)

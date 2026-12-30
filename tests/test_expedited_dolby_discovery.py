@@ -55,6 +55,7 @@ from monitor.state import (
     upsert_monitor,
 )
 from platforms.base import PlatformBlocked
+from tests.conftest import as_pages  # noqa: E402
 from tests.conftest import FakeResponse, build_payload, build_quickbook
 from tests.test_isolation import matches
 
@@ -169,7 +170,7 @@ class BookMyShow:
                     200, listing(dolby=outer.dolby_published))})()
                 return BookMyShowProvider(session=session, sleeper=lambda _s: None).list_movies(region_slug)
 
-        self.provider = BookMyShowProvider(session=Session(), sleeper=lambda _s: None)
+        self.provider = BookMyShowProvider(session=as_pages(Session()), sleeper=lambda _s: None)
         monkeypatch.setattr(checker, "get_provider", lambda slug: self.provider)
         monkeypatch.setattr(discovery, "get_provider", lambda slug: Listing())
 
