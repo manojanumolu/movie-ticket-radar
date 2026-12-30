@@ -34,6 +34,13 @@ CITY_LIST_VERIFIED = False
 CITY_LIST_NOT_BY = ("quickbook", "explore-api")
 CITY_LIST_OFF = "the city's list of films is not asked for until its new reader is verified"
 
+#: May the scheduled catalogue sync ask BookMyShow at all? Not before one
+#: monitor has been seen to work with the new reader: a refusal met by the
+#: sync would stop that monitor too, and nobody could tell which of the two
+#: was refused. One film by its link (a person's own click) is not the sync.
+CATALOGUE_MAY_ASK = False
+CATALOGUE_WAITS = "the catalogue waits until one monitor has been verified with the new reader"
+
 
 def image_url(url: str) -> str:
     """``url`` when a page or mail may show this image, else "" (then a drawn

@@ -24,7 +24,9 @@ Those were added in December 2026 and removed on 27 December.
 BookMyShow refused the address of the city's list on 28 and 30 December, so it
 is not asked for (`CITY_LIST_VERIFIED` in `platforms/access.py`). Until then:
 
-- A run reads the booking pages of the films already known, the oldest first, 12
+- No run asks anything while `CATALOGUE_MAY_ASK` there is False: first one
+  monitor has to be seen working, and a refusal met by the sync would stop it.
+- Then a run reads the booking pages of the films already known, the oldest first, 12
   requests at most, and the next run goes on. It is never called complete, and
   its job ends red.
 - A film goes only when BookMyShow no longer has it, or when it was on sale and

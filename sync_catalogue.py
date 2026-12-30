@@ -122,6 +122,10 @@ def main(argv: list[str] | None = None) -> int:
 
         from platforms import access
 
+        if not args.add and not access.CATALOGUE_MAY_ASK:
+            print(f"::error::catalogue sync NOT run: {access.CATALOGUE_WAITS}. Nothing was asked, and the stored "
+                  "catalogue is unchanged")
+            return INCOMPLETE
         if args.no_detail and not access.CITY_LIST_VERIFIED:
             print(f"::error::nothing was read: {access.CITY_LIST_OFF}, and only that list was wanted")
             return INCOMPLETE

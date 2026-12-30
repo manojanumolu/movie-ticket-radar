@@ -131,6 +131,8 @@ ANSWERS = ["platforms/answers.py"]
 #: Showtimes come from the booking page, whose categories carry no area
 #: numbers: a verified auditorium's are known by their exact names (31 Dec 2026).
 BOOKING_PAGE = ["config/seat_sections.py"]
+#: The website names the code it runs (31 Dec 2026).
+REVISION = ["config/revision.py"]
 #: One answer for the watches of one tick.
 ANSWERS_SHARED = ["monitor/handoff.py"]
 #: What an answer is worth, what became of
@@ -159,7 +161,7 @@ def test_production_runtime_files_match_the_baseline():
                              + LOCAL_FILE_LOCKING + STALE_CHECK_STATUS + STALE_MODULE_RELOAD + TWO_MINUTE_INTERVAL
                              + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING
                              + CATALOGUE_RECOVERY + WORKER_WITHOUT_PAGE_PACKAGES
-                             + ACCESS_SWITCH + DRY_RUN_COUNTS + ANSWERS + ANSWERS_SHARED + BOOKING_PAGE
+                             + ACCESS_SWITCH + DRY_RUN_COUNTS + ANSWERS + ANSWERS_SHARED + BOOKING_PAGE + REVISION
                              + EVIDENCE + QUIET_TOOLS + TRUTHFUL_LOGIN + NODE_24_ACTIONS), changed
 
 
@@ -198,9 +200,10 @@ def test_only_test_ci_can_change_on_release():
     # dependency-audit.yml: the vulnerability audit, moved out of tests.yml; no secrets.
     # bms-diagnose.yml, resolve-movie.yml: jobs of their own that read the shared cooldown first.
     # grant-admin.yml, pvr-diagnose.yml, rules-audit.yml: the actions' versions only.
+    # mail-diagnostic.yml: one mail to the owner that says it is a test, by hand.
     assert changed == [".github/workflows/bms-diagnose.yml", ".github/workflows/bookmyshow-monitor.yml",
                        ".github/workflows/catalogue-sync.yml", ".github/workflows/dependency-audit.yml",
-                       ".github/workflows/grant-admin.yml",
+                       ".github/workflows/grant-admin.yml", ".github/workflows/mail-diagnostic.yml",
                        ".github/workflows/monitor-maintenance.yml", ".github/workflows/monitor-supervisor.yml",
                        ".github/workflows/monitor-watchdog.yml", ".github/workflows/pvr-diagnose.yml",
                        ".github/workflows/resolve-movie.yml", ".github/workflows/rules-audit.yml",

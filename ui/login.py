@@ -46,6 +46,7 @@ import streamlit as st
 
 from auth import disposable, firebase, google, session
 from auth.firebase import AuthError
+from config import revision
 from ui import assets_registry as art
 from ui import components as C
 from ui import crafts, radar, theme
@@ -562,7 +563,7 @@ __CRAFTS__
 # Markup
 # ──────────────────────────────────────────────────────────────────────────
 def _topbar() -> str:
-    return f"""<div class="tr-auth-top">
+    return f"""<div class="tr-auth-top" data-code="{revision.CODE}">
       <div class="tr-auth-lockup">
         <div class="mark">{C.TICKET_GLYPH.replace('stroke="#fff"', 'stroke="#FF5573"')}</div>
         <div><div class="name">Ticket<em>Radar</em></div><div class="sub">MOVIES • ALERTS • YOU FIRST</div></div>

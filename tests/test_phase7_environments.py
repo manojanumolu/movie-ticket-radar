@@ -97,11 +97,20 @@ def test_monitor_maintenance_is_manual_read_only_and_uses_only_the_worker_creden
     assert checkout["with"]["persist-credentials"] is False
 
 
+def test_the_mail_diagnostic_is_manual_changes_nothing_and_asks_for_a_word():
+    doc = load("mail-diagnostic.yml")
+    assert set(doc.get("on", doc.get(True))) == {"workflow_dispatch"} and doc["permissions"] == {"contents": "read"}
+    (job,) = doc["jobs"].values()
+    assert job["environment"] == "production" and "run_attempt == 1" in job["if"]
+    assert secrets_used(job) == {"FIREBASE_SERVICE_ACCOUNT", "FIREBASE_PROJECT_ID", "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD"}
+    assert set(doc.get("on", doc.get(True))["workflow_dispatch"]["inputs"]) == {"confirm"}     # no address
+
+
 @pytest.mark.parametrize("name", sorted(set(WORKFLOWS) - {"bookmyshow-monitor.yml", "grant-admin.yml",
                                                           "rules-audit.yml", "monitor-maintenance.yml",
                                                           "monitor-watchdog.yml", "catalogue-sync.yml",
                                                           "monitor-supervisor.yml", "resolve-movie.yml",
-                                                          "bms-diagnose.yml"}))
+                                                          "bms-diagnose.yml", "mail-diagnostic.yml"}))
 def test_no_other_workflow_touches_a_production_secret_or_environment(name):
     for job_name, job in load(name)["jobs"].items():
         expected = "monitor-dispatch" if (name, job_name) == ("monitor-worker-relay.yml", "invoke") else None

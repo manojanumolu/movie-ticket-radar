@@ -831,6 +831,7 @@ def the_city_list_is_asked_for(monkeypatch):
 
     monkeypatch.setattr(access, "CITY_LIST_VERIFIED", True)
     monkeypatch.setattr(access, "CITY_LIST_NOT_BY", ())
+    monkeypatch.setattr(access, "CATALOGUE_MAY_ASK", True)
 
 
 @pytest.fixture(autouse=True)

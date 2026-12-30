@@ -103,6 +103,7 @@ def lines(info: NextSync | None, now: datetime, held: str = "") -> list[tuple[st
     return [
         ("info", "No catalogue sync is expected: BookMyShow refused our requests, and none is sent until the owner "
                  "allows it.") if held == "BLOCKED" else
+        ("info", "No catalogue sync is expected: " + access.CATALOGUE_WAITS + ".") if not access.CATALOGUE_MAY_ASK else
         ("wait", f"Next full catalogue sync: {clock(info.at, now)}"),
         ("ok" if info.last_complete else "info",
          f"Last complete catalogue sync: {clock(info.last_complete, now)}" if info.last_complete

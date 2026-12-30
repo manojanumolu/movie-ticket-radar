@@ -1,0 +1,47 @@
+name: Mail diagnostic
+
+# By hand only. Sends the owner one mail that says it is a test, through the
+# code that sends ticket alerts (tools/mail_diagnostic.py). It only reads the
+# store, asks BookMyShow nothing, and takes no address: the recipient is the
+# administrator's own account. Without "SEND" it sends nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type SEND to send the one test mail. Anything else sends nothing."
+        type: string
+        default: ""
+
+concurrency:
+  group: mail-diagnostic
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  mail:
+    # Not on a re-run: a second mail takes a second decision.
+    if: ${{ github.run_attempt == 1 }}
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install --require-hashes -r ci/requirements-worker.lock
+      - name: Send the test mail
+        env:
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          TZ: Asia/Kolkata
+          CONFIRM: ${{ inputs.confirm }}
+        run: python tools/mail_diagnostic.py

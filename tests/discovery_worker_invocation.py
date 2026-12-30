@@ -63,6 +63,7 @@ def main() -> int:
 
     access.CITY_LIST_VERIFIED = True        # how the list is read stays tested (tests/test_city_list_off.py)
     access.CITY_LIST_NOT_BY = ()
+    access.CATALOGUE_MAY_ASK = True
     bms = BookMyShow(MonkeyPatch())
     if args.get("dolby"):
         bms.publish_dolby()

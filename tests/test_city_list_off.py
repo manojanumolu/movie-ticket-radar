@@ -42,6 +42,21 @@ def test_production_ships_with_it_off():
     assert set_in_source("CITY_LIST_NOT_BY") == [("quickbook", "explore-api")]
 
 
+@pytest.mark.parametrize("args", [[], ["--no-detail"], ["--probe"]])
+def test_until_a_monitor_is_verified_the_catalogue_asks_nothing(monkeypatch, provider_factory, capsys, args):
+    """...and what it stored stays. Only a film's link, given by hand, is read."""
+    assert set_in_source("CATALOGUE_MAY_ASK") == [False]
+    monkeypatch.setattr(access, "CATALOGUE_MAY_ASK", False)
+    provider = provider_factory([build_payload(SHOWS, title="New Film")])
+    _patch_provider(monkeypatch, provider)
+    monkeypatch.setattr(sync_catalogue, "get_provider", lambda _p: provider)
+    before = json.dumps(load_catalogue(), sort_keys=True)
+    assert sync_catalogue.main(args) == sync_catalogue.INCOMPLETE
+    assert provider.session.calls == [] and json.dumps(load_catalogue(), sort_keys=True) == before
+    assert "NOT run" in capsys.readouterr().out
+    assert sync_catalogue.main(["--add", LINK]) == 0 and len(provider.session.calls) == 1
+
+
 def test_no_request_is_sent_for_it(provider_factory):
     provider = provider_factory([])
     with pytest.raises(PlatformError, match="Nothing was asked"):
