@@ -285,7 +285,9 @@ def test_held_segment_capacity_counts(firestore_worker, monkeypatch, capsys):
         print(f"CAPACITY held ticks={result.ticks} reads={reads} writes={w.writes()} "
               f"gate_writes={w.gate_writes()} listing_fetches={sum(r.fetches for r in result.reports)}")
     assert result.failed_ticks == 0
-    assert (reads, w.writes(), w.gate_writes(), result.ticks) == (342, 1, 0, 100)
+    # Of these, 5 reads and 5 writes are the note on each monitor's record that
+    # it is held (checker._note_hold): once per monitor and hold, not per tick.
+    assert (reads, w.writes(), w.gate_writes(), result.ticks) == (347, 6, 0, 100)
     assert not session.calls
     assert sum(r.fetches for r in result.reports) == sum(len(r.checked) for r in result.reports) == 0
 
