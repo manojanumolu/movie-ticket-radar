@@ -94,13 +94,11 @@ def test_sold_out_when_every_category_is_full(provider_factory, listing_url):
     assert provider.resolve(listing_url).showtimes[0].availability is Availability.SOLD_OUT
 
 
-def test_region_headers_are_sent(provider_factory, listing_url):
+def test_the_page_of_the_asked_city_is_read(provider_factory, listing_url):
     provider = provider_factory([build_payload(ALLU_LIVE)])
     provider.resolve(listing_url)
-    headers = provider.session.calls[0]["headers"]
-    assert headers["x-region-code"] == "HYD"
-    assert headers["x-region-slug"] == "hyderabad"
-    assert provider.session.calls[0]["params"]["eventCode"] == "ET00478890"
+    call = provider.session.calls[0]
+    assert "/movies/hyderabad/" in call["url"] and "/buytickets/ET00478890" in call["url"]
 
 
 # ── Failure handling: the part that must never lie ───────────────────────

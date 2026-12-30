@@ -98,4 +98,15 @@ def not_data(resp: Any, text: str) -> str:
     return "a web page" if status == 200 and _is_page(text) else ""
 
 
-__all__ = ["REFUSED_STATUS", "asked_to_wait", "not_data", "refusal"]
+def not_the_page(resp: Any, text: str, about: str) -> str:
+    """What came where a booking page was asked for, or "" (such a page with
+    its data, or an error status). ``about`` names the page's event. A
+    redirect to another address of the same page is ordinary: that read
+    fails, and nothing more is concluded from it."""
+    status = getattr(resp, "status_code", None) or 0
+    if 300 <= status < 400:
+        return "" if about.lower() in _header(resp, "Location") else "a redirect"
+    return "a web page" if status == 200 and _is_page(text) and "__INITIAL_STATE__" not in text else ""
+
+
+__all__ = ["REFUSED_STATUS", "asked_to_wait", "not_data", "not_the_page", "refusal"]
