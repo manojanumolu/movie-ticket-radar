@@ -930,15 +930,15 @@ def test_15f_a_github_actions_job_without_the_worker_store_fails_closed(monkeypa
 # Preserved: successful reads, other errors, notifications
 # ══════════════════════════════════════════════════════════════════════════
 def test_a_successful_read_sends_the_same_requests_and_parses_the_same(provider_factory, clock):
-    from platforms.bookmyshow import API_URL, region_for
+    from platforms.bookmyshow import region_for
 
     payload = build_payload([], bookable_dates=("20261217",))
     provider = provider_factory([payload])
     snap = provider.fetch(movie(), ["20261217"])
     (call,) = provider.session.calls
     region = region_for("hyderabad")
-    assert call["url"] == API_URL
-    assert call["headers"] == provider._headers(region)
+    assert call["url"].startswith("https://in.bookmyshow.com/movies/hyderabad/")
+    assert call["url"].endswith("/buytickets/ET00439706/20261217")
     assert call["params"]["eventCode"] == "ET00439706" and call["params"]["dateCode"] == "20261217"
     direct = provider._snapshot(payload, provider._movie_ref(payload, {"event_code": "ET00439706",
                                 "region_slug": "hyderabad", "date_code": "20261217"}, region,

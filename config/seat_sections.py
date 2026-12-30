@@ -84,6 +84,26 @@ def parse_entry(entry: str) -> tuple[str, str, str] | None:
     return parts[0], parts[1], parts[2]
 
 
+def on_screen(venue_code: str, labels: tuple[str, ...]) -> tuple[Section, ...]:
+    """The verified sections of the screen a show's own labels name."""
+    return next((found for label in labels
+                 if (found := sections(venue_code, screen_for(venue_code, label)))), ())
+
+
+#: BookMyShow's exact name of each section, without a leading "3D ". The two
+#: Golds differ by the full stop alone, or share one name.
+_LISTED = {"platinum": ("PLATINUM",), "gold_1": ("GOLD",), "director_choice": ("DIRECTOR CHOICE",),
+           "gold_2": ("GOLD.",)}
+
+
+def listed_as(section: Section, name: str, times: int = 1) -> bool:
+    """Is ``name``, listed ``times`` times for one show, this section?"""
+    plain = " ".join((name or "").upper().split()).removeprefix("3D ")
+    if times == 2 and plain == "GOLD":
+        return section.slug in ("gold_1", "gold_2")
+    return plain in _LISTED.get(section.slug, ())
+
+
 def section_for_entry(entry: str) -> Section | None:
     parsed = parse_entry(entry)
     if parsed is None:

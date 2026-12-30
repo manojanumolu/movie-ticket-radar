@@ -2,19 +2,21 @@
 
 Mechanism
 ---------
-BookMyShow's web client renders showtimes from a JSON endpoint:
+A film's public booking page, one per event, city and date:
 
-    GET /api/movies-data/v4/showtimes-by-event/primary-dynamic
-        ?eventCode=ET00123456&dateCode=YYYYMMDD&regionCode=HYD&...
+    GET /movies/<city>/<title>/buytickets/ET00123456/YYYYMMDD
 
-with a set of ``x-region-*`` headers that tell it which city to answer for.
-The response is a widget tree; the parts we need are::
+It carries the showtimes it shows as data (``showtimes_in_page``), and is asked
+for under TicketRadar's own name, never as a browser.
+The data is a widget tree; the parts we need are::
 
     data.topStickyWidgets[]  type=horizontal-block-list   -> the date strip
     data.showtimeWidgets[]   type=groupList
       └ venueGroup
          └ venue-card        additionalData.venueName / venueCode
             └ showtimes[]    title = "07:30 PM", screenAttr = format
+              (or showtimesSections[].showtimes[], since December 2026,
+              with the categories on each show's sheet: ``_sheet_categories``)
                └ additionalData.categories[].availStatus
                    0 sold out · 1 almost full · 2 filling fast · 3 available
 
@@ -30,7 +32,7 @@ from an endpoint this module does not know. ``parse_seat_categories`` reads
 the categories onto each ``Showtime`` (from the same response — no second
 request) and nothing finer.
 
-This is an undocumented internal endpoint. It can change shape or start
+The page's data is not a published interface. It can change shape or start
 refusing us without notice, which is exactly why every parse step below is
 defensive and every failure raises :class:`PlatformError` rather than
 returning an empty listing. An empty listing means "no shows"; a raised error
@@ -47,6 +49,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
+from config import seat_sections
 from config.timezone import now_ist
 from platforms.http import REQUEST_ERRORS, USER_AGENT, build_session
 from monitor.models import (
@@ -64,7 +67,6 @@ from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound, Pla
 from platforms import answers
 from platforms.request_gate import NOT_DATA, PLATFORM as _GATED, WAIT_503, parse_retry_after, report_429, request_gate
 
-API_URL = "https://in.bookmyshow.com/api/movies-data/v4/showtimes-by-event/primary-dynamic"
 #: The error of a request BookMyShow answered with HTTP 429. One attempt: a
 #: 429 is never retried (``BookMyShowProvider._send``).
 RATE_LIMITED_TEXT = "BookMyShow rate-limited the request (HTTP 429 (rate limited))."
@@ -348,7 +350,72 @@ def _theatre_list_problem(widgets: list[Any]) -> str:
                 return "a theatre group holds no 'venue-card'"
             if any("showtimes" in c and not isinstance(c["showtimes"], list) for c in venue_cards):
                 return "a theatre's 'showtimes' is not a list"
+            if any("showtimesSections" in c and not (
+                    isinstance(c["showtimesSections"], list)
+                    and all(isinstance(s, dict) and isinstance(s.get("showtimes"), list)
+                            for s in c["showtimesSections"])) for c in venue_cards):
+                return "a theatre's 'showtimesSections' hold no list of shows"
+            if venue_cards and not any("showtimes" in c or "showtimesSections" in c for c in venue_cards):
+                return "no theatre carries a list of shows"
     return ""
+
+
+def _shows_of(card: dict[str, Any], event_code: str = ""):
+    """A theatre card's shows: its own ``showtimes``, or those of its
+    ``showtimesSections`` (how BookMyShow sends them since December 2026).
+    A section names the event it is for; another event's shows are not this
+    film in this language and format, so they are left out."""
+    yield from _dicts(card.get("showtimes"))
+    for section in _dicts(card.get("showtimesSections")):
+        about = section.get("additionalData")
+        named = _text(about.get("eventCode")) if isinstance(about, dict) else ""
+        if not (named and event_code and named != event_code):
+            yield from _dicts(section.get("showtimes"))
+
+
+#: What a show's sheet says about a category, as the ``availStatus`` that
+#: says the same. Anything else stays unknown.
+_SHEET_STATUS = {"SOLD OUT": "0", "ALMOST FULL": "1", "FILLING FAST": "2", "AVAILABLE": "3"}
+
+
+def _sheet_categories(show: dict[str, Any]) -> list[dict[str, Any]]:
+    """The seat categories on a show's details sheet, written as the entries
+    of ``additionalData.categories``. The sheet has names, prices and
+    statuses, and no area numbers."""
+    node: Any = show
+    for key in ("customGestureCTA", "additionalData", "bottomSheetData"):
+        node = node.get(key) if isinstance(node, dict) else None
+    out = []
+    for widget in _dicts(node.get("widgets") if isinstance(node, dict) else None):
+        said = widget.get("variableData")
+        if not isinstance(said, dict) or not _text(said.get("seatType")):
+            continue
+        out.append({
+            "priceDesc": _text(said.get("seatType")),
+            "curPrice": _text(said.get("seatCost")).lstrip("\u20b9").strip(),
+            "availStatus": _SHEET_STATUS.get(" ".join(_text(said.get("seatAvalibility")).upper().split()), ""),
+        })
+    return out
+
+
+def _numbered(show: Showtime) -> Showtime:
+    """The show with the area numbers of a verified auditorium
+    (``config.seat_sections``) on categories that came without one, by their
+    exact name. Several sections of one name are told apart only when they
+    all have the same status; otherwise they stay without a number."""
+    if not show.categories or any(c.area_code for c in show.categories):
+        return show
+    known = seat_sections.on_screen(show.venue_code, show.format_labels)
+    if not known:
+        return show
+    out = []
+    for cat in show.categories:
+        same = [c for c in show.categories if c.name == cat.name]
+        areas = [s.area_code for s in known if seat_sections.listed_as(s, cat.name, len(same))]
+        nth = next(i for i, c in enumerate(same) if c is cat)
+        sure = len(areas) == len(same) and len({c.availability for c in same}) == 1
+        out.append(replace(cat, area_code=areas[nth]) if sure else cat)
+    return replace(show, categories=tuple(out))
 
 
 def _unrecognised(problem: str, event_code: str, payload: Any, data: Any = None) -> None:
@@ -409,6 +476,35 @@ _ASSIGNED_JSON_RE = re.compile(
     r"(?:window\.__INITIAL_STATE__|window\.__PRELOADED_STATE__|window\.__DATA__)\s*=\s*(\{.*?\})\s*;?\s*</script>",
     re.DOTALL,
 )
+
+
+def showtimes_in_page(html: str, event_code: str, region_code: str) -> dict[str, Any]:
+    """The showtimes answer a booking page carries for this event and city.
+
+    BookMyShow's page holds, in ``window.__INITIAL_STATE__``, the answers it
+    was drawn from, each under its question
+    (``fetchPrimaryDynamic-<event>-…-<date>-<city>-``). Only a completed
+    answer to this question counts; anything else raises, and is never read
+    as "no shows"."""
+    for state in _embedded_json(html):
+        node: Any = state
+        for key in ("showtimesFunctionalApi", "queries"):
+            node = node.get(key) if isinstance(node, dict) else None
+        if not isinstance(node, dict):
+            continue
+        for name, query in node.items():
+            if not (name.startswith(f"fetchPrimaryDynamic-{event_code}-") and f"-{region_code}-" in name):
+                continue
+            if isinstance(query, dict) and query.get("status") == "fulfilled" and isinstance(query.get("data"), dict):
+                return query["data"]
+        raise PlatformError(f"BookMyShow's page has no showtimes answer for {event_code}. "
+                            "This is not a 'no shows' answer.")
+    raise PlatformError("BookMyShow's page carries no data TicketRadar recognises. "
+                        "This is not a 'no shows' answer — the page may have changed.")
+
+
+#: The part of a booking page's address that names its event.
+_BOOKING_PAGE_RE = re.compile(r"/buytickets/ET\w+")
 
 
 def _embedded_json(html: str):
@@ -651,7 +747,9 @@ class BookMyShowProvider:
             stop(WAIT_503)
             raise PlatformRateLimited("BookMyShow asked TicketRadar to wait (HTTP 503 with Retry-After).",
                                       at=gate.now())
-        if "json" in headers.get("Accept", "json") and (got := answers.not_data(resp, text)):
+        got = answers.not_data(resp, text) if "json" in headers.get("Accept", "json") else (
+            answers.not_the_page(resp, text, booking.group(0)) if (booking := _BOOKING_PAGE_RE.search(url)) else "")
+        if got:
             stop(f"{NOT_DATA} ({got})")
             raise PlatformError(f"BookMyShow answered with {got} instead of data (HTTP {status}). "
                                 "This is not a 'no tickets' answer.")
@@ -660,45 +758,36 @@ class BookMyShowProvider:
         gate.finished(_GATED)
         return resp
 
-    def _get(self, event_code: str, date_code: str, region: tuple[str, str, str, str, str]) -> dict[str, Any]:
-        """One API read, with bounded retries.
+    def _get(self, event_code: str, date_code: str, region: tuple[str, str, str, str, str],
+             page: str = "") -> dict[str, Any]:
+        """One read of a film's public booking page, with bounded retries.
+
+        The page (``page``, else the one without a title in its address) is
+        the kind BookMyShow lists in its sitemap and describes to automated
+        readers in ``llms.txt``. It carries the showtimes it shows
+        (:func:`showtimes_in_page`), so nothing else is asked for.
 
         Retries only what retrying can fix: timeouts, connection resets and
         5xx. A refusal, a 429 and a request to wait are never retried:
         :meth:`_send` raises at once.
         """
-        region_code, region_slug, lat, lon, geohash = region
-        headers = self._headers(region)
-        params = {
-            "eventCode": event_code,
-            "dateCode": date_code or "",
-            "isDesktop": "true",
-            "regionCode": region_code,
-            "xLocationShared": "false",
-            "memberId": "",
-            "lsId": "",
-            "subCode": "",
-            "lat": lat,
-            "lon": lon,
-        }
+        region_code, region_slug, *_ = region
+        headers = {"User-Agent": USER_AGENT, "Accept": "text/html", "Accept-Language": "en-IN,en;q=0.9"}
+        # Only the title comes from the stored link: the event is the one asked for.
+        titled = re.search(r"/movies/[^/]+/([a-z0-9-]+)/buytickets/", page or "", re.IGNORECASE)
+        url = self._listing_url(region_slug, event_code, titled.group(1) if titled else "")
+        if DATE_CODE_RE.match(date_code or ""):
+            url = f"{url}/{date_code}"
 
         last_error = "unknown error"
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
-                resp = self._send(API_URL, headers, params)
+                resp = self._send(url, headers, {})
             except REQUEST_ERRORS as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
             else:
                 if resp.status_code == 200:
-                    try:
-                        payload = resp.json()
-                    except ValueError:
-                        raise PlatformError(
-                            "BookMyShow replied with something that isn't JSON. "
-                            "The endpoint may have changed."
-                        ) from None
-                    if not isinstance(payload, dict):
-                        raise PlatformError("Unexpected response shape from BookMyShow.")
+                    payload = showtimes_in_page(resp.text or "", event_code, region_code)
                     # A 200 is only an answer once it looks like one.
                     validate_showtimes_payload(payload, event_code)
                     return payload
@@ -1016,19 +1105,20 @@ class BookMyShowProvider:
     def resolve(self, url: str) -> Snapshot:
         parsed = parse_listing_url(url)
         region = region_for(parsed["region_slug"])
-        payload = self._get(parsed["event_code"], parsed["date_code"], region)
+        payload = self._get(parsed["event_code"], parsed["date_code"], region, url)
         movie = self._movie_ref(payload, parsed, region, source_url=url.strip())
         return self._snapshot(payload, movie)
 
     #: The answers of the worker's present tick (``monitor.handoff.Tick``); None elsewhere.
     tick: Any = None
 
-    def _answer(self, event_code: str, date_code: str, region: tuple[str, str, str, str, str]) -> dict[str, Any]:
+    def _answer(self, event_code: str, date_code: str, region: tuple[str, str, str, str, str],
+                page: str = "") -> dict[str, Any]:
         """This tick's own answer to the same question, or BookMyShow's."""
         held = self.tick.get(region[1], event_code, date_code) if self.tick is not None else None
         if held is not None:
             return held
-        payload = self._get(event_code, date_code, region)
+        payload = self._get(event_code, date_code, region, page)
         if self.tick is not None:
             on_sale, closed = self._parse_dates(payload.get("data") or {})
             self.tick.put(region[1], event_code, date_code, payload,
@@ -1091,7 +1181,7 @@ class BookMyShowProvider:
             if idx:  # be a polite client when sweeping several dates
                 self._sleep(1.0)
             try:
-                payload = self._answer(movie.event_code, date_code, region)
+                payload = self._answer(movie.event_code, date_code, region, movie.source_url)
             except (PlatformRateLimited, PlatformBlocked) as exc:
                 if not named or getattr(exc, "refused", False):
                     raise            # held by the gate, or nothing answered yet: the read is the 429 or refusal
@@ -1155,7 +1245,7 @@ class BookMyShowProvider:
                     continue
                 self._sleep(1.0)
                 try:
-                    payload = self._answer(code, date_code, region)
+                    payload = self._answer(code, date_code, region, sibling.source_url)
                     snap = self._snapshot(payload, sibling, default_format=fallback)
                 except (PlatformRateLimited, PlatformBlocked) as exc:
                     if getattr(exc, "refused", False):
@@ -1263,7 +1353,7 @@ class BookMyShowProvider:
             if index:
                 self._sleep(1.0)  # the same politeness gap fetch() keeps between events
             try:
-                payload = self._get(code, date_code, region)
+                payload = self._get(code, date_code, region, ref.source_url)
             except PlatformRateLimited as exc:
                 if index == 0 or exc.refused:
                     raise        # nothing known, or the gate holds the rest
@@ -1500,9 +1590,11 @@ class BookMyShowProvider:
         # the sibling's label may have been stored before canonicalisation
         event_fmt = clean_format(default_format)
         out: list[Showtime] = []
-        for show in _dicts(card.get("showtimes")):
+        for show in _shows_of(card, movie.event_code):
             sa = show.get("additionalData")
             sa = sa if isinstance(sa, dict) else {}
+            if "categories" not in sa and (sheet := _sheet_categories(show)):
+                sa = {**sa, "categories": sheet}
 
             date_code = _text(sa.get("showDateCode")) or _text(sa.get("dateCode"))
             if not DATE_CODE_RE.match(date_code):
@@ -1514,7 +1606,7 @@ class BookMyShowProvider:
             fmt = clean_format(raw_fmt) or event_fmt
 
             out.append(
-                Showtime(
+                _numbered(Showtime(
                     venue_code=venue_code,
                     venue_name=venue_name,
                     session_id=_text(sa.get("sessionId")),
@@ -1527,7 +1619,7 @@ class BookMyShowProvider:
                     categories=parse_seat_categories(sa),
                     format_raw=raw_fmt,
                     event_format=event_fmt,
-                )
+                ))
             )
         return out
 
@@ -1582,7 +1674,6 @@ class BookMyShowProvider:
 
 
 __all__ = [
-    "API_URL",
     "AVAIL_STATUS",
     "BookMyShowProvider",
     "DayRead",

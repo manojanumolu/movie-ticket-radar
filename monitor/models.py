@@ -336,7 +336,8 @@ def category_matches(wanted: str, category: SeatCategory, show: Showtime | None 
       that theatre, that screen, that BookMyShow area, whatever the 2D or 3D
       name of the section. Needs the show, because an area number only means
       something inside one auditorium; with no show it matches nothing.
-    * ``area|name`` — a :attr:`SeatCategory.key`, matched exactly.
+    * ``area|name`` — a :attr:`SeatCategory.key`, matched exactly; by its
+      exact name when BookMyShow lists the category without a number.
     * a plain name — how watches were stored before keys — by name alone.
     """
     if wanted.startswith("@"):
@@ -346,7 +347,12 @@ def category_matches(wanted: str, category: SeatCategory, show: Showtime | None 
         venue, screen, area = parsed
         return show.venue_code == venue and category.area_code == area and _screen_matches(screen, show)
     if "|" in wanted:
-        return wanted == category.key
+        if category.area_code or category.code:
+            return wanted == category.key
+        # BookMyShow listed no number: the exact name, and only while every
+        # category of that name at this show has the same status.
+        twins = [c for c in show.categories if c.name == category.name] if show is not None else []
+        return wanted.partition("|")[2] == category.name and len({c.availability for c in twins}) <= 1
     return normalise_category(wanted) == normalise_category(category.name)
 
 

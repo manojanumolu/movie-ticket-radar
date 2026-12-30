@@ -12,6 +12,7 @@ Two rules drive everything here:
 from __future__ import annotations
 
 import json
+import re
 import os
 import sys
 from datetime import datetime, timedelta
@@ -762,3 +763,68 @@ def no_network_git(monkeypatch):
     cannot carry a weakened guard into the next one."""
     for name, value in GIT_GUARD.items():
         monkeypatch.setenv(name, value)
+
+
+# ── The page BookMyShow serves ───────────────────────────────────────────
+#
+# The adapter reads a film's booking page. The suite's fake sessions answer a
+# question (event, date, city) with a listing, which is what matters to most
+# tests; this puts the question back into words for them and delivers the
+# listing inside a page, as BookMyShow does. An answer that is not a listing
+# (an error, a block page, a page a test wrote itself) passes unchanged.
+
+_PAGE = re.compile(r"^https://in\.bookmyshow\.com/movies/([a-z-]+)/(?:[^/]+/)?buytickets/(ET\w+)(?:/(\d{8}))?$")
+
+
+def showtimes_page(payload: dict, event: str, date: str = "", region: str = "HYD") -> str:
+    question = f"fetchPrimaryDynamic-{event}---{date}-{region}-"
+    state = {"showtimesFunctionalApi": {"queries": {question: {"status": "fulfilled", "data": payload}}}}
+    return (f"<!doctype html><html><head><title>Showtimes</title></head><body>"
+            f"<script>window.__INITIAL_STATE__ = {json.dumps(state)}</script></body></html>")
+
+
+class _AsPage:
+    def __init__(self, answer, text: str):
+        self._answer, self.text = answer, text
+
+    def __getattr__(self, name):
+        return getattr(self._answer, name)
+
+
+class _PageSession:
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def get(self, url, headers=None, params=None, timeout=None, **kwargs):
+        from platforms.bookmyshow import region_for
+
+        asked = _PAGE.match(url)
+        if not asked:
+            return self._inner.get(url, headers=headers, params=params, timeout=timeout, **kwargs)
+        city, event, date = asked[1], asked[2], asked[3] or ""
+        region = region_for(city)[0]
+        answer = self._inner.get(url, headers=headers, timeout=timeout, **kwargs,
+                                 params={"eventCode": event, "dateCode": date, "regionCode": region})
+        try:
+            listing = answer.json() if getattr(answer, "status_code", None) == 200 else None
+        except Exception:  # noqa: BLE001 - not a listing
+            listing = None
+        if not isinstance(listing, dict) or not ({"data"} & set(listing)):
+            return answer
+        return _AsPage(answer, showtimes_page(listing, event, date, region))
+
+
+@pytest.fixture(autouse=True)
+def listings_come_in_pages(monkeypatch):
+    from platforms.bookmyshow import BookMyShowProvider
+
+    made = BookMyShowProvider.__init__
+
+    def init(self, *args, **kwargs):
+        made(self, *args, **kwargs)
+        self._session = _PageSession(self._session)
+
+    monkeypatch.setattr(BookMyShowProvider, "__init__", init)

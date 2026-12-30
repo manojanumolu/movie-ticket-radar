@@ -66,14 +66,16 @@ class _Session:
         self.sent = 0
 
     def get(self, url, headers=None, params=None, timeout=None):
-        from tests.conftest import FakeResponse, build_payload
+        from tests.conftest import _PAGE, FakeResponse, build_payload, showtimes_page
 
         self.sent += 1
         if self.status == 429:
             resp = FakeResponse(429)
             resp.headers = {"Retry-After": "600"}
             return resp
-        return FakeResponse(200, build_payload([]))
+        page = _PAGE.match(url)
+        return FakeResponse(200, build_payload([]) if page is None else None,
+                            text=showtimes_page(build_payload([]), page[2], page[3] or "") if page else "")
 
 
 def read_once(kind: str, where: str, owner: str, at_iso: str, status: int, barrier, results) -> None:
