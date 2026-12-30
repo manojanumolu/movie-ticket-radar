@@ -29,7 +29,7 @@ from typing import Callable
 from config import publiclog
 from config.timezone import fmt_date_code, fmt_datetime, fmt_time, now_ist, parse_iso
 from monitor.changes import Change, ChangeKind
-from monitor.models import Monitor, describe_date_codes
+from monitor.models import Availability, Monitor, describe_date_codes
 from monitor.policy import InvalidRecipient, normalise_recipient
 from platforms import access
 
@@ -481,6 +481,9 @@ def render_change(monitor: Monitor, change: Change) -> tuple[str, str, str]:
     date_label = " · ".join(fmt_date_code(d) for d in dates)
     times = change.new_time_labels if not live and change.new_time_labels else change.time_labels
 
+    #: Was it seen closed or sold out before? A first check that finds tickets
+    #: does not know since when they have been on sale.
+    opened = not change.earlier and change.previous not in (Availability.UNKNOWN, Availability.AVAILABLE)
     categories = ", ".join(change.categories)
     already = live and categories and change.already_open
     if change.historical:
@@ -510,9 +513,9 @@ def render_change(monitor: Monitor, change: Change) -> tuple[str, str, str]:
         else f"Seats in {categories} were already available when this watch started — this is where things "
         "stand now, not a new release. You'll be emailed again only if they sell out and come back."
         if already
-        else f"Seats in {categories} {'are' if change.earlier else 'just became'} bookable at the theatre, format and show you're watching."
+        else f"Seats in {categories} {'just became' if opened else 'are'} bookable at the theatre, format and show you're watching."
         if live and categories
-        else f"Booking {'is open' if change.earlier else 'just opened'} for the theatre and format you're watching."
+        else f"Booking {'just opened' if opened else 'is open'} for the theatre and format you're watching."
         if live
         else "A showtime that wasn't there on the last check has appeared."
     )

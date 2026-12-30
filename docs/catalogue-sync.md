@@ -19,6 +19,22 @@ workflow again. It neither starts, waits for, nor slows the monitor.
 There is no request budget, no rotation and no share kept for the monitors.
 Those were added in December 2026 and removed on 27 December.
 
+## While the list of films is not read (since 31 December 2026)
+
+BookMyShow refused the address of the city's list on 28 and 30 December, so it
+is not asked for (`CITY_LIST_VERIFIED` in `platforms/access.py`). Until then:
+
+- A run reads the booking pages of the films already known, the oldest first, 12
+  requests at most, and the next run goes on. It is never called complete, and
+  its job ends red.
+- A film goes only when BookMyShow no longer has it, or when it was on sale and
+  has no date left.
+- A new film is added by its link: Settings → "Add a film by its BookMyShow
+  link", or this workflow's `link` field. That is one request. A new version of a
+  known film in the same language joins that film.
+- `probe` asks the public page "movies in Hyderabad" once and reports. A refusal
+  stops the monitors too.
+
 ## How a run goes
 
 1. **The list of films.** If it cannot be read, or is empty, the run fails and

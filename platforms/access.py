@@ -25,8 +25,13 @@ RESUME_REFUSALS_UNTIL = ""
 #: refused TicketRadar on 30 December 2026, and no other way of reading it is
 #: verified. So neither the catalogue sync nor a monitor's look for new
 #: versions sends a request, and a refusal there cannot stop the monitors'
-#: own checks, which read each film's booking page.
+#: own checks, which read each film's booking page. Meanwhile the sync reads
+#: the booking pages of the films it knows, and a new film is added by its link.
 CITY_LIST_VERIFIED = False
+#: The ways of reading it that are not used, whatever is set above: the
+#: address that refused, and another internal one like it. What is left is the
+#: public page "movies in <city>".
+CITY_LIST_NOT_BY = ("quickbook", "explore-api")
 CITY_LIST_OFF = "the city's list of films is not asked for until its new reader is verified"
 
 

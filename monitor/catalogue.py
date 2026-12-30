@@ -20,6 +20,7 @@ catalogue untouched rather than replacing it with an empty one.
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
@@ -38,7 +39,7 @@ from monitor.models import (
     dedupe,
     merge_categories,
 )
-from platforms import get_provider, is_enabled
+from platforms import access, get_provider, is_enabled
 from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound
 
 #: Politeness gaps, in seconds: between two films, and between two requests for
@@ -62,6 +63,11 @@ UNLISTED_FEW, UNLISTED_SHARE = 2, .1
 #: So is a list with fewer than this share of the films the city had, as last
 #: counted by a sync whose list was not short, for this long.
 SHORT_SHARE, EXPECTED_FOR = .5, timedelta(days=7)
+#: Requests of one run while the city's list of films is not read
+#: (``platforms.access``). The films known are then refreshed a few at a time,
+#: the oldest first: runs of 20 and more close requests were refused in
+#: December 2026, and a refusal would stop the monitors too.
+KNOWN_FILMS_REQUESTS = 12
 #: The most incomplete films named in the sync record.
 MAX_NAMED = 80
 
@@ -570,12 +576,14 @@ class SyncReport:
     listed: int = 0              # films in BookMyShow's list
     unlisted: int = 0            # films it left out that it still sells (they are among the eligible)
     list_short: bool = False     # ...so many that the list cannot be trusted to name every film
+    list_off: bool = False       # the list was not asked for: only films already known were read
     incomplete: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
         return (self.synced == self.eligible and self.read == self.required
-                and not self.stopped and not self.unsaved and not self.list_short and self.eligible > 0)
+                and not self.stopped and not self.unsaved and not self.list_short and not self.list_off
+                and self.eligible > 0)
 
     @property
     def percent(self) -> int:
@@ -660,8 +668,10 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     if type(expected) is not int or counted is None or now_ist() - counted > EXPECTED_FOR:
         expected, counted = len(list_entries(region_slug, platform)), now_ist()
 
+    known_only = platform == "bookmyshow" and detail and not access.CITY_LIST_VERIFIED
     try:
-        movies = provider.list_movies(region_slug)
+        movies = ([movie_from_entry(e) for e in list_entries(region_slug, platform)] if known_only
+                  else provider.list_movies(region_slug))
     except PlatformBlocked as exc:
         say(f"blocked: {exc}")
         return ended(SyncStatus.BLOCKED, str(exc))
@@ -679,9 +689,13 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     if not movies:
         # A city always has something on. An empty list is a fault somewhere,
         # never a finished sync, whatever is stored.
+        if known_only:
+            say("no film is known, and the list of films is not asked for")
+            return ended(SyncStatus.ERROR, f"No film is stored for this city, and {access.CITY_LIST_OFF}.")
         say("failed: the city listing came back empty")
         return ended(SyncStatus.ERROR, "BookMyShow's list of films came back empty, so nothing was synced.")
-    say(f"{len(movies)} movie(s) listed in {region_slug}")
+    say(f"{len(movies)} movie(s) {'known' if known_only else 'listed'} in {region_slug}"
+        + (f"; {access.CITY_LIST_OFF}" if known_only else ""))
 
     unlisted = [] if platform != "bookmyshow" else _unlisted(movies, region_slug, platform, now_ist())
     if unlisted and detail:
@@ -706,9 +720,10 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         say(f"full sync: every event of {len(entries)} film(s) on up to {DATE_SWEEP} dates"
             + (f"; going on with the pass of {to_iso(begun)[:16]}" if resumed else ""))
         report = _sync_films(provider, region_slug, entries, begun, resumed, mirror=mirror, platform=platform, say=say,
-                             unlisted={movie_from_entry(e).id for e in unlisted}, expected=expected)
+                             unlisted={movie_from_entry(e).id for e in unlisted}, expected=expected,
+                             known_only=known_only)
         entries = list_entries(region_slug, platform)
-        if not report.list_short:
+        if not report.list_short and not known_only:
             expected, counted = report.eligible, now_ist()
 
     status = SyncStatus.OK if report.complete else SyncStatus.PARTIAL
@@ -718,6 +733,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         f"{left} movie(s) are not complete; what was known about them is kept." if left else "",
         f"It stopped early: {report.stopped}." if report.stopped else "",
         f"Not everything read could be written: {report.unsaved}." if report.unsaved else "",
+        "New films are not found by themselves for now; one can be added by its link in Settings." if known_only else "",
         f"BookMyShow's list of films is too short to be all of them: it names {report.listed}, where {expected} were "
         f"known, and leaves out {report.unlisted} still on sale." if report.list_short else "") if part)
     # Cut short: the next run goes on with this pass. Else the pass is over.
@@ -827,9 +843,11 @@ def _records(region_slug: str, rows: dict[str, dict[str, Any]], films: dict[str,
 
 def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun: datetime, resumed: bool, *,
                 mirror: bool, platform: str, say: Callable[[str], None], unlisted: set[str] = frozenset(),
-                expected: int = 0) -> SyncReport:
+                expected: int = 0, known_only: bool = False) -> SyncReport:
     """Read every event of every film on every date it covers. ``unlisted``:
-    films the list left out (:func:`_unlisted`), read after the others."""
+    films the list left out (:func:`_unlisted`), read after the others.
+    ``known_only``: there was no list. A few films are read at each run, the
+    oldest first, and only BookMyShow's own answer takes one off."""
     from explorer import snapshot as explorer_snapshot
     from monitor import ratelimit
 
@@ -837,6 +855,10 @@ def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun
     data = explorer_snapshot.load()
     rows = {movie_from_entry(e).id: _sound_row(e) for e in entries}
     films = {movie_id: movie_from_entry(e) for movie_id, e in rows.items()}
+    report.list_off = known_only
+    #: Films that were on sale once: without a date from today on they have ended.
+    #: One that never was (added by its link before its release) is waited for.
+    were_on_sale = {i for i, e in rows.items() if known_only and e.get("bookable_dates")}
     records = _records(region_slug, rows, films, data, now_ist(), say)
     #: (film, event, date) -> (kind, text): why it did not answer
     why: dict[tuple[str, str, str], tuple[str, str]] = {}
@@ -868,6 +890,8 @@ def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun
     def read(movie_id: str, part: refresh.Part) -> bool:
         """One request, stored at once. False: it did not answer. Raises
         :class:`_Stop` when BookMyShow refuses."""
+        if known_only and report.requests >= KNOWN_FILMS_REQUESTS:
+            raise _Stop(f"this run's {KNOWN_FILMS_REQUESTS} requests are used, the next run goes on")
         movie, rec = films[movie_id], records[movie_id]
         label = dict(movie.variants).get(part.event, "")
         name, key = f"{movie.title or movie_id} · {label or 'main event'} · {part.date or 'first date'}", (
@@ -887,7 +911,7 @@ def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun
             gone = part.event != movie.event_code and refresh.not_found(rec, part, now_ist())
             if part.event == movie.event_code:
                 refresh.failed(rec, part, now_ist())
-                if movie_id in unlisted:
+                if movie_id in unlisted or movie_id in were_on_sale:
                     taken_off.add(movie_id)
                     say(f"  {name}: not in the list, and BookMyShow no longer has it")
                     return True
@@ -968,16 +992,16 @@ def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun
 
     # A film left out of the list and sold on no date from today on has ended.
     at = now_ist()
-    taken_off |= {i for i in unlisted if not left(i) and not refresh.window(records[i], films[i], at)}
+    taken_off |= {i for i in {*unlisted, *were_on_sale} if not left(i) and not refresh.window(records[i], films[i], at)}
     for movie_id in taken_off:
         records[movie_id]["delisted_at"] = to_iso(at)         # its shows are kept a day, as for any film taken off
         del rows[movie_id], films[movie_id]
     if taken_off:
         save()
     report.eligible = len(films)
-    report.unlisted = len(unlisted - taken_off)
+    report.unlisted = len(set(unlisted) - taken_off)
     report.listed = report.eligible - report.unlisted
-    report.list_short = (report.unlisted > max(UNLISTED_FEW, report.eligible * UNLISTED_SHARE)
+    report.list_short = not known_only and (report.unlisted > max(UNLISTED_FEW, report.eligible * UNLISTED_SHARE)
                          or report.listed < expected * SHORT_SHARE)
     if report.list_short:
         say(f"::warning::BookMyShow's list names {report.listed} film(s), where {expected} were known, and leaves "
@@ -1080,6 +1104,58 @@ def resolve_url(url: str, platform: str = "bookmyshow", *, mirror: bool = True) 
     return store_snapshot(snapshot, mirror=mirror)
 
 
+def add_by_link(link: str, *, mirror: bool = False) -> dict[str, Any]:
+    """Take one film into the catalogue from its BookMyShow link: one request,
+    for its booking page. While the list of films is not read this is how a
+    new film gets there.
+
+    A version of a film that is known in the same language (a new "Dolby
+    Cinema 3D") joins that film, so its watches read it too. Raises
+    :class:`PlatformError` when the link is none, or the page has no title."""
+    provider, parsed = get_provider("bookmyshow"), link_parts(link)
+    code, region = parsed["event_code"], parsed["region_slug"]
+    rows = list_entries(region)
+    owner = next((e for e in rows if code in (movie_from_entry(e).event_code, *movie_from_entry(e).variant_codes)), None)
+    if owner is not None:
+        return owner                                              # known: the sync and the watches read it
+    snapshot = provider.resolve(parsed["url"])
+    movie = snapshot.movie
+    if not movie.title or movie.title == code:
+        raise PlatformError("BookMyShow's page does not name the film, so it was not added.")
+    # "Telugu • 2D • …": only the language is the film's.
+    movie = replace(movie, language=movie.language.partition("•")[0].partition(" · ")[0].strip(), source_url=parsed["url"])
+    same = (movie.title.casefold(), movie.language.casefold())
+    family = next((e for e in rows if movie.language and same == (
+        movie_from_entry(e).title.casefold(), movie_from_entry(e).language.casefold())), None)
+    if family is None:
+        return store_snapshot(replace(snapshot, movie=movie), mirror=mirror)
+    known = movie_from_entry(family)
+    row = {**family, "movie": asdict(replace(known, variants=(*known.variants, (code, "")))), "detail_stale": True}
+    _upsert([row if e is family else e for e in rows], region_slug=region, mirror=mirror)
+    return row
+
+
+def link_parts(link: str) -> dict[str, str]:
+    """``event_code``, ``region_slug`` and the plain ``url`` of a film's
+    BookMyShow link (or bare ET code), without a date or anything else that
+    was in it. Raises :class:`PlatformError` for any other text."""
+    from config.locations import enabled_locations
+    from platforms.bookmyshow import EVENT_CODE_RE, SITE, is_bookmyshow_url, parse_listing_url
+
+    text = (link or "").strip()
+    if len(text) > 300 or not (EVENT_CODE_RE.match(text) or is_bookmyshow_url(text)):
+        raise PlatformError("That is not a BookMyShow film link. Open the film on in.bookmyshow.com and copy its address.")
+    parsed = parse_listing_url(text)
+    city = re.search(r"/movies/([a-z0-9-]+)/", text.lower())
+    region = city.group(1) if city else parsed["region_slug"]
+    if region not in {c.slug for c in enabled_locations()}:
+        raise PlatformError("That link is for a city TicketRadar does not cover.")
+    title = re.search(r"/movies/[^/]+/([a-z0-9-]+)/(?:buytickets/)?ET\d", text, re.IGNORECASE)
+    slug = f"/{title.group(1).lower()}" if title and title.group(1).lower() != "buytickets" else ""
+    return {"event_code": parsed["event_code"], "region_slug": region,
+            "url": f"{SITE}/movies/{region}{slug}/buytickets/{parsed['event_code']}"}
+
+
 def refresh_entry(movie_id: str, *, mirror: bool = True) -> dict[str, Any]:
     """Re-read one movie's theatres and formats."""
     entry = find_entry(movie_id)
@@ -1110,8 +1186,8 @@ def ensure_detail(movie_id: str, *, mirror: bool = True) -> tuple[dict[str, Any]
 
 
 __all__ = [
-    "DATE_SWEEP", "DETAIL_OVERDUE", "DETAIL_TTL", "SyncReport", "SyncStatus", "ensure_detail", "entry_from_movie",
-    "entry_from_snapshot", "find_entry", "is_detailed", "is_stale", "list_entries", "listings_from_entry",
+    "DATE_SWEEP", "DETAIL_OVERDUE", "DETAIL_TTL", "SyncReport", "SyncStatus", "add_by_link", "ensure_detail", "entry_from_movie",
+    "entry_from_snapshot", "find_entry", "is_detailed", "is_stale", "link_parts", "list_entries", "listings_from_entry",
     "listings_from_showtimes", "merge_snapshots", "movie_from_entry", "platform_of", "rate_limited", "read_detail",
     "refresh_entry", "remove_entry", "resolve_url", "sale_dates_for_catalogue", "search_entries", "siblings_changed",
     "snapshot_rate_limited", "store_snapshot", "sync_region", "sync_state", "venues_from_entry",

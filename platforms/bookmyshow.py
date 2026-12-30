@@ -47,7 +47,7 @@ import re
 import time
 from dataclasses import dataclass, replace
 from typing import Any, Iterable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from config import seat_sections
 from config.timezone import now_ist
@@ -472,35 +472,139 @@ _EMBEDDED_JSON_RE = re.compile(
     r"type=[\"']application/json[\"'])[^>]*>(.*?)</script>",
     re.DOTALL | re.IGNORECASE,
 )
-_ASSIGNED_JSON_RE = re.compile(
-    r"(?:window\.__INITIAL_STATE__|window\.__PRELOADED_STATE__|window\.__DATA__)\s*=\s*(\{.*?\})\s*;?\s*</script>",
-    re.DOTALL,
-)
+#: ...and where a script assigns it. What follows the object on the same line
+#: (another statement, a semicolon) does not matter: the object ends itself.
+_ASSIGNED_JSON_RE = re.compile(r"window\.(?:__INITIAL_STATE__|__PRELOADED_STATE__|__DATA__)\s*=\s*(?=\{)")
 
 
-def showtimes_in_page(html: str, event_code: str, region_code: str) -> dict[str, Any]:
-    """The showtimes answer a booking page carries for this event and city.
+def showtimes_in_page(html: str, event_code: str, region_code: str, date_code: str = "") -> dict[str, Any]:
+    """The showtimes answer a booking page carries for this event, city and date.
 
     BookMyShow's page holds, in ``window.__INITIAL_STATE__``, the answers it
     was drawn from, each under its question
-    (``fetchPrimaryDynamic-<event>-…-<date>-<city>-``). Only a completed
-    answer to this question counts; anything else raises, and is never read
-    as "no shows"."""
+    (``fetchPrimaryDynamic-<event>-…-<date>-<city>-``). There may be several,
+    for other dates among them, in any order. Only a completed answer to this
+    very question counts (:func:`_answer_for`); anything else raises, and is
+    never read as "no shows"."""
     for state in _embedded_json(html):
         node: Any = state
         for key in ("showtimesFunctionalApi", "queries"):
             node = node.get(key) if isinstance(node, dict) else None
         if not isinstance(node, dict):
             continue
+        answers: list[tuple[str, dict[str, Any]]] = []
         for name, query in node.items():
             if not (name.startswith(f"fetchPrimaryDynamic-{event_code}-") and f"-{region_code}-" in name):
                 continue
             if isinstance(query, dict) and query.get("status") == "fulfilled" and isinstance(query.get("data"), dict):
-                return query["data"]
-        raise PlatformError(f"BookMyShow's page has no showtimes answer for {event_code}. "
-                            "This is not a 'no shows' answer.")
+                day = re.search(rf"-(\d{{8}})-{re.escape(region_code)}-", name)
+                answers.append((day.group(1) if day else "", query))
+        if not answers:
+            raise PlatformError(f"BookMyShow's page has no showtimes answer for {event_code}. "
+                                "This is not a 'no shows' answer.")
+        return _answer_for(answers, event_code, date_code)
     raise PlatformError("BookMyShow's page carries no data TicketRadar recognises. "
                         "This is not a 'no shows' answer — the page may have changed.")
+
+
+def _answer_for(answers: list[tuple[str, dict[str, Any]]], event_code: str, date_code: str) -> dict[str, Any]:
+    """Of a page's completed answers, ``(date asked, query)``, the one for
+    ``date_code``.
+
+    * The answer to that date's own question, the newest if there are several.
+    * For a date that is not on sale BookMyShow answers for another day. Such
+      an answer says something about the date asked only through its list of
+      dates, and only when that list leaves the date out or names it closed.
+    * With no date asked: the page's own first day.
+    """
+    own = [query for day, query in answers if day == date_code]
+    if own:
+        data = _newest(own, event_code)
+        marked, on_sale, _closed = _date_strip(data)
+        if (date_code and marked and marked != date_code and date_code in on_sale
+                and date_code not in _show_dates(data)):
+            raise PlatformError(f"BookMyShow's page answered for {event_code} on another day than the one asked for. "
+                                "This is not a 'no shows' answer.")
+        return data
+    if not date_code:
+        first = min(day for day, _ in answers)
+        return _newest([query for day, query in answers if day == first], event_code)
+    for _, query in sorted(answers, key=lambda a: _answered_at(a[1]), reverse=True):
+        marked, on_sale, closed = _date_strip(query["data"])
+        if marked == date_code or ((on_sale or closed) and date_code not in on_sale):
+            return query["data"]
+    raise PlatformError(f"BookMyShow's page has no showtimes answer for {event_code} on the date asked for. "
+                        "This is not a 'no shows' answer.")
+
+
+def _answered_at(query: dict[str, Any]) -> float:
+    """When the page's own client had this answer, or 0 when it does not say."""
+    at = query.get("fulfilledTimeStamp")
+    return float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else 0.0
+
+
+def _newest(queries: list[dict[str, Any]], event_code: str) -> dict[str, Any]:
+    """The newest of several answers to one question. Two that differ and do
+    not say which is newer are no answer: one of them is out of date."""
+    newest = max(_answered_at(q) for q in queries)
+    latest = [q["data"] for q in queries if _answered_at(q) == newest]
+    if any(data != latest[0] for data in latest[1:]):
+        raise PlatformError(f"BookMyShow's page carries two different answers for {event_code} and does not say "
+                            "which is newer. This is not a 'no shows' answer.")
+    return latest[0]
+
+
+def _date_strip(payload: dict[str, Any]) -> tuple[str, set[str], set[str]]:
+    """An answer's list of dates: the one it marks as its own ("" for none),
+    those on sale and those still closed."""
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    marked, on_sale, closed = "", set(), set()
+    for widget in _dicts(data.get("topStickyWidgets")):
+        if widget.get("type") != "horizontal-block-list":
+            continue
+        for item in _dicts(widget.get("data")):
+            code, style = _text(item.get("id")), _text(item.get("styleId"))
+            if DATE_CODE_RE.match(code):
+                (closed if DATE_STYLE.get(style) == "NOT_OPEN" else on_sale).add(code)
+                marked = marked or (code if style == "date-selected" else "")
+    return marked, on_sale, closed
+
+
+def _show_dates(payload: dict[str, Any]) -> set[str]:
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    return {_text(node["showDateCode"]) for node in _walk_dicts(data.get("showtimeWidgets")) if "showDateCode" in node}
+
+
+def _other_events(payload: dict[str, Any], event_code: str) -> set[str]:
+    """The events the theatres' sections of an answer name besides its own."""
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    named = {_text((section.get("additionalData") or {}).get("eventCode"))
+             for card in _walk_dicts(data.get("showtimeWidgets")) if card.get("type") == "venue-card"
+             for section in _dicts(card.get("showtimesSections")) if isinstance(section.get("additionalData"), dict)}
+    return named - {"", event_code}
+
+
+#: The one form a booking page's address may take when BookMyShow sends a read
+#: on to it: the same city and event, on BookMyShow's own site.
+_CANONICAL_RE = re.compile(r"/movies/([a-z0-9-]+)/(?:[a-z0-9-]+/)?buytickets/(ET\d+)(?:/(\d{8}))?/?", re.IGNORECASE)
+
+
+def same_page_at(location: str, url: str) -> str:
+    """The address a redirect names, when it is the very page that was asked
+    for (same site, city and event, and the same date or none) under its
+    proper title; else ""."""
+    try:
+        asked, to = urlparse(url), urlparse(urljoin(url, (location or "").strip()))
+    except ValueError:
+        return ""
+    if (to.scheme, to.netloc.lower()) != ("https", asked.netloc.lower()):
+        return ""
+    was, now = _CANONICAL_RE.fullmatch(asked.path), _CANONICAL_RE.fullmatch(to.path)
+    if not was or not now or was[1].lower() != now[1].lower() or was[2].upper() != now[2].upper():
+        return ""
+    if now[3] not in (None, was[3]) or to.path.rstrip("/") == asked.path.rstrip("/"):
+        return ""
+    return f"{SITE}{to.path.rstrip('/')}"
 
 
 #: The part of a booking page's address that names its event.
@@ -509,15 +613,19 @@ _BOOKING_PAGE_RE = re.compile(r"/buytickets/ET\w+")
 
 def _embedded_json(html: str):
     """Yield each parseable JSON blob embedded in a page."""
-    for pattern in (_EMBEDDED_JSON_RE, _ASSIGNED_JSON_RE):
-        for match in pattern.finditer(html or ""):
-            blob = match.group(1).strip()
-            if not blob.startswith(("{", "[")):
-                continue
-            try:
-                yield json.loads(blob)
-            except ValueError:
-                continue
+    for match in _EMBEDDED_JSON_RE.finditer(html or ""):
+        blob = match.group(1).strip()
+        if not blob.startswith(("{", "[")):
+            continue
+        try:
+            yield json.loads(blob)
+        except ValueError:
+            continue
+    for match in _ASSIGNED_JSON_RE.finditer(html or ""):
+        try:
+            yield json.JSONDecoder().raw_decode(html, match.end())[0]
+        except ValueError:
+            continue
 
 
 #: BookMyShow serves posters keyed by the ``EventImageCode`` the listing
@@ -679,6 +787,8 @@ class BookMyShowProvider:
         #: can say "2D" for a base event's shows — its showtimes name only the
         #: screen. Nothing else reads it; ``MovieRef`` is unchanged.
         self.base_dimensions: dict[str, str] = {}
+        #: Booking pages BookMyShow keeps under another title (``_forwarded``).
+        self._moved: dict[str, str] = {}
 
     # ── HTTP ─────────────────────────────────────────────────────────────
     def _headers(self, region: tuple[str, str, str, str, str], *,
@@ -753,7 +863,8 @@ class BookMyShowProvider:
             stop(f"{NOT_DATA} ({got})")
             raise PlatformError(f"BookMyShow answered with {got} instead of data (HTTP {status}). "
                                 "This is not a 'no tickets' answer.")
-        if status == 200:
+        if status == 200 or (300 <= (status or 0) < 400
+                             and same_page_at((getattr(resp, "headers", None) or {}).get("Location") or "", url)):
             gate.answered(_GATED)
         gate.finished(_GATED)
         return resp
@@ -776,8 +887,10 @@ class BookMyShowProvider:
         # Only the title comes from the stored link: the event is the one asked for.
         titled = re.search(r"/movies/[^/]+/([a-z0-9-]+)/buytickets/", page or "", re.IGNORECASE)
         url = self._listing_url(region_slug, event_code, titled.group(1) if titled else "")
-        if DATE_CODE_RE.match(date_code or ""):
+        date_code = date_code if DATE_CODE_RE.match(date_code or "") else ""
+        if date_code:
             url = f"{url}/{date_code}"
+        url, moved = self._moved.get(url, url), False
 
         last_error = "unknown error"
         for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -787,10 +900,20 @@ class BookMyShowProvider:
                 last_error = f"{type(exc).__name__}: {exc}"
             else:
                 if resp.status_code == 200:
-                    payload = showtimes_in_page(resp.text or "", event_code, region_code)
+                    payload = showtimes_in_page(resp.text or "", event_code, region_code, date_code)
                     # A 200 is only an answer once it looks like one.
                     validate_showtimes_payload(payload, event_code)
+                    if others := _other_events(payload, event_code):
+                        # Read under their own event, or not at all: which
+                        # language or format they are is not said here.
+                        print(f"[bookmyshow] this page also names {len(others)} other version(s); not counted here")
                     return payload
+
+                if to := "" if moved else self._forwarded(resp, url):
+                    # The page's own address under its proper title. Asked for
+                    # once, through the gate like any request.
+                    url, moved = to, True
+                    continue
 
                 if resp.status_code == 404:
                     raise PlatformNotFound(f"BookMyShow has no listing for {event_code} (HTTP 404).")
@@ -806,6 +929,16 @@ class BookMyShowProvider:
 
         raise PlatformError(f"Could not reach BookMyShow after {MAX_ATTEMPTS} attempts — {last_error}.")
 
+    def _forwarded(self, resp, url: str) -> str:
+        """Where BookMyShow keeps this very page, or "". Remembered when it is
+        for the same date, so that later checks ask there at once."""
+        if not 300 <= (getattr(resp, "status_code", None) or 0) < 400:
+            return ""
+        to = same_page_at((getattr(resp, "headers", None) or {}).get("Location") or "", url)
+        if to and _CANONICAL_RE.fullmatch(urlparse(to).path)[3] == _CANONICAL_RE.fullmatch(urlparse(url).path)[3]:
+            self._moved[url] = to
+        return to
+
     # ── City catalogue ───────────────────────────────────────────────────
     #
     # BookMyShow has no public "what's showing in this city" API. `list_movies`
@@ -820,14 +953,14 @@ class BookMyShowProvider:
         Hyderabad, each with per-language child events, dimensions, censor
         rating, release date and a poster image code.
         """
-        return [
+        return [(name, read) for name, read in (
             ("quickbook", self._listing_quickbook),
             ("browse-html", self._listing_browse_html),
             # explore-api answered HTTP 500 on every runner attempt, so it is
             # last: kept because it costs nothing to try when the other two
             # have already failed, not because it has ever worked.
             ("explore-api", self._listing_explore_api),
-        ]
+        ) if name not in access.CITY_LIST_NOT_BY]
 
     def list_movies(self, region_slug: str = DEFAULT_CITY) -> list[MovieRef]:
         """Every movie currently listed in a city.

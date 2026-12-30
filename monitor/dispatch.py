@@ -96,4 +96,21 @@ def refresh_catalogue(city: str) -> tuple[bool, str]:
         return store.dispatch_workflow(CATALOGUE_WORKFLOW, {"city": city})
 
 
-__all__ = ["CATALOGUE_WORKFLOW", "DispatchNotAllowed", "MEMBER_COOLDOWN", "check_now", "refresh_catalogue"]
+def add_film(link: str) -> tuple[bool, str]:
+    """Have the catalogue job add one film by its BookMyShow link. The
+    administrator only. The link is checked here and taken apart again there."""
+    from monitor.catalogue import link_parts
+    from platforms.base import PlatformError
+
+    scope = _scope()
+    if not scope.admin:
+        raise DispatchNotAllowed("Only the admin account can add a film.")
+    try:
+        url = link_parts(link)["url"]
+    except PlatformError as exc:
+        return False, str(exc)
+    with store.dispatch_grant():
+        return store.dispatch_workflow(CATALOGUE_WORKFLOW, {"link": url})
+
+
+__all__ = ["CATALOGUE_WORKFLOW", "DispatchNotAllowed", "MEMBER_COOLDOWN", "add_film", "check_now", "refresh_catalogue"]

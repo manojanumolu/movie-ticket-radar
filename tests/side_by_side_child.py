@@ -74,6 +74,7 @@ def main() -> int:
     from platforms import access
 
     access.CITY_LIST_VERIFIED = True        # how the list is read stays tested (tests/test_city_list_off.py)
+    access.CITY_LIST_NOT_BY = ()
     provider = BookMyShowProvider(session=as_pages(site), sleeper=sleep)
     ratelimit.install().virtual_sleep = True
     refuse_at = int(os.environ.get("REFUSE_AT", "0"))

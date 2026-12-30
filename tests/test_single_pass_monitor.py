@@ -246,7 +246,12 @@ RATE_LIMIT_METHODS = {"_answer", "_shut", "answers_for", "_unsettled", "read_kep
 #: carries the shows and their categories in new places. How a status, a
 #: category, a theatre and a date are read stays as it was.
 BOOKING_PAGE_METHODS = {"showtimes_in_page", "_shows_of", "_sheet_categories", "_numbered", "_theatre_list_problem",
-                        "_parse_showtimes", "resolve"}
+                        "_parse_showtimes", "resolve",
+                        # which of a page's answers is the one asked for, and the page's own address
+                        "_embedded_json", "_answer_for", "_answered_at", "_newest", "_date_strip", "_show_dates",
+                        "_other_events", "same_page_at", "_forwarded",
+                        # the refused ways of listing a city are left out (platforms/access.py)
+                        "listing_strategies"}
 
 
 def test_the_bookmyshow_adapter_parses_exactly_as_the_baseline():

@@ -884,6 +884,30 @@ def publish_final_state(attempts: int = 3) -> bool:
         return False
 
 
+#: What a release changes and a running segment does not notice: everything but
+#: the data the worker itself commits, texts and tests.
+_CODE = (".", ":(exclude)data", ":(exclude)docs", ":(exclude)tests", ":(exclude)*.md")
+
+
+def _head() -> str:
+    try:
+        result = _git("rev-parse", "HEAD")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _code_changed_since(commit: str) -> bool:
+    """Has a pull brought other code than this process runs? Only a clear yes
+    counts: a Git that cannot say changes nothing."""
+    if not commit:
+        return False
+    try:
+        return _git("diff", "--quiet", commit, "HEAD", "--", *_CODE).returncode == 1
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def hand_over(attempts: int = HANDOVER_ATTEMPTS) -> bool:
     """Dispatch the next segment. Only meaningful inside Actions. Never raises.
 
@@ -989,6 +1013,10 @@ def run_loop(
 
     if use_git:
         git_configure()
+    #: The code this process runs. A segment lives for fifty minutes; without
+    #: this a release (a fix, or the owner's word that requests may go on)
+    #: reached the monitors only with the next one.
+    running_code = _head() if use_git and chain and not dry_run else ""
 
     first = True
     known_state: dict[str, MonitorState] | None = None
@@ -1103,6 +1131,10 @@ def run_loop(
                 break
             if dry_run:
                 loop.stopped_reason = "dry run: one pass"
+                break
+            if _code_changed_since(running_code):
+                loop.stopped_reason = "new release"
+                print("[worker] main holds a new release; the next segment runs it", flush=True)
                 break
             if clock() + timedelta(seconds=wait) >= deadline:
                 break

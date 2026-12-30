@@ -80,7 +80,7 @@ from monitor.state import (  # noqa: E402
     stop_monitor,
 )
 from notifications.email import NotificationError, is_configured, send_account_test_email  # noqa: E402
-from platforms import PLATFORMS, is_enabled  # noqa: E402
+from platforms import PLATFORMS, access, is_enabled  # noqa: E402
 from ui import account  # noqa: E402
 from ui import avatar  # noqa: E402
 from ui import live_poll  # noqa: E402
@@ -1393,9 +1393,11 @@ def page_settings(settings) -> None:
             "directly."
         )
         C.status_line("info", "Catalogue freshness is separate from live monitor checks. An "
-                      "active monitor checks its own targets on its own interval and, if a "
-                      "theatre isn't listed yet, discovers new BookMyShow events itself — it "
-                      "never waits for this sync. See each monitor's own “Last checked”.")
+                      "active monitor checks its own targets on its own interval and never waits "
+                      "for this sync. See each monitor's own “Last checked”.")
+        if not access.CITY_LIST_VERIFIED:
+            C.status_line("wait", "BookMyShow's list of films is not read for now, so new films and new versions "
+                          "of a film are not found by themselves. Add them by their link.")
         # Both start a GitHub workflow for every account at once, so they are
         # the administrator's: drawn only for the admin claim, and refused by
         # ``monitor.dispatch`` for anyone else whatever the page sends.
@@ -1422,6 +1424,22 @@ def page_settings(settings) -> None:
                 flash("success" if ok else "error",
                       "Check started — results land in the rail within a minute or two." if ok else msg)
                 st.rerun()
+            if not access.CITY_LIST_VERIFIED:
+                # Films are not listed for now: a new one is added by its link. This
+                # goes again with the list; the wizard itself never asks for a link.
+                with st.form("add_film", border=False, clear_on_submit=True):
+                    link = st.text_input("Add a film by its BookMyShow link", key="add_film_link", max_chars=300,
+                                         placeholder="https://in.bookmyshow.com/movies/hyderabad/…/ET00…",
+                                         help="Open the film on BookMyShow and copy the address. It is in Select "
+                                              "movie a minute or two later.")
+                    if st.form_submit_button("Add film", use_container_width=True, icon=":material/add:"):
+                        try:
+                            ok, msg = dispatcher.add_film(link)
+                        except dispatcher.DispatchNotAllowed as exc:
+                            ok, msg = False, str(exc)
+                        flash("success" if ok else "error",
+                              "The film is being read — look for it in Select movie in a minute or two." if ok else msg)
+                        st.rerun()
         connected, message = cached_github_status()
         C.status_line("ok" if connected else "bad", message)
         if connected:

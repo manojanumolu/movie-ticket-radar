@@ -907,7 +907,7 @@ def step_formats(venues: list[Venue], coming: set[str] | None = None,
 # ──────────────────────────────────────────────────────────────────────────
 # 5 · Monitoring
 # ──────────────────────────────────────────────────────────────────────────
-DATE_MODES = [("any", "Any date", "Every date on sale"),
+DATE_MODES = [("any", "Any date", "Next date on sale"),
               ("single", "Single date", "One show date"),
               ("range", "Date range", "First to last day")]
 
@@ -966,7 +966,8 @@ def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int,
     # Which *show* dates to watch — a different thing from how long to monitor.
     C.rule("Show dates")
     C.step_header("calendar", "Which show dates?",
-                  "Only shows on these dates count. Leave on Any date to watch every date on sale.")
+                  "Only shows on these dates count. Any date reads the first date on sale at each check; "
+                  "to be told about a later day, pick it here.")
     mode = st.session_state.get("date_mode", "any")
     if mode not in {m for m, _, _ in DATE_MODES}:
         mode = "any"
@@ -996,7 +997,7 @@ def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int,
                    f"({len(show_dates)} day{'s' if len(show_dates) != 1 else ''}).")
         date_listing_note(show_dates)
     else:
-        st.caption(f"Watching every date {_platform_label()} has on sale.")
+        st.caption(f"Watching the first date {_platform_label()} has on sale at each check. Pick dates to watch later ones.")
 
     C.rule("Alerts")
     C.step_header("mail", "Where should we email you?", "One message the moment tickets open — nothing else.")

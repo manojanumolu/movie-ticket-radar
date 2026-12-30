@@ -830,6 +830,7 @@ def the_city_list_is_asked_for(monkeypatch):
     from platforms import access
 
     monkeypatch.setattr(access, "CITY_LIST_VERIFIED", True)
+    monkeypatch.setattr(access, "CITY_LIST_NOT_BY", ())
 
 
 @pytest.fixture(autouse=True)

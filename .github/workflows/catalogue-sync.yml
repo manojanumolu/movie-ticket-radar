@@ -26,13 +26,17 @@ on:
         type: string
         default: ""
       probe:
-        description: "Report what each listing strategy does, and change nothing"
+        description: "One request for the public list of films: is it answered? A refusal stops the monitors too"
         type: boolean
         default: false
       no_detail:
         description: "Only list movies; skip per-movie theatre/format reads"
         type: boolean
         default: false
+      link:
+        description: "Add one film by its BookMyShow link, and read nothing else"
+        type: string
+        default: ""
 
 concurrency:
   group: catalogue-sync
@@ -83,11 +87,13 @@ jobs:
           DISPATCHED: ${{ github.event_name == 'workflow_dispatch' }}
           INPUT_CITY: ${{ inputs.city }}
           INPUT_NO_DETAIL: ${{ inputs.no_detail }}
+          INPUT_LINK: ${{ inputs.link }}
         run: |
           args=()
           if [ "$DISPATCHED" = "true" ]; then
             [ -n "$INPUT_CITY" ] && args+=(--city "$INPUT_CITY")
             [ "$INPUT_NO_DETAIL" = "true" ] && args+=(--no-detail)
+            [ -n "$INPUT_LINK" ] && args+=("--add=$INPUT_LINK")
           fi
           python sync_catalogue.py "${args[@]}"
 

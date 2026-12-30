@@ -23,8 +23,9 @@ import sys
 
 from config.locations import DEFAULT_LOCATION, enabled_locations, get_location
 from config.timezone import fmt_datetime, now_ist
-from monitor.catalogue import record_hold, sync_region
+from monitor.catalogue import add_by_link, movie_from_entry, record_hold, sync_region
 from platforms import get_provider
+from platforms.base import PlatformError
 
 #: The exit code of a sync that kept what it read and is not complete. The
 #: workflow run is then red: nobody takes it for a finished one.
@@ -55,6 +56,19 @@ def probe(city: str, platform: str) -> int:
     return 0
 
 
+def add(link: str) -> int:
+    """One film, by its link: one request."""
+    try:
+        entry = add_by_link(link)
+    except PlatformError as exc:
+        print(f"::error::the film was not added: {exc}")
+        return 1
+    movie = movie_from_entry(entry)
+    print(f"::notice::in the catalogue: {movie.title} · {movie.language or 'language not named'} "
+          f"({len(entry.get('venues') or [])} theatre(s), {len(movie.variant_codes)} other version(s))")
+    return 0
+
+
 def show(city: str, report) -> None:
     """The reconciliation of one city's sync, and every film that is missing."""
     print(f"\n  {city}: full catalogue sync — {'COMPLETE' if report.complete else 'NOT COMPLETE'}"
@@ -82,6 +96,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--platform", default="bookmyshow")
     parser.add_argument("--no-detail", action="store_true",
                         help="only list movies; skip per-movie theatre/format reads")
+    parser.add_argument("--add", default="", metavar="LINK",
+                        help="add one film by its BookMyShow link, and read nothing else")
     parser.add_argument("--probe", action="store_true",
                         help="report what every listing strategy does, then exit")
     args = parser.parse_args(argv)
@@ -106,10 +122,12 @@ def main(argv: list[str] | None = None) -> int:
 
         from platforms import access
 
-        if not access.CITY_LIST_VERIFIED:
-            print(f"::error::catalogue sync NOT run: {access.CITY_LIST_OFF}. The stored catalogue is unchanged")
+        if args.no_detail and not access.CITY_LIST_VERIFIED:
+            print(f"::error::nothing was read: {access.CITY_LIST_OFF}, and only that list was wanted")
             return INCOMPLETE
 
+    if args.add:
+        return add(args.add)
     if args.probe:
         return probe(args.city or DEFAULT_LOCATION, args.platform)
 
