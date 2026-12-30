@@ -312,7 +312,7 @@ def test_a_stopped_bookmyshow_does_not_stop_another_site(refused, make_monitor, 
 # ── nothing but a reviewed change to the code ends a refusal ──────────────
 def test_no_workflow_input_or_variable_can_end_a_refusal():
     source = (ROOT / "platforms/access.py").read_text(encoding="utf-8")
-    assert '\nRESUME_REFUSALS_UNTIL = ""\n' in source
+    assert '\nRESUME_REFUSALS_UNTIL = "2026-12-31T01:00:00+05:30"\n' in source
     assert "environ" not in source and "getenv" not in source
     names = re.compile(r"(RESUME_REFUSALS_UNTIL)['\"]?\s*[=,:](?!=)")
     for folder in (".github", "monitor", "platforms", "tools", "ui", "config", "explorer"):

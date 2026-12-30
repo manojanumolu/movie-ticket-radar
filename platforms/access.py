@@ -19,7 +19,9 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 #: "" (none), or a time with its zone, such as "2027-01-15T10:00:00+05:30".
-RESUME_REFUSALS_UNTIL = ""
+#: On 31 December 2026 the owner allowed requests again for the booking pages,
+#: after the refusals of 28 and 30 December. A later refusal is not covered.
+RESUME_REFUSALS_UNTIL = "2026-12-31T01:00:00+05:30"
 
 #: May a city's list of films be asked for? Its address (``/serv/getData``)
 #: refused TicketRadar on 30 December 2026, and no other way of reading it is
