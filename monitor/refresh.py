@@ -317,7 +317,7 @@ def unread_since(rec: dict[str, Any], movie: MovieRef, begun: datetime, at: date
     out: list[Part] = []
     for event, date in parts_of(rec, movie, at):
         read_at = parse_iso((rec["parts"].get(f"{event}{SEP}{date}") or {}).get("read_at"))
-        if read_at is not None and read_at >= begun:
+        if read_at is not None and begun <= read_at <= at:
             continue
         lost = parse_iso((rec["events"].get(event) or {}).get("not_found"))
         part = Part(event, "") if lost is not None and lost >= begun else Part(event, date)
@@ -510,8 +510,8 @@ def coverage(rec: dict[str, Any], movie: MovieRef, at: datetime) -> dict[str, in
     for event, date in parts:
         read_at = parse_iso((rec["parts"].get(f"{event}{SEP}{date}") or {}).get("read_at"))
         done = _done_for_today(rec, event, date, at, EXPIRES)
-        bad = read_at is None or at - read_at > EXPIRES and not done
-        recent += read_at is not None and at - read_at <= TARGET
+        bad = read_at is None or read_at > at or at - read_at > EXPIRES and not done
+        recent += read_at is not None and timedelta(0) <= at - read_at <= TARGET
         unread += read_at is None
         expired += read_at is not None and bad
         near_bad += bad and date in ("", near)

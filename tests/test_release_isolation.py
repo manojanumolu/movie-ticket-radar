@@ -121,7 +121,7 @@ CATALOGUE_RECOVERY = ["monitor/refresh.py", "monitor/reads.py", "ui/catalogue_he
 #: (tests/test_worker_dependencies.py). No other pin changed.
 WORKER_WITHOUT_PAGE_PACKAGES = ["ci/requirements-worker.lock"]
 #: What ends a refusal, and which images may be shown (platforms/access.py),
-#: the pages' requirements without the browser-imitating client (curl_cffi), and
+#: the pages' requirements with curl_cffi as a plain client, and
 #: the page's "check now" (monitor/dispatch.py).
 ACCESS_SWITCH = ["monitor/dispatch.py", "platforms/access.py", "requirements.txt"]
 #: A dry run records the requests it really sent, and a refusal it met.

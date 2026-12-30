@@ -209,6 +209,9 @@ def test_another_interval_is_chosen_then_confirmed(chromium, seeded, width):  # 
         tab.locator(f".st-key-trcard_int_{running}").screenshot(path=os.path.join(shots, f"interval-{width}.png"))
         tab.locator(f".st-key-tractions_{running}").screenshot(path=os.path.join(shots, f"actions-{width}.png"))
     tab.locator(f".st-key-m_intno_{running} button").click()
+    # Streamlit may still report the prior render as idle just after the click.
+    # Wait for the observable effect of Cancel before checking the final page.
+    tab.locator(f".st-key-trcard_int_{running}").wait_for(state="detached", timeout=20000)
     settled(tab)
     assert tab.locator(f".st-key-trcard_int_{running}").count() == 0 and problems == []
     context.close()

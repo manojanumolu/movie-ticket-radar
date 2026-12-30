@@ -950,6 +950,7 @@ def run_loop(
     clock: Callable[[], datetime] = now_ist,
     sleeper: Callable[[float], None] = time.sleep,
     dry_run: bool = False,
+    should_stop: Callable[[], bool] | None = None,
 ) -> LoopReport:
     """Tick until the segment's time is up or nothing is left to watch.
 
@@ -1018,6 +1019,9 @@ def run_loop(
     # function by the nearest exit and the handover below was never reached.
     try:
         while True:
+            if should_stop is not None and should_stop():
+                loop.stopped_reason = "local stop requested"
+                break
             try:
                 # Every tick pulls first, the first one included: the next
                 # segment is started before this one's final commit lands,

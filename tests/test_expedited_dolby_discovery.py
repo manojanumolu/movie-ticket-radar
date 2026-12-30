@@ -2441,3 +2441,46 @@ def test_d3_the_new_dolby_event_is_checked_in_the_check_that_discovers_it(monkey
     listings, requests = bms.tick_counts()
     assert report.discovery.updated and DOLBY in requests       # discovered and read in one tick
     assert [minutes(at, w) for w, _, _ in sent] == [5]
+
+
+def test_brief_dolby_window_after_failed_read_and_worker_restart(monkeypatch, at):
+    bms = BookMyShow(monkeypatch)
+    monitor = watch(at)
+    upsert_monitor(monitor, mirror=False)
+    sent = []
+    tick(at, sent)
+    assert not sent
+    from platforms.base import PlatformError
+    bms.listing_error = PlatformError("temporary outage")
+    tick(at + timedelta(minutes=5), sent)
+    assert not sent
+    # A new provider process reads the persisted monitor and event family.
+    fresh = BookMyShow(monkeypatch)
+    fresh.publish_dolby()
+    tick(at + timedelta(minutes=10), sent)
+    assert len(sent) == 1 and sent[0][2].fmt == "Dolby Cinema"
+    fresh.dolby_on_sale = False
+    tick(at + timedelta(minutes=15), sent)
+    assert len(sent) == 1
+
+
+def test_archived_allu_event_is_not_a_dolby_opening(monkeypatch, at):
+    """Replay archived venue facts. Only the subsequent Dolby release is simulated."""
+    from tests.city import Site
+
+    city = Site()
+    film, edition = city.events["ET00526306"]
+    rows = [city._show(film, row) for row in edition["shows"] if row[0] == "ALUC"]
+    assert film["title"] == "Avengers: Doomsday" and len(rows) == 7
+    assert all(row["fmt"] == "Laser 4K Atmos" for row in rows)
+    monkeypatch.setitem(LIVE, "ET00526306", rows)
+    site = BookMyShow(monkeypatch)
+    event = watch(at)
+    event.movie = replace(event.movie, variants=(*event.movie.variants, ("ET00526306", edition["format"])))
+    upsert_monitor(event, mirror=False)
+    sent = []
+    tick(at, sent)
+    assert "ET00526306" in site.requests and not sent
+    site.publish_dolby()
+    tick(at + timedelta(minutes=5), sent)
+    assert [change.fmt for _, _, change in sent] == ["Dolby Cinema"]

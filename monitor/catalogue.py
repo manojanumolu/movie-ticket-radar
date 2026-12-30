@@ -307,7 +307,7 @@ def is_stale(entry: dict[str, Any], *, at: datetime | None = None) -> bool:
     resolved = parse_iso(entry.get("resolved_at"))
     if resolved is None:
         return True
-    return (at or now_ist()) - resolved >= DETAIL_TTL
+    return not timedelta(0) <= (at or now_ist()) - resolved < DETAIL_TTL
 
 
 def siblings_changed(entry: dict[str, Any], listed: MovieRef) -> bool:
@@ -522,6 +522,15 @@ class SyncReport:
     read: int = 0                # ...of them, answered in this pass
     stale: int = 0               # ...not answered, an older answer is kept
     missing: int = 0             # ...not answered, nothing is stored
+    needed: int = 0
+    cached: int = 0
+    refreshed: int = 0
+    stale_films: int = 0
+    unavailable_films: int = 0
+    oldest_read_at: str = ""
+    answers: int = 0
+    refusals: int = 0
+    local_holds: int = 0
     requests: int = 0            # requests this run made
     retried: int = 0             # ...of them, for a read that had failed before
     stopped: str = ""            # why BookMyShow was not asked further ("": it was all asked)
@@ -548,7 +557,8 @@ class SyncReport:
 
     def table(self) -> list[tuple[str, int | str, int | str]]:
         """``(metric, expected, actual)``."""
-        return [("Films left out of the list", 0, self.unlisted), ("Eligible films", self.eligible, self.eligible), ("Films attempted", self.eligible, self.attempted),
+        return [("Films left out of the list", 0, self.unlisted), ("Eligible films", self.eligible, self.eligible), ("Films attempted", self.eligible - self.cached, self.attempted),
+                ("Films reused", self.cached, self.cached), ("Films needing refresh", self.needed, self.refreshed),
                 ("Films fully synced", self.eligible, self.synced), ("Films partially synced", 0, self.partial),
                 ("Failed films", 0, self.failed), ("Films not reached", 0, self.not_attempted),
                 ("Event-and-date reads", self.required, self.read),
@@ -584,7 +594,7 @@ def _pass_start(record: dict[str, Any], now: datetime) -> tuple[datetime, bool]:
 
 
 def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool = False,
-                detail: bool = True, on_progress: Callable[[str], None] | None = None) -> dict[str, Any]:
+                detail: bool = True, incremental: bool = False, on_progress: Callable[[str], None] | None = None) -> dict[str, Any]:
     """Sync a whole city: its list of films, then every film. Never raises.
 
     Every event of every listed film (its own, 3D, 4DX, Dolby…) is read on the
@@ -602,11 +612,12 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     """
     say = on_progress or (lambda msg: print(f"[catalogue] {msg}", flush=True))
 
-    def ended(status: SyncStatus, message: str) -> dict[str, Any]:
+    def ended(status: SyncStatus, message: str, *, refusal=False, held=False) -> dict[str, Any]:
         """No list of films, no sync: the films stored stay as they are, and
         so does a pass that is still open."""
         _record_sync(region_slug, status, message, movie_count=len(list_entries(region_slug, platform)),
-                     mirror=mirror, platform=platform, extra={"outcome": "incomplete", "stopped": message[:300]})
+                     mirror=mirror, platform=platform, extra={"outcome": "incomplete", "stopped": message[:300],
+                     "refusals": int(refusal), "local_holds": int(held), "requests": 0, "answers": 0})
         return {"ok": False, "status": status, "message": message, "movies": 0, "complete": False}
 
     if not is_enabled(platform):
@@ -625,10 +636,11 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         movies = provider.list_movies(region_slug)
     except PlatformBlocked as exc:
         say(f"blocked: {exc}")
-        return ended(SyncStatus.BLOCKED, str(exc))
+        return ended(SyncStatus.BLOCKED, str(exc), refusal=True)
     except PlatformError as exc:
         say(f"failed: {exc}")
-        return ended(SyncStatus.ERROR, str(exc))
+        return ended(SyncStatus.ERROR, str(exc), refusal=rate_limited(exc) and not held_by_gate(exc),
+                     held=held_by_gate(exc))
     # One row per film: a listing that names a film twice must not store it
     # twice, nor count it twice.
     unique: dict[str, MovieRef] = {}
@@ -667,7 +679,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         say(f"full sync: every event of {len(entries)} film(s) on up to {DATE_SWEEP} dates"
             + (f"; going on with the pass of {to_iso(begun)[:16]}" if resumed else ""))
         report = _sync_films(provider, region_slug, entries, begun, resumed, mirror=mirror, platform=platform, say=say,
-                             unlisted={movie_from_entry(e).id for e in unlisted}, expected=expected)
+                             unlisted={movie_from_entry(e).id for e in unlisted}, expected=expected, incremental=incremental)
         entries = list_entries(region_slug, platform)
         if not report.list_short:
             expected, counted = report.eligible, now_ist()
@@ -746,6 +758,7 @@ def _sync_by_cinema(provider, region_slug: str, entries: list[dict[str, Any]],
         report.stopped = str(exc)
     report.attempted = len(done)
     report.synced = report.read = sum(done.values())
+    report.needed, report.refreshed = report.eligible, report.synced
     report.partial = len(done) - report.synced
     report.not_attempted = report.eligible - len(done)
     report.missing = report.required - report.read
@@ -787,7 +800,7 @@ def _records(region_slug: str, rows: dict[str, dict[str, Any]], films: dict[str,
 
 def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun: datetime, resumed: bool, *,
                 mirror: bool, platform: str, say: Callable[[str], None], unlisted: set[str] = frozenset(),
-                expected: int = 0) -> SyncReport:
+                expected: int = 0, incremental: bool = False) -> SyncReport:
     """Read every event of every film on every date it covers. ``unlisted``:
     films the list left out (:func:`_unlisted`), read after the others."""
     from explorer import snapshot as explorer_snapshot
@@ -819,8 +832,14 @@ def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun
             report.unsaved = f"{type(exc).__name__}: {exc}"[:160]
             say(f"::warning::what was read could not be written ({report.unsaved})")
 
+    # A manual full pass keeps its original semantics. Incremental runs may
+    # reuse individual pages within the six-hour target, never future reads.
+    cutoff = now_ist() - refresh.TARGET + timedelta(microseconds=1) if incremental else begun
+
     def left(movie_id: str) -> list[refresh.Part]:
-        return refresh.unread_since(records[movie_id], films[movie_id], begun, now_ist())
+        return refresh.unread_since(records[movie_id], films[movie_id], cutoff, now_ist())
+
+    cached = {i for i in films if not left(i)}
 
     def ask(movie_id: str) -> list[refresh.Part]:
         return [] if movie_id in taken_off else [p for p in left(movie_id) if (movie_id, p.event, p.date) not in said]
@@ -839,6 +858,7 @@ def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun
             if not snapshot.complete:
                 failure = snapshot.failures[0]
                 if rate_limited(failure.message):
+                    report.refusals += 1
                     raise _Stop(failure.message)
                 raise (PlatformBlocked if failure.blocked else PlatformError)(failure.message)
         except _Stop:
@@ -863,7 +883,10 @@ def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun
         except Exception as exc:  # noqa: BLE001 - one bad answer must not end the sync
             if isinstance(exc, PlatformBlocked) or rate_limited(exc):
                 if held_by_gate(exc):
+                    report.local_holds += 1
                     report.requests -= 1                       # nothing was sent
+                else:
+                    report.refusals += 1
                 raise _Stop(str(exc)) from exc
             refresh.failed(rec, part, now_ist())
             why[key] = ((NO_ANSWER, str(exc)) if isinstance(exc, PlatformError) else
@@ -871,6 +894,7 @@ def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun
             say(f"  {name}: {why[key][1]}")
             save(movie_id)
             return False
+        report.answers += 1
         snapshot = refresh.named(snapshot, label)
         settled = refresh.merge(rec, part.event, part.date, snapshot, now_ist()) is not None
         save(movie_id, snapshot.venues)
@@ -943,11 +967,23 @@ def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun
         say(f"::warning::BookMyShow's list names {report.listed} film(s), where {expected} were known, and leaves "
             f"out {report.unlisted} it still sells: it cannot be trusted to name them all")
     # Counted from what is stored now.
+    # Cached answers can cross the freshness boundary during a long pass.
+    # Report coverage at reconciliation, without extending any read's lifetime.
+    if incremental:
+        cutoff = at - refresh.TARGET + timedelta(microseconds=1)
+    oldest = None
+    report.cached = len(cached.intersection(films))
+    report.needed = report.eligible - report.cached
     asked = {movie_id for movie_id, *_ in why}
     for movie_id, movie in films.items():
         rec, parts = records[movie_id], refresh.parts_of(records[movie_id], movie, at)
         stamps = {(e, d): parse_iso((rec["parts"].get(f"{e}{refresh.SEP}{d}") or {}).get("read_at")) for e, d in parts}
-        holes = [key for key, when in stamps.items() if when is None or when < begun]
+        holes = [key for key, when in stamps.items() if when is None or not cutoff <= when <= at]
+        for stamp in stamps.values():
+            if stamp and stamp <= at and (oldest is None or stamp < oldest):
+                oldest = stamp
+        report.stale_films += any(stamps[key] is not None for key in holes)
+        report.unavailable_films += any(stamps[key] is None for key in holes)
         lost = {p.event for p in left(movie_id)}               # a 404 whose own page has not settled it
         got = len(parts) - len(holes)
         report.required += len(parts)
@@ -956,6 +992,7 @@ def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun
         report.missing += sum(stamps[key] is None for key in holes)
         if not holes and not lost:
             report.synced += 1
+            report.refreshed += movie_id not in cached
             continue
         if got:
             report.partial += 1
@@ -968,7 +1005,8 @@ def _sync_films(provider, region_slug: str, entries: list[dict[str, Any]], begun
             "id": movie_id, "title": movie.title, "missing": [f"{labels.get(e) or 'main event'}|{d or 'first date'}" for e, d in holes],
             **dict(zip(("kind", "why"), next((w for (i, *_), w in why.items() if i == movie_id), (
                 NOT_REACHED, report.stopped or "not asked"))))})
-    report.attempted = report.eligible - report.not_attempted
+    report.oldest_read_at = to_iso(oldest) if oldest else ''
+    report.attempted = report.needed - report.not_attempted
     report.versions = sum(len(refresh.events_of(m)) for m in films.values())
     report.shows = sum(len(records[i]["shows"]) for i in films)
     report.dates = len({d for i, m in films.items() for _e, d in refresh.parts_of(records[i], m, at) if d})

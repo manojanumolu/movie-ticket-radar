@@ -274,6 +274,8 @@ def apply_outcome(outcome: CheckOutcome, state: MonitorState) -> MonitorState:
         state.last_error_kind = "BLOCKED" if outcome.blocked else "ERROR"
         return state
 
+    if state.last_success_at and outcome.checked_at > state.last_success_at:
+        state.success_gap_minutes = round((outcome.checked_at - state.last_success_at).total_seconds() / 60, 2)
     state.success_count += 1
     state.last_success_at = outcome.checked_at
     state.consecutive_errors = 0

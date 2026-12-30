@@ -880,6 +880,8 @@ def page_home(monitors, states, history, settings) -> None:
             home.hero_radar(monitors, states, mood=status[0])
             home.band()
             drain_flash()
+            with st.expander("Collection health"):
+                catalogue_health.collection_panel(cv.view(city.slug), monitors, states, now_ist())
 
             C.rule("Platform")
             C.platform_selector(PLATFORMS, "bookmyshow", cv.view(city.slug).theatre_count, city.name,

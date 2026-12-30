@@ -52,8 +52,11 @@ def test_who_can_build_a_ticketing_session():
 
 def test_no_other_client_library_and_no_browser():
     text = {p: p.read_text(encoding="utf-8") for p in SOURCES}
-    banned = r"^\s*(import|from) (httpx|aiohttp|cloudscraper|curl_cffi|selenium|undetected_chromedriver|tls_client)\b"
+    banned = r"^\s*(import|from) (httpx|aiohttp|cloudscraper|selenium|undetected_chromedriver|tls_client)\b"
     assert [p.name for p, t in text.items() if re.search(banned, t, re.M)] == []
+    # The adapter's own client, as a plain HTTP library: no browser profile is named.
+    curl = [p.relative_to(ROOT).as_posix() for p, t in text.items() if re.search(r"^\s*(import|from) curl_cffi\b", t, re.M)]
+    assert curl == ["platforms/http.py"]
 
 
 # ── what may start a worker ────────────────────────────────────────────────

@@ -861,6 +861,7 @@ HTTP_SITES = {
     "tools/grant_admin.py": "not BookMyShow: Firebase Auth",
     "tools/refresh_disposable_list.py": "not BookMyShow: a public block list",
     "tools/dependency_fixes.py": "not BookMyShow: PyPI, from the credential-free dependency audit",
+    "tools/catalogue_publish.py": "not BookMyShow: the GitHub API, guarded by explicit personal publication opt-in",
     "worker_candidate/overlay/monitor/catalogue_refresh.py": "not BookMyShow: raw.githubusercontent.com",
 }
 _HTTP = ("requests.get", "requests.post", "requests.request", "requests.Session", "urlopen", "httpx",
@@ -980,7 +981,8 @@ def test_the_client_says_what_it_is():
     assert not {"origin", "referer", "x-app-code"} & set(headers) and not any(h.startswith("sec-") for h in headers)
     for path in _python_files():
         text = (ROOT / path).read_text(encoding="utf-8")
-        assert "impersonate=" not in text and "import curl_cffi" not in text and "sec-ch-ua" not in text, path
+        assert not any(w in text for w in ("impersonate=", "ja3=", "akamai=", "extra_fp=", "sec-ch-ua")), path
+        assert "curl_cffi" not in text or path == "platforms/http.py", path
 
 
 @pytest.mark.parametrize("status, kind, calls", [

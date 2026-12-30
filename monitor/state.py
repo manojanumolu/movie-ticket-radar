@@ -2698,6 +2698,7 @@ class MonitorState:
     listed_at: datetime | None = None
     #: Minutes between checks as they really were, and the share of what the
     #: checks asked that got no answer: running averages of the last dozen or so.
+    success_gap_minutes: float = 0.0
     pace: float = 0.0
     unanswered: float = 0.0
     #: The last email delivery failure, until a send succeeds. Retried
@@ -2781,6 +2782,7 @@ class MonitorState:
             # A list in a list is nothing Firestore stores: one text each.
             **({"versions": [json.dumps(v) for v in self.versions]} if self.versions else {}),
             **({"listed_at": to_iso(self.listed_at)} if self.listed_at else {}),
+            **({"success_gap_minutes": self.success_gap_minutes} if self.success_gap_minutes else {}),
             **({"pace": self.pace} if self.pace else {}),
             **({"unanswered": self.unanswered} if self.unanswered else {}),
             **({"prepared_alert": self.prepared_alert} if self.prepared_alert else {}),
@@ -2807,6 +2809,7 @@ class MonitorState:
             coverage=_three(raw.get("coverage")),
             versions=_versions(raw.get("versions")),
             listed_at=parse_iso(raw.get("listed_at")),
+            success_gap_minutes=_share(raw.get("success_gap_minutes"), 1e7),
             pace=_share(raw.get("pace"), 1e4),
             unanswered=_share(raw.get("unanswered"), 1.0),
             prepared_alert=str(raw.get("prepared_alert", "") or ""),

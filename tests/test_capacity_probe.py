@@ -319,3 +319,40 @@ def test_mixed_segment_with_real_discovery_capacity_counts(firestore_worker, mon
               f"bms_http_requests={len(session.calls)} discovery_doc_gets={worker_docs}")
     assert result.failed_ticks == 0
     assert (reads, w.writes()) == (473, 86)       # +60 reads a segment over the stubbed 413
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 5])
+def test_independent_five_minute_movies(firestore_worker, count, monkeypatch, capsys):
+    from statistics import median, quantiles
+
+    w = firestore_worker
+    provider, session = _fake_bms_provider()
+    monkeypatch.setattr(checker, "fetch_listing", real_fetch_listing)
+    monkeypatch.setattr(checker, "get_provider", lambda slug: provider)
+    monkeypatch.setattr(worker, "require_worker_backend", lambda **kw: "firestore")
+    for i in range(count):
+        monitor = _capacity_monitor(f"Film {i}", until=w.now + timedelta(days=2), interval=5, index=i)
+        monitor.movie = replace(monitor.movie, event_code=f"ET{i+1:08d}", title=f"Film {i}")
+        w.seed(monitor, checked=False)
+    clock = Clock(w.now)
+    reset_memory()
+    w.reset()
+    times = {}
+    original = worker.run_once
+
+    def observe(*args, **kwargs):
+        report = original(*args, **kwargs)
+        for mid in report.checked:
+            times.setdefault(mid, []).append(clock.now)
+        return report
+
+    monkeypatch.setattr(worker, "run_once", observe)
+    result = worker.run_loop(max_minutes=50, poll_seconds=30, use_git=False, chain=False,
+                             clock=clock, sleeper=clock.sleep, notifier=lambda m, c: None)
+    assert not result.failed_ticks and not any(r.failed for r in result.reports)
+    assert len(times) == count and all(len(t) == 10 for t in times.values())
+    gaps = [(b-a).total_seconds() for t in times.values() for a, b in zip(t, t[1:])]
+    assert (median(gaps), quantiles(gaps, n=100)[94], max(gaps)) == (300, 300, 300)
+    assert len(session.calls) == count * 10
+    with capsys.disabled():
+        print(f"{count} films, {len(session.calls)} requests, {_read_total(w)} reads, {w.writes()} writes")

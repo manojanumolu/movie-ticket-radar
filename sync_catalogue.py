@@ -82,6 +82,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--platform", default="bookmyshow")
     parser.add_argument("--no-detail", action="store_true",
                         help="only list movies; skip per-movie theatre/format reads")
+    parser.add_argument("--incremental", action="store_true",
+                        help="reuse event/date answers younger than six hours")
     parser.add_argument("--probe", action="store_true",
                         help="report what every listing strategy does, then exit")
     args = parser.parse_args(argv)
@@ -111,7 +113,8 @@ def main(argv: list[str] | None = None) -> int:
     for city in cities:
         print(f"── {city.label} ──")
         # mirror=False: the workflow commits data/ once, at the end.
-        result = sync_region(city.slug, args.platform, mirror=False, detail=not args.no_detail)
+        result = sync_region(city.slug, args.platform, mirror=False, detail=not args.no_detail,
+                             **({"incremental": True} if args.incremental else {}))
         results.append((city, result))
         if result.get("report") is not None:
             show(city.name, result["report"])
