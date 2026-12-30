@@ -187,8 +187,8 @@ def test_a_blocked_catalogue_never_reads_as_no_movies(provider_factory, monkeypa
     catalogue.sync_region("hyderabad", mirror=False, detail=False)
 
     body = text(run(step=2, location="hyderabad"))
-    assert "reach BookMyShow" in body
-    assert "bot check refused the request" in body
+    assert "Blocked: BookMyShow refuses our requests" in body
+    assert "until the owner allows requests again" in body
     assert "No movies listed right now" not in body
 
 
@@ -200,7 +200,7 @@ def test_an_empty_list_of_films_is_said_to_be_a_fault(provider_factory, monkeypa
 
     body = text(run(step=2, location="hyderabad"))
     assert "Failed: the last catalogue sync did not work" in body and "came back empty" in body       # a fault, not "nothing on"
-    assert "bot check refused the request" not in body
+    assert "Blocked:" not in body and "Paused:" not in body
 
 
 # ──────────────────────────────────────────────────────────────────────────

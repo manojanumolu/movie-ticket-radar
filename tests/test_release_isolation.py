@@ -139,6 +139,10 @@ QUIET_TOOLS = ["tools/grant_admin.py"]
 #: was restored is in files listed above (tests/test_original_model.py).
 TRUTHFUL_LOGIN = ["ui/login.py"]
 EVIDENCE = ["config/publiclog.py", "monitor/evidence.py", "monitor/metrics.py"]
+#: GitHub ends Node.js 20 (30 Dec 2026): the actions' versions in these three,
+#: and nothing else (test_the_node_24_workflows_changed_nothing_else).
+NODE_24_ACTIONS = [".github/workflows/grant-admin.yml", ".github/workflows/pvr-diagnose.yml",
+                   ".github/workflows/rules-audit.yml"]
 
 
 def test_production_runtime_files_match_the_baseline():
@@ -153,7 +157,15 @@ def test_production_runtime_files_match_the_baseline():
                              + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING
                              + CATALOGUE_RECOVERY + WORKER_WITHOUT_PAGE_PACKAGES
                              + ACCESS_SWITCH + DRY_RUN_COUNTS + ANSWERS + ANSWERS_SHARED
-                             + EVIDENCE + QUIET_TOOLS + TRUTHFUL_LOGIN), changed
+                             + EVIDENCE + QUIET_TOOLS + TRUTHFUL_LOGIN + NODE_24_ACTIONS), changed
+
+
+def test_the_node_24_workflows_changed_nothing_else():
+    def but_versions(rev: str, path: str) -> str:
+        return re.sub(r"(uses: actions/[\w-]+)@[0-9a-f]{40}\s+# v[\d.]+", r"\1", git("show", f"{rev}:{path}"))
+
+    for path in NODE_24_ACTIONS:
+        assert but_versions(PRODUCTION, path) == but_versions("HEAD", path), path
 
 
 def test_worker_entrypoints_are_tracked_only_in_the_candidate():
@@ -182,10 +194,13 @@ def test_only_test_ci_can_change_on_release():
     # monitor-supervisor.yml: the handover supervisor (monitor/supervisor.py).
     # dependency-audit.yml: the vulnerability audit, moved out of tests.yml; no secrets.
     # bms-diagnose.yml, resolve-movie.yml: jobs of their own that read the shared cooldown first.
+    # grant-admin.yml, pvr-diagnose.yml, rules-audit.yml: the actions' versions only.
     assert changed == [".github/workflows/bms-diagnose.yml", ".github/workflows/bookmyshow-monitor.yml",
                        ".github/workflows/catalogue-sync.yml", ".github/workflows/dependency-audit.yml",
+                       ".github/workflows/grant-admin.yml",
                        ".github/workflows/monitor-maintenance.yml", ".github/workflows/monitor-supervisor.yml",
-                       ".github/workflows/monitor-watchdog.yml", ".github/workflows/resolve-movie.yml",
+                       ".github/workflows/monitor-watchdog.yml", ".github/workflows/pvr-diagnose.yml",
+                       ".github/workflows/resolve-movie.yml", ".github/workflows/rules-audit.yml",
                        ".github/workflows/tests.yml"]
     catalogue = git("show", "HEAD:.github/workflows/catalogue-sync.yml")
     # The original schedule: four full syncs a day.
