@@ -1,0 +1,48 @@
+name: Access check
+
+# By hand only. Reads one BookMyShow booking page the way a monitor does and
+# says what came back (tools/access_check.py), so that access is known before a
+# monitor is activated. While requests are stopped it sends nothing. A refusal
+# stops every process. It stores nothing and mails nobody.
+
+on:
+  workflow_dispatch:
+    inputs:
+      link:
+        description: "A film's BookMyShow link (blank = a stored film)"
+        type: string
+        default: ""
+
+concurrency:
+  group: access-check
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # The production environment (main only) for one thing: a refusal or a
+    # Retry-After that BookMyShow gave any of our requests is recorded in
+    # Firestore, and this job must see it and keep to it. No mail secret.
+    if: ${{ github.run_attempt == 1 }}
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install --require-hashes -r ci/requirements-worker.lock
+      - name: Read one page
+        env:
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          TZ: Asia/Kolkata
+          PYTHONUNBUFFERED: "1"
+          INPUT_LINK: ${{ inputs.link }}
+        run: python tools/access_check.py "--link=$INPUT_LINK"

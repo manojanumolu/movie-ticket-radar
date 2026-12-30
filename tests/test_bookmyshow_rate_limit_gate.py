@@ -759,6 +759,7 @@ def test_14_the_apps_explorer_is_denied_without_the_shared_gate(at):
     ("resolve_movie", ["ET00439706"]),
     ("resolve_movie", ["--refresh-all"]),
     ("tools.bms_diagnose", ["--city", "hyderabad"]),
+    ("tools.access_check", ["--link", "ET00439706"]),
 ])
 @pytest.mark.parametrize("situation, code", [("paused", 0), ("unreachable", 2), ("unwritable", 2)])
 def test_14b_every_command_line_entry_point_obeys_the_gate(entry, argv, situation, code, monkeypatch, at, capsys):
@@ -791,6 +792,8 @@ def test_14b_every_command_line_entry_point_obeys_the_gate(entry, argv, situatio
     new_process(lambda: at + timedelta(minutes=1))
     if entry == "sync_catalogue" and situation == "paused":
         code = module.INCOMPLETE                                 # no sync: said, and the run is red
+    if entry == "tools.access_check" and situation == "paused":
+        code = module.HELD                                       # not asked is not answered
     try:
         result = module.main(argv) or "ran"
     except SystemExit as exit_:

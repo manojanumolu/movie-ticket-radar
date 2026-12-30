@@ -835,6 +835,16 @@ def the_city_list_is_asked_for(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_owners_word_yet(monkeypatch):
+    """The suite lives in September: the owner's word of a later day would
+    cover every refusal in it. Tests of it set their own; what production
+    ships is read from the source (``tests/test_owner_stop.py``)."""
+    from platforms import access
+
+    monkeypatch.setattr(access, "RESUME_REFUSALS_UNTIL", "")
+
+
+@pytest.fixture(autouse=True)
 def listings_come_in_pages(monkeypatch):
     from platforms.bookmyshow import BookMyShowProvider
 

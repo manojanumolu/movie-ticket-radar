@@ -201,7 +201,8 @@ def test_only_test_ci_can_change_on_release():
     # bms-diagnose.yml, resolve-movie.yml: jobs of their own that read the shared cooldown first.
     # grant-admin.yml, pvr-diagnose.yml, rules-audit.yml: the actions' versions only.
     # mail-diagnostic.yml: one mail to the owner that says it is a test, by hand.
-    assert changed == [".github/workflows/bms-diagnose.yml", ".github/workflows/bookmyshow-monitor.yml",
+    # access-check.yml: one booking page read by hand, before a monitor is activated.
+    assert changed == [".github/workflows/access-check.yml", ".github/workflows/bms-diagnose.yml", ".github/workflows/bookmyshow-monitor.yml",
                        ".github/workflows/catalogue-sync.yml", ".github/workflows/dependency-audit.yml",
                        ".github/workflows/grant-admin.yml", ".github/workflows/mail-diagnostic.yml",
                        ".github/workflows/monitor-maintenance.yml", ".github/workflows/monitor-supervisor.yml",

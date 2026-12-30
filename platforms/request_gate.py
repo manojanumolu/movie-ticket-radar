@@ -29,6 +29,7 @@ City / sibling discovery (worker)              ``_send`` via ``_raw_get``    sha
 Catalogue sync, probes (``sync_catalogue.py``)  ``_send``                    shared (``require`` in main) (*)
 URL resolution (``resolve_movie.py``)          ``_send``                    shared (``require`` in main) (*)
 Diagnostics (``tools/bms_diagnose.py``)        ``_send``                    shared (``require`` in main) (*)
+One page by hand (``tools/access_check.py``)   ``_send``                    shared (``require`` in main) (*)
 The app's live Explorer (Streamlit)            ``_send``, then               denied: the app may not
                                                ``GatedSession.get``          read worker documents, so
                                                (re-checked after its queue)  it serves the sync snapshot

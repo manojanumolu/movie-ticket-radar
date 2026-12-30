@@ -110,7 +110,7 @@ def test_the_mail_diagnostic_is_manual_changes_nothing_and_asks_for_a_word():
                                                           "rules-audit.yml", "monitor-maintenance.yml",
                                                           "monitor-watchdog.yml", "catalogue-sync.yml",
                                                           "monitor-supervisor.yml", "resolve-movie.yml",
-                                                          "bms-diagnose.yml", "mail-diagnostic.yml"}))
+                                                          "bms-diagnose.yml", "mail-diagnostic.yml", "access-check.yml"}))
 def test_no_other_workflow_touches_a_production_secret_or_environment(name):
     for job_name, job in load(name)["jobs"].items():
         expected = "monitor-dispatch" if (name, job_name) == ("monitor-worker-relay.yml", "invoke") else None
@@ -150,7 +150,8 @@ def test_the_catalogue_workflows_keep_pushing_with_their_own_token():
 
 @pytest.mark.parametrize("name, steps", [
     ("catalogue-sync.yml", ["Probe listing strategies", "Sync catalogue"]),
-    ("resolve-movie.yml", ["Resolve"]), ("bms-diagnose.yml", ["Diagnose"])])
+    ("resolve-movie.yml", ["Resolve"]), ("bms-diagnose.yml", ["Diagnose"]),
+    ("access-check.yml", ["Read one page"])])
 def test_each_job_that_asks_bookmyshow_sees_the_shared_pause_and_no_mail_secret(name, steps):
     """It reads and writes one thing in Firestore: what BookMyShow refused.
     By hand or by its own clock, never on a pull request."""
