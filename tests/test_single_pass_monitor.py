@@ -79,6 +79,13 @@ def test_the_monitor_workflow_is_the_proven_baseline_segment_loop():
     assert current.count(SUPERVISED_OUTPUT) == 1
     current = current.replace(SUPERVISED_OUTPUT, b"")
     assert publication in current and publication in baseline
+    # GitHub ends Node.js 20 (30 Dec 2026): the two actions' versions, and only them.
+    for old, new in ((b"actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0",
+                      b"actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1"),
+                     (b"actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0",
+                      b"actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0")):
+        assert current.count(new) == baseline.count(old) == 1
+        baseline = baseline.replace(old, new)
     assert current.split(publication, 1)[0] == baseline.replace(
         MONITOR_ID_IN_ENV_BASELINE, MONITOR_ID_FROM_EVENT).replace(
         ISSUES_BASELINE, ISSUES_GRANTED).split(publication, 1)[0]
