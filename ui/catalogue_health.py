@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from config.timezone import now_ist, parse_iso
+from config.timezone import fmt_datetime, now_ist, parse_iso
 from explorer import snapshot as snap_store
 from monitor import catalogue, refresh
 
@@ -117,10 +117,27 @@ def _films(n: int) -> str:
     return f"{n} film{'s' if n != 1 else ''}"
 
 
+def held(state: dict[str, Any]) -> str:
+    """"BLOCKED" when BookMyShow refused (only the owner ends that), "PAUSED"
+    when it asked us to wait, "" when the last sync was free to ask."""
+    if state.get("hold") == catalogue.REFUSED or state["status"] is catalogue.SyncStatus.BLOCKED:
+        return "BLOCKED"
+    return "PAUSED" if state.get("hold") == catalogue.PAUSED else ""
+
+
 def banner(state: dict[str, Any], now: Health) -> tuple[str, str]:
     """(status, message) for ``components.catalogue_banner``: how the last
     sync went, with how old the details are counted now."""
     status = state["status"].value
+    if stopped := held(state):
+        # Whatever the run before it did, this is why nothing is new.
+        saved = f"The newest listing here was read on {fmt_datetime(now.newest)}." if now.newest else ""
+        until = state.get("hold_until")
+        if stopped == "PAUSED":
+            when = "" if until is None else (f"Requests may start again after {fmt_datetime(until)}." if until > now_ist() else
+                                             f"The pause ended at {fmt_datetime(until)}; no sync has run since.")
+            return stopped, " ".join(p for p in (when, saved) if p)
+        return stopped, " ".join(p for p in (state["message"] if status == "BLOCKED" else "", saved) if p)
     if status not in ("OK", "PARTIAL"):
         return status, state["message"]
     parts = [_STORED_COUNT.sub("", state["message"] or "").strip()]
@@ -165,4 +182,4 @@ def diagnostics(record: dict[str, Any], now: Health) -> list[tuple[str, str]]:
     ]
 
 
-__all__ = ["GOAL", "Health", "banner", "diagnostics", "goal_line", "health", "listings_age", "measure"]
+__all__ = ["GOAL", "Health", "banner", "diagnostics", "goal_line", "health", "held", "listings_age", "measure"]

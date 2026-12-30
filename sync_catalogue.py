@@ -23,7 +23,7 @@ import sys
 
 from config.locations import DEFAULT_LOCATION, enabled_locations, get_location
 from config.timezone import fmt_datetime, now_ist
-from monitor.catalogue import sync_region
+from monitor.catalogue import record_hold, sync_region
 from platforms import get_provider
 
 #: The exit code of a sync that kept what it read and is not complete. The
@@ -86,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="report what every listing strategy does, then exit")
     args = parser.parse_args(argv)
 
+    cities = [get_location(args.city)] if args.city else enabled_locations()
     if args.platform == "bookmyshow":
         # What BookMyShow said to any of our workflows — a pause (HTTP 429 and
         # its Retry-After) or a refusal — holds here too (monitor.ratelimit).
@@ -98,12 +99,14 @@ def main(argv: list[str] | None = None) -> int:
             if held.code:
                 raise                        # the shared record could not be read: nothing was sent
             print("::error::catalogue sync NOT complete: BookMyShow refuses requests for now, so none was sent")
+            if not args.probe:
+                for city in cities:
+                    record_hold(city.slug)   # the page says why nothing is new
             return INCOMPLETE
 
     if args.probe:
         return probe(args.city or DEFAULT_LOCATION, args.platform)
 
-    cities = [get_location(args.city)] if args.city else enabled_locations()
     print(f"Catalogue sync at {fmt_datetime(now_ist())} IST — "
           f"{', '.join(c.name for c in cities)}\n")
 

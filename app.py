@@ -1379,8 +1379,10 @@ def page_settings(settings) -> None:
         # crons and its due rule, display only (ui/catalogue_schedule.py).
         try:
             moment = now_ist()
-            upcoming = schedule.next_sync(catalogue.load_catalogue().get("sync"), moment)
-            for kind, text in schedule.lines(upcoming, moment):
+            held = catalogue_health.held(state)
+            after = max(moment, state["hold_until"] or moment) if held == "PAUSED" else moment
+            upcoming = schedule.next_sync(catalogue.load_catalogue().get("sync"), after)
+            for kind, text in schedule.lines(upcoming, moment, held):
                 C.status_line(kind, text)
         except Exception:  # noqa: BLE001 - a display aid must never break the Settings page
             C.status_line("info", "Next catalogue sync: not available right now.")

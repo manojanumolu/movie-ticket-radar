@@ -400,7 +400,7 @@ def step_movie() -> bool:
 
     if not catalogue.movies:
         # Never let an unreadable catalogue masquerade as "no movies".
-        if state["status"].is_failure:
+        if state["status"].is_failure or catalogue_health.held(state):
             st.caption(
                 "The background sync tries again once BookMyShow may be asked. An admin can also start it "
                 "from **Settings → Refresh catalogue**."

@@ -594,18 +594,20 @@ def catalogue_banner(status, message: str, when: str, count: int) -> None:
                     f"{count} movie(s) from BookMyShow. Last sync run {when}."),
         "EMPTY": ("warn", "◎", "No movies listed right now",
                   f"BookMyShow answered, and had nothing on for this city · checked {when}"),
-        "BLOCKED": ("bad", "!", "Couldn&rsquo;t reach BookMyShow",
-                    "BookMyShow&rsquo;s bot check refused the request &mdash; this is "
-                    "<strong>not</strong> a &ldquo;no movies&rdquo; answer."),
-        "ERROR": ("bad", "!", "Couldn't load the catalogue",
-                  "A network or parsing problem, not a 'no movies' answer."),
+        "BLOCKED": ("bad", "!", "Blocked: BookMyShow refuses our requests",
+                    f"{count} saved movie(s). No catalogue sync and no monitor can check BookMyShow until the "
+                    "owner allows requests again. This is <strong>not</strong> a &ldquo;no movies&rdquo; answer."),
+        "PAUSED": ("warn", "◷", "Paused: BookMyShow asked us to wait",
+                   f"{count} saved movie(s). Nothing is requested during the wait, by the sync or by monitors."),
+        "ERROR": ("bad", "!", "Failed: the last catalogue sync did not work",
+                  f"{count} saved movie(s). A network problem or an unreadable answer, not a 'no movies' answer."),
         "NEVER": ("", "◷", "Catalogue not built yet",
                   "The background sync hasn't run for this city yet."),
     }
     cls, glyph, title, default_sub = kinds.get(str(status), kinds["NEVER"])
     # `title` and `default_sub` are our own copy and are written as HTML;
     # `message` comes from an exception, so only that gets escaped.
-    sub = f"{default_sub} {e(message)}" if (message and str(status) in ("PARTIAL", "BLOCKED", "ERROR")) \
+    sub = f"{default_sub} {e(message)}" if (message and str(status) in ("PARTIAL", "BLOCKED", "PAUSED", "ERROR")) \
         else default_sub
     html(
         f"""<div class="tr-banner {cls}">

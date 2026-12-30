@@ -376,7 +376,45 @@ def sync_state(region_slug: str = "", platform: str = "bookmyshow") -> dict[str,
         "completed_at": parse_iso(raw.get("completed_at")),
         "movie_count": int(raw.get("movie_count", 0) or 0),
         "strategy": raw.get("strategy", ""),
+        "hold": raw.get("hold") if raw.get("hold") in (REFUSED, PAUSED) else "",
+        "hold_until": parse_iso(raw.get("hold_until")),
     }
+
+
+#: ``hold`` in a sync record: why BookMyShow is not being asked. A refusal ends
+#: only when the owner allows requests again; a pause has an end (``hold_until``).
+#: It is always the last run's own, never carried over.
+REFUSED, PAUSED = "refused", "paused"
+
+
+def hold_now() -> dict[str, Any]:
+    """What the shared gate holds requests for now, as sync-record fields.
+    Empty when nothing does, or when that is not known for certain."""
+    from monitor import ratelimit
+
+    gate = ratelimit.installed()
+    if gate is None:
+        return {}
+    held = gate.hold()
+    if held is None or gate.last_view is None or gate._pending:
+        return {}
+    return {"hold": PAUSED, "hold_until": to_iso(held[0])} if ratelimit.gate_ends(gate) else {"hold": REFUSED}
+
+
+def record_hold(region_slug: str, *, mirror: bool = False, platform: str = "bookmyshow") -> None:
+    """A run that was not allowed to ask: say so in the record, and nothing
+    else. No sync took place, so its time, its outcome and the films stay. A
+    hold that is recorded already is not written again: every write is a
+    commit, and a new deployment of the page."""
+    hold = hold_now()
+    known = _sync_record(region_slug, platform)
+    if not hold or hold == {k: known[k] for k in ("hold", "hold_until") if known.get(k)}:
+        return
+    catalogue = load_catalogue(platform)
+    catalogue.setdefault("sync", {})[region_slug] = {
+        "status": SyncStatus.NEVER.value, "message": "",
+        **{k: v for k, v in known.items() if k not in ("hold", "hold_until")}, **hold}
+    save_catalogue(catalogue, mirror=mirror, platform=platform)
 
 
 #: Sync-record fields a run that does not set them (a failed listing) keeps:
@@ -606,7 +644,8 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
         """No list of films, no sync: the films stored stay as they are, and
         so does a pass that is still open."""
         _record_sync(region_slug, status, message, movie_count=len(list_entries(region_slug, platform)),
-                     mirror=mirror, platform=platform, extra={"outcome": "incomplete", "stopped": message[:300]})
+                     mirror=mirror, platform=platform,
+                     extra={"outcome": "incomplete", "stopped": message[:300], **hold_now()})
         return {"ok": False, "status": status, "message": message, "movies": 0, "complete": False}
 
     if not is_enabled(platform):
@@ -686,6 +725,7 @@ def sync_region(region_slug: str, platform: str = "bookmyshow", *, mirror: bool 
     _record_sync(region_slug, status, message, movie_count=len(entries), mirror=mirror, platform=platform,
                  extra={**report.record(), "expected_films": expected, "expected_at": to_iso(counted), "open_pass": open_pass,
                         "open_reason": (report.stopped or "not every film was reached")[:300] if open_pass else "",
+                        **(hold_now() if report.stopped else {}),
                         **({"completed_at": to_iso(now_ist())} if report.complete else {})})
     say(f"outcome: {'COMPLETE' if report.complete else 'INCOMPLETE'} — {report.synced} of {report.eligible} film(s) "
         f"fully synced, {report.partial} partly, {report.failed} failed, {report.not_attempted} not reached; "

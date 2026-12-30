@@ -94,16 +94,20 @@ def clock(at: datetime, now: datetime) -> str:
     return text
 
 
-def lines(info: NextSync | None, now: datetime) -> list[tuple[str, str]]:
-    """(kind, text) for ``components.status_line``, in order."""
+def lines(info: NextSync | None, now: datetime, held: str = "") -> list[tuple[str, str]]:
+    """(kind, text) for ``components.status_line``, in order. ``held``: why
+    BookMyShow is not being asked (``catalogue_health.held``)."""
     if info is None:
         return [("info", "Next catalogue sync: not available — the schedule could not be read here.")]
     return [
+        ("info", "No catalogue sync is expected: BookMyShow refused our requests, and none is sent until the owner "
+                 "allows it.") if held == "BLOCKED" else
         ("wait", f"Next full catalogue sync: {clock(info.at, now)}"),
         ("ok" if info.last_complete else "info",
          f"Last complete catalogue sync: {clock(info.last_complete, now)}" if info.last_complete
          else "Last complete catalogue sync: none recorded yet."),
-        ("info", "Every film is read four times a day on GitHub's scheduler, which can run late or skip a run. "
+        ("info", "Every film is read four times a day on GitHub's scheduler, which can run late or skip a run, "
+                 "and only while the workflow is switched on there. "
                  "This is separate from ticket-monitor checks."),
     ]
 

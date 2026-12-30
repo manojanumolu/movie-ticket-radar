@@ -71,3 +71,13 @@ def test_actions_are_pinned_to_a_commit(path):
         if ref.startswith("./"):
             continue
         assert re.search(r"@[0-9a-f]{40}$", ref), f"{path.name}: {ref} is not pinned to a commit SHA"
+
+
+#: GitHub ends Node.js 20 on its runners: the first major release of each on Node.js 24.
+NODE_24 = {"actions/checkout": 5, "actions/setup-python": 6, "actions/setup-node": 5, "actions/setup-java": 5}
+
+
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
+def test_actions_run_on_a_supported_node(path):
+    for name, major in re.findall(r"uses:\s*(actions/[\w-]+)@[0-9a-f]{40}\s+# v(\d+)", path.read_text(encoding="utf-8")):
+        assert int(major) >= NODE_24[name], f"{path.name}: {name} v{major} runs on Node.js 20"

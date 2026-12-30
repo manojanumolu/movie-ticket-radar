@@ -362,6 +362,71 @@ def test_a_pause_named_by_bookmyshow_is_kept_to_and_the_run_is_no_success(site, 
     assert load_catalogue()["movies"] == before
 
 
+def shown():
+    """What the pages say: (banner status, its message, the schedule's first line)."""
+    from config.timezone import now_ist
+    from ui import catalogue_health, catalogue_schedule
+
+    state = catalogue.sync_state("hyderabad")
+    now, held = now_ist(), catalogue_health.held(state)
+    info = catalogue_schedule.next_sync({}, now, [(0, (1, 7, 13, 19))])
+    return *catalogue_health.banner(state, catalogue_health.Health(films=3)), catalogue_schedule.lines(info, now, held)[0][1]
+
+
+def test_a_run_held_by_a_pause_says_paused_and_until_when(site):
+    sync()
+    before = load_catalogue()["sync"]["hyderabad"]
+    again(site)
+    paused(site, timedelta(hours=20))
+    sync_catalogue.main([])
+    after = load_catalogue()
+    assert {k: v for k, v in after["sync"]["hyderabad"].items() if not k.startswith("hold")} == before
+    status, said, following = shown()
+    assert status == "PAUSED" and "may start again after" in said and following.startswith("Next full")
+    ratelimit.reset_memory()
+    ratelimit.install()
+    sync_catalogue.main([])
+    assert load_catalogue() == after                             # said once: no new commit, no new deployment
+
+
+@pytest.mark.parametrize("status, said", [(403, "BLOCKED"), (429, "PAUSED")])
+@pytest.mark.parametrize("where", ["listing", "midway"])
+def test_a_refusal_and_a_wait_are_told_apart_wherever_they_come(site, monkeypatch, status, said, where):
+    if where == "listing":
+        site.get = lambda *a, **k: FakeResponse(status)
+    else:
+        site.answer = lambda e, d, nth: FakeResponse(status) if len(site.asked) == 22 else None
+    sync()
+    assert shown()[0] == said
+    assert ("No catalogue sync is expected" in shown()[2]) == (status == 403)
+
+
+def test_a_failure_and_a_success_are_neither(site):
+    sync()
+    assert shown()[0] == "OK" and "hold" not in load_catalogue()["sync"]["hyderabad"]
+    site.get = lambda url, **kw: FakeResponse(503)
+    sync()
+    assert shown()[0] == "ERROR" and "hold" not in load_catalogue()["sync"]["hyderabad"]
+
+
+def test_a_run_held_by_a_refusal_another_process_met_says_blocked(site):
+    sync()
+    again(site)
+    ratelimit.reset_memory()
+    ratelimit.install()
+    at = site.at - timedelta(minutes=5)
+    seed(Cooldown(until=site.at + timedelta(days=3650), strikes=1, open=True, last_429_at=at, pause_s=600.0,
+                  reason="HTTP 403, refused by BookMyShow", refused_at=at))
+    assert sync_catalogue.main([]) == sync_catalogue.INCOMPLETE and site.asked == []
+    assert shown()[0] == "BLOCKED" and catalogue.sync_state("hyderabad")["status"] is SyncStatus.OK
+    again(site)                                                  # allowed again, and read: the word goes
+    ratelimit.reset_memory()
+    ratelimit.install()
+    seed(Cooldown())
+    sync()
+    assert shown()[0] == "OK"
+
+
 def test_after_a_pause_the_whole_city_is_read_at_the_gate_s_own_pace(site):
     """The first requests after a pause are spaced: waited for, not a failure."""
     paused(site, timedelta(seconds=-5))

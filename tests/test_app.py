@@ -199,7 +199,7 @@ def test_an_empty_list_of_films_is_said_to_be_a_fault(provider_factory, monkeypa
     catalogue.sync_region("hyderabad", mirror=False, detail=False)
 
     body = text(run(step=2, location="hyderabad"))
-    assert "Couldn't load the catalogue" in body and "came back empty" in body       # a fault, not "nothing on"
+    assert "Failed: the last catalogue sync did not work" in body and "came back empty" in body       # a fault, not "nothing on"
     assert "bot check refused the request" not in body
 
 
