@@ -105,6 +105,8 @@ jobs:
           # owner's with a service account (never a file in the repository).
           FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          # Set only once BookMyShow has issued access; empty until then.
+          BOOKMYSHOW_ACCESS: ${{ secrets.BOOKMYSHOW_ACCESS }}
           TZ: Asia/Kolkata
           PYTHONUNBUFFERED: "1"
           # Dispatch inputs reach the shell as variables, never spliced into
