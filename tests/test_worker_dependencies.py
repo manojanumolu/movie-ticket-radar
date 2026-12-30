@@ -56,8 +56,7 @@ def test_the_worker_lock_is_the_app_requirements_without_the_page():
 def test_the_worker_lock_holds_no_page_package_and_the_app_lock_is_audited():
     worker, dev = names("ci/requirements-worker.lock"), names("ci/requirements-dev.lock")
     assert not worker & {"streamlit", "pillow", "pandas", "numpy", "pyarrow", "watchdog"}
-    assert {"requests", "pygithub", "tzdata", "google-auth"} <= worker <= dev
-    assert "curl-cffi" not in dev                 # no client that poses as a browser
+    assert {"requests", "pygithub", "tzdata", "google-auth", "curl-cffi"} <= worker <= dev
 
 
 @pytest.mark.parametrize("path", programs())

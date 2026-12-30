@@ -87,3 +87,11 @@ Five compatible watches shared 10 requests for 50 checks, 343 reads and 61 write
 The full city fixture has 45 films, 68 versions, 183 event/date requirements and 4,388 shows. The complete path reads each required page once. A second incremental pass one hour later made zero detail requests on the reduced-show fixture, and the six-hour boundary refreshed all 183. The listing is always checked. Metrics named requests and answers count logical detail calls and complete snapshots, excluding the city listing, low-level transport retries and local holds. They are not wire-level traffic counters.
 
 The five-minute sibling regression detected an opening published just after a sweep at the next poll with one notification and zero duplicate alerts. The added outage test observed no false alert before the target and exactly one at minute ten after the minute-five discovery outage. It recreates the provider in-process. Full worker handovers, local locking, mail delivery uncertainty and interrupted persistence have additional independent tests. These examples cannot bound missed live alerts.
+
+## Live request, 30 December 2026
+
+One request was sent with the owner's approval, at 16:34:55 IST from the owner's laptop. It asked for the Hyderabad listing (`/serv/getData`, `QUICKBOOK`) through the real adapter and `curl_cffi` 0.18.0, with no browser profile and the `TicketRadar/1.0` name. Cloudflare answered HTTP 403 with its "Attention Required!" block page and no `Retry-After`. Nothing was retried and nothing else was sent. The catalogue sync and the monitors were therefore not tried live, and nothing was deployed.
+
+The hold was lifted in that one process only. `RESUME_REFUSALS_UNTIL` is still empty, and the shared record in Firestore was neither read nor changed, so it does not show this refusal.
+
+The same refusal has now come from a GitHub runner (28 December, `requests`) and from a home connection (`curl_cffi`). Going back to `curl_cffi` as a plain library does not restore access. The November versions sent browser TLS handshakes and changed them after a refusal; those parts are not restored.

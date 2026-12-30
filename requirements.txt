@@ -6,6 +6,9 @@
 # the component sandbox policy). Same-major updates still flow.
 streamlit>=1.42,<2
 requests>=2.32,<3
+# BookMyShow is asked with curl_cffi, as a plain HTTP library: no browser is
+# imitated. See platforms/http.py.
+curl_cffi>=0.7,<1
 PyGithub>=2.4,<3
 tzdata>=2025.1,<2027
 # Streamlit's module reloader needs a real file watcher; without it a deploy

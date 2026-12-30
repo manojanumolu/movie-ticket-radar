@@ -3,14 +3,12 @@ Synthetic answers only."""
 
 from __future__ import annotations
 
-import io
 import json
 from datetime import timedelta
 
 import pytest
-from requests.adapters import BaseAdapter
-from requests.models import Response
-from urllib3.response import HTTPResponse
+from curl_cffi.requests import Response as CurlResponse
+from curl_cffi.requests.exceptions import IncompleteRead
 
 from monitor import ratelimit
 from monitor.models import MovieRef
@@ -163,25 +161,19 @@ def test_a_server_that_names_a_time_to_wait_is_given_it(clock):
 # ── the real session, on a wire that goes nowhere ──────────────────────────
 @pytest.mark.parametrize("status, sent, error", [(403, 1, PlatformBlocked), (429, 1, PlatformRateLimited),
                                                  (200, 3, PlatformError)])
-def test_a_status_counts_even_when_the_body_breaks_off(clock, status, sent, error):
+def test_a_status_counts_even_when_the_body_breaks_off(clock, monkeypatch, status, sent, error):
     """The library drops the status with the body: a 403 looked like a lost
     connection, was asked twice more and never recorded."""
     seen = []
 
-    class Broken(BaseAdapter):
-        def send(self, request, **_kwargs):
-            seen.append(request.url)
-            answer = Response()
-            answer.status_code, answer.url, answer.request = status, request.url, request
-            answer.raw = HTTPResponse(io.BytesIO(b"cut"), {"Content-Length": "500"}, status, preload_content=False,
-                                      enforce_content_length=True)
-            return answer
-
-        def close(self):
-            pass
+    def broken(url, **_kwargs):
+        seen.append(url)
+        answer = CurlResponse()
+        answer.status_code = status
+        raise IncompleteRead("the body broke off", 18, answer)
 
     session = http._Session()
-    session.mount("https://", Broken())
+    monkeypatch.setattr(session._curl, "get", broken)
     clock.runner()
     with pytest.raises(error):
         BookMyShowProvider(session=session, sleeper=lambda _s: None).fetch(
