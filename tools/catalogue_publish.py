@@ -45,20 +45,34 @@ def _blob_sha(body: bytes) -> str:
 
 
 def remote_pair_shas(session) -> dict[str, str]:
-    return {name: _api(session, "GET", f"contents/data/{name}?ref={BRANCH}")["sha"]
-            for name in FILES}
+    """Read both blobs from one immutable commit tree, never two moving URLs."""
+    head = _api(session, "GET", f"git/ref/heads/{BRANCH}")["object"]["sha"]
+    commit = _api(session, "GET", f"git/commits/{head}")
+    root = _api(session, "GET", f"git/trees/{commit['tree']['sha']}")
+    data = next(row for row in root["tree"] if row["path"] == "data" and row["type"] == "tree")
+    files = _api(session, "GET", f"git/trees/{data['sha']}")
+    blobs = {row["path"]: row["sha"] for row in files["tree"] if row["type"] == "blob"}
+    return {"head": head, **{name: blobs[name] for name in FILES}}
 
 
-def require_remote_baseline(data_dir: Path = DATA_DIR) -> dict[str, str]:
-    """Refuse a stale local checkout before it makes any provider request."""
+def require_remote_baseline(data_dir: Path = DATA_DIR, checkpoint: Path | None = None) -> dict[str, str]:
+    """Resume a partial pass only against the hosted pair it started from."""
     token = os.environ.get("TICKETRADAR_PUBLISH_TOKEN")
     if not token:
         raise RuntimeError("Catalogue publication requires TICKETRADAR_PUBLISH_TOKEN")
     with _authorized_session(token) as session:
         remote = remote_pair_shas(session)
     local = {name: _blob_sha((data_dir / name).read_bytes()) for name in FILES}
-    if local != remote:
+    if all(local[name] == remote[name] for name in FILES):
+        return remote
+    if checkpoint is None or not checkpoint.exists():
         raise RuntimeError("Local catalogue differs from hosted main; reconcile the public pair first")
+    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+    if any(saved.get(name) != remote[name] for name in FILES):
+        raise RuntimeError("Hosted catalogue changed during local pass; publication refused")
+    city = json.loads((data_dir / "catalogue.json").read_text(encoding="utf-8")).get("sync", {}).get("hyderabad", {})
+    if city.get("outcome") not in ("incomplete", "complete"):
+        raise RuntimeError("Local pair changed without a recorded pass; publication refused")
     return remote
 
 
@@ -68,7 +82,7 @@ def publish_pair(session, bodies: dict[str, bytes], *, expected_remote: dict[str
         raise ValueError("Exactly the public catalogue pair is required")
     if remote_pair_shas(session) != expected_remote:
         raise RuntimeError("Hosted catalogue advanced during sync; publication refused")
-    head = _api(session, "GET", f"git/ref/heads/{BRANCH}")["object"]["sha"]
+    head = expected_remote["head"]
     parent = _api(session, "GET", f"git/commits/{head}")
     blobs = {}
     for name in FILES:

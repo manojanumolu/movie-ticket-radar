@@ -5,6 +5,7 @@ No GitHub Actions runner or Git push is needed for publication.
 """
 
 import argparse
+import json
 import os
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from config.filelock import LockTimeout, locked
 from monitor import ratelimit
 from monitor.catalogue import sync_region
 from tools.catalogue_publish import publish_current, require_remote_baseline
+
+CHECKPOINT = Path(__file__).resolve().parent / ".personal" / "catalogue-baseline.json"
 
 
 def main(argv=None):
@@ -27,7 +30,11 @@ def main(argv=None):
         parser.error("TICKETRADAR_PUBLISH_TOKEN required")
     try:
         with locked(Path.home() / ".ticket-radar-personal-catalogue", timeout=0.1):
-            baseline = require_remote_baseline()
+            baseline = require_remote_baseline(checkpoint=CHECKPOINT)
+            CHECKPOINT.parent.mkdir(exist_ok=True)
+            pending = CHECKPOINT.with_suffix(".tmp")
+            pending.write_text(json.dumps(baseline), encoding="utf-8")
+            pending.replace(CHECKPOINT)
             try:
                 ratelimit.require("personal catalogue")
             except SystemExit as held:
@@ -37,6 +44,7 @@ def main(argv=None):
                 print("Catalogue incomplete; hosted copy retained")
                 return 3
             commit = publish_current(expected_remote=baseline)
+            CHECKPOINT.unlink(missing_ok=True)
             print(f"Catalogue published at {commit}")
             return 0
     except LockTimeout:
