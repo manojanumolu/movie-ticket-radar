@@ -800,6 +800,23 @@ def _persist_now(state: dict[str, MonitorState], carry: dict[str, MonitorState] 
     return "stored"
 
 
+def _note_hold(monitors: Iterable[Monitor], state: dict[str, MonitorState],
+               carry: dict[str, MonitorState] | None, report: RunReport, at: datetime, *, mirror: bool) -> None:
+    """Say on each of these monitors' records that it is due and held, so that
+    its owner is told so instead of "waiting for the first check". Written once
+    per hold, not once per tick, and never as a check: no counter moves. A note
+    that cannot be saved now is tried again at the next tick."""
+    hold = ratelimit.hold_record(at)
+    if hold is None:
+        return
+    for monitor in monitors:
+        ms = state.get(monitor.id)
+        before = (ms.held, ms.held_since, ms.held_until) if ms is not None else None
+        if ms is not None and ms.hold(*hold) and _persist_now(
+                state, carry, monitor.id, mirror=mirror, park=False, gone=report.gone) != "stored":
+            ms.hold(*before)
+
+
 def _unmark(ms: MonitorState, target_key: str, previous) -> None:
     """Undo :func:`mark_notified` for one target: the alert did not go out."""
     if previous is None:
@@ -1206,7 +1223,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
 
     sweeping = False
     confirmed_hold = ratelimit.current_hold(at)
-    if known_state is not None and confirmed_hold is not None and not force and not monitor_id:
+    if known_state is not None and confirmed_hold is not None and not force and not monitor_id and all(
+            m.id in known_state for m in monitors if m.is_running(at)):
         state = known_state
         report.state_read_skipped = True
     elif known_state is not None and not force and not monitor_id and all(
@@ -1265,8 +1283,9 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
     # BookMyShow answered 429 recently (this worker or another): no request
     # to it at all until the shared pause ends (``monitor.ratelimit``) — not
     # the city listing (discovery) and not a showtimes read (below). The
-    # monitors stay due, nothing is recorded for them, and they are checked
-    # on the first tick after it. The shared document is read once, and only
+    # monitors stay due, no check is counted for them, their records say that
+    # they are held (``_note_hold``), and they are checked on the first tick
+    # after it. The shared document is read once, and only
     # when a BookMyShow read is about to happen: an idle tick costs nothing.
     pause, pause_reason = None, ""
     if any(m.movie.platform == "bookmyshow" for m in due):
@@ -1342,6 +1361,8 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
             for monitor in group.monitors:
                 report.skipped.append(f"{short_id(monitor.id)} (BookMyShow held "
                                       f"{held_text(pause, pause_reason, fmt_time)}; still due)")
+            if not dry_run:
+                _note_hold(group.monitors, state, carry, report, _decision_time(at), mirror=mirror)
             continue
         if reads_per_venue(group.movie.platform):
             listing = fetch_listing(group.movie, group.date_codes, venue_codes=group.venue_codes)
@@ -1351,13 +1372,15 @@ def _run_once(*, at: datetime | None, force: bool, monitor_id: str, mirror: bool
                 listing = _own(fetch_listing(group.movie, group.date_codes))
         if group.movie.platform == "bookmyshow" and listing is not None and listing.refused:
             # The gate held the read before anything was sent: not a check.
-            # Nothing is recorded for these monitors; they stay due.
+            # None is counted for these monitors; they stay due.
             pause = listing.until or _decision_time(at) + ratelimit.UNVERIFIED_RETRY
             pause_reason = listing.error
             report.rate_limited_until = pause
             for monitor in group.monitors:
                 report.skipped.append(f"{short_id(monitor.id)} (BookMyShow held until "
                                       f"{fmt_time(pause)}; still due)")
+            if not dry_run:
+                _note_hold(group.monitors, state, carry, report, _decision_time(at), mirror=mirror)
             continue
         if group.movie.platform == "bookmyshow" and _rate_limited(listing):
             # BookMyShow answered 429 (the adapter has told the gate): this

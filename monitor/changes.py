@@ -261,6 +261,7 @@ def apply_outcome(outcome: CheckOutcome, state: MonitorState) -> MonitorState:
             state.pace = round(gap if not state.pace else state.pace + (gap - state.pace) / 12, 1)
     state.check_count += 1
     state.last_check_at = outcome.checked_at
+    state.hold("", None, None)                      # this was a check
     state.coverage = outcome.coverage
     if outcome.versions:
         state.versions = outcome.versions

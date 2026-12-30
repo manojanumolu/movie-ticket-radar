@@ -76,6 +76,8 @@ def seed(t: Tracker, monitors: Iterable[Any], states: dict[str, Any]) -> None:
         state = states.get(monitor.id)
         seen = monitor.id in t.known or monitor.id in t.next_read
         if seen and not (state is not None and _newer(state, t.known.get(monitor.id))):
+            if state is not None and _check_time(state) == _check_time(t.known.get(monitor.id)):
+                t.known[monitor.id] = state              # no newer check, but it may be held since
             continue
         if state is not None:
             t.known[monitor.id] = state

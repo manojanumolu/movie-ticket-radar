@@ -2671,6 +2671,11 @@ def _share(raw: Any, most: float) -> float:
     return float(raw) if type(raw) in (int, float) and 0 <= raw <= most else 0.0
 
 
+#: Why a monitor that is due is not being checked (``MonitorState.held``):
+#: BookMyShow refused; every request stopped for another reason that only the
+#: owner ends; a pause that ends by itself.
+HELD_REFUSED, HELD_STOPPED, HELD_PAUSED = "refused", "stopped", "paused"
+
 #: In every reason of a check that got part of its answer.
 PARTLY = "can't say what is or isn't listed"
 
@@ -2703,6 +2708,12 @@ class MonitorState:
     #: The last email delivery failure, until a send succeeds. Retried
     #: automatically; surfaced as a problem so it is never silent.
     last_email_error: str = ""
+    #: Requests are held, so this monitor is due and not checked: why
+    #: (``HELD_*``), since when, and until when if it ends by itself. No check
+    #: took place, so nothing is counted. The next check clears it.
+    held: str = ""
+    held_since: datetime | None = None
+    held_until: datetime | None = None
     targets: dict[str, TargetState] = field(default_factory=dict)
     #: What this record looked like when it was read from the store, as
     #: :meth:`to_dict` renders it — so a store can tell an untouched record
@@ -2736,6 +2747,18 @@ class MonitorState:
     @property
     def is_blocked(self) -> bool:
         return bool(self.consecutive_errors) and self.last_error_kind == "BLOCKED"
+
+    def held_at(self, at: datetime) -> str:
+        """Why this monitor is not being checked at ``at``, "" when it is."""
+        return self.held if self.held_until is None or at < self.held_until else ""
+
+    def hold(self, why: str, since: datetime | None, until: datetime | None) -> bool:
+        """Note the hold, or with "" that there is none. True when that is news."""
+        new = (why, since, until)
+        if new == (self.held, self.held_since, self.held_until):
+            return False
+        self.held, self.held_since, self.held_until = new
+        return True
 
     @property
     def is_partial(self) -> bool:
@@ -2777,6 +2800,9 @@ class MonitorState:
             "last_error_kind": self.last_error_kind,
             "last_email_error": self.last_email_error,
             "targets": {k: v.to_dict() for k, v in self.targets.items()},
+            **({"held": self.held} if self.held else {}),
+            **({"held_since": to_iso(self.held_since)} if self.held_since else {}),
+            **({"held_until": to_iso(self.held_until)} if self.held_until else {}),
             **({"coverage": list(self.coverage)} if self.coverage else {}),
             # A list in a list is nothing Firestore stores: one text each.
             **({"versions": [json.dumps(v) for v in self.versions]} if self.versions else {}),
@@ -2804,6 +2830,9 @@ class MonitorState:
             last_error=raw.get("last_error", "") or "",
             last_error_kind=str(raw.get("last_error_kind", "") or ""),
             last_email_error=str(raw.get("last_email_error", "") or ""),
+            held=str(raw.get("held", "") or ""),
+            held_since=parse_iso(raw.get("held_since")),
+            held_until=parse_iso(raw.get("held_until")),
             coverage=_three(raw.get("coverage")),
             versions=_versions(raw.get("versions")),
             listed_at=parse_iso(raw.get("listed_at")),

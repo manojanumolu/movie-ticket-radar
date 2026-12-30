@@ -525,6 +525,24 @@ def gate_ends(gate: SharedGate) -> bool:
     return not (gate.last_view is not None and gate.last_view.refused_at is not None)
 
 
+def hold_record(at: datetime) -> tuple[str, datetime | None, datetime | None] | None:
+    """The hold in force as a monitor's own record states it: (why, since,
+    until), see ``MonitorState.held``. None when nothing is held, and when it
+    is only held because the shared state could not be read or another process
+    is probing: neither says anything about BookMyShow."""
+    from monitor.state import HELD_PAUSED, HELD_REFUSED, HELD_STOPPED
+
+    gate = rg.request_gate()
+    if not isinstance(gate, SharedGate) or gate._pending or gate.last_view is None or gate.hold(at) is None:
+        return None
+    view = gate.last_view
+    if rg.was_refused(view):
+        return HELD_REFUSED if rg.known_refusal(view) else HELD_STOPPED, view.refused_at, None
+    if view.until is not None and at < view.until:
+        return HELD_PAUSED, view.hold_started_at or view.last_429_at, view.until
+    return None
+
+
 def reset_memory() -> None:
     """Forget this process's gate: the fail-closed default again (tests)."""
     global _shared

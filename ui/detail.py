@@ -72,6 +72,8 @@ def _fact(label: str, value: str, cls: str = "", icon: str = "") -> str:
 def checks_now(monitor: Monitor, state: MonitorState, at) -> tuple[str, str]:
     """(text, css): what the checks are doing, from the record the page has
     already read."""
+    if state.held_at(at):
+        return C.hold_text(monitor, state, at)[0], "amber"
     if state.last_check_at is None:
         return "Waiting for the first check", "amber"
     if state.consecutive_errors and is_rate_limited(state.last_error):
@@ -152,6 +154,7 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool,
     availability = ts.availability if ts else Availability.UNKNOWN
     label, cls, glyph = C.AVAILABILITY_UI.get(availability, ("Watching", "", "◌"))
     live = live and availability is Availability.AVAILABLE
+    held = not finished and bool(state.held_at(now_ist()))
     url = ts.booking_url if (ts and live and _link_ok(monitor, ts.booking_url)) else ""
 
     # The state reads as a pill: a dot in the semantic colour, the word in
@@ -163,6 +166,8 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool,
         state_line = '<span class="tr-det-state warn"><span class="d"></span>Last seen available · not current</span>'
     elif finished:
         state_line = '<span class="tr-det-state"><span class="d"></span>Not being checked</span>'
+    elif held and availability is not Availability.SOLD_OUT:
+        state_line = '<span class="tr-det-state"><span class="d"></span>Not checked now</span>'
     elif availability is Availability.UNKNOWN and state.last_check_at is None:
         state_line = '<span class="tr-det-state"><span class="tr-spin grey"></span>Waiting for first check</span>'
     elif cls:
@@ -173,7 +178,7 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool,
     where = " · ".join(x for x in (target.area, monitor.movie.city) if x)
     # Still being checked (not live, not finished): a small sweep beside the
     # state says so without a word — the same radar, at 22px.
-    watching = "" if (live or finished) else radar.svg(size=22, state="scanning", label="", cls="watch")
+    watching = "" if (live or finished or held) else radar.svg(size=22, state="scanning", label="", cls="watch")
     body = (f'<div class="tr-det-tgt-head"><div class="who"><div class="n">{C.e(target.venue_name)}</div>'
             f'<div class="s"><b>{C.e(target.fmt)}</b>{" · " + C.e(where) if where else ""}</div></div>'
             f'<div class="st">{watching}{state_line}</div></div>')
@@ -262,7 +267,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None) -> str:
     # is doing, which check it is on, when the next sweep is due.
     if running:
         doing = {"available": "TICKETS FOUND", "sold_out": "WATCHING FOR A REOPEN", "waiting": "WAITING FOR FIRST CHECK",
-                 "problem": "NEEDS ATTENTION", "blocked": "CHECKS STOPPED", "partial": "PARTLY CHECKED", "error": "RETRYING",
+                 "problem": "NEEDS ATTENTION", "blocked": "CHECKS STOPPED", "held": "CHECKS ON HOLD", "partial": "PARTLY CHECKED", "error": "RETRYING",
                  "stale": "CHECKS DELAYED"}.get(phase.key, "SCANNING")
         marks = [f"LIVE MONITOR · {doing}"]
         if state.success_count:

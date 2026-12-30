@@ -32,7 +32,7 @@ from config.timezone import (
 )
 from monitor import evidence
 from monitor.models import Availability, Monitor, MonitorStatus, describe_date_codes
-from monitor.state import MonitorState
+from monitor.state import HELD_PAUSED, HELD_REFUSED, HELD_STOPPED, MonitorState
 from platforms import access, is_platform_url, platform_name
 
 ASSETS = Path(__file__).parent / "assets"
@@ -741,6 +741,12 @@ def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = No
         return Phase("stopped", "STOPPED", "neutral", False)
     if monitor.status is MonitorStatus.EXPIRED or monitor.is_expired(at):
         return Phase("expired", "EXPIRED", "warn", False)
+    held = state.held_at(at)
+    if held and not (results_fresh(monitor, state, at)
+                     and any(_on_sale(monitor, state, ts, at) for ts in state.targets.values())):
+        # Due and not asked: neither waiting for a worker nor delayed by one.
+        return Phase("blocked", "BLOCKED", "bad", True) if held == HELD_REFUSED else Phase(
+            "held", "PAUSED" if held == HELD_PAUSED else "ON HOLD", "warn", True)
     if checks_overdue(monitor, state, at):
         # Whatever the last check said — even tickets on sale — is old news
         # now: it must not read as a live, healthy watch.
@@ -762,6 +768,26 @@ def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = No
     if fresh and availabilities and all(a is Availability.SOLD_OUT for a in availabilities):
         return Phase("sold_out", "SOLD OUT", "warn", True)
     return Phase("not_released", "MONITORING ACTIVE", "ok", True)
+
+
+def hold_text(monitor: Monitor, state: MonitorState, at: datetime) -> tuple[str, str] | None:
+    """(title, why) while requests are held and this monitor is not checked."""
+    held = state.held_at(at)
+    if not held:
+        return None
+    name = _pname(monitor)
+    since = f" since {fmt_datetime(state.held_since)}" if state.held_since else ""
+    checked = "No check has run yet" if state.last_check_at is None else (
+        f"Last check {fmt_datetime(state.last_check_at)}")
+    unknown = "This is not a \"no tickets\" answer: availability is unknown."
+    if held == HELD_REFUSED:
+        return (f"{name} refuses TicketRadar's requests",
+                f"Checks have stopped{since}, so no ticket email can come either. {checked}. {unknown}")
+    if held == HELD_PAUSED:
+        return (f"{name} asked TicketRadar to wait",
+                f"Checks go on after {fmt_datetime(state.held_until)}. {checked}. {unknown}")
+    return (f"Requests to {name} are on hold",
+            f"Checks have stopped{since}, until the owner has looked at why. {checked}. {unknown}")
 
 
 def _pname(monitor: Monitor) -> str:
@@ -799,13 +825,15 @@ def problems_for(monitor: Monitor, state: MonitorState, *, at: datetime | None =
         }.get(str(monitor.problem.get("kind", "")), "Monitoring problem")
         when = fmt_time(_parse(monitor.problem.get("at")))
         out.append((title, f"{monitor.problem.get('message', '')} (at {when})"))
-    elif (state.last_check_at is None and monitor.first_check_requested_at
+    elif (state.last_check_at is None and not state.held_at(at) and monitor.first_check_requested_at
           and at - monitor.first_check_requested_at > FIRST_CHECK_GRACE):
         out.append(("The worker hasn't picked this monitor up",
                     f"A check was requested at {fmt_time(monitor.first_check_requested_at)} but no run "
                     "has reported back. GitHub may be queueing the run; if this persists, the "
                     "workflow itself failed — open the repository's Actions tab."))
-    if state.consecutive_errors and not state.is_partial:            # read in part: the card says so itself
+    if state.held_at(at) in (HELD_REFUSED, HELD_STOPPED):
+        out.append(hold_text(monitor, state, at))
+    elif state.consecutive_errors and not state.is_partial:          # read in part: the card says so itself
         if state.is_blocked:
             out.append((f"{_pname(monitor)} blocked the request",
                         f"{state.last_error or 'Bot check refused the request.'} — "
@@ -850,6 +878,8 @@ def problem_card(problems: list[tuple[str, str]]) -> None:
 
 def next_check_text(monitor: Monitor, state: MonitorState, at: datetime) -> tuple[str, str]:
     """(value, css) for the "Next check" metric. Never pretends to be exact."""
+    if held := state.held_at(at):
+        return (f"after {fmt_time(state.held_until)}", "amber") if held == HELD_PAUSED else ("stopped", "bad")
     if state.is_blocked:
         return "stopped", "bad"
     next_at = state.next_check_at(monitor.interval_minutes)
@@ -896,6 +926,10 @@ def still_watching(monitor: Monitor, state: MonitorState) -> str:
 
 def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> str:
     checks = f"checked {state.success_count} time{'s' if state.success_count != 1 else ''}"
+    if phase.key in ("blocked", "held") and (held := hold_text(monitor, state, at)):
+        return (f'<div class="tr-note {phase.css}"><span style="color:{"#FF6B85" if phase.css == "bad" else "#FFB020"};'
+                f'font-size:14px;">!</span><div><div class="t">{e(held[0])}</div>'
+                f'<div class="s">{e(held[1])}</div></div></div>')
     if phase.key == "problem":
         return ('<div class="tr-note bad"><span style="color:#FF6B85;font-size:14px;">!</span>'
                 '<div><div class="t">The first check never started</div>'
@@ -958,7 +992,7 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
     at = at or now_ist()
     phase = phase_for(monitor, state, at=at)
     next_value, next_class = next_check_text(monitor, state, at)
-    card_class = {"waiting": " waiting", "stale": " waiting", "error": " bad", "blocked": " bad",
+    card_class = {"waiting": " waiting", "stale": " waiting", "held": " waiting", "error": " bad", "blocked": " bad",
                   "problem": " bad"}.get(phase.key, "")
     dates = monitor.date_range_label
     dates_metric = (
@@ -1029,7 +1063,8 @@ def target_row_markup(monitor: Monitor, state: MonitorState, target, finished: s
         right = f'<div class="r ok">✓ {e(label)}</div>'
         row_cls = " ok"
     elif availability is Availability.UNKNOWN:
-        sub = f"{target.fmt} · waiting for first check" if state.last_check_at is None \
+        sub = f"{target.fmt} · {'not checked yet' if state.held_at(now_ist()) else 'waiting for first check'}" \
+            if state.last_check_at is None \
             else f"{target.fmt} · {answer_note(monitor, state, target.key)}"
         right = '<div class="r"><span class="tr-spin grey"></span>Watching</div>'
         row_cls = ""
@@ -1045,6 +1080,8 @@ def target_row_markup(monitor: Monitor, state: MonitorState, target, finished: s
         sub = f"{target.fmt} · {label.lower()} · {answer_note(monitor, state, target.key)}"
         right = f'<div class="r {cls}">{e(glyph)} {e(label)}</div>'
         row_cls = f" {cls}" if cls else ""
+    if "tr-spin" in right and state.held_at(now_ist()):
+        right = '<div class="r">■ Not checked now</div>'      # nothing is being watched while requests are held
 
     return (
         f'<div class="tr-row{row_cls}">'
@@ -1065,7 +1102,7 @@ def target_rows(monitor: Monitor, state: MonitorState) -> None:
 PILL_LABEL = {
     "available": "AVAILABLE", "sold_out": "SOLD OUT", "stopped": "STOPPED", "expired": "EXPIRED",
     "problem": "PROBLEM", "blocked": "BLOCKED", "error": "ERROR", "waiting": "WAITING",
-    "not_released": "ACTIVE", "stale": "DELAYED", "partial": "PARTLY CHECKED",
+    "not_released": "ACTIVE", "stale": "DELAYED", "partial": "PARTLY CHECKED", "held": "ON HOLD",
 }
 #: One plain sentence per status, shown on hover of the pill and the Status
 #: cell. Beginner-friendly; nothing about how the check is made.
@@ -1075,7 +1112,8 @@ PILL_HELP = {
     "stopped": "You stopped this monitor. Extend it to start checking again.",
     "expired": "The end time you set has passed. Extend it to keep watching.",
     "problem": "Something needs your attention — open PROBLEM OCCURRED on the card.",
-    "blocked": "BookMyShow refused the last check. TicketRadar does not ask again for now.",
+    "blocked": "BookMyShow refuses the checks. TicketRadar does not ask again for now.",
+    "held": "Checks are on hold for now. Availability is unknown until they go on.",
     "error": "The last check failed. We retry automatically.",
     "partial": "The last check read part of this film's listings. The rest is asked for again at the next check.",
     "waiting": "Saved. The first check runs within a minute or two.",
@@ -1118,7 +1156,7 @@ def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None =
     at = at or now_ist()
     phase = phase_for(monitor, state, at=at)
     finished = phase.key if not monitor.is_running(at) else ""
-    tone = {"available": "ok", "sold_out": "warn", "waiting": "warn", "expired": "warn",
+    tone = {"available": "ok", "sold_out": "warn", "waiting": "warn", "expired": "warn", "held": "warn",
             "problem": "bad", "blocked": "bad", "error": "bad", "partial": "warn", "stopped": "muted"}.get(phase.key, "ok")
     next_value, next_class = next_check_text(monitor, state, at) if not finished else ("—", "soft")
 
