@@ -59,6 +59,9 @@ def main() -> int:
     service.fail_pending_writes = bool(args.get("fail_pending_writes"))
     worker = state_mod._FirestoreStore(fs.FirestoreClient(PROJECT, lambda: "owner", transport=service), uid=None)
     state_mod._backend = lambda: worker
+    from platforms import access
+
+    access.CITY_LIST_VERIFIED = True        # how the list is read stays tested (tests/test_city_list_off.py)
     bms = BookMyShow(MonkeyPatch())
     if args.get("dolby"):
         bms.publish_dolby()
