@@ -23847,7 +23847,8 @@
       "at": "2026-12-28T00:01:13.074583+05:30",
       "movie_count": 28,
       "outcome": "incomplete",
-      "stopped": "BookMyShow refused the request (HTTP 403). This is not a 'no tickets' answer."
+      "stopped": "BookMyShow refused the request (HTTP 403). This is not a 'no tickets' answer.",
+      "hold": "refused"
     }
   }
 }
