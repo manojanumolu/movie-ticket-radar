@@ -383,3 +383,51 @@ def test_a_new_interval_counts_from_the_next_look(world):
                 store.set_scope_provider(None)
     worker.run_loop(max_minutes=12, poll_seconds=30, use_git=False, chain=False, clock=clock, sleeper=sleep)
     assert world.state(m).check_count == 3                                 # at 0, 5 and 10 minutes
+
+
+@pytest.mark.parametrize("versions, within", [(0, 5), (6, 150)])
+def test_the_first_check_after_the_owner_allows_requests_again(world, monkeypatch, versions, within):
+    """A refusal is on record and the owner has allowed requests since. One
+    probing request goes first; a film with many versions waits out the
+    minute that the gate then keeps, and is checked whole."""
+    from dataclasses import replace
+
+    from monitor import ratelimit, worker
+    from platforms import access
+    from tests.test_bookmyshow_rate_limit_gate import seed
+    from tests.test_hold_on_the_card import refusal
+    from tests.test_scheduling import Clock
+
+    clock = Clock(world.worker.now)
+    m = world.monitor()
+    if versions:
+        m.movie = replace(m.movie, variants=tuple((f"ET0070000{n}", "3D") for n in range(versions)))
+        world.docs["monitors"][m.id] = m.to_dict()
+    ratelimit.reset_memory()
+    ratelimit.install(clock=clock).virtual_sleep = True
+    seed(refusal(clock() - timedelta(days=2)))
+    real = access.resumed
+    monkeypatch.setattr(access, "resumed", lambda refused_at, now=None: real(refused_at, clock()))
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        world.monkeypatch.setattr(conftest, "SUITE_NOW", clock())
+
+    def answer(url):
+        event = url.split("/buytickets/")[1].split("/")[0]
+        return FakeResponse(200, text=page((DAY, allu(dolby(), event=event), {}, "HYD", event)))
+    world.answer = answer
+
+    def segment(minutes):
+        worker.run_loop(max_minutes=minutes, poll_seconds=30, use_git=False, chain=False, clock=clock, sleeper=sleep,
+                        monitor_id=m.id, force=True)
+    segment(2)
+    assert world.requests == [] and world.smtp.connections == 0            # not before the owner's word
+    began = clock()
+    monkeypatch.setattr(access, "RESUME_REFUSALS_UNTIL", (began - timedelta(hours=1)).isoformat())
+    ratelimit.reset_memory()
+    ratelimit.install(clock=clock).virtual_sleep = True
+    segment(5)
+    st = world.state(m)
+    assert world.smtp.accepted == 1 and st.success_count >= 1 and not st.held
+    assert (st.targets[ALLU_DOLBY.key].notified_at - began).total_seconds() <= within

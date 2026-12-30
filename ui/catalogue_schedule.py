@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from config.timezone import to_ist
+from platforms import access
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "catalogue-sync.yml"
@@ -106,7 +107,8 @@ def lines(info: NextSync | None, now: datetime, held: str = "") -> list[tuple[st
         ("ok" if info.last_complete else "info",
          f"Last complete catalogue sync: {clock(info.last_complete, now)}" if info.last_complete
          else "Last complete catalogue sync: none recorded yet."),
-        ("info", "Every film is read four times a day on GitHub's scheduler, which can run late or skip a run, "
+        ("info", ("Every film is read" if access.CITY_LIST_VERIFIED else "The films known are read a few at a time,")
+                 + " four times a day on GitHub's scheduler, which can run late or skip a run, "
                  "and only while the workflow is switched on there. "
                  "This is separate from ticket-monitor checks."),
     ]
