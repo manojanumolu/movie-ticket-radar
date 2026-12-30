@@ -636,6 +636,12 @@ def discover_siblings(monitors: list[Monitor], due: list[Monitor], state: dict[s
             continue
 
         if platform == "bookmyshow":
+            from platforms import access
+
+            if not access.CITY_LIST_VERIFIED:
+                report.skipped.append(f"{slug} ({access.CITY_LIST_OFF})")
+                print(f"[discover] {slug}: {access.CITY_LIST_OFF}")
+                continue
             # BookMyShow is held (a 429's pause, recovery, or a state the gate
             # cannot verify): the city listing waits too. Not re-listed, not
             # recorded as tried — the next tick after it lists the city.

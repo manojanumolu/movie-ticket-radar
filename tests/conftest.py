@@ -824,6 +824,15 @@ def as_pages(session):
 
 
 @pytest.fixture(autouse=True)
+def the_city_list_is_asked_for(monkeypatch):
+    """Production does not ask for it yet (``platforms.access``); how it is
+    read stays tested. ``tests/test_city_list_off.py`` tests the switch."""
+    from platforms import access
+
+    monkeypatch.setattr(access, "CITY_LIST_VERIFIED", True)
+
+
+@pytest.fixture(autouse=True)
 def listings_come_in_pages(monkeypatch):
     from platforms.bookmyshow import BookMyShowProvider
 

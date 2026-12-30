@@ -21,6 +21,14 @@ from urllib.parse import urlsplit
 #: "" (none), or a time with its zone, such as "2027-01-15T10:00:00+05:30".
 RESUME_REFUSALS_UNTIL = ""
 
+#: May a city's list of films be asked for? Its address (``/serv/getData``)
+#: refused TicketRadar on 30 December 2026, and no other way of reading it is
+#: verified. So neither the catalogue sync nor a monitor's look for new
+#: versions sends a request, and a refusal there cannot stop the monitors'
+#: own checks, which read each film's booking page.
+CITY_LIST_VERIFIED = False
+CITY_LIST_OFF = "the city's list of films is not asked for until its new reader is verified"
+
 
 def image_url(url: str) -> str:
     """``url`` when a page or mail may show this image, else "" (then a drawn

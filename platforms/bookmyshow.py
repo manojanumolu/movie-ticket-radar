@@ -64,7 +64,7 @@ from monitor.models import (
     merge_categories,
 )
 from platforms.base import PlatformBlocked, PlatformError, PlatformNotFound, PlatformRateLimited
-from platforms import answers
+from platforms import access, answers
 from platforms.request_gate import NOT_DATA, PLATFORM as _GATED, WAIT_503, parse_retry_after, report_429, request_gate
 
 #: The error of a request BookMyShow answered with HTTP 429. One attempt: a
@@ -838,6 +838,8 @@ class BookMyShowProvider:
         """
         region = region_for(region_slug)
         failures: list[str] = []
+        if not access.CITY_LIST_VERIFIED:
+            raise PlatformError(f"Nothing was asked: {access.CITY_LIST_OFF}.")
 
         for name, strategy in self.listing_strategies():
             try:

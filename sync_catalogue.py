@@ -104,6 +104,12 @@ def main(argv: list[str] | None = None) -> int:
                     record_hold(city.slug)   # the page says why nothing is new
             return INCOMPLETE
 
+        from platforms import access
+
+        if not access.CITY_LIST_VERIFIED:
+            print(f"::error::catalogue sync NOT run: {access.CITY_LIST_OFF}. The stored catalogue is unchanged")
+            return INCOMPLETE
+
     if args.probe:
         return probe(args.city or DEFAULT_LOCATION, args.platform)
 
