@@ -35,6 +35,7 @@ APP_SCRIPT = str(Path(__file__).resolve().parent.parent / "app.py")
 # The repository's data files are production's: no test may write them
 # ──────────────────────────────────────────────────────────────────────────
 REAL_DATA = Path(__file__).resolve().parent.parent / "data"
+GUARDED = REAL_DATA                 # tests/test_real_data_guard.py points it at a copy
 _WRITES: list[str] = []
 
 
@@ -56,12 +57,9 @@ def _refuse_real_data(event: str, args: tuple) -> None:
     for path in paths:
         if isinstance(path, (str, bytes, os.PathLike)):
             full = os.path.abspath(os.fsdecode(path))
-            if full.startswith(str(REAL_DATA) + os.sep):
+            if full.startswith(str(GUARDED) + os.sep):
                 _WRITES.append(f"{event} {os.path.basename(full)}")
                 raise PermissionError(f"a test tried to write the repository's data/{os.path.basename(full)}")
-
-
-sys.addaudithook(_refuse_real_data)
 
 
 def _real_data() -> dict[str, tuple[int, int]]:
@@ -819,6 +817,9 @@ GIT_GUARD = {"GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0"}
 
 def pytest_configure(config):
     os.environ.update(GIT_GUARD)
+    # In the suite's own process only: a child that imports this file in a
+    # throwaway checkout (tests/side_by_side_child.py) may write that one's.
+    sys.addaudithook(_refuse_real_data)
 
 
 @pytest.fixture(autouse=True)

@@ -15,28 +15,37 @@ from tests.test_app import run
 REAL = conftest.REAL_DATA
 
 
-@pytest.fixture
-def forgiven():
-    """These attempts are the test: take them off the list afterwards."""
-    yield
-    assert conftest._WRITES, "nothing was refused"
+def test_the_barrier_stands_before_the_real_folder():
+    """Asked with something that does nothing even if it did not: removing a
+    folder that is not there."""
+    assert conftest.GUARDED == REAL and REAL.is_dir()
+    with pytest.raises(PermissionError, match="a test tried"):
+        os.rmdir(REAL / "no-such-folder")
+    assert conftest._WRITES
     conftest._WRITES.clear()
 
 
 @pytest.mark.parametrize("attempt", [
-    lambda: open(REAL / "monitors.json", "w"),
-    lambda: open(REAL / "monitors.json", "r+"),
-    lambda: (REAL / "new.json").write_text("[]"),
-    lambda: os.open(REAL / "state.json", os.O_WRONLY),
-    lambda: os.replace(REAL / "state.json", REAL / "x.json"),
-    lambda: os.remove(REAL / "history.json"),
-    lambda: store.write_json(REAL / "history.json", [], mirror=False),
-])
-def test_every_way_to_write_is_refused(attempt, forgiven):
-    before = conftest._real_data()
-    with pytest.raises(PermissionError):
-        attempt()
-    assert conftest._real_data() == before
+    lambda d: open(d / "monitors.json", "w"),
+    lambda d: open(d / "monitors.json", "r+"),
+    lambda d: (d / "new.json").write_text("[]"),
+    lambda d: os.open(d / "state.json", os.O_WRONLY),
+    lambda d: os.replace(d / "state.json", d / "x.json"),
+    lambda d: os.remove(d / "history.json"),
+    lambda d: store.write_json(d / "history.json", [], mirror=False),
+], ids=["write", "update", "create", "descriptor", "move", "delete", "the store"])
+def test_every_way_to_write_is_refused(attempt, tmp_path, monkeypatch):
+    """Against a copy, so that a barrier that fails costs nothing."""
+    copy = tmp_path / "stand-in"
+    copy.mkdir()
+    for name in ("monitors.json", "state.json", "history.json"):
+        (copy / name).write_text("[1]")
+    monkeypatch.setattr(conftest, "GUARDED", copy)
+    with pytest.raises(PermissionError, match="a test tried"):
+        attempt(copy)
+    assert conftest._WRITES
+    conftest._WRITES.clear()
+    assert {p.name: p.read_text() for p in copy.glob("*.json")} == dict.fromkeys(("monitors.json", "state.json", "history.json"), "[1]")
 
 
 def test_reading_and_writing_elsewhere_go_on(tmp_path):
