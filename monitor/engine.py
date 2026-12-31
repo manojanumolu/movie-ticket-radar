@@ -70,7 +70,10 @@ def settings() -> Settings:
             return value
         try:
             import streamlit as st
+            from streamlit.runtime.scriptrunner import get_script_run_ctx
 
+            if get_script_run_ctx(suppress_warning=True) is None:
+                return ""       # a tool or a test, not a page: the environment decides
             return str(st.secrets.get("engine", {}).get(key, "")).strip()
         except Exception:  # noqa: BLE001 - no secrets file in tests and local runs
             return ""

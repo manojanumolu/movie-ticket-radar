@@ -28,6 +28,12 @@ SECRET = "a-test-secret-of-more-than-32-characters"
 UID = "uid-test-1"
 
 
+@pytest.fixture(autouse=True)
+def nobody_stays_signed_in():
+    yield
+    state_mod.set_scope_provider(None)
+
+
 @pytest.fixture
 def engine_on(monkeypatch):
     monkeypatch.setenv("TICKETRADAR_ENGINE_ENABLED", "1")
@@ -83,6 +89,19 @@ def test_while_it_is_off_nothing_of_it_is_there(seeded):
 
 
 # ── What is saved ─────────────────────────────────────────────────────────
+def test_secrets_are_read_on_the_page_and_nowhere_else(monkeypatch):
+    """Outside a page run Streamlit's secrets would be loaded into a worker."""
+    import streamlit as st
+
+    monkeypatch.setattr(st, "secrets", {"engine": {"enabled": True, "url": URL, "secret": SECRET}})
+    assert not engine.enabled()
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_string("import streamlit as st\nfrom monitor import engine\nst.text(engine.settings().can_wake)")
+    app.secrets["engine"] = {"enabled": True, "url": URL, "secret": SECRET}
+    assert app.run().text[0].value == "True"
+
+
 def test_an_engine_monitor_survives_storage_and_reads_as_stopped_to_older_code():
     m = watch(targets=[TheatreTarget("ALUC", "ALLU Cinemas", "", "Dolby Cinema", "SCREEN 1")])
     m.pause()
