@@ -1391,11 +1391,11 @@ function expireMonitors(E) {
   E.plan.mons = E.plan.mons.filter(m => E.now < m.until);
 }
 
-function historyWrite(mon, kind, message, at, seed, url) {
+function historyWrite(mon, kind, message, at, seed, url, what) {
   const stamp = istIso(at).replace(/[-:]/g, '').slice(0, 15);
   return { c: C.history, id: stamp + '-' + mon.id.slice(0, 8) + '-' + tinyHash(seed).slice(0, 6), fields: {
     owner_uid: mon.owner, monitor_id: mon.id, kind: kind, message: message, movie: mon.title, language: mon.lang, poster_url: mon.poster,
-    targets: mon.targets.map(t => t.name + ' · ' + t.fmt), at: istIso(at), booking_url: url || '' } };
+    targets: what ? [what] : mon.targets.map(t => t.name + ' · ' + t.fmt), at: istIso(at), booking_url: url || '' } };
 }
 
 // ── What is due ───────────────────────────────────────────────────────────
@@ -1728,6 +1728,7 @@ function commitResults(E, writes, events) {
         if (some.indexOf(mon.id) < 0 || E.memory[mon.id].drop || found[C.outbox + '/' + e]) return;
         out.push({ c: C.events, id: e, fields: { owner_uid: mon.owner, monitor_id: mon.id, kind: ev.alert.kind, detected_at: ev.alert.detected_at, line: alertLine(ev.alert), alert: ev.alert } });
         out.push({ c: C.outbox, id: e, fields: { owner_uid: mon.owner, monitor_id: mon.id, movie: mon.title, line: alertLine(ev.alert), status: 'pending', open: true, attempts: 0, repeat: false, still: ev.still, created_at: istIso(E.now), next_at: istIso(E.now), error: '' } });
+        if (!ev.still) out.push(historyWrite(mon, ev.alert.kind === 'new_show' ? 'NEW_SHOWTIME' : 'TICKETS_LIVE', alertLine(ev.alert), E.now, 'seen' + e, ev.alert.booking_url, alertLine(ev.alert)));
         E.fresh.push(e);
       });
       return out;
@@ -1782,7 +1783,7 @@ function flushJournal(E) {
           { c: C.events, id: e, fields: { owner_uid: j.mon.owner, monitor_id: j.mon.id, kind: j.alert.kind, detected_at: at, line: alertLine(j.alert), alert: j.alert } },
           { c: C.outbox, id: e, fields: { owner_uid: j.mon.owner, monitor_id: j.mon.id, movie: j.mon.title, line: alertLine(j.alert), status: done ? 'accepted' : j.st, open: !done, attempts: done || j.st === 'sending' ? 1 : 0, repeat: false, still: false, created_at: at, next_at: at, claimed_at: at, accepted_at: done ? at : null, error: j.error || '' } },
         ];
-        if (done) out.push(historyWrite(j.mon, 'EMAIL', 'Email accepted for delivery — ' + alertLine(j.alert), j.at, e, j.alert.booking_url));
+        if (done) out.push(historyWrite(j.mon, 'MAILED', 'Email accepted for delivery — ' + alertLine(j.alert), j.at, e, j.alert.booking_url));
         return out;
       });
       delete E.journal[e];
@@ -1855,7 +1856,9 @@ function sendOne(E, e) {
     return [outboxPatch(e, now)];
   });
   if (step.act === 'later') { E.meta.mailAt = Math.min(E.meta.mailAt || Infinity, step.at); return; }
-  if (step.act === 'close' && step.status !== 'cancelled') { noteMail(E, rec, step.status, step.error); warn(E, 'mail', 'An alert email could not be confirmed', rec.line + '\n\n' + step.error); return; }
+  const known = E.byId[rec.monitor_id] || { id: rec.monitor_id, owner: rec.owner_uid, title: rec.movie, lang: '', poster: '', targets: [] };
+  const trouble = why => { try { E.db.commit([historyWrite(known, 'EMAIL', (rec.line + ' — ' + why).slice(0, 480), E.now, 'trouble' + e)]); } catch (err) { log('the trouble with an email is not in the history (' + err.message + ')'); } };
+  if (step.act === 'close' && step.status !== 'cancelled') { trouble(step.error); noteMail(E, rec, step.status, step.error); warn(E, 'mail', 'An alert email could not be confirmed', rec.line + '\n\n' + step.error); return; }
   if (step.act !== 'send') return;
   const who = (E.plan.ids[rec.owner_uid] || {});
   const attempts = (o.attempts || 0) + 1;
@@ -1869,7 +1872,7 @@ function sendOne(E, e) {
   if (!error) {
     const line = 'Email accepted for delivery — ' + rec.line;
     E.db.commit([outboxPatch(e, { status: 'accepted', open: false, accepted_at: istIso(Date.now()), error: '' }),
-      historyWrite(E.byId[rec.monitor_id] || { id: rec.monitor_id, owner: rec.owner_uid, title: rec.movie, lang: '', poster: '', targets: [] }, 'EMAIL', line.slice(0, 490), E.now, e, ev.alert.booking_url)]);
+      historyWrite(known, 'MAILED', line.slice(0, 490), E.now, e, ev.alert.booking_url)]);
     noteMail(E, rec, 'accepted', '');
     E.sent = (E.sent || 0) + 1;
     return;
@@ -1878,6 +1881,7 @@ function sendOne(E, e) {
   const patch = wait === undefined ? { status: 'failed', open: false, error: error, settled_at: istIso(E.now) } : { status: 'retry', next_at: istIso(E.now + wait * MIN), error: error };
   E.db.commit([outboxPatch(e, patch)]);
   noteMail(E, rec, patch.status, error);
+  if (wait === undefined) trouble('the email failed: ' + error);
   if (wait === undefined) warn(E, 'mail', 'An alert email failed', rec.line + '\n\nThe last error: ' + error);
   else E.meta.mailAt = Math.min(E.meta.mailAt || Infinity, E.now + wait * MIN);
 }

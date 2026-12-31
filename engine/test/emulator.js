@@ -31,7 +31,7 @@ const A = 'aaaaaaaaaaaa'; let gold = 0; const source = q => ({ c: 200, b: answer
 const cases = {
   'a monitor is found, checked, recorded and mailed once'() {
     const w = world(); w.source = source; gold = 0; w.keep(A); w.start(); w.run(6); assert.equal(w.read('monitor_state/' + A).success_count >= 1, true); gold = 3; w.run(12);
-    assert.equal(w.mails.length, 1); assert.deepEqual(w.all('engine_outbox').map(o => o.status), ['accepted']); assert.equal(w.all('engine_events').length, 1); assert.equal(w.all('history').filter(h => h.kind === 'EMAIL').length, 1); assert.equal(w.read('engine_status/main').healthy, true); assert.equal(w.read('engine_catalogue/index').state, 'complete'); assert.equal(w.read('monitor_state/' + A).engine.mail.status, 'accepted');
+    assert.equal(w.mails.length, 1); assert.deepEqual(w.all('engine_outbox').map(o => o.status), ['accepted']); assert.equal(w.all('engine_events').length, 1); assert.equal(w.all('history').filter(h => h.kind === 'MAILED').length, 1); assert.equal(w.read('engine_status/main').healthy, true); assert.equal(w.read('engine_catalogue/index').state, 'complete'); assert.equal(w.read('monitor_state/' + A).engine.mail.status, 'accepted');
   },
   'a change saved on the website is seen at the next minute, by its server time'() {
     const w = world(); w.source = source; gold = 0; w.keep(A); w.start(); w.run(2); const n = w.asked.filter(q => q.date === '20270103').length; w.keep(A, { date_codes: ['20270103'] }); w.run(1); assert.equal(w.asked.filter(q => q.date === '20270103').length, n + 1);

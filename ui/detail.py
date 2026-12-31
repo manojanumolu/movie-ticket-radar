@@ -126,6 +126,38 @@ def versions_table(state: MonitorState) -> str:
             f'<div class="tr-det-vers">{"".join(rows)}</div><div class="tr-det-nobook">{C.e(listed)}</div></section>')
 
 
+def _engine_facts(monitor: Monitor, state: MonitorState) -> str:
+    """What only a monitor of the engine has: how often it really is checked
+    and why, what else narrows it, and how its last email went."""
+    from monitor import engine
+
+    real, why = engine.every(monitor, state), engine.slower_because(monitor, state)
+    pace = (f"Every {real} min — slowed down by the {why}" if why else
+            f"Every {real} min — high priority before a show" if state.engine.get("high_priority") and real != monitor.interval_minutes
+            else f"Every {real} min")
+    watch = monitor.watch
+    times = ", ".join(_clock(t) for t in watch.get("times") or [])
+    if watch.get("time_from") or watch.get("time_to"):
+        times = " · ".join(x for x in (times, f"{_clock(watch.get('time_from') or '0000')} to {_clock(watch.get('time_to') or '2359')}") if x)
+    mail = state.engine.get("mail") if isinstance(state.engine.get("mail"), dict) else {}
+    said = {"accepted": "accepted for delivery", "retry": "delayed, tried again", "failed": "failed", "uncertain": "not confirmed",
+            "cancelled": "not sent"}.get(str(mail.get("status") or ""), "")
+    left_out = ", ".join(str(x) for x in state.engine.get("unsupported") or [])
+    return "".join([
+        _fact("Checked now", pace, "amber" if why else "", icon="radar") if monitor.is_running() else "",
+        _fact("Show times", times or monitor.show_time or "Any", icon="clock"),
+        _fact("Reminders", f"Every {watch['repeat_minutes']} min while available", icon="mail") if watch.get("repeat_minutes") else "",
+        _fact("Last email", f"{fmt_time(parse_iso(mail.get('at')))} — {said}", "" if mail.get("status") == "accepted" else "amber", icon="mail") if said else "",
+        _fact("Not supported yet", left_out, "amber", icon="theatre") if left_out else ""])
+
+
+def _clock(code: str) -> str:
+    try:
+        return f"{datetime.strptime(code, '%H%M'):%I:%M %p}".lstrip("0")
+    except (TypeError, ValueError):
+        return str(code)
+
+
 def _kept_pace(monitor: Monitor, state: MonitorState) -> tuple[str, str]:
     """The interval as it really was, beside the one that was set."""
     slow = state.pace > monitor.interval_minutes * C.PACE_SLACK
@@ -153,6 +185,8 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool,
     ts = state.targets.get(target.key)
     availability = ts.availability if ts else Availability.UNKNOWN
     label, cls, glyph = C.AVAILABILITY_UI.get(availability, ("Watching", "", "◌"))
+    if monitor.on_engine:
+        label = C.ENGINE_WORDS.get(availability, label)
     live = live and availability is Availability.AVAILABLE
     held = not finished and bool(state.held_at(now_ist()))
     url = ts.booking_url if (ts and live and _link_ok(monitor, ts.booking_url)) else ""
@@ -180,7 +214,7 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool,
     # state says so without a word — the same radar, at 22px.
     watching = "" if (live or finished or held) else radar.svg(size=22, state="scanning", label="", cls="watch")
     body = (f'<div class="tr-det-tgt-head"><div class="who"><div class="n">{C.e(target.venue_name)}</div>'
-            f'<div class="s"><b>{C.e(target.fmt)}</b>{" · " + C.e(where) if where else ""}</div></div>'
+            f'<div class="s"><b>{C.e(target.fmt)}</b>{" · " + C.e(target.screen) if target.screen else ""}{" · " + C.e(where) if where else ""}</div></div>'
             f'<div class="st">{watching}{state_line}</div></div>')
 
     if live and ts:
@@ -199,6 +233,9 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool,
 
     if finished:
         hint = "This monitor is no longer running."
+    elif monitor.on_engine and availability is Availability.SOLD_OUT:
+        hint = (f"{monitor.category_label or 'Every seat category'} cannot be booked, {C.answer_note(monitor, state, target.key)}. "
+                "BookMyShow says so for whole categories, not for single seats. You'll be emailed when one opens.")
     elif availability is Availability.SOLD_OUT:
         # Which shows, of which language listing: a sold-out verdict is only
         # about the shows this monitor reads (6 Nov incident, see
@@ -252,7 +289,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None) -> str:
               else str(state.check_count))
     dates = monitor.date_range_label or "Any date on sale"
     if not running:
-        ended = "Stopped" if phase.key == "stopped" else "Expired"
+        ended = {"stopped": "Stopped", "paused": "Paused"}.get(phase.key, "Expired")
         until_label, until_value = ended, fmt_datetime(monitor.stopped_at or monitor.monitor_until)
     else:
         until_label, until_value = "Monitoring until", fmt_datetime(monitor.monitor_until)
@@ -268,7 +305,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None) -> str:
     if running:
         doing = {"available": "TICKETS FOUND", "sold_out": "WATCHING FOR A REOPEN", "waiting": "WAITING FOR FIRST CHECK",
                  "problem": "NEEDS ATTENTION", "blocked": "CHECKS STOPPED", "held": "CHECKS ON HOLD", "partial": "PARTLY CHECKED", "error": "RETRYING",
-                 "stale": "CHECKS DELAYED"}.get(phase.key, "SCANNING")
+                 "stale": "CHECKS DELAYED", "offline": "ENGINE OFFLINE", "not_found": "SHOW NOT FOUND YET"}.get(phase.key, "SCANNING")
         marks = [f"LIVE MONITOR · {doing}"]
         if state.success_count:
             marks.append(f"CHECK #{state.success_count}")
@@ -303,6 +340,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None) -> str:
           <div class="tr-det-facts">
             {_fact("Status", phase.label.capitalize(), icon="monitor")}
             {_fact("Check interval", f"Every {monitor.interval_minutes} min", icon="clock")}
+            {_engine_facts(monitor, state) if monitor.on_engine else ""}
             {_fact("Checks", *checks_now(monitor, state, at), icon="radar") if running else ""}
             {_fact("Kept so far", *_kept_pace(monitor, state), icon="clock") if state.pace and state.check_count > 3 else ""}
             {_fact("Last check read", *_read_now(state), icon="check") if state.coverage and sum(state.coverage) > 1 else ""}

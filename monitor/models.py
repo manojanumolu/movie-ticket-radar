@@ -77,6 +77,10 @@ NOTIFIABLE_FROM = frozenset(
 )
 
 
+#: ``Monitor.engine`` of the monitors the Apps Script engine checks.
+ENGINE_V3 = "v3"
+
+
 class MonitorStatus(str, Enum):
     ACTIVE = "ACTIVE"
     STOPPED = "STOPPED"
@@ -543,14 +547,17 @@ class TheatreTarget:
     venue_name: str
     area: str = ""
     fmt: str = ANY_FORMAT
+    #: One auditorium by BookMyShow's name for it ("SCREEN 1"); "" watches
+    #: every one. Only the Apps Script engine reads it (``monitor.engine``).
+    screen: str = ""
 
     @property
     def key(self) -> str:
-        return f"{self.venue_code}::{self.fmt}"
+        return f"{self.venue_code}::{self.fmt}" + (f"::{self.screen}" if self.screen else "")
 
     @property
     def label(self) -> str:
-        return f"{self.venue_name} · {self.fmt}"
+        return f"{self.venue_name} · {self.fmt}" + (f" · {self.screen}" if self.screen else "")
 
     def matches_format(self, showtime_format: str) -> bool:
         """The chosen format is in the show's label — or the show's label is
@@ -569,7 +576,10 @@ class TheatreTarget:
         return any(self.matches_format(label) for label in show.format_labels or ("",))
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        out = asdict(self)
+        if not self.screen:
+            del out["screen"]              # as every target stored before it was
+        return out
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> TheatreTarget:
@@ -581,6 +591,7 @@ class TheatreTarget:
             venue_name=_stored_text(raw, "venue_name", venue_code),
             area=_stored_text(raw, "area"),
             fmt=_stored_text(raw, "fmt") or ANY_FORMAT,
+            screen=_stored_text(raw, "screen"),
         )
 
 
@@ -683,6 +694,15 @@ class Monitor:
     #: Optionally one show time, "07:15 PM" or "1915"; "" watches every
     #: show at the theatre.
     show_time: str = ""
+    #: Who checks it: "" the GitHub worker, "v3" the Apps Script engine. The
+    #: worker leaves a "v3" monitor alone, and the engine every other.
+    engine: str = ""
+    #: What only the engine reads: ``times`` ("1915"), ``time_from`` and
+    #: ``time_to``, ``high_priority``, ``high_window_min``, ``repeat_minutes``.
+    watch: dict[str, Any] = field(default_factory=dict)
+    #: Stopped by "Pause", to go on later: STOPPED for everything else, so an
+    #: older version of this application does not check it either.
+    paused_at: datetime | None = None
 
     # ── lifecycle ────────────────────────────────────────────────────────
     def is_expired(self, at: datetime | None = None) -> bool:
@@ -691,6 +711,24 @@ class Monitor:
     def is_running(self, at: datetime | None = None) -> bool:
         """The single source of truth for 'should the worker check this?'."""
         return self.status.is_running and not self.is_expired(at)
+
+    @property
+    def on_engine(self) -> bool:
+        return self.engine == ENGINE_V3
+
+    @property
+    def is_paused(self) -> bool:
+        return self.status is MonitorStatus.STOPPED and self.paused_at is not None
+
+    def pause(self, at: datetime | None = None) -> None:
+        self.stop(at)
+        self.stopped_reason = "Paused."
+        self.paused_at = self.stopped_at
+
+    def resume(self) -> None:
+        self.status = MonitorStatus.ACTIVE
+        self.stopped_at = self.paused_at = None
+        self.stopped_reason = ""
 
     def expire(self, at: datetime | None = None) -> None:
         self.status = MonitorStatus.EXPIRED
@@ -706,7 +744,7 @@ class Monitor:
         base = max(self.monitor_until, at or now_ist())
         self.monitor_until = base + timedelta(hours=hours)
         self.status = MonitorStatus.ACTIVE
-        self.stopped_at = None
+        self.stopped_at = self.paused_at = None
         self.stopped_reason = ""
 
     def target(self, key: str) -> TheatreTarget | None:
@@ -767,6 +805,10 @@ class Monitor:
             "owner_uid": self.owner_uid,
             "categories": list(self.categories),
             "show_time": self.show_time,
+            # Written for the engine's monitors only: every other document
+            # stays exactly as it always was.
+            **({"engine": self.engine, "watch": dict(self.watch),
+                "paused_at": to_iso(self.paused_at) if self.paused_at else None} if self.engine else {}),
         }
 
     @classmethod
@@ -798,6 +840,9 @@ class Monitor:
             owner_uid=str(raw.get("owner_uid", "") or ""),
             categories=[str(c) for c in (raw.get("categories") or []) if str(c).strip()],
             show_time=str(raw.get("show_time", "") or ""),
+            engine=_stored_text(raw, "engine"),
+            watch=dict(raw["watch"]) if isinstance(raw.get("watch"), dict) else {},
+            paused_at=parse_iso(raw.get("paused_at")),
         )
 
 
@@ -943,6 +988,7 @@ def dedupe(values: Iterable[str]) -> list[str]:
 
 __all__ = [
     "ANY_FORMAT",
+    "ENGINE_V3",
     "Availability",
     "CheckOutcome",
     "IST",

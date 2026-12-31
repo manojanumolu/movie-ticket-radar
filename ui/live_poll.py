@@ -26,6 +26,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Iterable
 
+from monitor.state import check_every
+
 #: How often the panel wakes (``st.fragment(run_every=…)``). A wake that has
 #: nothing due reads nothing.
 POLL_SECONDS = 60
@@ -61,7 +63,10 @@ def _check_time(state: Any) -> datetime | None:
 
 def _due_at(monitor: Any, state: Any) -> datetime | None:
     """When the worker is next expected to write this monitor's state."""
-    interval = timedelta(minutes=max(1, int(getattr(monitor, "interval_minutes", 0) or 0)))
+    chosen = getattr(monitor, "interval_minutes", 0)
+    if getattr(monitor, "on_engine", False) and state is not None:
+        chosen = check_every(monitor, state)
+    interval = timedelta(minutes=max(1, int(chosen or 0)))
     last = _check_time(state)
     if last is not None:
         return last + interval

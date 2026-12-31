@@ -13,7 +13,7 @@ test('tickets on sale at the first check are mailed at once, and once', () => {
   assert.match(w.mails[0].body, /already available at the first check/); assert.equal(w.mails[0].name, 'Movie Ticket Radar'); assert.equal(w.mails[0].to, 'owner@example.com');
   assert.match(w.mails[0].body, /not which rows or seats/);
   const o = w.db.list('engine_outbox'); assert.equal(o.length, 1); assert.equal(o[0].status, 'accepted'); assert.equal(o[0].open, false);
-  assert.equal(w.db.list('history').filter(h => h.kind === 'EMAIL').length, 1);
+  assert.equal(w.db.list('history').filter(h => h.kind === 'MAILED').length, 1);
 });
 for (const code of [1, 2, 3]) test('availability code ' + code + ' is mailed', () => {
   const w = made(); let c = 0; w.source = from(() => [show('1920', [cat(3, 'GOLD', c)])]); w.save(A).start().run(6); assert.equal(w.mails.length, 0); c = code; w.run(6); assert.equal(w.mails.length, 1);

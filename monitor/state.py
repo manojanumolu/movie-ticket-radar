@@ -57,7 +57,7 @@ from config.store import (
 )
 from config.timezone import now_ist, parse_iso, to_iso
 from monitor import policy
-from monitor.models import Availability, Monitor, MonitorStatus
+from monitor.models import ENGINE_V3, Availability, Monitor, MonitorStatus
 
 #: Never send more than one "new showtime" notice per target inside this
 #: window, regardless of how many showtimes appear. Ticket releases arrive in
@@ -301,7 +301,7 @@ def _plan_extension(monitor: Monitor, *, hours: int, seen_until: datetime | None
     guard(monitor, was_running, new_until)
     monitor.extend(hours, at)
     data = monitor.to_dict()
-    keys = EXTEND_RUNNING_FIELDS if was_running else EXTEND_RESTART_FIELDS
+    keys = EXTEND_RUNNING_FIELDS if was_running else EXTEND_RESTART_FIELDS + (("paused_at",) if monitor.on_engine else ())
     return ({key: data.get(key) for key in keys},
             Extension("extended" if was_running else "restarted", monitor, was_running, monitor.monitor_until))
 
@@ -889,6 +889,11 @@ _JSON = _JsonStore()
 # The Firestore store — every record carries owner_uid
 # ──────────────────────────────────────────────────────────────────────────
 MONITORS, STATES, HISTORY, USERS = "monitors", "monitor_state", "history", "users"
+#: The Apps Script engine's (``engine/``, ``monitor.engine``): one revision per
+#: account that this application writes, what the engine writes for the pages,
+#: and the theatres the administrator adds.
+CONFIG_REV, ENGINE_STATUS, ENGINE_CATALOGUE = "config_rev", "engine_status", "engine_catalogue"
+ENGINE_EVENTS, ENGINE_OUTBOX, ENGINE_VENUES = "engine_events", "engine_outbox", "engine_venues"
 #: Worker-only documents: denied to every client by the rules' final
 #: ``match /{document=**}``; only the worker's service account reads them.
 WORKER_RUNTIME = "worker_runtime"
@@ -929,6 +934,14 @@ class _FirestoreStore:
 
     def _owned(self, doc: dict[str, Any]) -> bool:
         return self.uid is None or doc.get(fs.OWNER) == self.uid
+
+    def _news(self, *monitors: Monitor) -> list[tuple[str, str, dict[str, Any], str]]:
+        """What tells the engine, in the same commit, that one of its monitors
+        changed: this account's revision, stamped with Firestore's own time.
+        Nothing for the worker's monitors, and nothing from the worker."""
+        if not self.uid or not any(m.on_engine for m in monitors):
+            return []
+        return [(CONFIG_REV, self.uid, {fs.OWNER: self.uid}, "at")]
 
     def _stamp(self, monitor: Monitor) -> str:
         """The owner a monitor is written under. A person can only ever
@@ -1011,6 +1024,8 @@ class _FirestoreStore:
                     print(f"[state] skipping monitor {doc_id[:8]}: {len(extra)} field(s) "
                           "the application never writes", flush=True)
                     continue
+                if doc.get("engine"):
+                    continue                              # the engine's to check, not the worker's
             try:
                 monitor = Monitor.from_dict({**doc, "id": doc_id})
             except (KeyError, TypeError, ValueError) as exc:
@@ -1028,7 +1043,7 @@ class _FirestoreStore:
             owner = self._stamp(monitor)
             _owner_of[monitor.id] = owner
             writes.append((MONITORS, monitor.id, monitor.to_dict()))
-        self.client.commit(writes)
+        self.client.commit(writes, self._news(*(monitors if changed is None else changed)))
 
     #: Conflicting writers re-read and retry this many times before the
     #: update is reported as failed (and retried on a later tick).
@@ -1061,7 +1076,8 @@ class _FirestoreStore:
             if fields is None:
                 return monitor, False
             try:
-                self.client.update_fields(MONITORS, monitor_id, fields, mask=list(fields), update_time=version)
+                self.client.update_fields(MONITORS, monitor_id, fields, mask=list(fields), update_time=version,
+                                          stamps=self._news(monitor))
             except fs.FirestoreError as exc:
                 if not exc.conflict:
                     raise
@@ -1097,7 +1113,8 @@ class _FirestoreStore:
             data = monitor.to_dict()
             fields = {key: data.get(key) for key in self.RETRY_FIELDS}
             try:
-                self.client.update_fields(MONITORS, monitor_id, fields, mask=list(fields), update_time=version)
+                self.client.update_fields(MONITORS, monitor_id, fields, mask=list(fields), update_time=version,
+                                          stamps=self._news(monitor))
             except fs.FirestoreError as exc:
                 if not exc.conflict:
                     raise
@@ -1144,7 +1161,8 @@ class _FirestoreStore:
             data = monitor.to_dict()
             fields = {key: data.get(key) for key in self.FINISH_FIELDS}
             try:
-                self.client.update_fields(MONITORS, monitor_id, fields, mask=list(fields), update_time=version)
+                self.client.update_fields(MONITORS, monitor_id, fields, mask=list(fields), update_time=version,
+                                          stamps=self._news(monitor))
             except fs.FirestoreError as exc:
                 if not exc.conflict:
                     raise
@@ -1177,12 +1195,13 @@ class _FirestoreStore:
                 raise
             if doc is None or not self._owned(doc):
                 return Extension("missing")
-            fields, result = _plan_extension(Monitor.from_dict({**doc, "id": monitor_id}), hours=hours,
-                                             seen_until=seen_until, at=at, guard=guard)
+            monitor = Monitor.from_dict({**doc, "id": monitor_id})
+            fields, result = _plan_extension(monitor, hours=hours, seen_until=seen_until, at=at, guard=guard)
             if fields is None:
                 return result
             try:
-                self.client.update_fields(MONITORS, monitor_id, fields, mask=list(fields), update_time=version)
+                self.client.update_fields(MONITORS, monitor_id, fields, mask=list(fields), update_time=version,
+                                          stamps=self._news(monitor))
             except fs.FirestoreError as exc:
                 if not exc.conflict:
                     raise
@@ -1277,7 +1296,8 @@ class _FirestoreStore:
             # state document, and that is exactly when people delete one.
             if self.client.get(STATES, monitor_id, absent_if_denied=self.uid is not None) is not None:
                 writes.append((STATES, monitor_id, None))
-            self.client.commit(writes)
+            self.client.commit(writes, self._news(Monitor.from_dict({**doc, "id": monitor_id}))
+                               if doc.get("engine") else None)
         except fs.FirestoreError as exc:
             if self.uid is not None and exc.status in (401, 403):
                 return
@@ -1314,8 +1334,9 @@ class _FirestoreStore:
         record of what happened, exactly as a single Delete leaves it."""
         if not self.uid:
             raise PermissionError("delete all needs a signed-in account")
-        monitors = [doc_id for doc_id, doc in self.client.query(MONITORS, equals=self._mine()).items()
-                    if self._owned(doc)]
+        found = {doc_id: doc for doc_id, doc in self.client.query(MONITORS, equals=self._mine()).items()
+                 if self._owned(doc)}
+        monitors = list(found)
         if not monitors:
             return 0
         states = {doc_id for doc_id, doc in self.client.query(STATES, equals=self._mine()).items()
@@ -1325,7 +1346,8 @@ class _FirestoreStore:
             writes.append((MONITORS, monitor_id, None))
             if monitor_id in states:
                 writes.append((STATES, monitor_id, None))
-        self.client.commit(writes)
+        engines = [(CONFIG_REV, self.uid, {fs.OWNER: self.uid}, "at")] if any(d.get("engine") for d in found.values()) else None
+        self.client.commit(writes, engines)
         self._sweep_states([m for m in monitors if m not in states])
         for monitor_id in monitors:
             _owner_of.pop(monitor_id, None)
@@ -1690,11 +1712,56 @@ class _FirestoreStore:
             if self._owned(doc):
                 writes.append((HISTORY, doc_id, None))
                 history += 1
+        for collection in (ENGINE_EVENTS, ENGINE_OUTBOX, CONFIG_REV):
+            try:
+                mine = self.client.query(collection, equals=self._mine())
+            except fs.FirestoreError as exc:
+                if exc.status != 403:                      # rules from before the engine: nothing is there
+                    raise
+                continue
+            writes += [(collection, doc_id, None) for doc_id, doc in mine.items() if self._owned(doc)]
         writes.append((USERS, self.uid, None))
         self.client.commit(writes)
         return {"monitors": monitors, "history": history, "settings": 1}
 
+    # -- the engine's (read by the pages) ---------------------------------
+    def load_engine_status(self) -> dict[str, Any] | None:
+        return self.client.get(ENGINE_STATUS, "main", absent_if_denied=self.uid is not None)
 
+    def load_engine_catalogue(self) -> dict[str, dict[str, Any]]:
+        return self.client.query(ENGINE_CATALOGUE, limit=100)
+
+    def load_open_mail(self) -> list[dict[str, Any]]:
+        """This account's alert emails that are not settled yet."""
+        return [d for d in self.client.query(ENGINE_OUTBOX, equals={**(self._mine() or {}), "open": True}, limit=20).values()
+                if self._owned(d)]
+
+    def load_engine_venues(self) -> dict[str, dict[str, Any]]:
+        return self.client.query(ENGINE_VENUES, limit=100)
+
+    def save_engine_venue(self, code: str, fields: dict[str, Any]) -> None:
+        self.client.commit([(ENGINE_VENUES, code, {**fields, fs.OWNER: self.uid})],
+                           [(CONFIG_REV, self.uid, {fs.OWNER: self.uid}, "at")])
+
+
+def _local_engine_file(name: str) -> Any:
+    """The engine's records on a developer's machine: a file of the local data
+    folder, when somebody put one there. There is no engine for JSON files."""
+    raw = read_json(config_store.DATA_DIR / name) if (config_store.DATA_DIR / name).exists() else None
+    return raw if isinstance(raw, (dict, list)) else None
+
+
+_JsonStore.load_engine_status = lambda self: _local_engine_file("engine_status.local.json")
+_JsonStore.load_engine_catalogue = lambda self: _local_engine_file("engine_catalogue.local.json") or {}
+_JsonStore.load_open_mail = lambda self: [d for d in _local_engine_file("engine_outbox.local.json") or [] if self._owns(d)]
+_JsonStore.load_engine_venues = lambda self: _local_engine_file("engine_venues.local.json") or {}
+
+
+def _save_local_engine_venue(self, code: str, fields: dict[str, Any]) -> None:
+    config_store.write_json(config_store.DATA_DIR / "engine_venues.local.json", {**self.load_engine_venues(), code: fields}, mirror=False)
+
+
+_JsonStore.save_engine_venue = _save_local_engine_venue
 _Store = _JsonStore  # the protocol both stores follow
 
 
@@ -1820,6 +1887,7 @@ READERS: dict[str, Callable[[Any], Any]] = {
     "state": lambda store: store.load_state(),
     "history": lambda store: store.load_history(),
     "settings": lambda store: store.load_settings(),
+    "engine": lambda store: store.load_engine_status(),
 }
 
 
@@ -1901,7 +1969,7 @@ CREATE_MESSAGE = ("New monitors are set up by the TicketRadar admin. "
 #: The fields that make a monitor *this* watch. An ordinary account may never
 #: change them (firestore.rules keepsWatchIdentity): doing so would amount to
 #: creating a new monitor in an old document.
-WATCH_IDENTITY_FIELDS = ("movie", "targets", "date_codes", "categories", "show_time", "created_at")
+WATCH_IDENTITY_FIELDS = ("movie", "targets", "date_codes", "categories", "show_time", "created_at", "engine", "watch")
 
 LIMIT_MESSAGE = ("Active monitor limit reached — you can have up to {limit} active monitors "
                  "at a time. Stop an existing monitor to start another.")
@@ -1974,8 +2042,12 @@ def _assert_interval_allowed(monitor: Monitor) -> None:
     scope = _signed_in_scope()
     if scope is None:
         return
-    if monitor.interval_minutes not in policy.ADMIN_INTERVALS:
+    if monitor.interval_minutes not in (policy.ENGINE_INTERVALS if monitor.on_engine else policy.ADMIN_INTERVALS):
         raise policy.MonitorNotAllowed("That check interval isn't one TicketRadar offers.")
+    if monitor.on_engine and not scope.admin:
+        if monitor.interval_minutes not in policy.MEMBER_INTERVALS:
+            raise ValueError(f"Only the admin account may use a {monitor.interval_minutes}-minute interval")
+        return
     if monitor.interval_minutes in policy.ADMIN_ONLY_INTERVALS and not scope.admin:
         raise ValueError(f"Only the admin account may use a {monitor.interval_minutes}-minute interval")
 
@@ -2150,6 +2222,31 @@ def change_interval(monitor_id: str, minutes: int, *, seen: int, mirror: bool = 
     return said[-1] if said else "missing"
 
 
+def load_engine_status() -> dict[str, Any] | None:
+    """What the engine last said of itself, or None: it never ran, or its
+    rules are not published."""
+    return _cached("engine", lambda: _backend().load_engine_status())
+
+
+def load_engine_catalogue() -> dict[str, dict[str, Any]]:
+    return _backend().load_engine_catalogue()
+
+
+def load_open_mail() -> list[dict[str, Any]]:
+    return _backend().load_open_mail()
+
+
+def load_engine_venues() -> dict[str, dict[str, Any]]:
+    return _backend().load_engine_venues()
+
+
+def save_engine_venue(code: str, fields: dict[str, Any]) -> None:
+    scope = _signed_in_scope()
+    if scope is not None and not scope.admin:
+        raise policy.MonitorNotAllowed("Only the admin account may add a theatre.")
+    _backend().save_engine_venue(code, fields)
+
+
 def get_monitor(monitor_id: str) -> Monitor | None:
     return next((m for m in load_monitors() if m.id == monitor_id), None)
 
@@ -2264,6 +2361,122 @@ def stop_monitor(monitor_id: str, *, at: datetime | None = None, mirror: bool = 
         target = stored
     record_history(target, "STOPPED", "Monitoring stopped — you stopped this alert.")
     return target
+
+
+def pause_monitor(monitor_id: str, *, at: datetime | None = None, mirror: bool = True) -> str:
+    """Stop an engine monitor so that it can go on later with what it knows.
+    "paused", "missing" or "finished" (it was not running)."""
+    said: list[str] = []
+
+    def decide(monitor: Monitor) -> dict[str, Any] | None:
+        if not monitor.on_engine or not monitor.is_running(at):
+            said.append("finished")
+            return None
+        monitor.pause(at)
+        said.append("paused")
+        data = monitor.to_dict()
+        return {key: data.get(key) for key in (*_FirestoreStore.FINISH_FIELDS, "paused_at")}
+
+    return _changed(monitor_id, decide, said, "PAUSED", "Paused — nothing is checked until you resume it.", mirror)
+
+
+def resume_monitor(monitor_id: str, *, at: datetime | None = None, mirror: bool = True) -> str:
+    """Let a paused monitor go on. "resumed", "missing", "ended" (its end time
+    has passed meanwhile: extend it) or "running"."""
+    at = at or now_ist()
+    said: list[str] = []
+
+    def decide(monitor: Monitor) -> dict[str, Any] | None:
+        if not monitor.is_paused:
+            said.append("running")
+            return None
+        if monitor.is_expired(at):
+            said.append("ended")
+            return None
+        monitor.resume()
+        limit = active_monitor_limit()
+        if limit is not None and active_monitor_count(load_monitors(), at=at) >= limit:
+            raise MonitorLimitError(limit)
+        monitor.first_check_requested_at = at
+        said.append("resumed")
+        data = monitor.to_dict()
+        return {key: data.get(key) for key in (*_FirestoreStore.FINISH_FIELDS, "paused_at", "first_check_requested_at")}
+
+    return _changed(monitor_id, decide, said, "RESUMED", "Resumed — it is checked again.", mirror)
+
+
+#: What ``edit_monitor`` may change. The film and the theatres make another
+#: monitor of it.
+EDITABLE_FIELDS = ("interval_minutes", "date_codes", "categories", "show_time", "watch")
+
+
+def edit_monitor(monitor_id: str, changes: dict[str, Any], *, seen: dict[str, Any], mirror: bool = True) -> str:
+    """Change what an engine monitor looks for. ``seen`` is what the person was
+    shown: if the stored values are others by now, nothing is written. For the
+    administrator. "changed", "same", "missing", "other" or "finished"."""
+    if set(changes) - set(EDITABLE_FIELDS):
+        raise ValueError("that cannot be edited")
+    scope = _signed_in_scope()
+    if scope is not None and not scope.admin:
+        raise policy.MonitorNotAllowed("Only the admin account may edit what a monitor looks for.")
+    said: list[str] = []
+
+    def decide(monitor: Monitor) -> dict[str, Any] | None:
+        before = monitor.to_dict()
+        if not monitor.on_engine or not (monitor.is_running() or monitor.is_paused):
+            said.append("finished")
+            return None
+        if any(before.get(k) != v for k, v in seen.items()):
+            said.append("other")
+            return None
+        fields = {k: v for k, v in changes.items() if before.get(k) != v}
+        if not fields:
+            said.append("same")
+            return None
+        planned = Monitor.from_dict({**before, **fields})
+        problem = policy.shape_problem(planned)
+        if problem:
+            raise policy.MonitorNotAllowed(f"That can't be saved: {problem}.")
+        said.append("changed")
+        return fields
+
+    return _changed(monitor_id, decide, said, "EDITED", "Changed what this monitor looks for.", mirror)
+
+
+def move_to_engine(monitor_id: str, *, at: datetime | None = None, mirror: bool = True) -> str:
+    """Hand one of the worker's running monitors to the Apps Script engine. Its
+    film, theatres, dates and end time stay. "moved", "missing", "finished"."""
+    scope = _signed_in_scope()
+    if scope is not None and not scope.admin:
+        raise policy.MonitorNotAllowed("Only the admin account may do that.")
+    said: list[str] = []
+
+    def decide(monitor: Monitor) -> dict[str, Any] | None:
+        if monitor.engine or not monitor.is_running(at):
+            said.append("finished")
+            return None
+        monitor.engine, monitor.watch = ENGINE_V3, {}
+        monitor.interval_minutes = min(monitor.interval_minutes, max(policy.ENGINE_INTERVALS))
+        monitor.first_check_requested_at = at or now_ist()
+        problem = policy.shape_problem(monitor)
+        if problem:
+            raise policy.MonitorNotAllowed(f"That monitor can't be moved: {problem}.")
+        said.append("moved")
+        data = monitor.to_dict()
+        return {key: data[key] for key in ("engine", "watch", "paused_at", "interval_minutes", "first_check_requested_at")}
+
+    return _changed(monitor_id, decide, said, "MOVED", "Moved to the new monitoring engine.", mirror)
+
+
+def _changed(monitor_id: str, decide, said: list[str], kind: str, line: str, mirror: bool) -> str:
+    invalidate_cache("monitors")
+    try:
+        stored, changed = _backend().update_monitor_fields(monitor_id, decide, mirror=mirror)
+    finally:
+        invalidate_cache("monitors")
+    if changed and stored is not None:
+        record_history(stored, kind, line, mirror=mirror)
+    return said[-1] if said else "missing"
 
 
 def record_retry(monitor_id: str, *, ok: bool, message: str = "", at: datetime | None = None,
@@ -2724,6 +2937,10 @@ class MonitorState:
     # Preparation never changes observation or delivery state. A fresh worker can
     # recompute this alert from the previous observation and normal due time.
     prepared_alert: str = ""
+    #: The engine's own part of the record (``engine/src/41_results.js``):
+    #: how often it really checks and why, its high-priority window, its last
+    #: email. Empty for a monitor of the worker.
+    engine: dict[str, Any] = field(default_factory=dict)
     #: Failure-episode bookkeeping for the ALLU Dolby watch only
     #: (``monitor.failure_alerts``); written only when set, so no other
     #: monitor's record changes. When the current run of failed checks began,
@@ -2810,6 +3027,7 @@ class MonitorState:
             **({"pace": self.pace} if self.pace else {}),
             **({"unanswered": self.unanswered} if self.unanswered else {}),
             **({"prepared_alert": self.prepared_alert} if self.prepared_alert else {}),
+            **({"engine": self.engine} if self.engine else {}),
             **({"failing_since": to_iso(self.failing_since)} if self.failing_since else {}),
             **({"episode_failures": self.episode_failures} if self.episode_failures else {}),
             **({"failure_alert": self.failure_alert} if self.failure_alert else {}),
@@ -2839,6 +3057,7 @@ class MonitorState:
             pace=_share(raw.get("pace"), 1e4),
             unanswered=_share(raw.get("unanswered"), 1.0),
             prepared_alert=str(raw.get("prepared_alert", "") or ""),
+            engine=dict(raw["engine"]) if isinstance(raw.get("engine"), dict) else {},
             failing_since=parse_iso(raw.get("failing_since")),
             episode_failures=int(raw.get("episode_failures", 0) or 0),
             failure_alert=str(raw.get("failure_alert", "") or ""),
@@ -2851,6 +3070,14 @@ class MonitorState:
         )
         state.mark_clean()
         return state
+
+
+def check_every(monitor: Monitor, state: MonitorState) -> int:
+    """Minutes between checks as they really are: the chosen interval, or what
+    the engine says it keeps for one of its monitors (its high-priority window
+    is shorter, a spent quota longer)."""
+    minutes = state.engine.get("effective_minutes") if monitor.on_engine else None
+    return minutes if type(minutes) is int and minutes > 0 else monitor.interval_minutes
 
 
 def load_state() -> dict[str, MonitorState]:
@@ -3018,6 +3245,10 @@ __all__ = [
     "delete_all_monitors",
     "delete_monitor",
     "expire_due_monitors",
+    "edit_monitor",
+    "move_to_engine",
+    "pause_monitor",
+    "resume_monitor",
     "record_retry",
     "StoreWriteError",
     "EXTENSION_DAYS",

@@ -25,7 +25,7 @@ import streamlit as st
 
 from config import store
 from config.theatre_capabilities import premium_formats
-from monitor import catalogue
+from monitor import catalogue, engine, engine_catalogue
 from monitor.models import MovieRef, Venue, dedupe, is_infinity_vision, normalise_format
 from platforms import DEFAULT_PLATFORM, is_enabled
 from platforms.bookmyshow import clean_format
@@ -128,6 +128,9 @@ def _signature(platform: str = DEFAULT_PLATFORM) -> tuple[str, str]:
 def _build(signature: tuple[str, str], slug: str, platform: str = DEFAULT_PLATFORM) -> CatalogueView:
     """Parse once per (file content, city). ``signature`` is only the cache key."""
     entries = catalogue.list_entries(slug, platform)
+    if "+" in signature[1]:
+        # What the engine read at its theatres since (monitor.engine_catalogue).
+        entries = engine_catalogue.merged(entries, _engine_days_now, slug)
     by_id: dict[str, dict[str, Any]] = {}
     venues_by_id: dict[str, list[Venue]] = {}
     movies: list[MovieCard] = []
@@ -163,9 +166,42 @@ def _build(signature: tuple[str, str], slug: str, platform: str = DEFAULT_PLATFO
     )
 
 
+#: The engine's days behind the views now cached, and their fingerprint.
+_engine_days_now: list[dict[str, Any]] = []
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _engine_days_read() -> list[dict[str, Any]]:
+    """Shared by every session for ten minutes: a few documents about
+    theatres, nobody's data. Only a read that worked is kept."""
+    from monitor import state
+
+    return engine_catalogue.days(state.load_engine_catalogue())
+
+
+def engine_days() -> list[dict[str, Any]]:
+    """What the engine's catalogue holds; [] while it is off or unreadable."""
+    if not engine.enabled():
+        return []
+    try:
+        return _engine_days_read()
+    except Exception as exc:  # noqa: BLE001 - the repository's catalogue still stands
+        print(f"[catalogue] the engine's readings are not available ({type(exc).__name__})", flush=True)
+        return _engine_days_now
+
+
+def _with_engine(signature: tuple[str, str], platform: str) -> tuple[str, str]:
+    """The cache key with the engine's readings in it; unchanged without any."""
+    global _engine_days_now
+    if platform != DEFAULT_PLATFORM or not (found := engine_days()):
+        return signature
+    _engine_days_now = found
+    return signature[0], f"{signature[1]}+{engine_catalogue.fingerprint(found)}"
+
+
 def view(slug: str, platform: str | None = None) -> CatalogueView:
     platform = platform or current_platform()
-    return _build(_signature(platform), slug, platform)
+    return _build(_with_engine(_signature(platform), platform), slug, platform)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -179,7 +215,7 @@ def entry(movie_id: str, slug: str = "") -> dict[str, Any] | None:
         found = view(slug).by_id.get(movie_id)
         if found is not None:
             return found
-    return _build(_signature(), "").by_id.get(movie_id)
+    return _build(_with_engine(_signature(), DEFAULT_PLATFORM), "").by_id.get(movie_id)
 
 
 def movie(movie_id: str, slug: str = "") -> MovieRef | None:
@@ -193,13 +229,13 @@ def venues(movie_id: str, slug: str = "") -> list[Venue]:
         return []
     if slug and movie_id in view(slug).venues_by_id:
         return view(slug).venues_by_id[movie_id]
-    return _build(_signature(), "").venues_by_id.get(movie_id, [])
+    return _build(_with_engine(_signature(), DEFAULT_PLATFORM), "").venues_by_id.get(movie_id, [])
 
 
 def current_film(film: MovieRef) -> MovieRef:
     """The film with its sibling events as the catalogue lists them today, or
     as given when the catalogue no longer has it."""
-    found = _build(_signature(), "").by_id.get(film.id)
+    found = _build(_with_engine(_signature(), DEFAULT_PLATFORM), "").by_id.get(film.id)
     return catalogue.movie_from_entry(found) if found else film
 
 
@@ -217,7 +253,7 @@ def other_language_listings(movie: MovieRef, venue_code: str, slug: str = "",
         return ()
     key = " ".join((movie.title or "").casefold().split())
     if rows is None:
-        rows = view(slug).entries if slug else _build(_signature(), "").entries
+        rows = view(slug).entries if slug else _build(_with_engine(_signature(), DEFAULT_PLATFORM), "").entries
     out: list[str] = []
     for row in rows:
         other = catalogue.movie_from_entry(row)

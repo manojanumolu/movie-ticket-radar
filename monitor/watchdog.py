@@ -826,6 +826,8 @@ def _read_store(at: datetime | None = None) -> tuple[list, dict, set[str]]:
     states = {}
     unknown: set[str] = set()
     for monitor_id, doc in docs.items():
+        if isinstance(doc, dict) and doc.get("engine"):
+            continue                       # the Apps Script engine's; its own alarm watches it
         # Everything about one record — decoding, expiry, interval — is
         # judged inside its own boundary: a malformed record is set apart and
         # the others are read as usual. Only a failure of the store itself

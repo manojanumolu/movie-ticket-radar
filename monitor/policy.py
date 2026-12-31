@@ -33,7 +33,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable
 
 from config.timezone import now_ist
-from monitor.models import Monitor
+from monitor.models import ENGINE_V3, Monitor
 
 # ──────────────────────────────────────────────────────────────────────────
 # The numbers
@@ -50,6 +50,12 @@ ADMIN_INTERVALS = (2, 5, 10, 15, 30)
 #: MEMBER_INTERVALS). Two minutes exists for one release-day watch; it is
 #: never a default and never offered to an ordinary account.
 ADMIN_ONLY_INTERVALS = tuple(m for m in ADMIN_INTERVALS if m not in MEMBER_INTERVALS)
+#: What the Apps Script engine offers (``monitor.engine``), and its default.
+ENGINE_INTERVALS = (1, 2, 5, 10, 15)
+ENGINE_DEFAULT_INTERVAL = 5
+#: Bounds of an engine monitor, as ``engine/src/16_plan.js`` reads it.
+ENGINE_MAX_DATES = 31
+ENGINE_MAX_TARGETS = 40
 #: Running monitors an ordinary account may have at once.
 ACTIVE_MONITOR_LIMIT = 5
 #: Size bounds. Far above anything the wizard produces (a whole city's
@@ -85,6 +91,18 @@ ALLOWED_MONITOR_FIELDS = frozenset({
     "stopped_at", "stopped_reason", "first_check_requested_at", "problem",
     "owner_uid", "categories", "show_time",
 })
+#: And what it adds for a monitor of the engine.
+ENGINE_FIELDS = frozenset({"engine", "watch", "paused_at"})
+#: ``Monitor.watch``: every key, and what its value must be.
+_TIME = re.compile(r"^(?:[01]\d|2[0-3])[0-5]\d$")
+WATCH_FIELDS: dict[str, Callable[[Any], bool]] = {
+    "times": lambda v: isinstance(v, list) and len(v) <= 20 and all(isinstance(t, str) and _TIME.match(t) for t in v),
+    "time_from": lambda v: v == "" or isinstance(v, str) and bool(_TIME.match(v)),
+    "time_to": lambda v: v == "" or isinstance(v, str) and bool(_TIME.match(v)),
+    "high_priority": lambda v: isinstance(v, bool),
+    "high_window_min": lambda v: type(v) is int and 30 <= v <= 1440,
+    "repeat_minutes": lambda v: type(v) is int and (v == 0 or 10 <= v <= 1440),
+}
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -179,15 +197,35 @@ def shape_problem(monitor: Monitor) -> str:
     if not all(DATE_CODE.match(code or "") for code in monitor.date_codes):
         return "a watched date is not a date"
     cost = request_cost(monitor)
-    if cost > MAX_REQUESTS_PER_CHECK:
+    if cost > MAX_REQUESTS_PER_CHECK and not monitor.on_engine:
         return f"one check of it would cost {cost} requests (the limit is {MAX_REQUESTS_PER_CHECK})"
     texts = [monitor.movie.title, monitor.movie.event_code, monitor.movie.source_url,
              monitor.movie.poster_url, monitor.show_time]
     texts += [t.venue_name for t in monitor.targets] + [t.fmt for t in monitor.targets]
     if any(len(str(text or "")) > MAX_TEXT for text in texts):
         return "a field is too long"
+    if monitor.engine:
+        return _engine_problem(monitor)
     if monitor.interval_minutes not in ADMIN_INTERVALS:
         return f"its interval ({monitor.interval_minutes} min) is not one the app offers"
+    return ""
+
+
+def _engine_problem(monitor: Monitor) -> str:
+    if monitor.engine != ENGINE_V3:
+        return "nothing checks it: its engine is not one there is"
+    if monitor.interval_minutes not in ENGINE_INTERVALS:
+        return f"its interval ({monitor.interval_minutes} min) is not one the engine offers"
+    if len(monitor.targets) > ENGINE_MAX_TARGETS:
+        return f"it watches more than {ENGINE_MAX_TARGETS} theatre and format pairs"
+    if len(monitor.date_codes) > ENGINE_MAX_DATES:
+        return f"it watches more than {ENGINE_MAX_DATES} dates"
+    for key, value in monitor.watch.items():
+        if key not in WATCH_FIELDS or not WATCH_FIELDS[key](value):
+            return "one of its settings is not one the engine knows"
+    first, last = monitor.watch.get("time_from") or "", monitor.watch.get("time_to") or ""
+    if first and last and first > last:
+        return "its show times end before they begin"
     return ""
 
 
@@ -205,14 +243,14 @@ def assert_affordable(monitor: Monitor, variant_codes: Iterable[str] | None = No
     """Refuse, with the sentence to show, a monitor whose one check would
     cost more than :data:`MAX_REQUESTS_PER_CHECK` listing requests."""
     cost = request_cost(monitor, variant_codes)
-    if cost > MAX_REQUESTS_PER_CHECK:
+    if cost > MAX_REQUESTS_PER_CHECK and not monitor.on_engine:        # one request for a theatre and date there
         raise MonitorNotAllowed(
             f"That would take {cost} BookMyShow requests every check — too many. "
             "Watch fewer dates, or choose Any date.")
 
 
 def unknown_fields(raw: dict[str, Any]) -> set[str]:
-    return set(raw) - ALLOWED_MONITOR_FIELDS
+    return set(raw) - ALLOWED_MONITOR_FIELDS - (ENGINE_FIELDS if raw.get("engine") == ENGINE_V3 else frozenset())
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -436,6 +474,9 @@ def screen(monitors: Iterable[Monitor], *, at: datetime,
     out = Screened()
     running: list[Monitor] = []
     for monitor in monitors:
+        if monitor.on_engine and monitor.is_running(at):
+            out.rejected[monitor.id] = "the Apps Script engine checks it"
+            continue
         (running if monitor.is_running(at) else out.eligible).append(monitor)
 
     local = resolver == LOCAL
@@ -526,6 +567,9 @@ __all__ = [
     "ACTIVE_MONITOR_LIMIT",
     "ADMIN_INTERVALS",
     "ADMIN_ONLY_INTERVALS",
+    "ENGINE_DEFAULT_INTERVAL",
+    "ENGINE_FIELDS",
+    "ENGINE_INTERVALS",
     "ALLOWED_MONITOR_FIELDS",
     "FirebaseIdentityResolver",
     "IdentityUnavailable",

@@ -516,8 +516,18 @@ class FirestoreClient:
                 return int(decode(fields["n"]))
         raise FirestoreError("the count came back without a number")
 
-    def commit(self, writes: list[tuple[str, str, dict[str, Any] | None]]) -> None:
-        """Apply ``[(collection, doc, fields-or-None-to-delete), …]`` atomically."""
+    def _stamped(self, stamps: list[tuple[str, str, dict[str, Any], str]]) -> list[dict[str, Any]]:
+        """Writes that set one field to the moment Firestore applies them: a
+        time no clock of ours can get wrong."""
+        return [{"update": {"name": f"{self.root}/{collection}/{doc}",
+                            "fields": {k: encode(v, field=k) for k, v in fields.items()}},
+                 "updateTransforms": [{"fieldPath": at, "setToServerValue": "REQUEST_TIME"}]}
+                for collection, doc, fields, at in stamps]
+
+    def commit(self, writes: list[tuple[str, str, dict[str, Any] | None]],
+               stamps: list[tuple[str, str, dict[str, Any], str]] | None = None) -> None:
+        """Apply ``[(collection, doc, fields-or-None-to-delete), …]`` atomically,
+        with ``stamps``: ``(collection, doc, fields, field for the server's time)``."""
         if not writes:
             return
         from config import readonly
@@ -528,7 +538,7 @@ class FirestoreClient:
             {"update": {"name": f"{self.root}/{collection}/{doc}",
                         "fields": {k: encode(v, field=k) for k, v in fields.items()}}}
             for collection, doc, fields in writes
-        ]}
+        ] + self._stamped(stamps or [])}
         # Firestore accepts up to 500 writes per commit; ours are a handful.
         self._call("POST", ":commit", body)
 
@@ -542,7 +552,8 @@ class FirestoreClient:
         return fields_of(payload), str(payload.get("updateTime") or "")
 
     def update_fields(self, collection: str, doc: str, fields: dict[str, Any], *,
-                      mask: list[str], update_time: str) -> None:
+                      mask: list[str], update_time: str,
+                      stamps: list[tuple[str, str, dict[str, Any], str]] | None = None) -> None:
         """Write only the field paths in ``mask``, and only if the document is
         still exactly the version read (``update_time``).
 
@@ -566,7 +577,7 @@ class FirestoreClient:
                        "fields": {k: encode(v, field=k) for k, v in fields.items()}},
             "updateMask": {"fieldPaths": list(mask)},
             "currentDocument": {"updateTime": update_time},
-        }]}
+        }] + self._stamped(stamps or [])}
         self._call("POST", ":commit", body)
 
     # -- a read-write transaction (the worker's guarded state save) ---------

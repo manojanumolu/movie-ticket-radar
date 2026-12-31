@@ -171,11 +171,11 @@ function expireMonitors(E) {
   E.plan.mons = E.plan.mons.filter(m => E.now < m.until);
 }
 
-function historyWrite(mon, kind, message, at, seed, url) {
+function historyWrite(mon, kind, message, at, seed, url, what) {
   const stamp = istIso(at).replace(/[-:]/g, '').slice(0, 15);
   return { c: C.history, id: stamp + '-' + mon.id.slice(0, 8) + '-' + tinyHash(seed).slice(0, 6), fields: {
     owner_uid: mon.owner, monitor_id: mon.id, kind: kind, message: message, movie: mon.title, language: mon.lang, poster_url: mon.poster,
-    targets: mon.targets.map(t => t.name + ' · ' + t.fmt), at: istIso(at), booking_url: url || '' } };
+    targets: what ? [what] : mon.targets.map(t => t.name + ' · ' + t.fmt), at: istIso(at), booking_url: url || '' } };
 }
 
 // ── What is due ───────────────────────────────────────────────────────────
