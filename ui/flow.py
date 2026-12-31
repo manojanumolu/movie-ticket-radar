@@ -1018,7 +1018,7 @@ def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int,
             chosen_key, current = "engine_interval", st.session_state.get("engine_interval", policy.ENGINE_DEFAULT_INTERVAL)
         if current not in intervals:
             current = policy.ENGINE_DEFAULT_INTERVAL if policy.ENGINE_DEFAULT_INTERVAL in intervals and on_engine else 10
-        for column, minutes in grid(intervals, len(intervals), "interval"):
+        for column, minutes in grid(intervals, min(len(intervals), 3), "interval"):
             with column:
                 pick(f"interval_{minutes}", f"Every {minutes} minute{'s' if minutes != 1 else ''}",
                      lambda m=minutes, sel=(minutes == current): C.interval_tile(m, sel),
