@@ -1,0 +1,91 @@
+/** How the engine is, told truthfully: a run that checked nothing is never
+ *  shown as a check, and "alive" is kept apart from "answers are coming". */
+
+function engineHealth(E) {
+  const active = E.plan ? E.plan.mons.length : 0;
+  if (E.mode === 'offline') return { ok: false, why: 'Firestore cannot be read since ' + istIso(E.meta.offlineSince) };
+  if (E.mode === 'quota') return { ok: false, why: E.error };
+  if (E.mode === 'standby') return { ok: true, why: 'standing by: another copy is at work' };
+  if (!active) return { ok: true, why: 'nothing to watch' };
+  if (E.held) return { ok: false, why: 'requests are held: ' + E.held.why };
+  const pace = Object.keys(E.active || {}).reduce((m, k) => Math.min(m, E.active[k].every), 60);
+  const waiting = !Object.keys(E.active || {}).length;
+  if (waiting) return { ok: true, why: 'nothing due: every watched date is over or not begun' };
+  if (E.now - E.meta.lastOk > Math.max(20, 3 * pace) * MIN && E.now - (E.meta.watchingSince || E.now) > 20 * MIN) return { ok: false, why: 'no valid answer since ' + (istIso(E.meta.lastOk) || 'the start') };
+  return { ok: true, why: 'checking' };
+}
+
+function quotaReport(E, extra) {
+  const c = E.cfg, u = (k) => Math.round(used(E.usage, k, E.now));
+  return {
+    fetches: u('fetch') + (extra ? METER.fetches : 0), fetch_target: c.targetFetches, fetch_limit: c.limitFetches,
+    runtime_s: u('run') + (extra ? Math.round(elapsed(E)) : 0), runtime_target_s: c.targetRuntimeSec, runtime_limit_s: c.limitRuntimeSec,
+    mails: u('mail'), mail_left: mailLeft(), mail_reserve: c.reserveMails, mail_limit: c.limitMails,
+    checks: u('check'), step: E.quota ? E.quota.step : 0, reason: E.quota ? E.quota.reason : '', forecast_fetches: E.quota ? E.quota.fetches : 0, forecast_runtime_s: E.quota ? E.quota.runtime : 0,
+  };
+}
+
+function reportStatus(E) {
+  const key = [E.mode, E.held ? E.held.state : '', E.plan ? E.plan.mons.length : 0, E.quota ? E.quota.step : 0, E.meta.cat.end].join();
+  if (key === E.meta.statusKey && !E.changed && E.now - E.meta.statusAt < E.cfg.statusEverySec * 1000 - 15000) return;
+  if (E.valid) E.meta.lastOk = E.now;
+  const view = gateView(E.gate, E.allowedUntil, E.now), health = engineHealth(E), cat = E.meta.cat;
+  const groups = {};
+  Object.keys(E.active || {}).forEach(id => {
+    const g = E.active[id], r = E.groups[id] || {};
+    groups[id] = { venue: g.venue, date: g.date, last_try: istIso(r.t), last_ok: istIso(r.ok), state: view.open ? (r.f ? r.s : r.ok ? 'ok' : 'waiting') : view.state, why: r.f ? text(r.w) : '',
+      wanted_minutes: g.want, effective_minutes: g.every, high_priority: g.high, monitors: g.mons.length };
+  });
+  const venues = {}, reg = E.plan ? E.plan.reg : {};
+  Object.keys(reg).forEach(v => {
+    const n = E.meta.venues[v] || { ok: 0, t: 0, s: '' };
+    venues[v] = { name: reg[v].name, company: reg[v].company, verified_at: istIso(n.ok), state: !view.open && view.state === 'refused' ? 'refused' : n.s === 'unavailable' ? 'unavailable' : n.ok ? 'verified' : 'unverified' };
+  });
+  try {
+    E.db.commit([{ c: C.status, id: 'main', fields: {
+      version: ENGINE_VERSION, heartbeat_at: istIso(E.now), mode: E.mode, healthy: health.ok, why: health.why, error: E.error,
+      active_monitors: E.plan ? E.plan.mons.length : 0, last_check_at: istIso(E.checked ? E.now : E.meta.lastCheck), last_ok_check_at: istIso(E.meta.lastOk),
+      source: { name: PROVIDER, state: view.state, why: view.why, until: istIso(view.until), refused_at: istIso(Math.max(E.gate.refusedAt, E.gate.legacyAt)), allowed_until: istIso(E.allowedUntil) },
+      groups: groups, venues: venues, quota: quotaReport(E, true), crashed_runs: E.meta.crashed,
+      catalogue: { slot: cat.slot || '', state: cat.end || (cat.slot ? 'running' : 'never'), complete_at: istIso(cat.okAt || 0), read: cat.read || 0, wanted: cat.all || 0 },
+      alarm: /^https:\/\/hc-ping\.com\//.test(text(E.all.HEALTHCHECK_URL)),
+    } }]);
+    E.meta.statusAt = E.now;
+    E.meta.statusKey = key;
+  } catch (e) { log('the status could not be saved (' + e.message + ')'); }
+}
+
+/** The independent alarm: it speaks up when these calls stop, or when one says
+ *  that something is wrong. */
+function ping(E) {
+  const url = text(E.all.HEALTHCHECK_URL);
+  if (!/^https:\/\/hc-ping\.com\/[0-9a-f-]{36}$/.test(url)) return;
+  if (E.mode === 'stopped') return;
+  const h = engineHealth(E), state = h.ok ? 'ok' : 'fail';
+  if (state === E.meta.pingState && E.now - E.meta.pingAt < E.cfg.pingEveryMin * MIN - 15000) return;
+  const r = request(url + (h.ok ? '' : '/fail'), { method: 'post', payload: h.why.slice(0, 300) });
+  if (!r.error && r.code === 200) { E.meta.pingAt = E.now; E.meta.pingState = state; }
+}
+
+function finishRun(E) {
+  const now = E.now;
+  if (E.valid) E.meta.lastOk = now;
+  if (E.checked) E.meta.lastCheck = now;
+  const watching = E.plan && E.plan.mons.length > 0;
+  E.meta.watchingSince = watching ? E.meta.watchingSince || now : 0;
+  if (E.mode !== 'stopped') {
+    try { ping(E); } catch (e) { log('the alarm could not be reached'); }
+    try { keepTriggers(E); } catch (e) { log('the triggers could not be looked at (' + e.message + ')'); }
+  }
+  const sec = elapsed(E);
+  if (E.mode === 'ok') learnCost(E.meta.cost, { sec: sec, checked: E.checked, fetches: METER.fetches - E.sourceFetches });
+  addUsage(E.usage, now, { run: sec + E.cfg.startupSec, fetch: METER.fetches, mail: METER.mails, tick: 1, check: E.checked });
+  const out = { run: '' };
+  ['gate', 'usage', 'plan', 'groups', 'tally', 'meta', 'journal'].forEach(k => {
+    if (E[k] === null || E[k] === undefined) return;
+    const part = {};
+    pack(part, k, E[k], E.all);
+    Object.keys(part).forEach(x => { if (E.all[x] !== part[x]) out[x] = part[x]; });
+  });
+  props().setProperties(out);
+}

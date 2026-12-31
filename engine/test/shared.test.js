@@ -1,0 +1,14 @@
+const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
+const { World } = require('./world');
+const cases = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'tests', 'fixtures', 'engine', 'matching.json'), 'utf8')), w = new World();
+test('the engine answers the shared cases as the website does', () => {
+  const venues = w.fn('BUILTIN_VENUES');
+  cases.format.forEach(([v, fmt, labels, want]) => assert.equal(w.fn('formatMatches')({ fmt, alias: venues[v].aliases[fmt.toLowerCase()] }, { labels }), want, v + ' ' + fmt + ' ' + labels));
+  cases.screen_key.forEach(([l, want]) => assert.equal(w.fn('screenKey')(l), want));
+  cases.show_time.forEach(([chosen, code, want]) => { const t = w.fn('timeCode')(chosen); assert.equal(w.fn('timeMatches')({ times: t ? [t] : [], from: '', to: '' }, code), want, chosen); });
+  cases.category.forEach(([entry, area, name, want]) => assert.equal(w.fn('categoryMatches')(entry, { area, name }, { labels: ['DOLBY CINEMA 3D'], screen: 'SCREEN 1' }, 'ALUC'), want, entry + ' ' + area + ' ' + name));
+});
+test('Firestore values survive the way there and back, as the website writes them', () => {
+  const v = { a: null, b: true, c: 3, d: 1.5, e: 'x', f: [1, 'y'], g: { h: [] }, variants: [['ET1', '3D']], time_links: [['07:20 PM', 'https://x']] };
+  const e = w.fn('encodeFields')(v); assert.deepEqual(JSON.parse(JSON.stringify(w.fn('decodeFields')(e))), v); assert.deepEqual(JSON.parse(JSON.stringify(e.variants)), { arrayValue: { values: [{ mapValue: { fields: { code: { stringValue: 'ET1' }, label: { stringValue: '3D' } } } }] } });
+});
