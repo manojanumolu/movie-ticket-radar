@@ -149,7 +149,7 @@ def details(status: EngineStatus | None, monitors: list[Monitor], *, is_admin: b
 def theatres(status: EngineStatus | None, *, is_admin: bool, notify) -> None:
     added = added_venues()
     known = engine.venues(added)
-    with st.expander(f"Theatres the engine can check ({len(known)})", icon=":material/theaters:"):
+    with st.expander(f"Theatres the engine can check ({len(known)})", icon=":material/monitoring:"):
         _table(["Theatre", "Codes", "Status"], [[str(v.get("name") or code), f"{code} / {v.get('company_code')}",
                                                  engine.VENUE_STATES[engine.venue_state(code, status, added)]] for code, v in sorted(known.items())])
         st.caption("Other theatres need BookMyShow's company code, which only that theatre's own booking page shows. It is never guessed: "

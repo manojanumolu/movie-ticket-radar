@@ -1057,7 +1057,7 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
             <div class="tr-metric"><div class="k">Next check</div>
               <div class="v {next_class}">{e(next_value)}</div></div>
             <div class="tr-metric"{f' title="You chose every {monitor.interval_minutes} minutes. {"The daily quota limits checks." if monitor.on_engine else "BookMyShow limits requests."}"' if pace else ""}><div class="k">{"About every" if pace else "Every"}</div>
-              <div class="v{" amber" if pace else ""}">{pace or check_every(monitor, state)} minutes</div></div>
+              <div class="v{" amber" if pace else ""}">{(shown := pace or check_every(monitor, state))} minute{"s" if shown != 1 else ""}</div></div>
             <div class="tr-metric"><div class="k">Checks run</div>
               <div class="v">{e(checked)}</div></div>
             <div class="tr-metric wide"><div class="k">Monitoring until</div>

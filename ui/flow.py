@@ -1012,12 +1012,12 @@ def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int,
     with left:
         C.step_header(5, "How often should I check?", "Checks run automatically in the background.")
         intervals = ADMIN_INTERVALS if is_admin else INTERVALS
-        chosen_key, usual = ("engine_interval", policy.ENGINE_DEFAULT_INTERVAL) if on_engine else ("interval", 10)
+        chosen_key, current = "interval", st.session_state.get("interval", 10)
         if on_engine:
             intervals = [n for n in policy.ENGINE_INTERVALS if is_admin or n in policy.MEMBER_INTERVALS]
-        current = st.session_state.get(chosen_key, usual)
+            chosen_key, current = "engine_interval", st.session_state.get("engine_interval", policy.ENGINE_DEFAULT_INTERVAL)
         if current not in intervals:
-            current = usual if usual in intervals else intervals[0]
+            current = policy.ENGINE_DEFAULT_INTERVAL if policy.ENGINE_DEFAULT_INTERVAL in intervals and on_engine else 10
         for column, minutes in grid(intervals, len(intervals), "interval"):
             with column:
                 pick(f"interval_{minutes}", f"Every {minutes} minute{'s' if minutes != 1 else ''}",

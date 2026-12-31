@@ -1043,7 +1043,8 @@ class _FirestoreStore:
             owner = self._stamp(monitor)
             _owner_of[monitor.id] = owner
             writes.append((MONITORS, monitor.id, monitor.to_dict()))
-        self.client.commit(writes, self._news(*(monitors if changed is None else changed)))
+        news = self._news(*(monitors if changed is None else changed))
+        self.client.commit(writes, *([news] if news else []))
 
     #: Conflicting writers re-read and retry this many times before the
     #: update is reported as failed (and retried on a later tick).
@@ -1296,8 +1297,8 @@ class _FirestoreStore:
             # state document, and that is exactly when people delete one.
             if self.client.get(STATES, monitor_id, absent_if_denied=self.uid is not None) is not None:
                 writes.append((STATES, monitor_id, None))
-            self.client.commit(writes, self._news(Monitor.from_dict({**doc, "id": monitor_id}))
-                               if doc.get("engine") else None)
+            news = self._news(Monitor.from_dict({**doc, "id": monitor_id})) if doc.get("engine") else []
+            self.client.commit(writes, *([news] if news else []))
         except fs.FirestoreError as exc:
             if self.uid is not None and exc.status in (401, 403):
                 return
@@ -1346,8 +1347,8 @@ class _FirestoreStore:
             writes.append((MONITORS, monitor_id, None))
             if monitor_id in states:
                 writes.append((STATES, monitor_id, None))
-        engines = [(CONFIG_REV, self.uid, {fs.OWNER: self.uid}, "at")] if any(d.get("engine") for d in found.values()) else None
-        self.client.commit(writes, engines)
+        news = [(CONFIG_REV, self.uid, {fs.OWNER: self.uid}, "at")] if any(d.get("engine") for d in found.values()) else []
+        self.client.commit(writes, *([news] if news else []))
         self._sweep_states([m for m in monitors if m not in states])
         for monitor_id in monitors:
             _owner_of.pop(monitor_id, None)
@@ -1747,6 +1748,8 @@ class _FirestoreStore:
 def _local_engine_file(name: str) -> Any:
     """The engine's records on a developer's machine: a file of the local data
     folder, when somebody put one there. There is no engine for JSON files."""
+    from config import store as config_store
+
     raw = read_json(config_store.DATA_DIR / name) if (config_store.DATA_DIR / name).exists() else None
     return raw if isinstance(raw, (dict, list)) else None
 
@@ -1758,6 +1761,8 @@ _JsonStore.load_engine_venues = lambda self: _local_engine_file("engine_venues.l
 
 
 def _save_local_engine_venue(self, code: str, fields: dict[str, Any]) -> None:
+    from config import store as config_store
+
     config_store.write_json(config_store.DATA_DIR / "engine_venues.local.json", {**self.load_engine_venues(), code: fields}, mirror=False)
 
 

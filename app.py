@@ -1295,7 +1295,7 @@ def do_change_interval(monitor_id: str, minutes: int, seen: int) -> None:
         flash("error", "Couldn't confirm the change just now. Refresh My Monitors to see the saved interval.")
         return
     if said == "changed":
-        flash("success", f"Now set to a check every {minutes} minutes. Nothing else about the monitor changed.")
+        flash("success", f"Now set to a check every {minutes} minute{'s' if minutes != 1 else ''}. Nothing else about the monitor changed.")
     else:
         flash("warning", {"missing": "That monitor no longer exists, so nothing was changed.",
                           "finished": "That monitor has finished, so its interval was not changed."}.get(
@@ -1311,7 +1311,7 @@ def interval_panel(monitor: Monitor, monitors) -> None:
     if monitor.on_engine:
         options = [n for n in policy.ENGINE_INTERVALS if auth_session.is_admin() or n in policy.MEMBER_INTERVALS]
     with st.container(border=True, key=f"trcard_int_{monitor.id}"):
-        st.markdown(f"**Set to:** a check every {monitor.interval_minutes} minutes")
+        st.markdown(f"**Set to:** a check every {monitor.interval_minutes} minute{'s' if monitor.interval_minutes != 1 else ''}")
         if monitor.interval_minutes not in options:
             st.caption(f"Every {monitor.interval_minutes} minutes can only be set by the administrator. Once you choose another "
                        "interval you can't set it back yourself.")
@@ -1320,7 +1320,7 @@ def interval_panel(monitor: Monitor, monitors) -> None:
                            key=f"m_intsel_{monitor.id}")
         same = minutes in (None, monitor.interval_minutes)
         a, b, _ = st.columns([1.4, 1, 1.6], gap="small")
-        a.button("Confirm" if same else f"Confirm: every {minutes} minutes", key=f"m_intok_{monitor.id}", type="primary", use_container_width=True,
+        a.button("Confirm" if same else f"Confirm: every {minutes} minute{'s' if minutes != 1 else ''}", key=f"m_intok_{monitor.id}", type="primary", use_container_width=True,
                  disabled=same, on_click=do_change_interval,
                  args=(monitor.id, minutes, monitor.interval_minutes))
         b.button("Cancel", key=f"m_intno_{monitor.id}", use_container_width=True, on_click=cancel_interval)

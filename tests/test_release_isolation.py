@@ -143,6 +143,9 @@ QUIET_TOOLS = ["tools/grant_admin.py"]
 #: whatever ran. Its words only; everything else of the September product that
 #: was restored is in files listed above (tests/test_original_model.py).
 TRUTHFUL_LOGIN = ["ui/login.py"]
+#: The Apps Script engine (engine/, docs/v3): the website's side of it. Off
+#: without the [engine] secrets. The other files it touches are listed above.
+V3_ENGINE = ["config/venue_registry.json", "monitor/engine.py", "monitor/engine_catalogue.py", "ui/engine_panel.py"]
 EVIDENCE = ["config/publiclog.py", "monitor/evidence.py", "monitor/metrics.py"]
 #: GitHub ends Node.js 20 (30 Dec 2026): the actions' versions in these three,
 #: and nothing else (test_the_node_24_workflows_changed_nothing_else).
@@ -162,7 +165,7 @@ def test_production_runtime_files_match_the_baseline():
                              + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING
                              + CATALOGUE_RECOVERY + WORKER_WITHOUT_PAGE_PACKAGES
                              + ACCESS_SWITCH + DRY_RUN_COUNTS + ANSWERS + ANSWERS_SHARED + BOOKING_PAGE + REVISION
-                             + EVIDENCE + QUIET_TOOLS + TRUTHFUL_LOGIN + NODE_24_ACTIONS), changed
+                             + EVIDENCE + QUIET_TOOLS + TRUTHFUL_LOGIN + NODE_24_ACTIONS + V3_ENGINE), changed
 
 
 def test_the_node_24_workflows_changed_nothing_else():
