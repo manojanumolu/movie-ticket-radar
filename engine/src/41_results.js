@@ -62,7 +62,9 @@ function saveResults(E) {
     g.mons.forEach(id => {
       const mon = E.byId[id], ms = E.memory[id];
       if (!ms) { attention = true; return; }
-      const out = applyAnswer(mon, ms, { id: g.id, venue: g.venue }, x.parsed, now, E.cfg);
+      let out;
+      try { out = applyAnswer(mon, ms, { id: g.id, venue: g.venue }, x.parsed, now, E.cfg); }
+      catch (e) { giveUpOn(E, id, e); attention = true; return; }
       attention = attention || out.attention;
       rec.k[id] = Array.from(new Set(Object.keys(ms.shows).filter(k => ms.shows[k].gid === g.id && !ms.shows[k].gone).map(k => ms.shows[k].t))).sort();
       if (out.items.length) { const by = items[id] || (items[id] = {}); by[g.venue] = (by[g.venue] || []).concat(out.items); }
@@ -77,16 +79,16 @@ function saveResults(E) {
   const events = {};
   Object.keys(items).forEach(id => {
     const mon = E.byId[id], ms = E.memory[id];
-    Object.keys(items[id]).forEach(venue => {
+    try { Object.keys(items[id]).forEach(venue => {
       const eid = sha256(eventSeed(mon, ms, items[id][venue])).slice(0, 40);
       events[eid] = { mon: mon, alert: buildAlert(mon, venue, items[id][venue], seen), still: items[id][venue].every(i => i.type === 'still') };
       ms.alertAt = now;
-    });
+    }); } catch (e) { giveUpOn(E, id, e); }
   });
   const writes = {};
   ids.forEach(id => {
     const ms = E.memory[id], t = E.tally[id];
-    if (!ms) return;
+    if (!ms || ms.drop) return;
     const doc = stateDoc(E, E.byId[id], ms, t);
     const said = Object.keys(doc.targets).map(k => [k, doc.targets[k].availability, doc.targets[k].time_labels]);
     const sig = tinyHash(JSON.stringify([said, doc.last_error, doc.held, doc.held_until, doc.engine.effective_minutes, doc.engine.reason, doc.engine.high_priority, doc.engine.state]));
@@ -101,6 +103,18 @@ function saveResults(E) {
   const put = {};
   ids.forEach(id => { if (E.memory[id] && !E.memory[id].drop) put['ms:' + id] = JSON.stringify(E.memory[id]); });
   try { cache.putAll(put, 21600); } catch (e) { cache.removeAll(Object.keys(put)); log('the working copies could not be kept; they are read again'); }
+}
+
+/** One monitor failed in this run; the others go on. Its working copy is thrown
+ *  away: the next check starts from what is stored and finds the same change,
+ *  with the same event id. */
+function giveUpOn(E, id, e) {
+  const why = text(e && e.message);
+  log('a monitor could not be brought up to date (' + why + ')');
+  E.failed = why || 'unknown';
+  E.memory[id].drop = true;
+  CacheService.getScriptCache().remove('ms:' + id);
+  Object.keys(E.active || {}).forEach(g => { if (E.active[g].mons.indexOf(id) >= 0 && E.groups[g]) delete E.groups[g].h; });
 }
 
 /** The record the website already knows (monitor/state.py, MonitorState),
@@ -202,13 +216,7 @@ function commitResults(E, writes, events) {
     ids.forEach(id => {
       try { attempt([id]); }
       catch (e2) {
-        log('a monitor\'s record could not be saved (' + e2.message + ')');
-        // Its working copy is thrown away: the next check starts from what is
-        // stored and finds the same change, with the same event id.
-        E.memory[id].drop = true;
-        CacheService.getScriptCache().remove('ms:' + id);
-        E.active && Object.keys(E.active).forEach(g => { if (E.active[g].mons.indexOf(id) >= 0) delete E.groups[g].h; });
-        E.failedSaves = (E.failedSaves || 0) + 1;
+        giveUpOn(E, id, e2);
       }
     });
   }

@@ -1,13 +1,17 @@
 /** How the engine is, told truthfully: a run that checked nothing is never
- *  shown as a check, and "alive" is kept apart from "answers are coming". */
+ *  shown as a check, and "alive" is kept apart from "answers are coming".
+ *  @returns {{ok: boolean, why: string, now?: boolean}} now: not a passing slip */
 
 function engineHealth(E) {
   const active = E.plan ? E.plan.mons.length : 0;
   if (E.mode === 'offline') return { ok: false, why: 'Firestore cannot be read since ' + istIso(E.meta.offlineSince) };
-  if (E.mode === 'quota') return { ok: false, why: E.error };
+  if (E.mode === 'quota') return { ok: false, now: true, why: E.error };
   if (E.mode === 'standby') return { ok: true, why: 'standing by: another copy is at work' };
+  // Until a run that checked something went well: the idle minutes between
+  // two failing checks prove nothing.
+  if (E.meta.failing) return { ok: false, why: 'runs fail: ' + E.meta.failing };
   if (!active) return { ok: true, why: 'nothing to watch' };
-  if (E.held) return { ok: false, why: 'requests are held: ' + E.held.why };
+  if (E.held) return { ok: false, now: !E.held.until, why: 'requests are held: ' + E.held.why };
   const pace = Object.keys(E.active || {}).reduce((m, k) => Math.min(m, E.active[k].every), 60);
   const waiting = !Object.keys(E.active || {}).length;
   if (waiting) return { ok: true, why: 'nothing due: every watched date is over or not begun' };
@@ -61,7 +65,11 @@ function ping(E) {
   const url = text(E.all.HEALTHCHECK_URL);
   if (!/^https:\/\/hc-ping\.com\/[0-9a-f-]{36}$/.test(url)) return;
   if (E.mode === 'stopped') return;
+  if (E.quiet) return;
   const h = engineHealth(E), state = h.ok ? 'ok' : 'fail';
+  E.meta.badSince = h.ok ? 0 : E.meta.badSince || E.now;
+  // One failed minute is no outage: silence first, the alarm after ten.
+  if (!h.ok && !h.now && E.now - E.meta.badSince < 10 * MIN) return;
   if (state === E.meta.pingState && E.now - E.meta.pingAt < E.cfg.pingEveryMin * MIN - 15000) return;
   const r = request(url + (h.ok ? '' : '/fail'), { method: 'post', payload: h.why.slice(0, 300) });
   if (!r.error && r.code === 200) { E.meta.pingAt = E.now; E.meta.pingState = state; }
@@ -71,6 +79,9 @@ function finishRun(E) {
   const now = E.now;
   if (E.valid) E.meta.lastOk = now;
   if (E.checked) E.meta.lastCheck = now;
+  const failure = E.mode === 'error' ? E.error : E.failed;
+  if (failure) E.meta.failing = failure.slice(0, 200);
+  else if (E.mode === 'ok' && (E.valid || !E.plan || !E.plan.mons.length)) E.meta.failing = '';
   const watching = E.plan && E.plan.mons.length > 0;
   E.meta.watchingSince = watching ? E.meta.watchingSince || now : 0;
   if (E.mode !== 'stopped') {

@@ -172,7 +172,18 @@ test('Firestore away without the working copies: no memory, no alert', () => {
   const w = made(); let c = 0; w.source = from(() => [show('1920', [cat(3, 'GOLD', c)])]); w.save(A, { interval_minutes: 1 }).start().run(5); w.fsDown = 'throw'; w.cache = {}; c = 3; w.run(5); assert.equal(w.mails.length, 0); w.fsDown = false; w.run(3); assert.equal(w.mails.length, 1);
 });
 test('a key Google refuses is told to the owner; nothing is asked', () => {
-  const w = made(); w.keyRefused = true; w.save(A).start().run(30); assert.equal(w.asked.length, 0); assert.ok(subjects(w).some(s => /cannot read its settings/.test(s)));
+  const w = made(); w.keyRefused = true; w.save(A).start().run(30); assert.equal(w.asked.length, 0); assert.ok(subjects(w).some(s => /cannot read its settings/.test(s))); assert.ok(w.pings.length > 0 && w.pings.every(p => p.path === '/fail'), 'the alarm never hears "ok" from a run that failed');
+});
+test('one failed minute is no alarm; a catalogue that cannot be saved holds up nothing', () => {
+  const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 0)])]); w.save(A, { interval_minutes: 1 }).start().run(20); w.fsDown = true; w.run(3); w.fsDown = false; w.run(20); assert.ok(w.pings.every(p => p.path === ''));
+  const v = new World(); v.source = from([show('1920', [cat(3, 'GOLD', 3)])]); const h = v.db.handle.bind(v.db); v.db.handle = (u, o) => (u.endsWith(':commit') && o.payload.includes('/engine_catalogue/') ? { c: 500, b: '{}' } : h(u, o)); v.save(A).start().run(30); assert.equal(v.mails.length, 1); assert.equal(v.status().mode, 'ok'); assert.ok(v.pings.every(p => p.path === ''));
+});
+test('a bug that hits one monitor holds back no other, and is told as a failure', () => {
+  const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 0)])]); w.save(A).save(B).start().run(5); const n = w.pings.length;
+  const digest = w.ctx.Utilities.computeDigest; w.ctx.Utilities.computeDigest = (x, s, c) => { if (s.includes(A)) throw new Error('x'); return digest(x, s, c); };
+  w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.run(40);
+  assert.equal(alerts(w).length, 1, 'the other one is mailed'); assert.ok(w.pings.slice(n).some(p => p.path === '/fail'));
+  w.ctx.Utilities.computeDigest = digest; w.run(20); assert.equal(alerts(w).length, 2, 'found again once the bug is gone'); assert.equal(w.pings[w.pings.length - 1].path, '');
 });
 test('working copies that vanish are read again, without a second mail', () => {
   const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A, { interval_minutes: 1 }).start().run(60, () => { w.cache = {}; }); assert.equal(w.mails.length, 1);

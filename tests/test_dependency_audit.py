@@ -22,7 +22,7 @@ LOCK = "ci/requirements-dev.lock"
 
 def test_the_tests_workflow_keeps_every_functional_job_and_audits_nothing():
     assert set(yaml.safe_load(TESTS)["jobs"]) == {
-        "pytest", "windows-filelock", "candidate-pytest", "firebase-emulators", "worker-image"}
+        "pytest", "windows-filelock", "candidate-pytest", "engine", "firebase-emulators", "worker-image"}
     assert "pip-audit" not in TESTS
 
 

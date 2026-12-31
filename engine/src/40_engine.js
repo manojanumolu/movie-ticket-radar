@@ -21,6 +21,8 @@ function runEngine(opts) {
   } catch (e) {
     log('run failed: ' + (e && e.message));
     if (!E) throw e;
+    // Nothing below a failed run may read as a healthy one.
+    if (E.mode === 'ok') E.mode = 'error';
     E.error = E.error || text(e && e.message);
   } finally {
     try { if (E) finishRun(E); } finally { lock.releaseLock(); }
@@ -54,7 +56,12 @@ function loadEngine(opts, now) {
 function work(E) {
   if (E.all.desired !== 'RUNNING') { E.mode = 'stopped'; return; }
   const brake = hardStop(E.usage, E.now, E.cfg);
-  if (brake) { E.mode = 'quota'; E.error = 'the day\'s ' + brake + ' quota is used up'; }
+  if (brake) {
+    E.mode = 'quota';
+    E.error = 'the day\'s ' + brake + ' quota is used up';
+    // What is left is for saying so, now and then.
+    if (E.now - E.meta.statusAt < 10 * MIN) { E.quiet = true; return; }
+  }
   E.db = openStore(E.all);
   if (brake) { reportStatus(E); return; }
   refreshPlan(E);
@@ -70,7 +77,10 @@ function work(E) {
   runChecks(E);
   saveResults(E);
   sendOwed(E);
-  if (!E.offline) catalogueStep(E);
+  if (!E.offline) {
+    // The catalogue never stands in the way of a check, a mail or the status.
+    try { catalogueStep(E); } catch (e) { log('the catalogue goes on later (' + (e && e.message) + ')'); }
+  }
   if (!E.offline) reportStatus(E);
 }
 
