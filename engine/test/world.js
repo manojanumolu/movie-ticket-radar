@@ -168,7 +168,9 @@ class World {
     }
     return this;
   }
-  start() { this.props.ACCESS_ALLOWED_AT ??= new Date(this.now - 1000).toISOString(); this.call('startEngine'); return this; }
+  start() { this.props.ACCESS_ALLOWED_AT ??= new Date(this.now - 1000).toISOString(); this.props.VERIFIED_AT ??= this.props.ACCESS_ALLOWED_AT; this.props.CATALOGUE ??= 'ON'; this.call('startEngine'); return this; }
+  /** What the owner does before the first real request, and after a refusal. */
+  allow() { for (const f of ['stopEngine', 'authoriseCinemaAccess', 'verifyOneTheatre', 'startEngine']) this.call(f); return this; }
   /** What the website does when a monitor is saved. */
   save(id, changes = {}) {
     const old = this.db.get('monitors/' + id) || monitor(id, this.now);

@@ -227,6 +227,31 @@ def test_the_engine_accepts_what_the_website_signs_and_nothing_altered():
     assert json.loads(out.stdout) == [False, True, "seen"]
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
+def test_what_the_website_saves_is_checked_at_the_interval_it_says():
+    """Each of the five intervals, five without a choice, and every minute in
+    the hours before the show: saved by Python, run by the engine itself."""
+    script = """
+      const { World, iso } = require(process.argv[1]);
+      process.stdin.on('data', d => console.log(JSON.stringify(JSON.parse(d).map(([start, doc]) => {
+        const w = new World(start, { props: { CONFIG: '{"catalogueDays":0}' } }); w.owners[doc.owner_uid] = { email: 'a@example.com', emailVerified: true, customAttributes: '{"admin":true}' };
+        w.save(doc.id, { ...doc, monitor_until: iso(w.now + 4 * 864e5) }).start().run(60); return w.asked.length; }))));"""
+    def saved(**changes):
+        return Monitor.from_dict(fs.decode(fs.encode(watch(date_codes=["20270105"], **changes).to_dict()))).to_dict()
+
+    chosen = {"time_from": "1200", "time_to": "1500", "high_priority": True, "high_window_min": 240}
+    unset = saved()
+    del unset["interval_minutes"]
+    cases = [("2027-01-04T10:00:00+05:30", saved(interval_minutes=n)) for n in policy.ENGINE_INTERVALS] + [
+        ("2027-01-04T10:00:00+05:30", unset),
+        ("2027-01-05T06:55:00+05:30", saved(interval_minutes=15, watch=chosen)),                                 # before the window
+        ("2027-01-05T08:00:00+05:30", saved(interval_minutes=15, watch=chosen)),                                 # in it, no show listed
+        ("2027-01-05T10:00:00+05:30", saved(interval_minutes=15, watch={**chosen, "high_window_min": 60})),      # a shorter one
+        ("2027-01-05T08:00:00+05:30", saved(interval_minutes=15, watch={**chosen, "high_priority": False}))]
+    out = subprocess.run(["node", "-e", script, str(ROOT / "engine" / "test" / "world.js")], input=json.dumps(cases), capture_output=True, text=True, check=True)
+    assert json.loads(out.stdout) == [60, 30, 12, 6, 4, 12, 4, 60, 4, 4]
+
+
 def test_a_call_names_one_monitor_and_goes_only_to_google(engine_on, monkeypatch):
     assert engine.wake("a" * 12) == (True, "The engine is checking now.")
     (url, body), = engine_on
@@ -292,7 +317,7 @@ def test_the_words_on_the_card():
     assert shown(status(), record(Availability.SHOW_NOT_AVAILABLE))[0].label == "SHOW NOT FOUND"
     assert shown(status(), record(Availability.AVAILABLE))[0].label == "TICKETS AVAILABLE"
     assert shown(status(heartbeat_at=old), record(Availability.AVAILABLE))[0].label == "ENGINE OFFLINE"
-    assert shown(None)[0].label == "ENGINE OFFLINE"
+    assert shown(None)[0].label == "ENGINE OFFLINE" and shown(status(mode="stopped"))[0].label == "ENGINE OFFLINE"
     assert shown(status(source={"state": "refused", "refused_at": old}))[0].label == "BLOCKED"
     assert shown(status(source={"state": "rate_limited", "until": to_iso(now_ist() + timedelta(minutes=30))}))[0].label == "PAUSED"
     assert shown(status(source={"state": "not_authorised"}))[0].label == "ON HOLD"
@@ -319,7 +344,7 @@ def test_a_heartbeat_is_never_shown_as_a_check():
 
 @pytest.mark.parametrize("changes, tone, words", [
     ({}, "ok", "Engine online"), ({"active_monitors": 0}, "info", "nothing to watch"), ({"last_ok_check_at": None}, "warn", "no answer yet"),
-    ({"source": {"state": "refused"}}, "bad", "refuses"), ({"mode": "quota"}, "bad", "quota"), ({"mode": "offline"}, "bad", "unreachable"),
+    ({"mode": "stopped"}, "warn", "owner stopped it"), ({"source": {"state": "refused"}}, "bad", "refuses"), ({"mode": "quota"}, "bad", "quota"), ({"mode": "offline"}, "bad", "unreachable"),
     ({"source": {"state": "not_authorised"}}, "warn", "owner"), ({"source": {"state": "unavailable"}}, "warn", "not answering"),
     ({"heartbeat_at": "2026-09-25T20:00:00+05:30"}, "bad", "offline")])
 def test_the_engines_headline(changes, tone, words):
@@ -433,6 +458,17 @@ def test_the_whole_way_from_the_wizard_to_a_saved_and_woken_monitor(engine_on, a
     assert saved.on_engine and saved.interval_minutes == 1 and saved.first_check_requested_at
     assert saved.watch == {"time_from": "0900", "time_to": "2345", "high_priority": True, "high_window_min": 240, "repeat_minutes": 60}
     assert policy.shape_problem(saved) == "" and engine_on[0][1]["monitor_id"] == saved.id
+
+
+@pytest.mark.parametrize("pressed, saved", [(None, 5), (2, 2), (5, 5), (10, 10), (15, 15)])
+def test_every_interval_can_be_chosen_and_five_is_the_default(engine_on, at_theatres, monkeypatch, pressed, saved):
+    movie, codes = at_theatres
+    monkeypatch.setattr(engine, "builtin_venues", lambda: {codes[0]: {"name": "Some Cinema", "company_code": "TEST", "slug": "some"}})
+    app = wizard(movie, codes[:1])
+    if pressed:
+        app.button(key=f"interval_{pressed}").click().run()
+    app.button(key="start").click().run()
+    assert not app.exception and [m.interval_minutes for m in load_monitors()] == [saved]
 
 
 def test_the_card_can_pause_resume_edit_and_check(engine_on, at_theatres):

@@ -7,7 +7,7 @@ BookMyShow, no mail was sent, nothing was deployed.
 
 | Check | How | Result |
 | --- | --- | --- |
-| Engine: matching, changes, scheduling, faults | `engine/run_tests.sh` | 94 of 94 |
+| Engine: matching, changes, scheduling, faults | `engine/run_tests.sh` | 101 of 101 |
 | Engine against real Firestore behaviour | emulator, `engine/test/emulator.js` | 5 of 5 |
 | Firestore rules | emulator, `tests/firestore_rules` | 33 of 33 |
 | Same fixtures in Python and JavaScript | `tests/test_engine_shared.py` | passes |

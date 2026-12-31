@@ -17,7 +17,8 @@ They meet only in Firestore. The signed call merely saves up to a minute.
    monitor of a theatre and date.
 4. The planner works out the shortest interval that keeps any 24 hours under
    72 minutes and 16,000 requests, and what is due.
-5. The gate: refused, waiting, or open. After any doubt one thing is asked
+5. The gate: refused, waiting, or open. It stays shut until the owner allowed
+   requests and one test request was answered. After any doubt one thing is asked
    first; otherwise at most four at once.
 6. Answers are read, compared with what was known, and saved in one
    transaction with the event and its outbox record. The same transaction reads

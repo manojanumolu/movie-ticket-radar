@@ -33,7 +33,7 @@ function reportStatus(E) {
   const key = [E.mode, E.held ? E.held.state : '', E.plan ? E.plan.mons.length : 0, E.quota ? E.quota.step : 0, E.meta.cat.end].join();
   if (key === E.meta.statusKey && !E.changed && E.now - E.meta.statusAt < E.cfg.statusEverySec * 1000 - 15000) return;
   if (E.valid) E.meta.lastOk = E.now;
-  const view = gateView(E.gate, E.allowedUntil, E.now), health = engineHealth(E), cat = E.meta.cat;
+  const view = gateView(E.gate, E.allowedUntil, E.now, E.unproven), health = engineHealth(E), cat = E.meta.cat;
   const groups = {};
   Object.keys(E.active || {}).forEach(id => {
     const g = E.active[id], r = E.groups[id] || {};
@@ -51,7 +51,7 @@ function reportStatus(E) {
       active_monitors: E.plan ? E.plan.mons.length : 0, last_check_at: istIso(E.checked ? E.now : E.meta.lastCheck), last_ok_check_at: istIso(E.meta.lastOk),
       source: { name: PROVIDER, state: view.state, why: view.why, until: istIso(view.until), refused_at: istIso(Math.max(E.gate.refusedAt, E.gate.legacyAt)), allowed_until: istIso(E.allowedUntil) },
       groups: groups, venues: venues, quota: quotaReport(E, true), crashed_runs: E.meta.crashed,
-      catalogue: { slot: cat.slot || '', state: cat.end || (cat.slot ? 'running' : 'never'), complete_at: istIso(cat.okAt || 0), read: cat.read || 0, wanted: cat.all || 0 },
+      catalogue: { slot: cat.slot || '', state: E.all.CATALOGUE !== 'ON' ? 'off' : cat.end || (cat.slot ? 'running' : 'never'), complete_at: istIso(cat.okAt || 0), read: cat.read || 0, wanted: cat.all || 0 },
       alarm: /^https:\/\/hc-ping\.com\//.test(text(E.all.HEALTHCHECK_URL)),
     } }]);
     E.meta.statusAt = E.now;

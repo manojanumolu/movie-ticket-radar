@@ -9,6 +9,7 @@ function catalogueSlot(now, slots) {
 }
 
 function catalogueStep(E) {
+  if (E.all.CATALOGUE !== 'ON') return;
   const slot = catalogueSlot(E.now, E.cfg.catalogueSlots), today = istDate(E.now);
   let cat = E.meta.cat;
   if (cat.slot !== slot) {
@@ -23,9 +24,9 @@ function catalogueStep(E) {
   const urgent = Object.keys(E.active).some(k => E.active[k].high);
   if (E.mode !== 'ok' || E.held || E.due.length > E.cfg.maxGroupsPerTick || elapsed(E) > 10 || (E.quota.step > 0 && waited < HOUR) || LADDER[E.quota.step][0] > 10) return;
   if (urgent && E.checked > 4) return;
-  const view = gateView(E.gate, E.allowedUntil, Date.now());
+  const view = gateView(E.gate, E.allowedUntil, Date.now(), E.unproven);
   if (!view.open || (view.probe && Object.keys(E.active).length)) return;
-  if (!holdLease(E)) return;
+  if (!holdLease(E) || calledOff(E)) return;
   const n = view.probe ? 1 : E.cfg.cataloguePerTick;
   const ids = cat.todo.splice(0, n);
   if (!ids.length) ids.push.apply(ids, cat.again.splice(0, n).map(id => id + '!'));

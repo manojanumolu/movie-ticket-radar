@@ -235,7 +235,8 @@ function journalEvents(E, events) {
     const out = {};
     pack(out, 'journal', E.journal, E.all);
     props().setProperties(out);
-    if (mailLeft() <= E.cfg.reserveMails) { E.journal[e].st = 'pending'; return; }
+    if (E.mode !== 'stopped') calledOff(E);
+    if (E.mode === 'stopped' || mailLeft() <= E.cfg.reserveMails) { E.journal[e].st = 'pending'; return; }
     try { sendMail(ev.mon.email, renderAlert(ev.alert, {})); E.journal[e].st = 'accepted'; }
     catch (err) { E.journal[e].st = 'pending'; E.journal[e].error = text(err.message).slice(0, 200); }
   });
@@ -274,6 +275,8 @@ function sendOwed(E) {
   }
   queue.forEach(e => {
     if (elapsed(E) > E.cfg.tickBudgetSec + 15) { E.meta.mailAt = E.now; return; }
+    if (E.mode !== 'stopped') calledOff(E);
+    if (E.mode === 'stopped') return;                        // still owed, if the engine is started again in time
     try { sendOne(E, e); } catch (err) { log('an email is still owed (' + err.message + ')'); E.meta.mailAt = E.now + MIN; }
   });
 }

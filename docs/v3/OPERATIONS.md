@@ -16,8 +16,20 @@ version or time that passes starts them again. To go on:
 
 1. Decide whether asking again is all right. A refusal is an answer.
 2. Run `stopEngine`, `authoriseCinemaAccess`, then `verifyOneTheatre`: one
-   request.
+   request. Until it is answered the engine asks nothing else, started or not.
 3. After `ANSWERED`, run `startEngine`. If it is refused again, leave it.
+
+## Stopping and starting
+
+`stopEngine` removes both triggers and waits for a run that is under way, which
+sends no further request or mail. Nothing starts the engine again but
+`startEngine`: no call from the website, no trigger, no new version. Pause the
+check at healthchecks.io too, or it will report the silence.
+
+`startEngine` goes on with the running monitors, and with the catalogue only if
+`startCatalogue` was run. `stopCatalogue` switches that off and keeps what was
+read. An alert found before the stop is mailed if the engine is started again
+within three hours. `checkSetup` says at any time what is switched on.
 
 ## When something is wrong
 
@@ -34,8 +46,8 @@ version or time that passes starts them again. To go on:
 ## Tuning
 
 `CONFIG` is a script property with a JSON object, for example
-`{"highWindowMin": 180, "targetRuntimeSec": 4000}`. Names and defaults are at
-the top of `engine/deploy/Code.js` (`DEFAULTS`). Unknown names and wrong types
+`{"highWindowMin": 180, "targetRuntimeSec": 4000}`. Names and defaults are
+in `engine/deploy/Code.js` under `DEFAULTS`. Unknown names and wrong types
 are ignored, and nothing goes above Google's own limits.
 
 ## Two trade-offs, on purpose

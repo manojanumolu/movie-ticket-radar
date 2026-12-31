@@ -13,15 +13,15 @@ undone without losing a monitor, a history line or an account.
 
 ## Stages
 
-1. **Merge** this branch. Without the `[engine]` secrets the website does what
-   it did. Look at Home, My Monitors and Settings.
-2. **Set up** the engine: SETUP.md, steps 1 to 8. It asks nothing yet.
-3. **One request**, with the engine stopped: SETUP.md, step 9. Stop here unless
-   it says `ANSWERED`.
+1. **Install and check** the engine: SETUP.md, part A. Nothing in production
+   changes.
+2. **One request**: SETUP.md, part B. Stop here unless it says `ANSWERED`.
+3. **Rules, merge, website, start**: SETUP.md, part C. Look at Home, My
+   Monitors and Settings after the merge and before switching the website over.
 4. **One monitor for 24 hours**: one theatre, one date with tickets on sale,
    five minutes. Pass when the first check is under 30 seconds after Start (90
    if the direct call fails), the mail is in the inbox, and the website's
-   runtime for 24 hours is under 72 minutes.
+   runtime for 24 hours is under 72 minutes. Then run `startCatalogue`.
 5. **48 hours, then seven days**, with your usual monitors. Pass: 99 % of the
    checks valid apart from outages of BookMyShow, no repeat that is not marked,
    nothing missed that you saw yourself.
@@ -41,7 +41,7 @@ known from the simulation.
 - **The older worker:** enable its workflows again. It still respects the
   recorded refusal, so it checks nothing until you change that.
 - **The code:** revert the merge commit on `main`.
-- **The rules:** publish the copy from SETUP.md, step 2. Do this last; the
+- **The rules:** publish the copy from SETUP.md, step 7. Do this last; the
   newer rules also fit the older website.
 
 Monitors made for the engine show as stopped or are not checked by the older

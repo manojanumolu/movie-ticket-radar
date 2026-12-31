@@ -51,7 +51,7 @@ function compileMonitor(id, doc, registry, identity, now) {
     id: id, owner: text(doc.owner_uid), email: identity.e, title: text(movie.title), lang: text(movie.language), city: text(movie.city) || 'Hyderabad',
     poster: text(movie.poster_url), codes: codes, targets: targets, dates: Array.from(new Set(dates)).sort(), base: base, until: until,
     cats: cats, times: times.sort(), from: from, to: to,
-    high: watch.high_priority !== false, highMin: watch.high_window_min >= 30 && watch.high_window_min <= 1440 ? Number(watch.high_window_min) : 0,
+    high: !!identity.a && watch.high_priority !== false, highMin: watch.high_window_min >= 30 && watch.high_window_min <= 1440 ? Number(watch.high_window_min) : 0,
     repeat: repeat >= 10 && repeat <= 1440 ? repeat : 0, asked: parseTime(doc.first_check_requested_at), missing: missing,
   };
   mon.watch = watchKey(mon);

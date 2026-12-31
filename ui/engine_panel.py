@@ -102,7 +102,7 @@ def _table(head: list[str], rows: list[list[str]]) -> None:
 GROUP_STATE = {"ok": "Answering", "waiting": "Waiting for the first check", "unavailable": "Not answering", "unreadable": "Answer cannot be read",
                "refused": "Refused", "rate_limited": "Asked to wait", "not_authorised": "Not asked yet", "unverified": "Not asked yet"}
 CATALOGUE_STATE = {"complete": "complete", "partial": "partly read", "failed": "failed; the last good one is kept",
-                   "running": "running now", "never": "not run yet"}
+                   "running": "running now", "never": "not run yet", "off": "switched off"}
 
 
 def details(status: EngineStatus | None, monitors: list[Monitor], *, is_admin: bool, notify) -> None:

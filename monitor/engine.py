@@ -165,7 +165,7 @@ class EngineStatus:
 
     def online(self, at: datetime) -> bool:
         beat = self.heartbeat
-        return beat is not None and -timedelta(minutes=5) <= at - beat <= OFFLINE_AFTER
+        return self.mode != "stopped" and (beat is not None and -timedelta(minutes=5) <= at - beat <= OFFLINE_AFTER)
 
 
 def read_status(raw: Any) -> EngineStatus | None:
@@ -176,6 +176,8 @@ def read_status(raw: Any) -> EngineStatus | None:
 def headline(status: EngineStatus | None, active: int, at: datetime) -> tuple[str, str, str]:
     if status is None:
         return "bad", "Engine not running", "It has never reported. Monitors are saved, and nothing checks them until it is started."
+    if status.mode == "stopped":
+        return "warn", "Engine stopped", "Its owner stopped it. Nothing is being checked until it is started again."
     beat = status.heartbeat
     if not status.online(at):
         return "bad", "Engine offline", ("It last reported " + (beat.strftime("%d %b, %I:%M %p").lstrip("0") if beat else "at an unknown time")

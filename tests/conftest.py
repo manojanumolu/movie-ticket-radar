@@ -32,6 +32,69 @@ APP_SCRIPT = str(Path(__file__).resolve().parent.parent / "app.py")
 
 
 # ──────────────────────────────────────────────────────────────────────────
+# The repository's data files are production's: no test may write them
+# ──────────────────────────────────────────────────────────────────────────
+REAL_DATA = Path(__file__).resolve().parent.parent / "data"
+_WRITES: list[str] = []
+
+
+def _refuse_real_data(event: str, args: tuple) -> None:
+    """The last barrier, below every patched path: an attempt to write, move
+    or delete a file of the repository's ``data/`` is refused as it happens."""
+    if event == "open":
+        path, mode, flags = args
+        if not (any(c in mode for c in "wax+") if isinstance(mode, str)
+                else (flags or 0) & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)):
+            return
+        paths = (path,)
+    elif event in ("os.rename", "os.link", "os.symlink"):
+        paths = args[:2]
+    elif event in ("os.remove", "os.truncate", "os.mkdir", "os.rmdir"):
+        paths = args[:1]
+    else:
+        return
+    for path in paths:
+        if isinstance(path, (str, bytes, os.PathLike)):
+            full = os.path.abspath(os.fsdecode(path))
+            if full.startswith(str(REAL_DATA) + os.sep):
+                _WRITES.append(f"{event} {os.path.basename(full)}")
+                raise PermissionError(f"a test tried to write the repository's data/{os.path.basename(full)}")
+
+
+sys.addaudithook(_refuse_real_data)
+
+
+def _real_data() -> dict[str, tuple[int, int]]:
+    return {p.name: (p.stat().st_mtime_ns, p.stat().st_size) for p in REAL_DATA.iterdir()}
+
+
+@pytest.fixture(autouse=True)
+def the_repositorys_data_is_untouched():
+    """Fails the test that tried, even where the code under test swallowed the
+    refusal, and the one whose child process did what the barrier cannot see."""
+    _WRITES.clear()
+    before = _real_data()
+    yield
+    tried, after = list(_WRITES), _real_data()
+    _WRITES.clear()
+    assert not tried, f"this test tried to write the repository's data files: {tried}"
+    assert after == before, "the repository's data files changed while this test ran"
+
+
+@pytest.fixture(autouse=True)
+def no_reload_of_edited_modules(monkeypatch):
+    """``app.py`` drops the project's modules when a source file changed on
+    disk. A file saved while the suite ran did that in the middle of a test:
+    the modules came back without the patches below, with the real clock and
+    the real ``data/``, and three made-up monitors were written there on 31
+    December 2026. ``tests/test_stale_modules.py`` names its own folder."""
+    from ui import stale_modules
+
+    real = stale_modules.drop_stale
+    monkeypatch.setattr(stale_modules, "drop_stale", lambda root=None, *a, **k: real(root, *a, **k) if root else [])
+
+
+# ──────────────────────────────────────────────────────────────────────────
 # Isolated data directory
 # ──────────────────────────────────────────────────────────────────────────
 @pytest.fixture(autouse=True)
@@ -110,6 +173,7 @@ def isolated_data(tmp_path, monkeypatch):
     # repository, and any test that saved settings for a UID wrote test
     # accounts into the real data/settings.json.
     monkeypatch.setattr(state_mod, "SETTINGS_FILE", data / "settings.json")
+    monkeypatch.setattr(state_mod, "_HISTORY_FILE", data / "history.json")
 
     # Outside a script run Streamlit keeps one session for the whole process:
     # whoever an earlier test signed in there is not this test's person.

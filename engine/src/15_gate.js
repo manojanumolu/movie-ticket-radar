@@ -11,13 +11,21 @@ function freshGate() {
   return { refusedAt: 0, why: '', until: 0, strikes: 0, streak: 0, circuit: 0, okAt: 0, legacyAt: 0, legacyWhy: '', legacyUntil: 0, legacyRead: 0, html: 0, probe: true };
 }
 
-/** @returns {{open: boolean, probe: boolean, state: string, why: string, until: number}} */
-function gateView(gate, allowedUntil, now) {
+/** Has the test request been answered since the owner's decision? */
+function isProven(all) {
+  const allowed = parseTime(all.ACCESS_ALLOWED_AT);
+  return allowed > 0 && parseTime(all.VERIFIED_AT) >= allowed;
+}
+
+/** @param unproven only the test request may be sent, and it is not this one
+ *  @returns {{open: boolean, probe: boolean, state: string, why: string, until: number}} */
+function gateView(gate, allowedUntil, now, unproven) {
   const stop = (state, why, until) => ({ open: false, probe: false, state: state, why: why, until: until || 0 });
   if (gate.refusedAt && gate.refusedAt > allowedUntil) return stop('refused', gate.why);
   if (!gate.legacyRead) return stop('unverified', 'the record of earlier refusals has not been read yet');
   if (gate.legacyAt && gate.legacyAt > allowedUntil) return stop('refused', gate.legacyWhy);
   if (!allowedUntil) return stop('not_authorised', 'the owner has not allowed requests to this source yet');
+  if (unproven) return stop('not_authorised', 'the owner\'s test request (verifyOneTheatre) has not been answered yet');
   if (now < gate.legacyUntil) return stop('rate_limited', gate.legacyWhy, gate.legacyUntil);
   if (now < gate.until) return stop(gate.circuit ? 'unavailable' : 'rate_limited', gate.why, gate.until);
   return { open: true, probe: !!(gate.probe || gate.streak), state: 'ok', why: '', until: 0 };

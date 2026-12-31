@@ -120,7 +120,7 @@ test('a refusal stops everything, for good, and says so', () => {
   w.run(26 * 60); w.wake(A); w.call('startEngine'); w.cache = {}; delete w.props.gate; delete w.props['gate#']; w.call('stopEngine'); w.call('startEngine'); delete w.props.plan; w.run(60);
   assert.equal(w.asked.length, n, 'not one more request'); assert.equal(w.status().source.state, 'refused'); assert.equal(w.state(A).held, 'refused'); assert.equal(w.state(A).targets['ALUC::Any format'].availability, 'AVAILABLE');
   assert.ok(subjects(w).includes('TicketRadar: BookMyShow refused: monitoring has stopped')); assert.ok(w.pings.some(p => p.path === '/fail'));
-  w.now += 1000; w.call('authoriseCinemaAccess'); w.run(2); assert.equal(w.asked.length > n, true, 'after the owner\'s decision'); assert.equal(w.status().source.state, 'ok');
+  w.now += 1000; w.call('authoriseCinemaAccess'); w.run(5); assert.equal(w.asked.length, n, 'a decision alone is not enough'); w.allow(); assert.equal(w.asked.length, n + 1); w.run(2); assert.equal(w.asked.length > n + 1, true, 'after the owner\'s decision and an answer'); assert.equal(w.status().source.state, 'ok');
   c = 403; w.run(3); const m = w.asked.length; w.run(60); assert.equal(w.asked.length, m, 'a later refusal is not covered');
 });
 test('a refusal the older worker recorded holds the engine too, also when it cannot be understood', () => {
@@ -282,8 +282,51 @@ test('one theatre by hand: held without the owner\'s decision, one request with 
 test('logs name no address and no whole monitor id', () => {
   const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A).start().run(5); w.fsDown = true; w.run(15); const l = w.logs.join('\n'); assert.doesNotMatch(l, /@example\.com/); assert.ok(!l.includes(A));
 });
-test('the one test request can be made while the engine is stopped, and nothing else is asked', () => {
-  const w = new World(); w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A).start().run(3); const n = w.asked.length;
-  w.call('stopEngine'); w.call('withdrawCinemaAccess'); w.call('authoriseCinemaAccess'); w.call('verifyOneTheatre'); w.run(30);
-  assert.equal(w.asked.length, n + 1); assert.ok(w.logs.some(l => /VERDICT: ANSWERED/.test(l)));
+
+// ── Setting it up, stopping it, starting it ───────────────────────────────
+const others = w => JSON.stringify(Object.keys(w.db.docs).filter(p => !p.startsWith('engine_')).sort().map(p => [p, w.db.docs[p]]));
+test('step by step: nothing is asked before the owner\'s decision, one answered request and a start', () => {
+  const w = new World(); w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A); const last = () => w.logs.at(-1);
+  w.call('startEngine'); w.run(400); assert.equal(w.asked.length, 0, 'started, not allowed');
+  w.call('authoriseCinemaAccess'); w.run(400); assert.equal(w.asked.length, 0, 'started and allowed, not proven: neither monitors nor catalogue'); assert.equal(w.status().source.state, 'not_authorised');
+  w.call('verifyOneTheatre'); assert.equal(w.asked.length, 0); assert.match(last(), /stopEngine first/);
+  w.call('stopEngine'); assert.equal(w.status().mode, 'stopped'); w.call('verifyOneTheatre'); assert.equal(w.asked.length, 1); assert.match(last(), /VERDICT: ANSWERED\n/); w.run(400); assert.equal(w.asked.length, 1, 'an answer starts nothing'); assert.equal(w.mails.length, 0);
+  w.call('startEngine'); assert.match(last(), /the test request was answered[\s\S]*catalogue is off/); w.run(400); assert.ok(w.asked.length > 60); assert.ok(w.asked.slice(1).every(q => q.venue === 'ALUC' && q.date === D), 'the monitor only'); assert.equal(w.status().catalogue.state, 'off'); assert.equal(w.db.get('engine_catalogue/index'), null);
+  w.call('startCatalogue'); w.run(30); assert.ok(w.asked.some(q => q.venue === 'PRHN')); const n = w.asked.length; w.call('stopCatalogue'); w.call('stopEngine'); w.run(400); assert.equal(w.asked.length, n);
+});
+test('a test request that is refused, fails or shows nothing opens nothing; the next decision needs a new one', () => {
+  for (const r of [{ c: 403, b: '' }, { c: 500, b: '' }, { c: 200, b: '<html>' }, { c: 200, b: '{"ShowDetails":[]}' }]) { const w = new World(); w.source = () => r; w.save(A).allow(); assert.equal(w.asked.length, 1); w.run(60); assert.equal(w.asked.length, 1, JSON.stringify(r)); }
+  const w = new World(); w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A).allow().run(10); w.now += 5000; w.call('authoriseCinemaAccess'); const n = w.asked.length; w.run(60); assert.equal(w.asked.length, n);
+});
+test('in the evening the test request asks for tomorrow', () => {
+  const w = new World('2026-12-31T21:00:00+05:30'); w.allow(); assert.equal(w.asked[0].date, '20270101'); const v = new World('2026-12-31T12:00:00+05:30'); v.allow(); assert.equal(v.asked[0].date, '20261231');
+});
+test('a stop during a run ends it before the next request and the next mail, and the run cannot undo it', () => {
+  const w = made(); w.save(A, { interval_minutes: 1, date_codes: Array.from({ length: 9 }, (_, i) => '2027010' + (i + 1)), monitor_until: '2027-01-10T00:00:00+05:30' }).start().run(3); const n = w.asked.length;
+  // The hourly look after the triggers is due in the very run that is stopped.
+  const meta = w.prop('meta'); meta.guardAt = 0; w.props.meta = JSON.stringify(meta); Object.keys(w.props).filter(k => k.startsWith('meta#')).forEach(k => delete w.props[k]);
+  let stopped = false; w.source = q => { if (!stopped) { stopped = true; w.call('stopEngine'); } return from([show('1920', [cat(3, 'GOLD', 3)])])(q); }; w.run(1);
+  assert.ok(w.logs.some(l => /its last run is still ending/.test(l))); assert.ok(w.asked.length - n <= 4, 'the batch already sent, no other'); assert.equal(w.triggers.length, 0); assert.equal(w.mails.length, 0); w.run(30); assert.equal(w.mails.length, 0);
+  w.call('startEngine'); w.run(15); assert.ok(alerts(w).length >= 1, 'what was found is told after a start');
+});
+test('permission taken back during a run ends the asking at once', () => {
+  const w = made(); w.save(A, { interval_minutes: 1, date_codes: Array.from({ length: 9 }, (_, i) => '2027010' + (i + 1)), monitor_until: '2027-01-10T00:00:00+05:30' }).start().run(3); const n = w.asked.length; let done = false;
+  w.source = q => { if (!done) { done = true; w.call('withdrawCinemaAccess'); } return { c: 200, b: '{"ShowDetails":[]}' }; }; w.run(30); assert.ok(w.asked.length - n <= 4); assert.equal(w.triggers.length, 2);
+});
+test('the set-up check changes nothing at all and tells a key that may only read', () => {
+  const w = new World(); w.db.set('monitors/' + B, { id: B, status: 'ACTIVE' }); const before = JSON.stringify(w.db.docs); const out = [...w.call('checkSetup')];
+  assert.equal(JSON.stringify(w.db.docs), before); assert.equal(w.triggers.length, 0); assert.equal(w.asked.length, 0); assert.equal(w.props.desired, undefined); assert.deepEqual(w.pings.map(p => p.path), ['/log']);
+  assert.ok(!out.some(l => l.startsWith('FIX'))); assert.ok(out.some(l => /stopped/.test(l)) && out.some(l => /not allowed yet/.test(l)) && out.some(l => /catalogue is off/.test(l))); w.run(60); assert.equal(w.asked.length, 0);
+  const h = w.db.handle.bind(w.db); w.db.handle = (u, o) => (u.endsWith(':commit') ? { c: 403, b: '{"error":{"status":"PERMISSION_DENIED"}}' } : h(u, o)); assert.ok([...w.call('checkSetup')].some(l => /^FIX.*Cloud Datastore User/.test(l)));
+});
+test('beside the older website and worker it touches none of their records, whatever it does', () => {
+  const w = new World(); w.source = from([show('1920', [cat(3, 'GOLD', 3)])]);
+  const old = (id, x) => { const m = require('./world.js').monitor(id, w.now, x); delete m.engine; delete m.watch; w.db.set('monitors/' + id, m); w.db.set('monitor_state/' + id, { check_count: 7, owner_uid: 'uid-owner' }); };
+  old(A, {}); old(B, { monitor_until: '2026-12-30T00:00:00+05:30' }); w.db.set('history/x', { kind: 'EMAIL', at: '2026-01-01T00:00:00+05:30' }); w.db.set('settings/uid-owner', { notify_email: 'a@example.com' }); w.db.set('worker_runtime/bookmyshow_cooldown', { open: false, reason: 'HTTP 429', until: '2026-12-01T00:00:00+05:30' });
+  const before = others(w); w.call('checkSetup'); w.allow(); w.call('startCatalogue'); w.run(24 * 60 + 5); w.call('guard'); w.call('stopEngine');
+  assert.equal(others(w), before); assert.equal(alerts(w).length, 1, 'the test email only'); assert.equal(w.mails[0].subject, 'TicketRadar engine — test email'); assert.ok(w.asked.length >= 61 && w.asked.length <= 80, 'the test request and the catalogue: ' + w.asked.length);
+});
+test('an ordinary account is not asked for every minute before a show either', () => {
+  const count = admin => { const w = made(quiet, '2027-01-02T15:30:00+05:30'); w.owners['uid-owner'] = { email: 'owner@example.com', emailVerified: true, customAttributes: admin ? '{"admin":true}' : '{}' }; w.source = from([show('1920', [cat(3, 'GOLD', 0)])]); w.save(A, { interval_minutes: 10 }).start().run(60); return w.asked.length; };
+  assert.equal(count(false), 6); assert.equal(count(true), 60);
 });

@@ -40,7 +40,7 @@ function loadEngine(opts, now) {
     gate: Object.assign(freshGate(), unpack(all, 'gate')), usage: unpack(all, 'usage') || [], plan: unpack(all, 'plan'),
     groups: unpack(all, 'groups') || {}, tally: unpack(all, 'tally') || {}, journal: unpack(all, 'journal') || {},
     meta: Object.assign({ leaseUntil: 0, statusAt: 0, pingAt: 0, sweepAt: 0, guardAt: 0, crashed: 0, cost: {}, warn: {}, cat: {}, venues: {}, mailAt: 0, offlineSince: 0, lastOk: 0, lastCheck: 0 }, unpack(all, 'meta')),
-    allowedUntil: Math.min(parseTime(all.ACCESS_ALLOWED_AT), now), memory: {}, live: {}, quota: null, changed: false,
+    allowedUntil: Math.min(parseTime(all.ACCESS_ALLOWED_AT), now), unproven: !isProven(all), memory: {}, live: {}, quota: null, changed: false,
   };
   const before = Number(all.run) || 0;
   if (before) {
@@ -236,11 +236,20 @@ function leaseWrite(E) {
 }
 function holderId(E) { return 'script-' + tinyHash(ScriptApp.getScriptId()); }
 
+/** Did the owner stop the engine, or take back the permission, while this run
+ *  was under way? Looked at before every request and every email. */
+function calledOff(E) {
+  const all = props().getProperties();
+  if (all.desired === 'RUNNING' && text(all.ACCESS_ALLOWED_AT) === text(E.all.ACCESS_ALLOWED_AT)) return false;
+  if (all.desired !== 'RUNNING') E.mode = 'stopped';
+  return true;
+}
+
 // ── Asking ────────────────────────────────────────────────────────────────
 function runChecks(E) {
   E.answers = [];
   const cache = CacheService.getScriptCache();
-  let view = gateView(E.gate, E.allowedUntil, E.now);
+  let view = gateView(E.gate, E.allowedUntil, E.now, E.unproven);
   if (!view.open && Object.keys(E.active).length) E.held = view;
   let queue = E.due.slice(0, E.cfg.maxGroupsPerTick);
   if (!queue.length) return;
@@ -257,10 +266,11 @@ function runChecks(E) {
   if (!view.open) return;
   if (!holdLease(E)) return;
   while (queue.length && elapsed(E) < E.cfg.tickBudgetSec) {
+    if (calledOff(E)) return;
     const solo = view.probe || E.groups[queue[0].id].n;
     const batch = solo ? [queue.shift()] : queue.splice(0, E.cfg.batchSize).filter(g => !E.groups[g.id].n || (queue.unshift(g), false));
     askSource(E, batch.map(g => ({ g: g, url: sourceUrl(g) })));
-    view = gateView(E.gate, E.allowedUntil, Date.now());
+    view = gateView(E.gate, E.allowedUntil, Date.now(), E.unproven);
     if (!view.open) { E.held = view; break; }
   }
 }
