@@ -12,7 +12,7 @@ BookMyShow, no mail was sent, nothing was deployed.
 | Firestore rules | emulator, `tests/firestore_rules` | 33 of 33 |
 | Same fixtures in Python and JavaScript | `tests/test_engine_shared.py` | passes |
 | Website with the engine on, and its call given to the engine's own `doPost` | `tests/test_engine_site.py` | passes |
-| The whole Python suite | `pytest`, in four parts | 4,231 passed, 130 skipped: they need the Firestore emulator or Windows (the workflow has a job for each) or a browser (run by hand) |
+| The whole Python suite | `pytest`, in one process | 4,371 passed, 129 skipped: they need the Firestore emulator or Windows (the workflow has a job for each) or a browser (run by hand) |
 
 ## Simulated days
 
