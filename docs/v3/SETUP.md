@@ -1,7 +1,7 @@
 # Setting up the monitoring engine
 
 Three parts. **Part A** can be done today: it changes neither the website nor
-the Firestore rules nor any stored record, and asks BookMyShow nothing. Part B
+the Firestore rules nor any Firestore document, and asks BookMyShow nothing. Part B
 is your decision and one request. Part C touches production and comes last.
 
 Do the steps in order; each can be checked before the next. You need the Google
@@ -70,8 +70,11 @@ your Firebase project. It sends one test email: look in the inbox. At the end it
 should say that the engine is stopped, that requests are not allowed and that
 the catalogue is off.
 
-It starts nothing and changes no record. A service account is not subject to
-the Firestore rules, so it works the same before and after step 7.
+It starts nothing. It only reads, so it creates, changes or deletes no Firestore
+document; the script refuses it anything else. For that reason it cannot say
+whether the key may also *save*: part B finds that out. A service account is not
+subject to the Firestore rules, so the check works the same before and after
+step 7.
 
 **Stop here** until all points are `OK`.
 
@@ -89,7 +92,11 @@ If you decide to go on:
 
 1. Run `authoriseCinemaAccess`. It records the time. It covers refusals up to
    then and none after. Nothing is asked yet.
-2. Run `verifyOneTheatre`. It sends **one** request and says what came back.
+2. Run `verifyOneTheatre`. It first saves one record of its own in Firestore,
+   `engine_runtime/lease`, which no other part of TicketRadar uses. That is the
+   check of the right to save: without it, it says so and sends nothing. Then it
+   sends **one** request to BookMyShow and says what came back. A refusal is
+   also recorded, in `engine_runtime/gate`.
 
 - `ANSWERED`: the way is open for step 10. Nothing starts by itself.
 - `ANSWERED, WITHOUT SHOWS`: opens nothing. Set `VERIFY_DATE` to a day with

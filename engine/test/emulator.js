@@ -43,6 +43,12 @@ const cases = {
   'killed around the send: at most one marked repeat'() {
     const w = world(); w.source = source; gold = 3; w.keep(A); w.start(); w.killAt = 'after mail'; w.run(25); assert.equal(w.mails.length, 2); assert.match(w.mails[1].subject, /^\[Possible repeat\]/); assert.equal(w.all('engine_outbox')[0].status, 'accepted');
   },
+  'the set-up check leaves every document as it is, down to its last change'() {
+    const w = world(); w.source = source; gold = 0; w.keep(A); w.put('engine_runtime/setup-check', { keep: 'me' }); w.put('history/x', { kind: 'EMAIL' }); w.start(); w.run(3); w.call('stopEngine');
+    const all = () => { const ids = JSON.parse(http('post', root + ':listCollectionIds', '{}').b).collectionIds.sort(); return ids.map(c => JSON.parse(http('get', root + '/' + c + '?pageSize=300').b).documents); };
+    const before = all(), sent = []; assert.ok(before.length >= 5 && before.flat().every(d => d.updateTime)); w.hook = u => sent.push(u.slice(u.lastIndexOf(':'))); const out = [...w.call('checkSetup')]; w.hook = null;
+    assert.deepEqual(all(), before); assert.deepEqual(sent, [':batchGet']); assert.ok(out.some(l => /^OK .*can be read/.test(l))); assert.equal(w.read('engine_runtime/setup-check').keep, 'me');
+  },
   'two copies: one works, one stands by'() {
     const w = world(); w.source = source; gold = 3; w.keep(A); w.start(); w.run(2); const n = w.asked.length; Object.assign(w.props, { plan: '', 'plan#': '0', meta: '', groups: '', gate: '', tally: '' }); w.cache = {}; w.scriptId = 'script-b'; w.run(3); assert.equal(w.asked.length, n); assert.equal(w.mails.length, 1);
   },

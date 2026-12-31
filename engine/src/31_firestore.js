@@ -69,14 +69,17 @@ function accessToken(key, fresh) {
   return token;
 }
 
-/** A small client: `db.txn` reads documents and commits writes as one. */
-function openStore(all) {
+/** A small client: `db.txn` reads documents and commits writes as one.
+ *  @param readOnly nothing but plain reads: anything else is refused here,
+ *         before a request is sent (checkSetup) */
+function openStore(all, readOnly) {
   const key = firebaseKey(all);
   const root = 'projects/' + key.project_id + '/databases/(default)/documents';
   const local = /^http:\/\/(?:127\.0\.0\.1|localhost):\d+\/v1\/$/.test(text(all.FIRESTORE_EMULATOR));
   const base = (local ? all.FIRESTORE_EMULATOR : FS_BASE) + root;
   let token = '';
   const call = (method, suffix, body) => {
+    if (readOnly && !(suffix === ':runQuery' || (suffix === ':batchGet' && !body.newTransaction))) throw new FsError('opened for reading only', 0, 'READ_ONLY');
     for (let attempt = 1; ; attempt++) {
       token = token || (local ? 'owner' : accessToken(key));
       const r = request(base + suffix, { method: method, contentType: 'application/json', headers: { Authorization: 'Bearer ' + token }, payload: body === undefined ? undefined : JSON.stringify(body) });

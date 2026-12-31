@@ -27,6 +27,16 @@ def test_every_function_the_documents_name_exists_and_every_one_is_documented():
     assert set(BY_HAND) <= named and set(BY_HAND) <= set(re.findall(r"^function (\w+)", OWNER, re.M))
 
 
+def test_the_check_can_only_read_firestore():
+    """In the file that is pasted: its store is opened for reading, and it
+    names nothing that writes, starts or allows."""
+    body = re.search(r"^function checkSetup\(\) \{\n(.*?)^\}", CODE, re.M | re.S).group(1)
+    assert re.findall(r"openStore\(([^)]*)\)", body) == ["all, true"]
+    assert not re.search(r"\.(commit|txn)\(|del: true|holdLease|runEngine|repairTriggers|newTrigger|askSource|desired|SOURCE_URL", body)
+    assert "setup-check'" not in CODE
+    assert "creates, changes or deletes no Firestore\ndocument" in DOCS["SETUP"]
+
+
 def test_the_first_function_of_the_editors_list_is_the_harmless_check():
     assert re.findall(r"^function (\w+)", CODE, re.M)[0] == "checkSetup"
 

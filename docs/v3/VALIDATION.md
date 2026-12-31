@@ -7,12 +7,12 @@ BookMyShow, no mail was sent, nothing was deployed.
 
 | Check | How | Result |
 | --- | --- | --- |
-| Engine: matching, changes, scheduling, faults | `engine/run_tests.sh` | 101 of 101 |
-| Engine against real Firestore behaviour | emulator, `engine/test/emulator.js` | 5 of 5 |
+| Engine: matching, changes, scheduling, faults | `engine/run_tests.sh` | 104 of 104 |
+| Engine against real Firestore behaviour | emulator, `engine/test/emulator.js` | 6 of 6 |
 | Firestore rules | emulator, `tests/firestore_rules` | 33 of 33 |
 | Same fixtures in Python and JavaScript | `tests/test_engine_shared.py` | passes |
 | Website with the engine on, and its call given to the engine's own `doPost` | `tests/test_engine_site.py` | passes |
-| The whole Python suite | `pytest`, in one process | 4,371 passed, 129 skipped: they need the Firestore emulator or Windows (the workflow has a job for each) or a browser (run by hand) |
+| The whole Python suite | `pytest`, in one process, at `fd4c16d`; the workflow runs it for every later commit | 4,371 passed, 129 skipped: they need the Firestore emulator or Windows (the workflow has a job for each) or a browser (run by hand) |
 
 ## Simulated days
 
@@ -36,6 +36,16 @@ hour apart, two openings of under an hour fell between them, and 62 mails were
 not sent because the day's 100 were used. The website shows such a slowdown.
 With a five-minute interval an opening shorter than five minutes can always be
 missed.
+
+## The set-up check
+
+`checkSetup` reads Firestore and nothing else. Its store refuses any call but a
+plain read before it is sent. Tests compare every document before and after, in
+seven states of the engine and on the emulator down to each document's last
+change, and look at every call it makes. An earlier version removed a document
+named `engine_runtime/setup-check` to try the right to write; the same tests
+fail on that version. The right to write is now tried by `verifyOneTheatre`,
+with the engine's own `engine_runtime/lease`, before it asks anything.
 
 ## Not shown
 

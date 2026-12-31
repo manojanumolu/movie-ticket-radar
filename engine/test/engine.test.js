@@ -313,11 +313,41 @@ test('permission taken back during a run ends the asking at once', () => {
   const w = made(); w.save(A, { interval_minutes: 1, date_codes: Array.from({ length: 9 }, (_, i) => '2027010' + (i + 1)), monitor_until: '2027-01-10T00:00:00+05:30' }).start().run(3); const n = w.asked.length; let done = false;
   w.source = q => { if (!done) { done = true; w.call('withdrawCinemaAccess'); } return { c: 200, b: '{"ShowDetails":[]}' }; }; w.run(30); assert.ok(w.asked.length - n <= 4); assert.equal(w.triggers.length, 2);
 });
-test('the set-up check changes nothing at all and tells a key that may only read', () => {
-  const w = new World(); w.db.set('monitors/' + B, { id: B, status: 'ACTIVE' }); const before = JSON.stringify(w.db.docs); const out = [...w.call('checkSetup')];
-  assert.equal(JSON.stringify(w.db.docs), before); assert.equal(w.triggers.length, 0); assert.equal(w.asked.length, 0); assert.equal(w.props.desired, undefined); assert.deepEqual(w.pings.map(p => p.path), ['/log']);
-  assert.ok(!out.some(l => l.startsWith('FIX'))); assert.ok(out.some(l => /stopped/.test(l)) && out.some(l => /not allowed yet/.test(l)) && out.some(l => /catalogue is off/.test(l))); w.run(60); assert.equal(w.asked.length, 0);
-  const h = w.db.handle.bind(w.db); w.db.handle = (u, o) => (u.endsWith(':commit') ? { c: 403, b: '{"error":{"status":"PERMISSION_DENIED"}}' } : h(u, o)); assert.ok([...w.call('checkSetup')].some(l => /^FIX.*Cloud Datastore User/.test(l)));
+const watched = w => { const calls = [], h = w.db.handle.bind(w.db); w.db.handle = (u, o) => { calls.push({ what: u.slice(u.lastIndexOf(':')), body: JSON.parse(o.payload || '{}') }); return h(u, o); }; return calls; };
+const stored = w => JSON.stringify([w.db.docs, w.db.ver, w.db.writes]);
+test('the set-up check never creates, changes or deletes a document, whatever is there and whatever state the engine is in', () => {
+  const full = w => { w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A); for (const [p, v] of [['engine_runtime/setup-check', { keep: 'me' }], ['engine_runtime/lease', { holder: 'somebody', until: '2030-01-01T00:00:00+05:30' }], ['engine_runtime/gate', { why: 'x' }], ['history/x', { kind: 'EMAIL' }], ['worker_runtime/bookmyshow_cooldown', { open: true, reason: 'HTTP 403' }]]) w.db.set(p, v); };
+  const states = {
+    'an empty project': () => {}, 'documents everywhere, one of them under the name an earlier check removed': full,
+    'after a stop': w => { w.source = from([]); w.save(A).start().run(5); w.call('stopEngine'); full(w); },
+    'started, allowed and proven': w => { w.source = from([]); w.save(A).start().run(30); w.db.set('engine_runtime/setup-check', { keep: 'me' }); },
+    'a wrong setting': w => { full(w); w.props.CONFIG = '{'; w.props.WAKE_SECRET = 'short'; delete w.props.HEALTHCHECK_URL; },
+    'accounts that cannot be looked up': w => { full(w); w.idDown = true; }, 'no mail': w => { full(w); w.mailFails = () => true; },
+  };
+  for (const [name, prepare] of Object.entries(states)) {
+    const w = new World(); prepare(w); const calls = watched(w), before = stored(w), asked = w.asked.length, triggers = w.triggers.length, desired = w.props.desired;
+    w.call('checkSetup'); w.now += 60000; w.cache = {}; w.call('checkSetup');
+    assert.equal(stored(w), before, name); assert.ok(calls.length >= 2, name); assert.ok(calls.every(c => c.what === ':batchGet' && !c.body.newTransaction && !c.body.writes), name + ': ' + calls.map(c => c.what));
+    assert.deepEqual([w.asked.length, w.triggers.length, w.props.desired], [asked, triggers, desired], name);
+  }
+});
+test('the set-up check says what is ready, what is not, and what it does not check', () => {
+  const w = new World(); const out = [...w.call('checkSetup')]; assert.ok(!out.some(l => l.startsWith('FIX'))); for (const said of [/^OK .*Firestore can be read/, /^NOTE .*right to save records is not checked here/, /^NOTE .*stopped/, /^NOTE .*not allowed yet/, /^NOTE .*catalogue is off/]) assert.ok(out.some(l => said.test(l)), String(said));
+  assert.deepEqual(w.pings.map(p => p.path), ['/log']); w.run(60); assert.equal(w.asked.length, 0);
+  w.db.handle = () => ({ c: 403, b: '{"error":{"status":"PERMISSION_DENIED"}}' }); assert.ok([...w.call('checkSetup')].some(l => /^FIX .*Cloud Datastore User/.test(l)));
+});
+test('a store opened for reading sends no write of any kind', () => {
+  const w = new World(); w.db.set('engine_runtime/x', { a: 1 }); const db = w.fn('openStore')({ ...w.props }, true), calls = watched(w), before = stored(w);
+  for (const write of [{ c: 'engine_runtime', id: 'x', del: true }, { c: 'engine_runtime', id: 'x', fields: { a: 2 } }, { c: 'engine_runtime', id: 'y', create: true, fields: {} }, { c: 'engine_runtime', id: 'x', exists: true, mask: ['a'], fields: { a: 2 } }]) {
+    assert.throws(() => db.commit([write]), /reading only/); assert.throws(() => db.txn([['engine_runtime', 'x']], () => [write]), /reading only/);
+  }
+  assert.equal(calls.length, 0, 'refused before anything is sent'); assert.equal(db.getMany([['engine_runtime', 'x']])['engine_runtime/x'].a, 1); assert.equal(Object.keys(db.query('engine_runtime', [], 5)).length, 1); assert.equal(stored(w), before);
+});
+test('the right to save is checked by the test request, before it asks: without it nothing is asked, then or later', () => {
+  const w = new World(); w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A); const h = w.db.handle.bind(w.db); let denied = true; w.db.handle = (u, o) => (denied && u.endsWith(':commit') ? { c: 403, b: '{"error":{"status":"PERMISSION_DENIED"}}' } : h(u, o));
+  w.call('authoriseCinemaAccess'); w.call('verifyOneTheatre'); assert.match(w.logs.at(-1), /^.*Not asked: the engine cannot save its records .*Cloud Datastore User/); assert.equal(w.asked.length, 0); assert.equal(w.props.VERIFIED_AT, undefined); w.call('startEngine'); w.run(30); assert.equal(w.asked.length, 0); w.call('stopEngine');
+  denied = false; const before = others(w), names = Object.keys(w.db.docs); w.call('verifyOneTheatre'); assert.equal(w.asked.length, 1); assert.equal(others(w), before); assert.deepEqual(Object.keys(w.db.docs).filter(p => !names.includes(p)), ['engine_runtime/lease'], 'its own record and no other');
+  denied = true; w.call('verifyOneTheatre'); assert.equal(w.asked.length, 1, 'a lease saved a moment ago does not stand in for the right to save');
 });
 test('beside the older website and worker it touches none of their records, whatever it does', () => {
   const w = new World(); w.source = from([show('1920', [cat(3, 'GOLD', 3)])]);

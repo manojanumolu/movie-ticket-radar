@@ -6,22 +6,20 @@
  *  catalogue needs a fourth: startCatalogue. */
 
 /** Checks the settings. Sends one test email. Starts nothing, asks no cinema
- *  anything and changes no record: it needs neither the website's new version
- *  nor the new Firestore rules, which do not apply to a service account. */
+ *  anything, and only reads Firestore: it cannot create, change or delete a
+ *  document. It needs neither the website's new version nor the new Firestore
+ *  rules, which do not apply to a service account. */
 function checkSetup() {
   const all = props().getProperties(), out = ['TicketRadar engine ' + ENGINE_VERSION];
   const line = (ok, what) => { out.push((ok ? 'OK    ' : 'FIX   ') + what); return ok; };
   CONTEXT.cfg = mergeConfig(all.CONFIG);
   try {
-    const db = openStore(all);
+    const db = openStore(all, true);
     db.getMany([[C.runtime, 'lease']]);
-    line(true, 'Firestore answers (project ' + db.project + ')');
-    // Removing what is not there changes nothing and needs the right to write.
-    try { db.commit([{ c: C.runtime, id: 'setup-check', del: true }]); line(true, 'the engine may save its records'); }
-    catch (e) { line(false, 'the engine may not save its records: give the service account the role "Cloud Datastore User" (' + e.message + ')'); }
+    line(true, 'Firestore can be read (project ' + db.project + ')');
     try { db.identities(['nobody']); line(true, 'Firebase accounts can be looked up'); }
     catch (e) { line(false, 'Firebase accounts cannot be looked up: give the service account the role "Firebase Authentication Viewer" (' + e.message + ')'); }
-  } catch (e) { line(false, 'Firestore: ' + e.message); }
+  } catch (e) { line(false, 'Firestore: ' + e.message + (e.status === 403 ? '; give the service account the role "Cloud Datastore User"' : '')); }
   line(text(all.WAKE_SECRET).length >= 32, 'WAKE_SECRET has at least 32 characters');
   const hc = /^https:\/\/hc-ping\.com\/[0-9a-f-]{36}$/.test(text(all.HEALTHCHECK_URL));
   line(hc, 'HEALTHCHECK_URL is a healthchecks.io ping address');
@@ -39,6 +37,7 @@ function checkSetup() {
     catch (e) { line(false, 'email: ' + e.message); }
   }
   line(true, 'emails left today: ' + mailLeft());
+  out.push('NOTE  the right to save records is not checked here, because this check only reads: verifyOneTheatre does that before it asks anything');
   describe(all).forEach(x => out.push('NOTE  ' + x));
   log(out.join('\n'));
   return out;
@@ -97,6 +96,8 @@ function withdrawCinemaAccess() {
 
 /** One request for one theatre, by hand, through the same gate as everything
  *  else, and only while the engine is stopped: nothing can be asked beside it.
+ *  Before that it saves the engine's own record of who is at work
+ *  (engine_runtime/lease): a key that may not write is found out here.
  *  For today's shows, or tomorrow's after 6 PM. Says what came back. An answer
  *  with shows opens the way for startEngine; it starts nothing itself. */
 function verifyOneTheatre() {
@@ -112,7 +113,13 @@ function verifyOneTheatre() {
     const view = gateView(E.gate, E.allowedUntil, E.now), reg = E.plan.reg[code];
     if (!reg) { log('Not asked: ' + code + ' is not in the list of theatres.'); return; }
     if (!view.open) { log('Not asked: ' + view.why + '.'); return; }
-    if (!holdLease(E)) { log('Not asked: ' + E.error); return; }
+    E.meta.leaseUntil = 0;                                   // save it now, whatever was saved before
+    try { if (!holdLease(E)) { log('Not asked: ' + E.error); return; } }
+    catch (e) {
+      if (!(e instanceof FsError)) throw e;
+      log('Not asked: the engine cannot save its records (' + e.message + ').' + (e.status === 403 ? ' Give the service account the role "Cloud Datastore User".' : ''));
+      return;
+    }
     E.active = {}; E.answers = [];
     const g = { venue: code, company: reg.company, date: text(all.VERIFY_DATE) || istDate(E.now + (istHm(E.now) >= '1800' ? DAY : 0)) };
     g.id = groupId(g.venue, g.company, g.date);

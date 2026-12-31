@@ -29,7 +29,7 @@ check at healthchecks.io too, or it will report the silence.
 `startEngine` goes on with the running monitors, and with the catalogue only if
 `startCatalogue` was run. `stopCatalogue` switches that off and keeps what was
 read. An alert found before the stop is mailed if the engine is started again
-within three hours. `checkSetup` says at any time what is switched on.
+within three hours. `checkSetup` says at any time what is switched on, and only reads.
 
 ## When something is wrong
 
