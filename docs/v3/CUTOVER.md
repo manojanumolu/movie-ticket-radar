@@ -16,7 +16,8 @@ undone without losing a monitor, a history line or an account.
 1. **Merge** this branch. Without the `[engine]` secrets the website does what
    it did. Look at Home, My Monitors and Settings.
 2. **Set up** the engine: SETUP.md, steps 1 to 8. It asks nothing yet.
-3. **One request**: SETUP.md, step 9. Stop here unless it says `ANSWERED`.
+3. **One request**, with the engine stopped: SETUP.md, step 9. Stop here unless
+   it says `ANSWERED`.
 4. **One monitor for 24 hours**: one theatre, one date with tickets on sale,
    five minutes. Pass when the first check is under 30 seconds after Start (90
    if the direct call fails), the mail is in the inbox, and the website's

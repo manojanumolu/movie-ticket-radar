@@ -15,8 +15,9 @@ HTTP 401, 403, 451 or a block page stops every request at once. No restart, new
 version or time that passes starts them again. To go on:
 
 1. Decide whether asking again is all right. A refusal is an answer.
-2. Run `authoriseCinemaAccess`, then `verifyOneTheatre`: one request.
-3. If it is refused again, leave it.
+2. Run `stopEngine`, `authoriseCinemaAccess`, then `verifyOneTheatre`: one
+   request.
+3. After `ANSWERED`, run `startEngine`. If it is refused again, leave it.
 
 ## When something is wrong
 

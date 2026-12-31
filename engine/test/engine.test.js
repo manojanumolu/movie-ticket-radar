@@ -282,3 +282,8 @@ test('one theatre by hand: held without the owner\'s decision, one request with 
 test('logs name no address and no whole monitor id', () => {
   const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A).start().run(5); w.fsDown = true; w.run(15); const l = w.logs.join('\n'); assert.doesNotMatch(l, /@example\.com/); assert.ok(!l.includes(A));
 });
+test('the one test request can be made while the engine is stopped, and nothing else is asked', () => {
+  const w = new World(); w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A).start().run(3); const n = w.asked.length;
+  w.call('stopEngine'); w.call('withdrawCinemaAccess'); w.call('authoriseCinemaAccess'); w.call('verifyOneTheatre'); w.run(30);
+  assert.equal(w.asked.length, n + 1); assert.ok(w.logs.some(l => /VERDICT: ANSWERED/.test(l)));
+});

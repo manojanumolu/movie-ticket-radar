@@ -97,10 +97,14 @@ address, `cinemas.bookmyshow.com`, which your own scripts used until 27
 December. Whether asking there is all right is not a technical question:
 
 - Read BookMyShow's terms on automated access.
-- If you decide to go on, run `authoriseCinemaAccess`. It records the time. It
-  covers refusals up to then and none after.
-- Then run `verifyOneTheatre`. It sends **one** request and says what came
-  back. Go on only after `ANSWERED`.
+- If you decide to go on, run `stopEngine` first. A running engine would begin
+  by itself as soon as it may, with your monitors and with the catalogue.
+- Run `authoriseCinemaAccess`. It records the time. It covers refusals up to
+  then and none after.
+- Run `verifyOneTheatre`. It sends **one** request and says what came back.
+- Only after `ANSWERED`, run `startEngine`. From then on it checks the running
+  monitors, and reads the catalogue of the supported theatres four times a day
+  (15 requests each time; `{"catalogueDays":0}` in `CONFIG` turns that off).
 
 If it says `REFUSED`, that is BookMyShow's answer. Everything stops, and it must
 not be tried from another account, server or service.
