@@ -341,14 +341,39 @@ def _with_added(found: CatalogueView) -> CatalogueView:
                    labels={**found.labels, **{c.label: c.id for c in cards}})
 
 
+def signature(platform: str = DEFAULT_PLATFORM, found: EngineReadings | None = None) -> tuple[str, str]:
+    """Changes when what :func:`view` shows does (but for this account's own
+    additions): the file, and what the engine read."""
+    path, digest = _signature(platform)
+    found = found or (engine_readings() if platform == DEFAULT_PLATFORM else None)
+    if found is None:
+        return path, digest
+    return path, f"{digest}+{engine_catalogue.fingerprint(found.days, found.memory)}+{found.today}+{','.join(sorted(found.venues))}"
+
+
 def view(slug: str, platform: str | None = None) -> CatalogueView:
     platform = platform or current_platform()
-    path, digest = _signature(platform)
     found = engine_readings() if platform == DEFAULT_PLATFORM else None
-    if found is None:
-        return _build((path, digest), slug, platform)
-    key = f"{digest}+{engine_catalogue.fingerprint(found.days, found.memory)}+{found.today}+{','.join(sorted(found.venues))}"
-    return _with_added(_build((path, key), slug, platform, found))
+    shown = _build(signature(platform, found), slug, platform, found)
+    return shown if found is None else _with_added(shown)
+
+
+def engine_shows(date: str, *, codes: set[str] | None = None, venue: str = "") -> list[dict[str, Any]]:
+    """What the engine read for one date: of some films (by event code), or at
+    one theatre. ``[{venue, title, language, formats, screens, times, read_at}]``"""
+    found = engine_readings()
+    out = []
+    for day in found.days if found else []:
+        if day["date"] != date or (venue and day["venue"] != venue):
+            continue
+        for film in day["films"]:
+            if not isinstance(film, dict) or (codes is not None and film.get("code") not in codes):
+                continue
+            out.append({"venue": str((found.venues.get(day["venue"]) or {}).get("name") or day["venue"]), "title": str(film.get("title") or ""),
+                        "language": engine_catalogue.language(film), "formats": [str(f) for f in film.get("formats") or []],
+                        "screens": [str(s) for s in film.get("screens") or []], "times": sorted(str(t) for t in film.get("times") or []),
+                        "read_at": str(day.get("read_at") or "")})
+    return out
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -756,9 +781,11 @@ __all__ = [
     "added_films",
     "engine_days",
     "engine_readings",
+    "engine_shows",
     "engine_unread",
     "engine_venues",
     "on_shelf",
     "refresh_engine",
+    "signature",
     "view",
 ]

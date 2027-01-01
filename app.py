@@ -664,7 +664,7 @@ def request_check(monitor_id: str = "") -> tuple[bool, str]:
 
 def retry_check(monitor: Monitor) -> None:
     """Ask for a check again and clear a stale problem if that worked."""
-    home.busy("Asking the worker to check again")
+    home.busy("Asking for another check")
     try:
         ok, msg = dispatcher.check_now(monitor.id)
     except dispatcher.DispatchNotAllowed as exc:
@@ -707,7 +707,7 @@ def problem_panel(monitor: Monitor, state: MonitorState) -> None:
     if st.session_state.get(key):
         C.problem_card(problems)
         if st.button("Retry now", key=f"retry_{monitor.id}", use_container_width=True, icon=":material/refresh:",
-                     help="Ask the background worker to check this monitor again now"):
+                     help="Check this monitor again now"):
             retry_check(monitor)
 
 
@@ -832,7 +832,7 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
     # starts, so no run is ever interrupted part-way through.
     st.button("Stop monitoring", key=f"stop_{monitor.id}", use_container_width=True, icon=":material/stop:",
               on_click=do_stop_monitor_from_rail, args=(monitor.id,),
-              help="Stop checking this monitor. The background worker skips it from now on.")
+              help="Stop checking this monitor. Nothing is asked for it from now on.")
 
     C.target_rows(monitor, fresh)
 

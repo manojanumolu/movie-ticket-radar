@@ -34,8 +34,14 @@ within three hours. `checkSetup` says at any time what is switched on, and only 
 
 ## The watchdog
 
-It runs on GitHub at about 4, 19, 34 and 49 minutes past the hour and reads one
-document, `engine_status/main`. The engine writes it about every two minutes: its
+It runs on GitHub and reads one document, `engine_status/main`, every 15 minutes
+**while a monitor is active**. Its schedule says every 15 minutes always, but
+GitHub starts a schedule of this repository only about every six hours (60 runs
+of December 2026: 5.9 hours in the middle, 12.3 at worst). So a run that finds a
+monitor stays for five and a half hours and then starts its successor, and the
+website starts one when a monitor begins. Without an active monitor a run ends at
+once, and a dead engine is noticed at GitHub's next start, hours later; nothing is
+missed by then, because nothing was being watched. The engine writes it about every two minutes: its
 heartbeat, its last valid check, each theatre-date, its quota, and since when and
 why it is not well. A run that fails writes it too.
 
@@ -62,9 +68,15 @@ What it remembers is in one GitHub issue, "TicketRadar engine watchdog state
 (managed)". Leave it alone; it holds a kind and times, no film and no account. If
 it was damaged, delete it: the watchdog begins anew.
 
-What it cannot do: GitHub starts such runs late or leaves one out at busy times,
-so 15 minutes is what is usual and not a promise. If GitHub itself is down,
-nobody tells you. In a public repository GitHub switches a schedule off after 60
+The website can start it only if it has a GitHub token with "Actions: read and
+write" in its secrets (`GH_TOKEN`, as the older worker's "check now" needed).
+Without one GitHub's next start takes over.
+
+A run that stays keeps one of GitHub's machines waiting, free of charge for a
+public repository. If you would rather not, set `ENGINE_WATCHDOG` to `light`: each
+run then looks once, as often as GitHub starts one.
+
+What it cannot do: if GitHub itself is down, nobody tells you. In a public repository GitHub switches a schedule off after 60
 days without a commit, and mails you about it: switch it on again under Actions.
 
 ## When something is wrong

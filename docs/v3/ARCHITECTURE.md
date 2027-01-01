@@ -40,12 +40,29 @@ They meet only in Firestore. The signed call merely saves up to a minute.
 | `history` | both | as before |
 | `engine_events`, `engine_outbox` | engine | what was found, and its mail |
 | `engine_status/main` | engine | heartbeat, last valid answer, failures and since when, theatre-dates, quota. The watchdog reads it |
-| `engine_catalogue` | engine | what the supported theatres show |
+| `engine_catalogue` | engine | what the supported theatres show, one document per theatre and day; `films` remembers them after the day is deleted |
 | `engine_venues` | administrator | theatres added |
 | `engine_runtime` | engine | lease and recorded refusal; closed to everybody |
 
 Script properties hold the last good plan, the usage of 24 hours, the gate and
 a journal for when Firestore is away. CacheService holds only copies.
+
+## The catalogue, from a cinema to the picker
+
+1. Four times a day, or when the administrator asks, the engine reads each
+   theatre for today and the four days after it, one or two a minute, behind the
+   ticket checks. An answer a monitor got in the last half hour is used again.
+2. A theatre's day replaces that day's document, and only if it changed. A failed
+   or unreadable answer replaces nothing; one empty answer does not empty a day
+   that had films.
+3. Every page load reads the engine's status anyway. Its slot, state and count
+   are the catalogue's revision: when they change, the website reads the about
+   twenty documents once, for everybody.
+4. `monitor/engine_catalogue.py` lays them over the repository's older catalogue:
+   known films keep poster and versions and get dates and formats, unknown ones
+   are added, days that are over are left out.
+5. `ui/catalogue_view.py` sorts them: now showing and upcoming only by what the
+   engine read, saved by what was known before.
 
 ## What it cannot know
 

@@ -438,3 +438,23 @@ def test_an_expanders_own_icon_is_drawn_in_the_icon_font():
     rule = theme.CSS if hasattr(theme, "CSS") else (ROOT / "ui/theme.py").read_text(encoding="utf-8")
     icons = rule[rule.index('span[data-testid="stIconMaterial"]'):]
     assert '[data-testid="stExpanderIcon"]' in icons[:200] and "Material Symbols Rounded" in icons[:300]
+
+
+def test_the_explorer_shows_the_cinemas_as_last_read_and_calls_the_rest_old(site):
+    app = run("Showtime Explorer")
+    assert not app.exception, [str(e) for e in app.exception]
+    box = next(b for b in app.selectbox if "Brand New Film" in " ".join(map(str, b.options)))
+    box.set_value(next(o for o in box.options if "Brand New Film" in str(o))).run()
+    body = text(app)
+    assert not app.exception, [str(e) for e in app.exception]
+    assert "ALLU Cinemas" in body and "AMB Cinemas" in body and "7:20 PM" in body and "Historical Hyderabad catalogue available" in body
+
+
+def test_the_websites_test_mail_wears_the_alerts_clothes(monkeypatch):
+    from notifications import email
+
+    sent = []
+    monkeypatch.setattr(email, "send_email", lambda *a, **k: sent.append(a))
+    email.send_test_email("a@example.com")
+    (_, subject, html, plain), = sent
+    assert "test" in subject and "Ticket<span" in html and "TEST MESSAGE" in html and "no ticket alert" in html and "Email is working" in plain

@@ -41,9 +41,11 @@ from config.timezone import fmt_time, now_ist
 from explorer import catalog, formats as F, prices as P, query as Q, source as S
 from explorer import snapshot as snap_store
 from explorer.classify import MULTIPLEX, SINGLE_SCREEN
+from monitor import engine
+from ui import catalogue_health
 from ui import catalogue_view as cv
 from ui import components as C
-from ui import flow
+from ui import engine_panel, flow
 from content import explorer_dialogues, format_directory as fmtdir
 from ui import crafts, radar
 from ui import home as home_ui
@@ -1098,10 +1100,40 @@ def _lookups(signature: tuple[str, str], slug: str) -> tuple[list, list]:
     return catalog.titles(entries), catalog.theatres(entries)
 
 
+def _current(mode: str, target, wanted: list, date_code: str) -> None:
+    """While the engine is on: what its cinemas list on the date, as it read
+    it, and then, plainly, how old the showtimes below are."""
+    if mode == "theatre":
+        rows = cv.engine_shows(date_code, venue=target.code)
+    else:
+        rows = cv.engine_shows(date_code, codes={c for w in wanted for c in (w.movie.event_code, *w.movie.variant_codes)})
+    C.rule("At the supported cinemas, as last read")
+    if rows:
+        body = "".join(
+            f'<div class="th"><div class="n">{C.e(r["venue"] if mode == "movie" else r["title"])}<i>{C.e(r["language"])}</i></div>'
+            f'<div class="lv">{"".join(f"<span>{C.e(_clock(t))}</span>" for t in r["times"])}</div>'
+            f'<div class="f">{C.e(" · ".join([*r["formats"], *r["screens"]]))}</div></div>' for r in rows)
+        C.html(f'{engine_panel.CSS}<div class="tr-ths">{body}</div>')
+        st.caption("These are the shows listed when the cinema was last read. Whether one can still be booked, only BookMyShow or a monitor says.")
+    else:
+        name, sub = date_label(date_code)
+        read = not cv.engine_unread([target.code] if mode == "theatre" else [v.code for v in cv.engine_venues("hyderabad")], [date_code])
+        st.caption(f"Nothing is listed there for {name} {sub}." if read else f"Not read for {name} {sub}: the engine reads today and the four days after it.")
+    found = cv.view("hyderabad", "bookmyshow")
+    st.caption("Below, every Hyderabad theatre. " + catalogue_health.older_catalogue(found, catalogue_health.health(found)))
+
+
+def _clock(hm: str) -> str:
+    try:
+        return datetime.strptime(hm, "%H%M").strftime("%I:%M %p").lstrip("0")
+    except ValueError:
+        return hm
+
+
 def _page_body() -> None:
     slug = "hyderabad"
     view = cv.view(slug, "bookmyshow")
-    titles, theatres = _lookups(cv._signature("bookmyshow"), slug)
+    titles, theatres = _lookups(cv.signature("bookmyshow"), slug)
     mode = st.session_state.get("sx_mode", "movie")
 
     _modes(mode)
@@ -1150,9 +1182,11 @@ def _page_body() -> None:
         return
     if window is None:
         return
+    if engine.enabled():
+        _current(mode, target, wanted, date_code)
     # Films whose theatres are not (all) known yet: one of them may play here.
     unknown = sum(bool(row.get("detail_incomplete") or not row.get("resolved_at")) for row in view.entries)
-    incomplete_catalogue = mode == "theatre" and unknown > 0
+    incomplete_catalogue = mode == "theatre" and unknown > 0 and not engine.enabled()      # said above, for all of it
     if incomplete_catalogue:
         st.warning(f"The theatres of {_films(unknown)} aren't fully read yet, so a film playing here could be "
                    "missing.")

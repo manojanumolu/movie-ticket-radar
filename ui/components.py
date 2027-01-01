@@ -1065,7 +1065,7 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
             </div>
           </div>
           <div class="tr-metrics">
-            <div class="tr-metric" title="When the worker last checked successfully"><div class="k">Last successful check</div>
+            <div class="tr-metric" title="When a check last had a valid answer"><div class="k">Last successful check</div>
               <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state, at)))}</div></div>
             <div class="tr-metric"><div class="k">Next check</div>
               <div class="v {next_class}">{e(next_value)}</div></div>
@@ -1275,7 +1275,7 @@ def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None =
             <div class="tr-metric"><div class="k">Show dates</div><div class="v soft">{e(dates)}</div></div>
             <div class="tr-metric" title="The monitor stops itself after this time"><div class="k">Monitoring until</div>
               <div class="v soft">{e(fmt_datetime(monitor.monitor_until))}</div></div>
-            <div class="tr-metric" title="When the background worker last checked successfully"><div class="k">Last successful check</div>
+            <div class="tr-metric" title="When a check last had a valid answer"><div class="k">Last successful check</div>
               <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state, at)))}</div></div>
             <div class="tr-metric" title="When the next check is due"><div class="k">Next check</div>
               <div class="v {next_class}">{e(next_value)}</div></div>

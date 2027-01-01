@@ -143,13 +143,14 @@ in the log what it will do. From now on it checks the monitors made for it. The
 older worker's are left alone until you move them.
 
 When the monitors have run well for a day, run `startCatalogue`: the supported
-theatres are read four times a day, 15 requests each time.
+theatres are read four times a day, 15 requests each time. From then on the
+website is enough: an administrator can ask for a further round there.
 
 ## 10. Switch the watchdog on
 
 The engine cannot tell you that it is gone. GitHub does: "Engine watchdog"
 (`.github/workflows/engine-watchdog.yml`) reads the engine's record in Firestore
-about every 15 minutes and mails you once when something is wrong and once when
+every 15 minutes while a monitor is active, and mails you once when something is wrong and once when
 it is right again. It uses the secrets this repository already has
 (`FIREBASE_PROJECT_ID`, `FIREBASE_SERVICE_ACCOUNT`, `GMAIL_ADDRESS`,
 `GMAIL_APP_PASSWORD`) and never asks BookMyShow anything. After the merge it is
@@ -160,4 +161,5 @@ there and **off**.
 2. Settings, Secrets and variables, Actions, **Variables**, New repository
    variable: name `ENGINE_WATCHDOG`, value `on`.
 
-Any other value, or none, switches it off again.
+`light` has it look once each time GitHub starts it, without staying. Any other
+value, or none, switches it off.
