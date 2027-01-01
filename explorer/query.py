@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time as dtime
 from functools import cached_property
-from typing import Iterable
+from typing import Any, Iterable
 
 from config.timezone import IST
 from explorer import formats as F, prices as P
@@ -69,6 +69,10 @@ class ExplorerShow:
     #: its price (``explorer.prices``). Empty when none was listed, and always
     #: empty for a show from the catalogue sync's snapshot.
     seats: tuple[P.SeatPrice, ...] = ()
+    #: The auditorium (``config.screens.Room``), for a show that was read at a
+    #: supported cinema; and, where only the film's screens are known, those.
+    room: Any = None
+    screens: tuple[str, ...] = ()
 
     @cached_property
     def price(self) -> P.PriceRange:

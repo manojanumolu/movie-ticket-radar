@@ -442,13 +442,13 @@ def test_an_expanders_own_icon_is_drawn_in_the_icon_font():
 
 
 def test_the_explorer_shows_the_cinemas_as_last_read_and_calls_the_rest_old(site):
-    app = run("Showtime Explorer")
+    app = run("Showtime Explorer", sx_date=NEXT)
     assert not app.exception, [str(e) for e in app.exception]
-    box = next(b for b in app.selectbox if "Brand New Film" in " ".join(map(str, b.options)))
-    box.set_value(next(o for o in box.options if "Brand New Film" in str(o))).run()
+    box = next(b for b in app.selectbox if "Avengers: Doomsday" in " ".join(map(str, b.options)))
+    box.set_value(next(o for o in box.options if "Avengers: Doomsday" in str(o))).run()
     body = text(app)
     assert not app.exception, [str(e) for e in app.exception]
-    assert "ALLU Cinemas" in body and "AMB Cinemas" in body and "7:20 PM" in body and "Historical Hyderabad catalogue available" in body
+    assert "ALLU Cinemas" in body and "<b>7:20</b>" in body and "Historical Hyderabad catalogue available" in body
 
 
 def test_the_websites_test_mail_wears_the_alerts_clothes(monkeypatch):

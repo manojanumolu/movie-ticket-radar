@@ -889,6 +889,7 @@ __APP_ENTRANCE__
 }
 .tr-badge.muted { background:rgba(255,255,255,.04); border-color:var(--tr-border); color:var(--tr-text-4);
   text-transform:none; letter-spacing:.04em; }
+.tr-badge.room { background:rgba(255,212,121,.09); border-color:rgba(255,212,121,.30); color:#FFD479; }
 .tr-badge.live { background:rgba(62,213,152,.12); border-color:rgba(62,213,152,.35); color:var(--tr-success); }
 .tr-badge.soon { background:rgba(232,178,92,.08); border-color:rgba(232,178,92,.28); color:var(--tr-warning); }
 

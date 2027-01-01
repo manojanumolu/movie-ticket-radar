@@ -179,6 +179,16 @@ def goto(step: int, *, rerun: bool = True) -> None:
         st.rerun()
 
 
+def watch_listed(movie_id: str, theatres: list[str], date_code: str) -> None:
+    """Begin a monitor from a show that was found in the Explorer: the film,
+    its cinemas and the day are chosen, and the formats are next. Nothing is
+    saved. A button's callback, so the page can still be changed."""
+    reset_wizard()
+    st.session_state.update(location="hyderabad", movie_id=movie_id, theatres=list(theatres), date_mode="single",
+                            show_date_single=datetime.strptime(date_code, "%Y%m%d").date(), page="Home")
+    goto(4, rerun=False)
+
+
 def _go(step: int) -> None:
     """``goto`` as a button callback."""
     goto(step, rerun=False)
@@ -1197,7 +1207,8 @@ def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int,
     tomorrow = (now_ist() + timedelta(days=1)).date()
     show_dates: list[str] = []
     if mode == "single":
-        day = st.date_input("Show date", value=tomorrow, min_value=now_ist().date(),
+        st.session_state.setdefault("show_date_single", tomorrow)      # or the day the Explorer came with
+        day = st.date_input("Show date", min_value=now_ist().date(),
                             format="DD/MM/YYYY", key="show_date_single", label_visibility="collapsed")
         show_dates = date_codes_between(day, day)
     elif mode == "range":
