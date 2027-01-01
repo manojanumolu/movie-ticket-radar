@@ -49,14 +49,14 @@ function reportStatus(E) {
   });
   try {
     E.db.commit([{ c: C.status, id: 'main', fields: {
-      version: ENGINE_VERSION, heartbeat_at: istIso(E.now), mode: E.mode, healthy: health.ok, why: health.why, error: E.error,
+      version: ENGINE_VERSION, can: ['check', 'sync'], heartbeat_at: istIso(E.now), mode: E.mode, healthy: health.ok, why: health.why, error: E.error,
       unhealthy_since: istIso(E.meta.badSince), failing: E.meta.failing || '', watching_since: istIso(E.meta.watchingSince),
       active_monitors: E.plan ? E.plan.mons.length : 0, last_check_at: istIso(E.checked ? E.now : E.meta.lastCheck), last_ok_check_at: istIso(E.meta.lastOk),
       source: { name: PROVIDER, state: view.state, why: view.why, until: istIso(view.until), refused_at: istIso(Math.max(E.gate.refusedAt, E.gate.legacyAt)), allowed_until: istIso(E.allowedUntil),
         // Has the owner had an email about the refusal that holds? If not, the watchdog sends one.
         told: !(E.gate.refusedAt > E.allowedUntil) || (E.meta.warn.refused || 0) >= E.gate.refusedAt },
       groups: groups, venues: venues, quota: quotaReport(E, true), crashed_runs: E.meta.crashed,
-      catalogue: { slot: cat.slot || '', state: E.all.CATALOGUE !== 'ON' ? 'off' : cat.end || (cat.slot ? 'running' : 'never'), complete_at: istIso(cat.okAt || 0), read: cat.read || 0, wanted: cat.all || 0 },
+      catalogue: { slot: cat.slot || '', state: E.all.CATALOGUE !== 'ON' ? 'off' : cat.end || (cat.slot ? 'running' : 'never'), complete_at: istIso(cat.okAt || 0), read: cat.read || 0, wanted: cat.all || 0, began_at: istIso(cat.began || 0) },
     } }]);
     E.meta.statusAt = E.now;
     E.meta.statusKey = key;

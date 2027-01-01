@@ -36,8 +36,20 @@ def venues() -> str:
     return "/** From config/venue_registry.json. */\nconst BUILTIN_VENUES = " + json.dumps(out, indent=2, ensure_ascii=False) + ";\n"
 
 
+def sections() -> str:
+    """Where a section is, for auditoriums somebody has verified
+    (config.seat_sections): only to tell sections of one name apart."""
+    from config.seat_sections import SECTIONS
+
+    out: dict[str, list[dict]] = {}
+    for (venue, screen), found in sorted(SECTIONS.items()):
+        out.setdefault(venue, []).append({"screen": "".join(c for c in screen.lower() if c.isalnum()),
+                                          "areas": {s.area_code: s.where.lower() for s in found if s.where}})
+    return "/** From config/seat_sections.py, where the evidence is. */\nconst SEAT_SECTIONS = " + json.dumps(out, indent=2, ensure_ascii=False) + ";\n"
+
+
 def build() -> dict[str, str]:
-    parts = [HEAD, venues()]
+    parts = [HEAD, venues(), sections()]
     for path in sorted(SRC.glob("*.js")):
         parts.append(f"\n// ═══ {path.name} ═══\n" + path.read_text(encoding="utf-8"))
     return {"Code.js": "".join(parts), "appsscript.json": (ROOT / "engine" / "appsscript.json").read_text(encoding="utf-8")}

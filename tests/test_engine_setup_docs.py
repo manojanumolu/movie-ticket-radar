@@ -48,7 +48,7 @@ def test_every_property_of_the_documents_is_read_by_the_code_and_none_is_missing
     assert needed == {"FIREBASE_KEY", "WAKE_SECRET"}
     assert all(re.search(rf"\b{name}\b", CODE) for name in table)
     read = set(re.findall(r"\ball\.([A-Z][A-Z_]+)\b", CODE))
-    assert read - table == {"NO_TIMEOUT_OPTION", "ACCESS_ALLOWED_AT", "VERIFIED_AT", "STARTED_AT", "CATALOGUE", "FIRESTORE_EMULATOR"}, "set by the engine itself, or by tests"
+    assert read - table == {"NO_TIMEOUT_OPTION", "ACCESS_ALLOWED_AT", "VERIFIED_AT", "STARTED_AT", "SYNC_ASKED_AT", "CATALOGUE", "FIRESTORE_EMULATOR"}, "set by the engine itself, or by tests"
 
 
 def test_the_manifest_asks_for_what_the_code_uses_and_no_more():

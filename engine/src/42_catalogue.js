@@ -12,7 +12,8 @@ function catalogueStep(E) {
   if (E.all.CATALOGUE !== 'ON') return;
   const slot = catalogueSlot(E.now, E.cfg.catalogueSlots), today = istDate(E.now);
   let cat = E.meta.cat;
-  if (cat.slot !== slot) {
+  // A new slot, or the owner asked for a round and none is under way.
+  if (cat.slot !== slot || (cat.end && parseTime(E.all.SYNC_ASKED_AT) > cat.began)) {
     const todo = [];
     Object.keys(E.plan.reg).sort().forEach(v => { for (let i = 0; i < E.cfg.catalogueDays; i++) todo.push(groupId(v, E.plan.reg[v].company, addDays(today, i))); });
     cat = E.meta.cat = { slot: slot, began: E.now, todo: todo, again: [], read: 0, kept: 0, all: todo.length, okAt: cat.okAt || 0, end: '', hashes: cat.hashes || {} };
@@ -78,7 +79,7 @@ function storeCatalogue(E, cat, got) {
   const news = got.map((x, i) => i).filter(i => cat.hashes[id(got[i].g)] !== hash[i]);
   cat.read += got.length;
   if (!news.length) return;
-  const old = E.db.getMany(news.map(i => [C.catalogue, id(got[i].g)])), writes = [];
+  const old = E.db.getMany(news.map(i => [C.catalogue, id(got[i].g)]).concat([[C.catalogue, 'films']])), writes = [];
   news.forEach(i => {
     const g = got[i].g, before = old[C.catalogue + '/' + id(g)];
     if (!films[i].length && before && (before.films || []).length && !(before.empties >= 1)) {
@@ -90,7 +91,28 @@ function storeCatalogue(E, cat, got) {
     cat.hashes[id(g)] = hash[i];
     writes.push({ c: C.catalogue, id: id(g), fields: { kind: 'day', venue: g.venue, date: g.date, films: films[i], read_at: istIso(E.now), empties: films[i].length ? 0 : 2 } });
   });
+  const seen = rememberFilms(old[C.catalogue + '/films'], news.map(i => ({ venue: got[i].g.venue, date: got[i].g.date, films: films[i] })), istDate(E.now));
+  if (seen) writes.push({ c: C.catalogue, id: 'films', fields: seen });
   E.db.commit(writes);
+}
+
+/** Every film the theatres have shown, with when it was first seen and the
+ *  latest date it was listed for: a day that is over is deleted, the film is
+ *  not forgotten. @returns {Object|null} the record, or null if nothing changed */
+function rememberFilms(before, days, today) {
+  const began = text(before && before.began) || today, list = (before && Array.isArray(before.films) ? before.films : []).map(f => Object.assign({}, f));
+  const was = JSON.stringify(list), key = f => [squash(f.title), f.code, squash(f.language || f.name)].join('~');
+  const by = {};
+  list.forEach(f => { by[key(f)] = f; });
+  days.forEach(d => d.films.forEach(f => {
+    let k = by[key(f)];
+    if (!k) { k = by[key(f)] = { title: f.title, name: f.name, code: f.code, language: f.language, first_seen: today, last_date: d.date, venues: [] }; list.push(k); }
+    if (d.date > k.last_date) k.last_date = d.date;
+    if (k.venues.indexOf(d.venue) < 0) k.venues.push(d.venue);
+  }));
+  if (JSON.stringify(list) === was) return null;
+  list.sort((a, b) => (a.last_date > b.last_date ? -1 : a.last_date < b.last_date ? 1 : 0));
+  return { kind: 'films', began: began, films: list.slice(0, 400) };
 }
 
 function endCatalogue(E, cat) {
