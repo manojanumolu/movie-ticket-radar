@@ -39,6 +39,7 @@ CSS = """<style>
 .tr-eng table{width:100%;border-collapse:collapse;font-size:13px;}
 .tr-eng th{text-align:left;color:#8E8E98;font-weight:500;padding:6px 10px 6px 0;}
 .tr-eng td{padding:7px 10px 7px 0;color:#D8D8DE;border-top:1px solid rgba(255,255,255,.06);vertical-align:top;}
+.tr-diag-h{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#8E8E98;margin:18px 0 2px;} .tr-diag-h:first-of-type{margin-top:4px;}
 .tr-eng.scroll{overflow-x:auto;max-height:340px;overflow-y:auto;}
 .tr-ths{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin:2px 0 10px;}
 .tr-ths .th{border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:14px 16px;background:rgba(255,255,255,.02);min-width:0;}
@@ -84,14 +85,43 @@ def meters(status: EngineStatus) -> str:
 PILLS = {"ONLINE": "ok", "CHECKING": "ok", "IDLE": "ok", "DELAYED": "warn", "STOPPED": "neutral", "OFFLINE": "bad"}
 
 
-def _pace(mine: list[Monitor], status: EngineStatus) -> str:
+def _chosen(group: dict[str, Any]) -> int:
+    """What was chosen for a theatre and date: said by the engine from 3.2 on;
+    before that, what it wanted, which before a show was the faster pace."""
+    said = group.get("chosen_minutes", group.get("wanted_minutes"))
+    return said if type(said) is int else 0
+
+
+def _slowed(status: EngineStatus) -> bool:
+    return any(type(g.get("effective_minutes")) is int and 0 < _chosen(g) < g["effective_minutes"] for g in status.groups.values())
+
+
+def _pace(mine: list[Monitor], status: EngineStatus) -> list[tuple[str, str, bool]]:
     """Chosen and real interval, over the running monitors."""
     chosen = sorted({m.interval_minutes for m in mine})
     real = sorted({int(g["effective_minutes"]) for g in status.groups.values() if type(g.get("effective_minutes")) is int})
     if not chosen or not real:
-        return ""
-    span = lambda v: f"{v[0]}" if len(v) == 1 else f"{v[0]}–{v[-1]}"          # noqa: E731
-    return f"{span(chosen)} min chosen, {span(real)} now"
+        return []
+    span = lambda v: (f"{v[0]}" if len(v) == 1 else f"{v[0]} to {v[-1]}") + " min"          # noqa: E731
+    return [("Requested interval", span(chosen), False), ("Current interval", span(real), _slowed(status))]
+
+
+def why_pace(status: EngineStatus | None) -> tuple[str, str]:
+    """(kind, sentence) for everybody: is anything slower than it was chosen,
+    and what happens then. ("", "") when there is nothing to say."""
+    if status is None or not status.groups:
+        return "", ""
+    q = status.quota
+    budget = "daily request budget" if q.get("reason") == "requests" else "daily runtime budget"
+    if _slowed(status):
+        return "wait", (f"Checks are slower than chosen to stay within the {budget}, so that none has to stop later today. "
+                        "This is worked out again every few minutes and goes back by itself. The hours before a show are slowed down last.")
+    if q.get("slowed") == "preshow" or any(g.get("high_priority") and type(g.get("wanted_minutes")) is int and type(g.get("effective_minutes")) is int
+                                           and g["effective_minutes"] > g["wanted_minutes"] for g in status.groups.values()):
+        return "info", f"Every chosen interval is kept. The extra checks before a show come less often for now: the {budget} has no room for more."
+    if any(g.get("high_priority") for g in status.groups.values()):
+        return "info", "A chosen show begins within hours, so its cinema is asked more often than chosen."
+    return "ok", "Every chosen interval is kept."
 
 
 def markup(status: EngineStatus | None, monitors: list[Monitor], at: datetime, catalogue: Any = None) -> str:
@@ -105,9 +135,7 @@ def markup(status: EngineStatus | None, monitors: list[Monitor], at: datetime, c
                 ("Active monitors", str(len(mine)), False),
                 ("Cinema-dates checked", str(len(status.groups)), False),
                 ("Next ticket check", "none while it is off" if not status.online(at) else _when(due) if due and due > at else "due now" if due else "nothing due", False)]
-        if pace := _pace(mine, status):
-            rows.append(("Interval", pace, any(g.get("effective_minutes", 0) > g.get("wanted_minutes", 0) for g in status.groups.values()
-                                               if type(g.get("effective_minutes")) is int and type(g.get("wanted_minutes")) is int)))
+        rows += _pace(mine, status)
         if catalogue is not None:
             rows += [("Cinemas last read", _when(catalogue.complete_at), catalogue.tone in ("warn", "bad")),
                      ("Next cinema round", _when(catalogue.next_at) if catalogue.next_at else "none expected", False)]
@@ -165,17 +193,14 @@ def details(status: EngineStatus | None, monitors: list[Monitor], *, is_admin: b
         C.step_header("radar", "Monitoring engine", "What checks your monitors, and how it is doing.")
         C.html(markup(status, monitors, at, health(status)))
         if status is not None:
-            q = status.quota
-            if _number(q, "step") > 0:
-                C.status_line("wait", "Checks are slowed down to stay within the daily "
-                              + ("request" if q.get("reason") == "requests" else "runtime")
-                              + " budget. Monitors in their high-priority hours are slowed down last.")
+            kind, sentence = why_pace(status)
+            if sentence:
+                C.status_line(kind, sentence)
             if status.groups:
-                _table(["Theatre and date", "Last answer", "Every", "State"], [
+                _table(["Theatre and date", "Last answer", "Next, about", "Requested", "Now", "State"], [
                     [f"{(status.venues.get(str(g.get('venue'))) or {}).get('name') or g.get('venue')} · {describe_date_codes([str(g.get('date') or '')])}",
                      _when(g.get("last_ok")),
-                     f"{g.get('effective_minutes')} min" + (" (high priority)" if g.get("high_priority") else "")
-                     + (f", wanted {g.get('wanted_minutes')}" if g.get("effective_minutes") != g.get("wanted_minutes") else ""),
+                     _when(engine.due_at(g)), f"{_chosen(g)} min" if _chosen(g) else "", f"{g.get('effective_minutes')} min" + (" (pre-show)" if g.get("high_priority") else ""),
                      GROUP_STATE.get(str(g.get("state")), str(g.get("state"))) + (f": {g.get('why')}" if g.get("why") else "")]
                     for g in sorted(status.groups.values(), key=lambda g: (str(g.get("date")), str(g.get("venue"))))])
                 st.caption("One request answers every monitor of the same theatre and date.")
@@ -213,21 +238,77 @@ def watchdog_line(runs: list[dict[str, Any]] | None, at: datetime) -> tuple[str,
         + (". That is long ago." if old else ". It stays only while a monitor is active."))
 
 
+def _diag(title: str, rows: list[tuple[str, str]]) -> str:
+    return (f'<div class="tr-diag-h">{C.e(title)}</div><div class="tr-diag">'
+            + "".join(f"<div><span>{C.e(k)}</span><b>{C.e(v)}</b></div>" for k, v in rows if v) + "</div>")
+
+
+def _minutes(seconds: float) -> str:
+    return f"{seconds / 60:.0f} min"
+
+
+def _seconds(value: Any) -> str:
+    return f"{value:.1f} s" if type(value) in (int, float) else ""
+
+
+def diagnostic_rows(status: EngineStatus | None) -> list[tuple[str, list[tuple[str, str]]]]:
+    """What is behind the pace, in groups: measured apart from estimated.
+    Theatres, dates and numbers only: no person, no key, no address."""
+    if status is None:
+        return [("Engine", [("Engine version", "unknown"), ("Website version", VERSION)])]
+    raw, q, source = status.raw, status.quota, status.source
+    groups = list(status.groups.values())
+    real = sorted({g["effective_minutes"] for g in groups if type(g.get("effective_minutes")) is int})
+    chosen = sorted({c for g in groups if (c := _chosen(g))})
+    watchers = sum(g["monitors"] for g in groups if type(g.get("monitors")) is int)
+    parts = raw.get("pace") if isinstance(raw.get("pace"), dict) else {}
+    runs = parts.get("runs") if isinstance(parts.get("runs"), dict) else {}
+    recent = [x for x in parts.get("recent_s") or [] if type(x) in (int, float)]
+    failed = raw.get("last_failure") if isinstance(raw.get("last_failure"), dict) else {}
+    told = f"{_when(failed.get('at'))}: {failed.get('venue')} {describe_date_codes([str(failed.get('date') or '')])}, {failed.get('why')}" if failed else "none kept"
+    floor = q.get("floor") if isinstance(q.get("floor"), list) and len(q.get("floor")) == 2 else None
+    out = [
+        ("Engine", [
+            ("Engine version", str(raw.get("version") or "unknown")), ("Website version", VERSION),
+            ("Started, and allowed by its owner", "yes" if status.mode != "stopped" and source.get("allowed_until") else "no"),
+            ("Last heartbeat", _when(status.heartbeat)), ("Last request to a cinema", _when(raw.get("last_check_at"))), ("Last valid answer", _when(status.last_ok_check)),
+            ("Last failed request", told[:200]), ("Runs failing now", str(raw.get("failing") or "no")[:160]), ("Runs that did not end", str(raw.get("crashed_runs") or 0))]),
+        ("Pace", [
+            ("Requested interval", ", ".join(f"{c} min" for c in chosen) or "nothing watched"), ("Current interval", ", ".join(f"{r} min" for r in real) or "nothing watched"),
+            ("Hours before a show", "yes, at some cinema" if any(g.get("high_priority") for g in groups) else "no"),
+            ("Slowed down", {"": "no", "preshow": "only the extra checks before a show", "chosen": "yes, below what was chosen"}.get(str(q.get("slowed") or ""), "yes")
+             if "slowed" in q else "yes" if _number(q, "step") > 0 else "no"),
+            ("Why", "daily request budget" if q.get("reason") == "requests" else "daily runtime budget" if q.get("reason") else "nothing to slow down for"),
+            ("Shortest interval allowed now", f"{floor[0]} min, {floor[1]} min before a show" if floor else f"step {_number(q, 'step'):.0f}"),
+            ("Cinema and date pairs", str(len(groups))), ("Requests saved by sharing", f"{max(0, watchers - len(groups))} of {watchers} watches share a request" if groups else "nothing watched")]),
+        ("Used in the last 24 hours, measured", [
+            ("Runtime", f"{_minutes(_number(q, 'runtime_s'))} of a target of {_minutes(_number(q, 'runtime_target_s'))} (Google's limit: {_minutes(_number(q, 'runtime_limit_s') or 5400)})"),
+            ("Requests", f"{_number(q, 'fetches'):,.0f} of a target of {_number(q, 'fetch_target'):,.0f}"), ("Checks", f"{_number(q, 'checks'):,.0f}"),
+            ("Emails left today", f"{_number(q, 'mail_left'):.0f}, of which {_number(q, 'mail_reserve'):.0f} are kept for warnings"),
+            ("Last checks took", ", ".join(_seconds(x) for x in recent[-5:]))]),
+        ("Forecast of the fullest 24 hours, estimated", [
+            ("Runtime", _minutes(_number(q, "forecast_runtime_s"))), ("Requests", f"{_number(q, 'forecast_fetches'):,.0f}")]),
+    ]
+    if parts:
+        n = lambda k: f" (from {runs.get(k) or 0} runs)"      # noqa: E731
+        out.append(("What the forecast is made of, averages of measured runs", [
+            ("A minute with nothing due", _seconds(parts.get("rest_s")) + n("rest")), ("A look at the settings", _seconds(parts.get("idle_s")) + n("idle")),
+            ("A check", _seconds(parts.get("ask_s")) + n("ask")), ("Each cinema and date in it", _seconds(parts.get("per_date_s"))),
+            ("Other work, a minute", _seconds(parts.get("extra_s"))), ("Added for Google's start of a run, assumed", _seconds(parts.get("startup_s")))]))
+    return out
+
+
 def diagnostics(status: EngineStatus | None) -> None:
     from ui import catalogue_view as cv
 
     with st.expander("Engine diagnostics", icon=":material/monitoring:"):
-        found = cv.engine_readings()
-        rows = [("Engine version", str(status.raw.get("version") or "unknown") if status else "unknown"),
-                ("Website version", VERSION),
-                ("Started, and allowed by its owner", "yes" if status and status.mode != "stopped" and status.source.get("allowed_until") else "no"),
+        found, c = cv.engine_readings(), status.catalogue if status else {}
+        rows = [("Last round", f"{c.get('state')}, {c.get('read')} of {c.get('wanted')}" if c.get("state") else "never"), ("Complete", _when(c.get("complete_at"))),
                 ("Cinema days stored, from today on", str(len(found.days)) if found else "0"),
                 ("Films in them", str(len({(f.get("code"), f.get("title")) for d in found.days for f in d["films"] if isinstance(f, dict)})) if found else "0"),
                 ("This page read them", (_when(found.read_at) + (f", now failing: {found.problem}" if found.problem else "")) if found and found.read_at
-                 else f"not yet ({found.problem})" if found and found.problem else "not yet"),
-                ("Runs that did not end", str(status.raw.get("crashed_runs") or 0) if status else "unknown"),
-                ("Last failure", str(status.raw.get("failing") or "none")[:160] if status else "unknown")]
-        C.html('<div class="tr-diag">' + "".join(f"<div><span>{C.e(k)}</span><b>{C.e(v)}</b></div>" for k, v in rows) + "</div>")
+                 else f"not yet ({found.problem})" if found and found.problem else "not yet")]
+        C.html(CSS + "".join(_diag(title, r) for title, r in [*diagnostic_rows(status), ("Catalogue", rows)]))
         try:
             runs = watchdog_runs.recent()
         except Exception as exc:  # noqa: BLE001 - an extra line, never a broken page

@@ -131,10 +131,7 @@ def _engine_facts(monitor: Monitor, state: MonitorState) -> str:
     and why, what else narrows it, and how its last email went."""
     from monitor import engine
 
-    real, why = engine.every(monitor, state), engine.slower_because(monitor, state)
-    pace = (f"Every {real} min — slowed down by the {why}" if why else
-            f"Every {real} min — high priority before a show" if state.engine.get("high_priority") and real != monitor.interval_minutes
-            else f"Every {real} min")
+    p = engine.pace(monitor, state)
     watch = monitor.watch
     times = ", ".join(_clock(t) for t in watch.get("times") or [])
     if watch.get("time_from") or watch.get("time_to"):
@@ -144,7 +141,8 @@ def _engine_facts(monitor: Monitor, state: MonitorState) -> str:
             "cancelled": "not sent"}.get(str(mail.get("status") or ""), "")
     left_out = ", ".join(str(x) for x in state.engine.get("unsupported") or [])
     return "".join([
-        _fact("Checked now", pace, "amber" if why else "", icon="radar") if monitor.is_running() else "",
+        _fact("Current interval", engine.minutes(p.now), p.tone, icon="radar") if monitor.is_running() else "",
+        _fact("Reason" if p.why else "Note", ". ".join(x for x in (p.why, p.more) if x), p.tone, icon="search") if monitor.is_running() and (p.why or p.more) else "",
         _fact("Show times", times or monitor.show_time or "Any", icon="clock"),
         _fact("Reminders", f"Every {watch['repeat_minutes']} min while available", icon="mail") if watch.get("repeat_minutes") else "",
         _fact("Last email", f"{fmt_time(parse_iso(mail.get('at')))} — {said}", "" if mail.get("status") == "accepted" else "amber", icon="mail") if said else "",
@@ -339,7 +337,7 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None) -> str:
           {_eyebrow("radar", "Monitoring")}
           <div class="tr-det-facts">
             {_fact("Status", phase.label.capitalize(), icon="monitor")}
-            {_fact("Check interval", f"Every {monitor.interval_minutes} min", icon="clock")}
+            {_fact("Requested interval", f"{monitor.interval_minutes} minutes" if monitor.interval_minutes != 1 else "1 minute", icon="clock") if monitor.on_engine else _fact("Check interval", f"Every {monitor.interval_minutes} min", icon="clock")}
             {_engine_facts(monitor, state) if monitor.on_engine else ""}
             {_fact("Checks", *checks_now(monitor, state, at), icon="radar") if running else ""}
             {_fact("Kept so far", *_kept_pace(monitor, state), icon="clock") if state.pace and state.check_count > 3 else ""}
