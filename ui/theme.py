@@ -1036,11 +1036,24 @@ __APP_ENTRANCE__
   transition:transform .22s var(--tr-ease); }
 [class*="st-key-pick_"]:hover .tr-poster .art img { transform:scale(1.04); }
 .tr-poster .art svg { opacity:.9; }
-/* No poster, or one that does not load: the same quiet card, with the film's first letter. */
-.tr-poster .art:not(:has(img)), .tr-poster .art img::after { background:radial-gradient(120% 90% at 20% 0%,rgba(255,51,85,.20),transparent 60%),linear-gradient(160deg,#1A1A21,#0E0E12); }
-.tr-poster .art img::after { content:''; position:absolute; inset:0; }
-.tr-poster .art .ini { position:absolute; right:10px; bottom:6px; font-size:44px; font-weight:800; line-height:1; color:rgba(255,255,255,.10); letter-spacing:-.04em; pointer-events:none; }
+/* The drawn card: a film without a poster, and over one that does not load. */
+.tr-poster .art { --a:255,51,85; --b:#2A1018; container-type:inline-size; }
+.tr-poster .art.c1 { --a:88,132,255; --b:#121B38; } .tr-poster .art.c2 { --a:232,178,92; --b:#2A2010; } .tr-poster .art.c3 { --a:62,213,152; --b:#0E2A20; } .tr-poster .art.c4 { --a:178,110,255; --b:#211433; }
+.tr-poster .card, .tr-poster .art img::after { position:absolute; inset:0; box-sizing:border-box; padding:34px 12px 14px; display:flex; flex-direction:column; gap:8px; justify-content:flex-end; text-align:left; overflow:hidden;
+  color:rgba(255,255,255,.72); background:repeating-linear-gradient(90deg,rgba(255,255,255,.16) 0 7px,transparent 7px 15px) 0 0/100% 7px no-repeat, radial-gradient(130% 80% at 85% 0%,rgba(var(--a),.34),transparent 62%), linear-gradient(165deg,var(--b),#0D0D11 78%); }
+.tr-poster .art img::after { content:attr(data-t); color:#fff; }
+.tr-poster .card svg { width:20px; height:20px; flex:none; }
+.tr-poster .card b, .tr-poster .art img::after { font-family:var(--tr-sans); font-size:15px; font-weight:800; line-height:1.16; letter-spacing:-.02em; overflow-wrap:break-word; }
+.tr-poster .card b { color:#fff; display:-webkit-box; -webkit-line-clamp:5; -webkit-box-orient:vertical; overflow:hidden; }
+.tr-poster .card i { font-style:normal; font-size:10px; letter-spacing:.1em; text-transform:uppercase; color:rgba(255,255,255,.62); }
+@container (max-width:120px) {
+  .tr-poster .card, .tr-poster .art img::after { padding:24px 7px 8px; gap:4px; }
+  .tr-poster .card svg { display:none; }
+  .tr-poster .card b, .tr-poster .art img::after { font-size:10.5px; }
+  .tr-poster .card i { font-size:8.5px; letter-spacing:.06em; }
+}
 .tr-poster .art .new { position:absolute; left:8px; top:8px; z-index:2; font-size:10px; font-weight:800; letter-spacing:.06em; padding:3px 8px; border-radius:999px; background:#FF3355; color:#fff; }
+.tr-poster .art .new.soon { background:rgba(13,13,17,.82); border:1px solid rgba(255,255,255,.28); }
 .tr-poster .body { padding:10px 11px 10px; min-width:0; height:88px; box-sizing:border-box; display:flex; flex-direction:column; }
 .tr-poster .t { font-size:13.5px; font-weight:800; letter-spacing:-.01em; line-height:1.25; overflow-wrap:anywhere;
   display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; height:2.5em; }
@@ -1309,7 +1322,8 @@ hr { border-color: var(--tr-border) !important; margin:1.2rem 0 !important; }
   border:1px solid rgba(255,255,255,.08); display:flex; align-items:center; justify-content:center;
   overflow:hidden; box-shadow:0 10px 24px -14px rgba(0,0,0,.9);
 }
-.tr-thumb img { width:100%; height:100%; object-fit:cover; display:block; }
+.tr-thumb img { width:100%; height:100%; object-fit:cover; display:block; position:relative; }
+.tr-thumb img::after { content:''; position:absolute; inset:0; background:linear-gradient(160deg,#1A1A21,#0E0E12); }      /* one that does not load */
 .tr-thumb.sm { width:34px; height:46px; border-radius:7px; }
 .tr-monitor .title { font-size:16px; font-weight:800; line-height:1.25; letter-spacing:-.01em; overflow-wrap:anywhere; }
 .tr-monitor .where { font-size:12px; color:var(--tr-text-3); margin-top:5px; }

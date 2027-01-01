@@ -284,7 +284,7 @@ def test_a_call_that_fails_or_hangs_is_no_problem_of_the_monitor(engine_on):
     def broken(*_):
         raise OSError("no network")
     ok, said = engine.wake("a" * 12, call=broken)
-    assert ok and "within a minute" in said
+    assert ok and "within three minutes" in said
     import threading
     import time
 

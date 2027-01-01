@@ -105,4 +105,10 @@ def room_of(venue: str, screen: str, labels: Iterable[str] = (), dimension: str 
                 "" if gear else " · ".join(rest[:3])[:120], shown, str(screen or "").strip())
 
 
-__all__ = ["REGISTRY", "Room", "presentation", "room_of", "rooms", "screen_number", "venues"]
+def number_of(venue: str, name: str) -> str:
+    """"6" for Prasads' "PCX": the one screen of that name, or ""."""
+    found = [number for number, room in rooms(venue).items() if any(_words(n) == _words(name) for n in _names(room))]
+    return found[0] if len(found) == 1 else ""
+
+
+__all__ = ["REGISTRY", "Room", "number_of", "presentation", "room_of", "rooms", "screen_number", "venues"]

@@ -26,13 +26,14 @@ from typing import Any, Iterable
 
 from config.locations import get_location
 from monitor.models import dedupe, normalise_format, screen_key
-from platforms.bookmyshow import clean_format, split_venue_name
+from platforms.bookmyshow import clean_format, poster_url, split_venue_name
 
 _EVENT = re.compile(r"^ET\d{1,12}$")
 _DATE = re.compile(r"^20\d{6}$")
 _VENUE = re.compile(r"^[A-Z0-9]{3,6}$")
 _IN_BRACKETS = re.compile(r"\(([^()]+)\)\s*$")
 _PLAIN = {"2d", "3d"}
+_IMAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{2,140}$")
 
 
 def days(raw: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -94,10 +95,26 @@ def _new_entry(film: dict[str, Any], spoken: str, slug: str) -> dict[str, Any] |
     if not _EVENT.match(code) or not title:
         return None                                    # nothing a monitor could be saved with
     return {"movie": {"platform": "bookmyshow", "event_code": code, "title": title, "region_code": "HYD", "region_slug": slug,
-                      "city": get_location(slug).name if get_location(slug) else "Hyderabad", "language": spoken, "poster_url": "",
+                      "city": get_location(slug).name if get_location(slug) else "Hyderabad", "language": spoken, "poster_url": _poster(film),
                       "source_url": f"https://in.bookmyshow.com/movies/{slug}/buytickets/{code}", "variants": []},
             "venues": [], "listings": {}, "bookable_dates": [], "closed_dates": [], "showtime_count": 0, "resolved_at": None,
             "partial": True}
+
+
+def _poster(film: dict[str, Any]) -> str:
+    """The film's poster, if the cinema's answer names its image."""
+    code = str(film.get("image") or "")
+    return poster_url(code) if _IMAGE.match(code) else ""
+
+
+def _share_posters(entries: list[dict[str, Any]]) -> None:
+    """A film without a poster takes the one of its own title in another
+    language, where the older catalogue has it."""
+    known = {normalise_format(e["movie"].get("title", "")): e["movie"]["poster_url"] for e in reversed(entries) if e["movie"].get("poster_url")}
+    for entry in entries:
+        movie = entry["movie"]
+        if entry.get("partial") and not movie.get("poster_url") and movie.get("title"):
+            movie["poster_url"] = known.get(normalise_format(movie["title"]), "")
 
 
 def link_film(link: str, title: str = "", spoken: str = "") -> dict[str, str]:
@@ -222,6 +239,7 @@ def merged(entries: list[dict[str, Any]], found: list[dict[str, Any]], slug: str
         if isinstance(film, dict) and _find(out, film, language(film)) is None and (kept := _new_entry(film, language(film), "hyderabad")):
             kept["last_listed"] = str(film.get("last_date") or "")
             out.append(kept)
+    _share_posters(out)
     return out
 
 

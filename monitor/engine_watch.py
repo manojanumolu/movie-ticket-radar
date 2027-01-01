@@ -33,6 +33,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any, Callable
 
 from config.timezone import fmt_datetime, now_ist, parse_iso
@@ -287,7 +288,7 @@ def step(memory: Memory, record: Record, verdict: Verdict, at: datetime, send: C
 
 
 def look(*, read: Callable[[], Any], api: Callable[..., Any], send: Callable[[str, str], None], at: datetime,
-         say: Callable[[str], None] = print, dry_run: bool = False) -> tuple[bool, bool]:
+         say: Callable[[str], None] = partial(print, flush=True), dry_run: bool = False) -> tuple[bool, bool]:
     """One look. ``(no fault, worth staying for)``: something is being watched,
     or an outage is open."""
     try:
@@ -320,10 +321,14 @@ STAY = timedelta(hours=5, minutes=30)
 #: A run hands over only after it has really stayed: two that ended at once
 #: could otherwise start each other for ever.
 HAND_OVER_AFTER = timedelta(minutes=30)
+#: A run that was asked for because a monitor begins may be quicker than the
+#: engine, which finds a monitor within three minutes even if its call was
+#: lost: seeing nothing to watch, it looks again until this long after it began.
+SETTLE, AGAIN = timedelta(minutes=6), timedelta(minutes=2)
 
 
 def watch(one: Callable[[datetime], tuple[bool, bool]], *, now: Callable[[], datetime], sleep: Callable[[float], None],
-          stay: timedelta = STAY) -> tuple[bool, bool]:
+          stay: timedelta = STAY, settle: timedelta = timedelta(0)) -> tuple[bool, bool]:
     """Look, and again every 15 minutes while it is worth it. ``(no fault,
     hand over)``."""
     began, well = now(), True
@@ -332,7 +337,10 @@ def watch(one: Callable[[datetime], tuple[bool, bool]], *, now: Callable[[], dat
         fine, worth = one(at)
         well = well and fine
         if not worth:
-            return well, False
+            if now() - began >= settle:
+                return well, False
+            sleep(AGAIN.total_seconds())
+            continue
         if now() - began + EVERY > stay:
             return well, now() - began >= HAND_OVER_AFTER
         sleep(max(0.0, (at + EVERY - now()).total_seconds()))
@@ -370,7 +378,8 @@ def main() -> int:
     dry, api = os.environ.get("DRY_RUN", "").strip().lower() == "true", watchdog.github(token, repo)
     light = os.environ.get("ENGINE_WATCHDOG", "").strip().lower() != "on"
     well, again = watch(lambda at: look(read=_read, api=api, send=_send, at=at, dry_run=dry), now=now_ist, sleep=time.sleep,
-                        stay=timedelta(0) if light else STAY)
+                        stay=timedelta(0) if light else STAY,
+                        settle=SETTLE if os.environ.get("STARTED_BY") == "website" and not dry and not light else timedelta(0))
     if again and (out := os.environ.get("GITHUB_OUTPUT")):
         with open(out, "a", encoding="utf-8") as f:
             f.write("again=true\n")

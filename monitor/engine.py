@@ -364,11 +364,11 @@ def wake(monitor_id: str = "", *, call: Callable[[str, dict[str, str], float], d
     The page does not wait for the check itself: the call goes on by itself
     after ``wait`` seconds and the result is read from Firestore like any
     other. A call that fails is no problem of the monitor: it is saved, and
-    the engine finds it within a minute."""
+    the engine finds it within three minutes."""
     at = settings()
     if not at.enabled:
         return False, "The monitoring engine is not switched on."
-    later = "The engine finds it at its next look, within a minute."
+    later = "The engine finds it at its next look, within three minutes."
     if not at.can_wake:
         return True, later
     said: list[dict[str, Any]] = []

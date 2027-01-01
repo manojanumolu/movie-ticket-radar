@@ -18,4 +18,4 @@ def recent() -> list[dict[str, Any]]:
     answer = requests.get(RUNS.format(repo=GITHUB_REPO), timeout=6, headers={"Accept": "application/vnd.github+json"})
     answer.raise_for_status()
     runs = answer.json().get("workflow_runs")
-    return [{k: r.get(k) for k in ("event", "status", "conclusion", "created_at", "updated_at")} for r in runs or [] if isinstance(r, dict)]
+    return [{k: r.get(k) for k in ("event", "status", "conclusion", "created_at", "updated_at", "display_title")} for r in runs or [] if isinstance(r, dict)]

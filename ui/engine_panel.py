@@ -224,7 +224,12 @@ def watchdog_line(runs: list[dict[str, Any]] | None, at: datetime) -> tuple[str,
     GitHub's schedule."""
     if runs is None:
         return "info", "Watchdog: GitHub's list of its runs could not be read just now."
-    by = lambda r: "GitHub's schedule" if r.get("event") == "schedule" else "hand, or by TicketRadar itself"      # noqa: E731
+    def by(r: dict[str, Any]) -> str:
+        if r.get("event") == "schedule":
+            return "GitHub's schedule"
+        said = str(r.get("display_title") or "").rpartition("started by ")[2]
+        return {"website": "this website, when a monitor began", "watchdog": "the run before it", "hand": "hand"}.get(said, "hand, or by TicketRadar itself")
+
     live = next((r for r in runs if r.get("status") == "in_progress"), None)
     if live:
         return "ok", f"Watchdog: watching now, since {_when(live.get('created_at'))}. Started by {by(live)}."
@@ -315,6 +320,15 @@ def diagnostics(status: EngineStatus | None) -> None:
             print(f"[engine] watchdog runs not read ({type(exc).__name__})", flush=True)
             runs = None
         C.status_line(*watchdog_line(runs, now_ist()))
+        if status is not None and status.raw.get("active_monitors") and runs is not None and not any(r.get("status") in ("in_progress", "queued", "pending") for r in runs):
+            # A run that GitHub broke off leaves nobody watching until the schedule.
+            if st.button("Start the watchdog now", key="eng_watchdog", icon=":material/visibility:", help="Starts the GitHub check of the engine's health. It asks no cinema anything."):
+                from monitor import dispatch as ask
+
+                started = ask.watch_engine()
+                watchdog_runs.recent.clear()
+                C.status_line("ok" if started else "wait", "Asked. It shows here within some minutes." if started else
+                              "Not started: it was asked for a moment ago, or this website has no GitHub token.")
 
 
 # ── The catalogue the pickers show ────────────────────────────────────────
@@ -464,7 +478,7 @@ def theatres(status: EngineStatus | None, monitors: list[Monitor], states: dict[
 def _add_form(added: dict[str, Any], directory: dict[str, Any], notify) -> None:
     with st.expander("Add a theatre", icon=":material/add:"):
         st.caption("Both codes come from the theatre's own booking site: its requests to cinemas.bookmyshow.com name a venueCode and a companyCode. "
-                   "Don't guess them. The script needs no change: the engine knows the theatre within a minute, and its films after the next round.")
+                   "Don't guess them. The script needs no change: the engine knows the theatre within a quarter of an hour, and its films after the next round.")
         with st.form("engine_add_theatre", border=False, clear_on_submit=True):
             a, b = st.columns(2, gap="small")
             code = a.text_input("Venue code", key="eng_venue", max_chars=6, help="As in BookMyShow's address, for example ALUC")

@@ -399,6 +399,8 @@ def test_the_workflow_is_off_until_switched_on_and_may_do_little():
     *_, looks, next_ = job["steps"]
     assert looks["run"] == "python -m monitor.engine_watch" and W.STAY < timedelta(minutes=job["timeout-minutes"] - 10) and job["timeout-minutes"] < 360
     assert re.findall(r"actions/workflows/([\w.-]+)/dispatches", FLOW) == ["engine-watchdog.yml"], "its own successor, and no other workflow"
+    assert on["workflow_dispatch"]["inputs"]["by"]["options"] == ["hand", "website", "watchdog"] and "inputs.by" in flow["run-name"]
+    assert "inputs.by" not in next_["run"] and looks["env"]["PYTHONUNBUFFERED"] == "1", "a value from outside never becomes a command"
     assert "steps.look.outputs.again == 'true'" in next_["if"] and "refs/heads/main" in next_["if"]
     assert set(re.findall(r"secrets\.(\w+)", FLOW)) == {"FIREBASE_PROJECT_ID", "FIREBASE_SERVICE_ACCOUNT", "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD"}, "the ones the older watchdog has"
 
@@ -435,6 +437,26 @@ def test_with_nothing_to_watch_it_ends_at_once_and_starts_no_other():
     assert c.watch((True, False)) == (True, False) and len(c.looks) == 1
     c = Clock()
     assert c.watch((True, True), (True, True), (True, False)) == (True, False) and len(c.looks) == 3
+
+
+def test_a_run_that_is_quicker_than_the_engine_waits_for_the_monitor_it_was_started_for():
+    """The website starts it as a monitor begins; the engine may not have
+    reported that monitor yet."""
+    c = Clock()
+    assert c.watch((True, False), (True, False), (True, True), (True, False), settle=W.SETTLE) == (True, False)
+    assert len(c.looks) == 4 and c.looks[1] - c.looks[0] < timedelta(minutes=3) and c.looks[3] - c.looks[2] == timedelta(minutes=15)
+    c = Clock()
+    assert c.watch((True, False), settle=W.SETTLE) == (True, False) and timedelta(minutes=5) < c.at - AT < timedelta(minutes=10), "nobody came: it ends soon"
+
+
+def test_only_a_run_the_website_started_waits_like_that(monkeypatch):
+    for by, dry, mode, settle in (("website", "false", "on", W.SETTLE), ("website", "true", "on", timedelta(0)), ("hand", "false", "on", timedelta(0)),
+                                  ("watchdog", "false", "on", timedelta(0)), ("website", "false", "light", timedelta(0)), ("", "", "on", timedelta(0))):
+        given = {}
+        monkeypatch.setattr(W, "watch", lambda one, **o: given.update(o) or (True, False))
+        for k, v in {"GITHUB_TOKEN": "t", "GITHUB_REPOSITORY": "o/r", "DRY_RUN": dry, "ENGINE_WATCHDOG": mode, "STARTED_BY": by}.items():
+            monkeypatch.setenv(k, v)
+        assert W.main() == 0 and given["settle"] == settle, (by, dry, mode)
 
 
 def test_a_light_watch_looks_once_and_never_starts_another():

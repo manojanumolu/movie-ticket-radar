@@ -414,6 +414,7 @@ function parseVenueDay(body, date) {
       code: text(node.EventCode).toUpperCase() || ctx.code,
       dimension: text(node.EventDimension) || ctx.dimension,
       language: text(node.EventLanguage || node.Language || node.Lang) || ctx.language,
+      image: text(node.EventImageCode) || ctx.image,
     };
     if (Array.isArray(node.ShowTimes)) {
       lists++;
@@ -432,7 +433,7 @@ function parseVenueDay(body, date) {
   };
   for (const d of days) {
     if (!Array.isArray(d.Event)) { out.why = 'the day has no list of films'; return out; }
-    walk(d.Event, { title: '', name: '', code: '', dimension: '', language: '' }, 0);
+    walk(d.Event, { title: '', name: '', code: '', dimension: '', language: '', image: '' }, 0);
   }
   const films = days.reduce((n, d) => n + d.Event.length, 0);
   if (films && !lists) { out.why = 'films are listed without show times: the layout has changed'; return out; }
@@ -470,6 +471,8 @@ function readShow(s, ctx, date) {
   });
   return {
     title: ctx.title, name: ctx.name, code: RE.event.test(ctx.code) ? ctx.code : '', language: ctx.language,
+    // BookMyShow's other listings name a film's poster this way; only if this one does, too.
+    image: /^[a-z0-9][a-z0-9-]{2,140}$/i.test(ctx.image || '') ? ctx.image : '',
     dimension: ctx.dimension, labels: labels, screen: screen, date: date, time: time,
     session: text(s.SessionId), status: status, cats: cats, problems: problems,
     // Who a show is does not depend on its session number, which BookMyShow
@@ -2453,6 +2456,7 @@ function catalogueFilms(parsed) {
   parsed.shows.forEach(s => {
     const key = [squash(s.title), s.code, squash(s.language || s.name)].join('~');
     const f = films[key] || (films[key] = { title: s.title, name: s.name, code: s.code, language: s.language, formats: [], screens: [], times: [], categories: [], shows: [] });
+    if (s.image && !f.image) f.image = s.image;
     const add = (list, v) => { if (v && list.indexOf(v) < 0) list.push(v); };
     s.labels.forEach(l => add(f.formats, l));
     add(f.screens, s.screen);

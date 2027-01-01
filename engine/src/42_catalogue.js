@@ -70,6 +70,7 @@ function catalogueFilms(parsed) {
   parsed.shows.forEach(s => {
     const key = [squash(s.title), s.code, squash(s.language || s.name)].join('~');
     const f = films[key] || (films[key] = { title: s.title, name: s.name, code: s.code, language: s.language, formats: [], screens: [], times: [], categories: [], shows: [] });
+    if (s.image && !f.image) f.image = s.image;
     const add = (list, v) => { if (v && list.indexOf(v) < 0) list.push(v); };
     s.labels.forEach(l => add(f.formats, l));
     add(f.screens, s.screen);

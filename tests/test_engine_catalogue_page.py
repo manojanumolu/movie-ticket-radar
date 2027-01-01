@@ -419,7 +419,7 @@ def test_a_monitor_that_begins_calls_the_watchdog_once_and_waits_for_nothing(sit
     upsert_monitor(m, mirror=False)
     dispatch.check_now(m.id)
     dispatch.check_now(m.id)
-    assert asked == [("engine-watchdog.yml", {"dry_run": "false"})], "nothing of the monitor is told, and once is enough"
+    assert asked == [("engine-watchdog.yml", {"dry_run": "false", "by": "website"})], "nothing of the monitor is told, and once is enough"
     monkeypatch.setattr(store, "github_token", lambda: "")
     monkeypatch.setattr(dispatch, "_last", {})
     assert dispatch.watch_engine() is False
@@ -429,7 +429,7 @@ def test_the_version_is_said_in_one_place():
     from config.version import VERSION
 
     app = run("Home")
-    assert VERSION == "3.1.0" and text(app).count(f"V{VERSION}") >= 2
+    assert VERSION == "3.2.0" and text(app).count(f"V{VERSION}") >= 2
     assert "2.6.0" not in (ROOT / "app.py").read_text(encoding="utf-8")
 
 
@@ -470,3 +470,26 @@ def test_a_page_works_the_stored_days_out_once_however_often_it_asks(site, monke
     before = json.dumps(cv.engine_days(), sort_keys=True)
     run(step=3, location="hyderabad", movie_id="bookmyshow:ET00439706")
     assert json.dumps(cv.engine_days(), sort_keys=True) == before, "what every session shares is changed by none"
+
+
+def test_a_film_without_a_poster_gets_a_card_of_its_own(site, monkeypatch):
+    from ui import components as C
+
+    body = text(run(step=2, location="hyderabad"))
+    assert '<b>Brand New Film</b><i>Telugu</i>' in body and "<img src=\"\"" not in body
+    drawn = []
+    monkeypatch.setattr(C, "html", drawn.append)
+    C.poster_tile("A <b>Film</b>", "x", False, "", language="Hindi", upcoming=True)
+    C.poster_tile("Film", "x", False, "https://in.bmscdn.com/events/moviecard/film-et1-1.jpg", language="Hindi", new=True)
+    assert "A &lt;b&gt;Film" in drawn[0] and "UPCOMING" in drawn[0] and "<img" not in drawn[0]
+    assert "<img" in drawn[1] and 'data-t="Film"' in drawn[1], "what stands there if it does not load"
+
+
+def test_a_poster_is_taken_from_the_same_film_in_another_language_or_from_the_listings_own_image():
+    old = [{"movie": {"platform": "bookmyshow", "event_code": "ET00000001", "title": "Some Film", "language": "English", "poster_url": "https://in.bmscdn.com/a.jpg", "variants": []},
+            "venues": [], "listings": {}}]
+    found = [{"kind": "day", "venue": "ALUC", "date": "20270105", "read_at": "", "films": [film("Some Film", "ET00000002", "Hindi"), film("Alone", "ET00000003"),
+              {**film("Named", "ET00000004"), "image": "named-et00000004-1797"}, {**film("Evil", "ET00000005"), "image": "../x?y=//evil"}]}]
+    posters = {e["movie"]["title"] + e["movie"]["language"]: e["movie"]["poster_url"] for e in engine_catalogue.merged(old, found, "hyderabad", today="20270101")}
+    assert posters == {"Some FilmEnglish": "https://in.bmscdn.com/a.jpg", "Some FilmHindi": "https://in.bmscdn.com/a.jpg", "AloneTelugu": "",
+                       "NamedTelugu": "https://in.bmscdn.com/events/moviecard/named-et00000004-1797.jpg", "EvilTelugu": ""}

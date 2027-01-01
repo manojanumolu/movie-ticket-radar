@@ -591,7 +591,9 @@ def _fmt_badges(show: Q.ExplorerShow, *, language: bool = True) -> str:
     named — only what the listing says; nothing is filled in."""
     out = ""
     screens = list(show.formats)
-    if show.dimension and screens and screens[0] == show.dimension:
+    if show.room is not None and not show.screens:          # the room's own name has its own badge
+        out += f'<span class="tr-badge dim" title="How the film is shown">{C.e(show.room.shown)}</span>' if show.room.shown else ""
+    elif show.dimension and screens and screens[0] == show.dimension:
         out += f'<span class="tr-badge dim" title="Dimension">{C.e(show.dimension)}</span>'
         screens = screens[1:]
     if language and show.language:

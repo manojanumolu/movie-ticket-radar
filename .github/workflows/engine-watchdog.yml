@@ -1,4 +1,5 @@
 name: Engine watchdog
+run-name: "Engine watchdog, started by ${{ github.event_name == 'schedule' && 'GitHub schedule' || inputs.by }}"
 
 # Looks at the Apps Script engine from outside (monitor/engine_watch.py,
 # docs/v3): reads one Firestore document, never writes Firestore, never asks
@@ -22,6 +23,11 @@ on:
         description: "Only say what it sees: send nothing, remember nothing"
         type: boolean
         default: true
+      by:
+        description: "Who starts it: only said in the run's name"
+        type: choice
+        options: [hand, website, watchdog]
+        default: hand
 
 concurrency:
   group: engine-watchdog
@@ -60,6 +66,8 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           GITHUB_TOKEN: ${{ github.token }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          STARTED_BY: ${{ inputs.by }}
+          PYTHONUNBUFFERED: "1"      # its log can be read while it stays
           TZ: Asia/Kolkata
         run: python -m monitor.engine_watch
 
@@ -67,4 +75,10 @@ jobs:
         if: ${{ !cancelled() && steps.look.outputs.again == 'true' && github.ref == 'refs/heads/main' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/engine-watchdog.yml/dispatches" -f ref=main -F "inputs[dry_run]=false" --silent
+        run: |
+          for wait in 0 20 60 120; do
+            sleep "$wait"
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/engine-watchdog.yml/dispatches" -f ref=main -F "inputs[dry_run]=false" -f "inputs[by]=watchdog" --silent && exit 0
+          done
+          echo "::error::the next run could not be started; GitHub's schedule or the next monitor starts one"
+          exit 1

@@ -109,7 +109,7 @@ def refresh_catalogue(city: str) -> tuple[bool, str]:
 
 WATCHDOG_WORKFLOW = "engine-watchdog.yml"
 #: GitHub keeps one waiting run beside the one at work; more are of no use.
-WATCHDOG_COOLDOWN = 1800.0
+WATCHDOG_COOLDOWN = 240.0
 
 
 def watch_engine() -> bool:
@@ -128,7 +128,7 @@ def watch_engine() -> bool:
 
     def go() -> None:
         with store.dispatch_grant():
-            ok, _ = store.dispatch_workflow(WATCHDOG_WORKFLOW, {"dry_run": "false"})
+            ok, _ = store.dispatch_workflow(WATCHDOG_WORKFLOW, {"dry_run": "false", "by": "website"})
         print(f"[dispatch] engine watchdog {'asked to look' if ok else 'not started; its schedule remains'}", flush=True)
 
     threading.Thread(target=go, name="tr-watchdog", daemon=True).start()

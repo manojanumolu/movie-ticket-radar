@@ -34,7 +34,7 @@ from datetime import datetime, time as dtime, timedelta
 
 import streamlit as st
 
-from config import seat_sections
+from config import screens as auditoriums, seat_sections
 from config.locations import LOCATIONS, enabled_locations, get_location
 from config.theatre_capabilities import format_aliases, premium_formats
 from platforms import DEFAULT_PLATFORM, enabled_platforms, platform_name
@@ -397,7 +397,7 @@ def _poster_grid(cards: list[cv.MovieCard], selected: str, *, compact: bool = Fa
             is_sel = card.id == selected
             pick(f"{prefix}{card.id}", "Selected" if is_sel else f"Select {card.title}",
                  lambda c=card, is_sel=is_sel: C.poster_tile(
-                     c.title, c.meta, is_sel, c.poster_url, compact=compact, new=c.new),
+                     c.title, c.meta, is_sel, c.poster_url, compact=compact, new=c.new, language=c.language, upcoming=c.shelf == "upcoming"),
                  on_click=_select_movie, args=(card.id,))
 
 
@@ -853,7 +853,8 @@ def format_display_name(venue_code: str, fmt: str, title: str) -> str:
     a Marvel film at a certified screen. The value stays the format."""
     if INFINITY_VISION_CERTIFIED.get(venue_code) == fmt and is_marvel_title(title):
         return f"{fmt} (Infinity Vision Certified)"
-    return fmt
+    number = auditoriums.number_of(venue_code, fmt)
+    return f"{fmt} · Screen {number}" if number else fmt
 
 
 def infinity_vision_note(venues: list[Venue]) -> None:
@@ -1103,6 +1104,7 @@ def step_engine_options(venues: list[Venue], dates: list[str], interval: int) ->
     for column, (venue, names) in grid(choices, 2, "engscreens"):
         with column:
             picked = st.selectbox(f"Screen at {venue.name}", ["Any screen", *names], key=f"eng_screen_{venue.code}",
+                                  format_func=lambda n, code=venue.code: auditoriums.room_of(code, n).line or n,
                                   help="The screens seen in this theatre's own listings")
             if picked != "Any screen":
                 screens[venue.code] = picked
@@ -1110,7 +1112,7 @@ def step_engine_options(venues: list[Venue], dates: list[str], interval: int) ->
     with left:
         high = st.toggle("High priority before the show", value=True, key="eng_high",
                          help="Theatres sometimes release blocked seats a few hours before a show. In those hours it is checked "
-                              "every minute, whatever interval you chose.")
+                              "every minute as far as the day's quota allows. The interval you chose comes first.")
         watch["high_priority"] = bool(high)
         if high:
             hours = st.slider("Hours before the show", 1, 12, engine.HIGH_WINDOW_HOURS, key="eng_high_hours")

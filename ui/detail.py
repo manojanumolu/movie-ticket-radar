@@ -30,6 +30,7 @@ from html import escape
 
 import streamlit as st
 
+from config import screens
 from config.seat_sections import VERIFIED_VENUES
 from config.timezone import fmt_datetime, fmt_time, now_ist, parse_iso
 from monitor.ratelimit import is_rate_limited
@@ -149,6 +150,12 @@ def _engine_facts(monitor: Monitor, state: MonitorState) -> str:
         _fact("Not supported yet", left_out, "amber", icon="theatre") if left_out else ""])
 
 
+def _named_screen(target) -> str:
+    """" · Screen 6" beside a format that is one auditorium's name."""
+    number = screens.number_of(target.venue_code, target.fmt)
+    return f" · Screen {C.e(number)}" if number else ""
+
+
 def _clock(code: str) -> str:
     try:
         return f"{datetime.strptime(code, '%H%M'):%I:%M %p}".lstrip("0")
@@ -212,7 +219,7 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool,
     # state says so without a word — the same radar, at 22px.
     watching = "" if (live or finished or held) else radar.svg(size=22, state="scanning", label="", cls="watch")
     body = (f'<div class="tr-det-tgt-head"><div class="who"><div class="n">{C.e(target.venue_name)}</div>'
-            f'<div class="s"><b>{C.e(target.fmt)}</b>{" · " + C.e(target.screen) if target.screen else ""}{" · " + C.e(where) if where else ""}</div></div>'
+            f'<div class="s"><b>{C.e(target.fmt)}</b>{" · " + C.e(screens.room_of(target.venue_code, target.screen).line) if target.screen else _named_screen(target)}{" · " + C.e(where) if where else ""}</div></div>'
             f'<div class="st">{watching}{state_line}</div></div>')
 
     if live and ts:
