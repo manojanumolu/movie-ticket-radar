@@ -206,9 +206,11 @@ def test_only_test_ci_can_change_on_release():
     # grant-admin.yml, pvr-diagnose.yml, rules-audit.yml: the actions' versions only.
     # mail-diagnostic.yml: one mail to the owner that says it is a test, by hand.
     # access-check.yml: one booking page read by hand, before a monitor is activated.
+    # engine-watchdog.yml: looks at the Apps Script engine's health (monitor/engine_watch.py); off without ENGINE_WATCHDOG.
     assert changed == [".github/workflows/access-check.yml", ".github/workflows/bms-diagnose.yml", ".github/workflows/bookmyshow-monitor.yml",
                        ".github/workflows/catalogue-sync.yml", ".github/workflows/dependency-audit.yml",
-                       ".github/workflows/grant-admin.yml", ".github/workflows/mail-diagnostic.yml",
+                       ".github/workflows/engine-watchdog.yml", ".github/workflows/grant-admin.yml",
+                       ".github/workflows/mail-diagnostic.yml",
                        ".github/workflows/monitor-maintenance.yml", ".github/workflows/monitor-supervisor.yml",
                        ".github/workflows/monitor-watchdog.yml", ".github/workflows/pvr-diagnose.yml",
                        ".github/workflows/resolve-movie.yml", ".github/workflows/rules-audit.yml",

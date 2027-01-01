@@ -114,6 +114,9 @@ def test_no_second_scheduler_and_the_catalogue_on_its_original_one():
                          # Backstop for a worker that died before its last step; it
                          # checks no monitor itself (monitor/supervisor.py).
                          "monitor-supervisor.yml": ["23,53 * * * *"],
+                         # The same for the Apps Script engine: it reads one record, checks no
+                         # ticket, and is off without the variable ENGINE_WATCHDOG.
+                         "engine-watchdog.yml": ["4,19,34,49 * * * *"],
                          # Known vulnerabilities in pinned packages; no secrets, no production access.
                          "dependency-audit.yml": ["41 3 * * *"]}
     texts = {p.name: p.read_text(encoding="utf-8") for p in WORKFLOWS.glob("*.yml")}
