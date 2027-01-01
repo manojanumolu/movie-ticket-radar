@@ -8,6 +8,13 @@ function catalogueSlot(now, slots) {
   return begun.length ? istDate(now) + String(begun[begun.length - 1]).padStart(2, '0') : addDays(istDate(now), -1) + String(Math.max.apply(null, slots)).padStart(2, '0');
 }
 
+/** Has a round of the catalogue something left to do? */
+function catalogueWaits(E) {
+  if (E.all.CATALOGUE !== 'ON') return false;
+  const cat = E.meta.cat;
+  return cat.slot !== catalogueSlot(E.now, E.cfg.catalogueSlots) || !cat.end || parseTime(E.all.SYNC_ASKED_AT) > cat.began;
+}
+
 function catalogueStep(E) {
   if (E.all.CATALOGUE !== 'ON') return;
   const slot = catalogueSlot(E.now, E.cfg.catalogueSlots), today = istDate(E.now);
@@ -23,7 +30,7 @@ function catalogueStep(E) {
   if (waited > E.cfg.catalogueGiveUpMin * MIN) { endCatalogue(E, cat); return; }
   // Monitors first: nothing of theirs may be due, held or slowed down.
   const urgent = Object.keys(E.active).some(k => E.active[k].high);
-  if (E.mode !== 'ok' || E.held || E.due.length > E.cfg.maxGroupsPerTick || elapsed(E) > 10 || (E.quota.step > 0 && waited < HOUR) || LADDER[E.quota.step][0] > 10) return;
+  if (E.mode !== 'ok' || E.held || E.due.length > E.cfg.maxGroupsPerTick || elapsed(E) > 10 || (E.quota.slowed === 'chosen' && waited < HOUR) || E.quota.floor[0] > 10) return;
   if (urgent && E.checked > 4) return;
   const view = gateView(E.gate, E.allowedUntil, Date.now(), E.unproven);
   if (!view.open || (view.probe && Object.keys(E.active).length)) return;

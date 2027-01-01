@@ -20,13 +20,21 @@ function engineHealth(E) {
   return { ok: true, why: 'checking' };
 }
 
+/** What the forecast is made of: measured averages, and how many runs each is
+ *  from. Seconds, requests; nothing of what was asked or for whom. */
+function paceReport(E) {
+  const p = E.meta.pace || { cost: {} }, c = costNow(p.cost, E.meta.cost), n = p.cost.n || {}, r = v => Math.round((v || 0) * 100) / 100;
+  return { rest_s: r(c.rest), idle_s: r(c.idle), ask_s: r(c.ask), per_date_s: r(c.per), extra_s: r(p.extra), startup_s: E.cfg.startupSec,
+    runs: { rest: n.rest || 0, idle: n.idle || 0, ask: n.ask || 0 }, recent_s: (p.recent || []).slice() };
+}
+
 function quotaReport(E, extra) {
   const c = E.cfg, u = (k) => Math.round(used(E.usage, k, E.now));
   return {
     fetches: u('fetch') + (extra ? METER.fetches : 0), fetch_target: c.targetFetches, fetch_limit: c.limitFetches,
     runtime_s: u('run') + (extra ? Math.round(elapsed(E)) : 0), runtime_target_s: c.targetRuntimeSec, runtime_limit_s: c.limitRuntimeSec,
     mails: u('mail'), mail_left: mailLeft(), mail_reserve: c.reserveMails, mail_limit: c.limitMails,
-    checks: u('check'), step: E.quota ? E.quota.step : 0, reason: E.quota ? E.quota.reason : '', forecast_fetches: E.quota ? E.quota.fetches : 0, forecast_runtime_s: E.quota ? E.quota.runtime : 0,
+    checks: u('check'), step: E.quota ? E.quota.step : 0, reason: E.quota ? E.quota.reason : '', slowed: E.quota ? E.quota.slowed : '', floor: E.quota ? E.quota.floor : [1, 1], forecast_fetches: E.quota ? E.quota.fetches : 0, forecast_runtime_s: E.quota ? E.quota.runtime : 0,
   };
 }
 
@@ -40,7 +48,9 @@ function reportStatus(E) {
   Object.keys(E.active || {}).forEach(id => {
     const g = E.active[id], r = E.groups[id] || {};
     groups[id] = { venue: g.venue, date: g.date, watched_since: istIso(r.b), last_try: istIso(r.t), last_ok: istIso(r.ok), state: view.open ? (r.f ? r.s : r.ok ? 'ok' : 'waiting') : view.state, why: r.f ? text(r.w) : '',
-      wanted_minutes: g.want, effective_minutes: g.every, high_priority: g.high, monitors: g.mons.length };
+      wanted_minutes: g.want, effective_minutes: g.every, chosen_minutes: g.base, high_priority: g.high,
+      // Not before: the trigger comes once a minute, so up to a minute later.
+      next_at: view.open && r.t ? istIso(Math.max(r.u || 0, r.t + g.every * MIN)) : null, monitors: g.mons.length };
   });
   const venues = {}, reg = E.plan ? E.plan.reg : {};
   Object.keys(reg).forEach(v => {
@@ -55,7 +65,8 @@ function reportStatus(E) {
       source: { name: PROVIDER, state: view.state, why: view.why, until: istIso(view.until), refused_at: istIso(Math.max(E.gate.refusedAt, E.gate.legacyAt)), allowed_until: istIso(E.allowedUntil),
         // Has the owner had an email about the refusal that holds? If not, the watchdog sends one.
         told: !(E.gate.refusedAt > E.allowedUntil) || (E.meta.warn.refused || 0) >= E.gate.refusedAt },
-      groups: groups, venues: venues, quota: quotaReport(E, true), crashed_runs: E.meta.crashed,
+      groups: groups, venues: venues, quota: quotaReport(E, true), pace: paceReport(E),
+      last_failure: E.meta.lastFail ? Object.assign({}, E.meta.lastFail, { at: istIso(E.meta.lastFail.at) }) : null, crashed_runs: E.meta.crashed,
       catalogue: { slot: cat.slot || '', state: E.all.CATALOGUE !== 'ON' ? 'off' : cat.end || (cat.slot ? 'running' : 'never'), complete_at: istIso(cat.okAt || 0), read: cat.read || 0, wanted: cat.all || 0, began_at: istIso(cat.began || 0) },
     } }]);
     E.meta.statusAt = E.now;
@@ -65,6 +76,7 @@ function reportStatus(E) {
 
 function finishRun(E) {
   const now = E.now;
+  if (E.rest) { closeRun(E); return; }
   if (E.valid) E.meta.lastOk = now;
   if (E.checked) E.meta.lastCheck = now;
   const failure = E.mode === 'error' ? E.error : E.failed;
@@ -77,13 +89,24 @@ function finishRun(E) {
   E.meta.badSince = engineHealth(E).ok ? 0 : Math.max(E.meta.badSince || now, parseTime(E.all.STARTED_AT));
   // Also after a run that failed: that is when it matters most.
   if (E.db && !E.offline && !E.quiet) { try { reportStatus(E); } catch (e) { log('the status could not be put together (' + e.message + ')'); } }
+  E.meta.restUntil = restUntil(E);
   if (E.mode !== 'stopped') {
     try { keepTriggers(E); } catch (e) { log('the triggers could not be looked at (' + e.message + ')'); }
   }
-  const sec = elapsed(E);
-  if (E.mode === 'ok') learnCost(E.meta.cost, { sec: sec, checked: E.checked, fetches: METER.fetches - E.sourceFetches });
+  closeRun(E);
+}
+
+/** What every run ends with, also one that had nothing to do. */
+function closeRun(E) {
+  const now = E.now, sec = elapsed(E);
+  const pace = E.meta.pace = E.meta.pace || { cost: {}, floor: null }, kind = E.rest ? 'rest' : E.checked ? 'ask' : 'idle';
+  // The first check after a call from the website is made by another run than
+  // the minute's: it says nothing of what those take.
+  if (E.mode === 'ok' && !E.opts.wake) learnCost(pace.cost, { sec: Math.max(0, sec - E.once), kind: kind, checked: E.checked, fetches: METER.fetches - E.sourceFetches - (E.onceFetches || 0) }, E.meta.cost);
+  if (E.mode === 'ok') learnExtra(pace, sec, kind, E.checked, E.meta.cost);
+  if (E.checked) pace.recent = (pace.recent || []).concat(Math.round(sec * 10) / 10).slice(-10);
   addUsage(E.usage, now, { run: sec + E.cfg.startupSec, fetch: METER.fetches, mail: METER.mails, tick: 1, check: E.checked });
-  const out = { run: '' };
+  const out = E.all.run || !E.rest ? { run: '' } : {};
   ['gate', 'usage', 'plan', 'groups', 'tally', 'meta', 'journal'].forEach(k => {
     if (E[k] === null || E[k] === undefined) return;
     const part = {};

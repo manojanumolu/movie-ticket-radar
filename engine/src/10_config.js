@@ -9,7 +9,7 @@
  * tested in Node on their own. Files from 30 on talk to Google.
  */
 
-const ENGINE_VERSION = '3.1.0';
+const ENGINE_VERSION = '3.2.0';
 
 /** Every threshold that may be tuned. The script property CONFIG (a JSON
  *  object) overrides any of these numbers; an unknown name or a value of

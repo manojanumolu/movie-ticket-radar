@@ -305,7 +305,7 @@ test('a stop during a run ends it before the next request and the next mail, and
   const w = made(); w.save(A, { interval_minutes: 1, date_codes: Array.from({ length: 9 }, (_, i) => '2027010' + (i + 1)), monitor_until: '2027-01-10T00:00:00+05:30' }).start().run(3); const n = w.asked.length;
   // The hourly look after the triggers is due in the very run that is stopped.
   const meta = w.prop('meta'); meta.guardAt = 0; w.props.meta = JSON.stringify(meta); Object.keys(w.props).filter(k => k.startsWith('meta#')).forEach(k => delete w.props[k]);
-  let stopped = false; w.source = q => { if (!stopped) { stopped = true; w.call('stopEngine'); } return from([show('1920', [cat(3, 'GOLD', 3)])])(q); }; w.run(1);
+  let stopped = false; w.source = q => { if (!stopped) { stopped = true; w.call('stopEngine'); } return from([show('1920', [cat(3, 'GOLD', 3)])])(q); }; w.run(2);
   assert.ok(w.logs.some(l => /its last run is still ending/.test(l))); assert.ok(w.asked.length - n <= 4, 'the batch already sent, no other'); assert.equal(w.triggers.length, 0); assert.equal(w.mails.length, 0); w.run(30); assert.equal(w.mails.length, 0);
   w.call('startEngine'); w.run(15); assert.ok(alerts(w).length >= 1, 'what was found is told after a start');
 });
