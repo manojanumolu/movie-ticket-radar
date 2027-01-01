@@ -68,7 +68,7 @@ def status(**changes) -> dict:
             "venues": {"ALUC": {"name": "ALLU Cinemas", "company": "ALCC", "state": "verified"}},
             "quota": {"fetches": 3200, "fetch_target": 16000, "fetch_limit": 20000, "runtime_s": 1500, "runtime_target_s": 4320, "mail_left": 97,
                       "mail_reserve": 10, "mail_limit": 100, "step": 0, "reason": ""},
-            "catalogue": {"state": "complete", "read": 15, "wanted": 15, "complete_at": to_iso(at)}, "alarm": True, **changes}
+            "catalogue": {"state": "complete", "read": 15, "wanted": 15, "complete_at": to_iso(at)}, **changes}
 
 
 def record(availability=Availability.SOLD_OUT, **changes) -> MonitorState:

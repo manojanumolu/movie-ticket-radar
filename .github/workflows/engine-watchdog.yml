@@ -1,0 +1,56 @@
+name: Engine watchdog
+
+# Looks at the Apps Script engine from outside (monitor/engine_watch.py,
+# docs/v3): reads one Firestore document, never writes Firestore, never asks
+# BookMyShow anything, and sends one email per outage and one when it is over.
+# Ticket checks stay in Apps Script.
+#
+# Off until the owner sets the repository variable ENGINE_WATCHDOG to "on"
+# (Settings, Secrets and variables, Actions, Variables). Run by hand it looks
+# and says what it sees, and sends nothing unless dry_run is unticked.
+on:
+  schedule:
+    - cron: "4,19,34,49 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only say what it sees: send nothing, remember nothing"
+        type: boolean
+        default: true
+
+concurrency:
+  group: engine-watchdog
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write   # its memory: one managed issue
+
+jobs:
+  look:
+    if: github.event_name == 'workflow_dispatch' || vars.ENGINE_WATCHDOG == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install --require-hashes -r ci/requirements-worker.lock
+
+      - name: Look at the engine's health
+        env:
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          TZ: Asia/Kolkata
+        run: python -m monitor.engine_watch

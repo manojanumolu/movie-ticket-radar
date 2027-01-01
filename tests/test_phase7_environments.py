@@ -46,6 +46,15 @@ def test_the_watchdog_reads_with_the_worker_credential_and_mails_with_the_existi
     assert checkout["with"]["persist-credentials"] is False
 
 
+def test_the_engine_watchdog_holds_the_same_four_secrets_and_starts_nothing():
+    doc = load("engine-watchdog.yml")
+    assert doc["permissions"] == {"contents": "read", "issues": "write"}            # no right to start a workflow
+    (job,) = doc["jobs"].values()
+    assert job["environment"] == "production" and secrets_used(job) == set(PRODUCTION_SECRETS)
+    checkout = next(step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout["with"]["persist-credentials"] is False
+
+
 def test_the_supervisor_reads_with_the_worker_credential_and_mails_with_the_existing_sender():
     doc = load("monitor-supervisor.yml")
     assert doc["permissions"] == {"contents": "read", "actions": "write", "issues": "write"}
@@ -110,7 +119,8 @@ def test_the_mail_diagnostic_is_manual_changes_nothing_and_asks_for_a_word():
                                                           "rules-audit.yml", "monitor-maintenance.yml",
                                                           "monitor-watchdog.yml", "catalogue-sync.yml",
                                                           "monitor-supervisor.yml", "resolve-movie.yml",
-                                                          "bms-diagnose.yml", "mail-diagnostic.yml", "access-check.yml"}))
+                                                          "bms-diagnose.yml", "mail-diagnostic.yml", "access-check.yml",
+                                                          "engine-watchdog.yml"}))
 def test_no_other_workflow_touches_a_production_secret_or_environment(name):
     for job_name, job in load(name)["jobs"].items():
         expected = "monitor-dispatch" if (name, job_name) == ("monitor-worker-relay.yml", "invoke") else None

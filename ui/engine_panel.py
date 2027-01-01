@@ -133,8 +133,6 @@ def details(status: EngineStatus | None, monitors: list[Monitor], *, is_admin: b
                           f"Catalogue of the supported theatres: {CATALOGUE_STATE.get(str(cat.get('state')), 'unknown')}"
                           f" ({cat.get('read') or 0} of {cat.get('wanted') or 0} read) · last complete {_when(cat.get('complete_at'))}. "
                           "Runs at 12 AM, 6 AM, 12 PM and 6 PM. It is not a list of every film in the city.")
-            if not status.raw.get("alarm"):
-                C.status_line("wait", "No outside alarm is set up. If the engine stops altogether, nobody is told.")
         try:
             waiting = state_store.load_open_mail()
         except Exception as exc:  # noqa: BLE001 - an extra line, never a broken page

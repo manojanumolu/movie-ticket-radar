@@ -89,7 +89,7 @@ test('the window needs no listed show: the chosen times are enough; and it can b
   assert.ok(count({ times: ['1200'], high_window_min: 60 }) < 80);
 });
 test('no monitor, no ticket request; and a run that checks nothing is not shown as a check', () => {
-  const w = made(); w.start().run(120); assert.equal(w.asked.length, 0); assert.equal(w.status().last_ok_check_at, null); assert.equal(w.status().why, 'nothing to watch'); assert.ok(w.pings.every(p => p.path === ''));
+  const w = made(); w.start().run(120); assert.equal(w.asked.length, 0); assert.equal(w.status().last_ok_check_at, null); assert.equal(w.status().why, 'nothing to watch'); assert.equal(w.status().healthy, true); assert.equal(w.status().unhealthy_since, null);
 });
 test('a wake checks a new monitor at once; without it the next minute does', () => {
   const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.start().run(1); w.now += 5000; w.save(A); const t = w.now; const r = w.wake(A);
@@ -119,7 +119,7 @@ test('a refusal stops everything, for good, and says so', () => {
   const w = made(); let c = 200; const ok = from([show('1920', [cat(3, 'GOLD', 3)])]); w.source = q => (c === 200 ? ok(q) : { c, b: '' }); w.save(A, { interval_minutes: 1 }).start().run(5); c = 403; w.run(2); const n = w.asked.length; c = 200;
   w.run(26 * 60); w.wake(A); w.call('startEngine'); w.cache = {}; delete w.props.gate; delete w.props['gate#']; w.call('stopEngine'); w.call('startEngine'); delete w.props.plan; w.run(60);
   assert.equal(w.asked.length, n, 'not one more request'); assert.equal(w.status().source.state, 'refused'); assert.equal(w.state(A).held, 'refused'); assert.equal(w.state(A).targets['ALUC::Any format'].availability, 'AVAILABLE');
-  assert.ok(subjects(w).includes('TicketRadar: BookMyShow refused: monitoring has stopped')); assert.ok(w.pings.some(p => p.path === '/fail'));
+  assert.ok(subjects(w).includes('TicketRadar: BookMyShow refused: monitoring has stopped')); assert.equal(w.status().healthy, false); assert.equal(w.status().source.told, true);
   w.now += 1000; w.call('authoriseCinemaAccess'); w.run(5); assert.equal(w.asked.length, n, 'a decision alone is not enough'); w.allow(); assert.equal(w.asked.length, n + 1); w.run(2); assert.equal(w.asked.length > n + 1, true, 'after the owner\'s decision and an answer'); assert.equal(w.status().source.state, 'ok');
   c = 403; w.run(3); const m = w.asked.length; w.run(60); assert.equal(w.asked.length, m, 'a later refusal is not covered');
 });
@@ -159,31 +159,31 @@ test('an address that times out inside a batch costs the others one turn at most
 });
 test('unreadable answers keep what was known, back off, and warn the owner once', () => {
   const w = made(); let bad = false; w.source = q => (bad ? { c: 200, b: '{"Shows":[]}' } : from([show('1920', [cat(3, 'GOLD', 3)])])(q)); w.save(A, { interval_minutes: 1 }).start().run(3); bad = true; const n = w.asked.length; w.run(300); assert.ok(w.asked.length - n < 16);
-  assert.equal(w.state(A).targets['ALUC::Any format'].availability, 'AVAILABLE'); assert.equal(w.status().groups['ALUC-ALCC-' + D].state, 'unreadable'); assert.equal(subjects(w).filter(s => /can no longer be read/.test(s)).length, 1); assert.ok(w.pings.some(p => p.path === '/fail'));
+  assert.equal(w.state(A).targets['ALUC::Any format'].availability, 'AVAILABLE'); assert.equal(w.status().groups['ALUC-ALCC-' + D].state, 'unreadable'); assert.equal(subjects(w).filter(s => /can no longer be read/.test(s)).length, 1); assert.equal(w.status().healthy, false); assert.match(w.status().why, /no valid answer since/);
 });
 
 // ── Firestore ─────────────────────────────────────────────────────────────
 test('Firestore away: alerts go out for a few minutes only, once, and are recorded later', () => {
   const w = made(); let c = 0; w.source = from(() => [show('1920', [cat(3, 'GOLD', c)])]); w.save(A, { interval_minutes: 1 }).start().run(5); w.fsDown = true; c = 3; w.run(4); assert.equal(w.mails.length, 1);
-  w.run(10); const n = w.asked.length; w.run(120); assert.equal(w.asked.length, n, 'nothing asked on old settings'); assert.equal(w.mails.length, 1); assert.ok(w.pings.some(p => p.path === '/fail'));
+  w.run(10); const n = w.asked.length; w.run(120); assert.equal(w.asked.length, n, 'nothing asked on old settings'); assert.equal(w.mails.length, 1); assert.ok(w.now - Date.parse(w.status().heartbeat_at) > 100 * 6e4, 'no heartbeat reaches Firestore: the watchdog hears silence');
   w.fsDown = false; w.run(15); assert.equal(w.mails.length, 1, 'not sent twice'); const o = w.db.list('engine_outbox'); assert.equal(o.length, 1); assert.equal(o[0].status, 'accepted'); assert.equal(w.db.list('engine_events').length, 1); assert.equal(w.state(A).targets['ALUC::Any format'].availability, 'AVAILABLE');
 });
 test('Firestore away without the working copies: no memory, no alert', () => {
   const w = made(); let c = 0; w.source = from(() => [show('1920', [cat(3, 'GOLD', c)])]); w.save(A, { interval_minutes: 1 }).start().run(5); w.fsDown = 'throw'; w.cache = {}; c = 3; w.run(5); assert.equal(w.mails.length, 0); w.fsDown = false; w.run(3); assert.equal(w.mails.length, 1);
 });
 test('a key Google refuses is told to the owner; nothing is asked', () => {
-  const w = made(); w.keyRefused = true; w.save(A).start().run(30); assert.equal(w.asked.length, 0); assert.ok(subjects(w).some(s => /cannot read its settings/.test(s))); assert.ok(w.pings.length > 0 && w.pings.every(p => p.path === '/fail'), 'the alarm never hears "ok" from a run that failed');
+  const w = made(); w.keyRefused = true; w.save(A).start().run(30); assert.equal(w.asked.length, 0); assert.ok(subjects(w).some(s => /cannot read its settings/.test(s))); assert.equal(w.status(), null, 'nothing says it is well');
 });
 test('one failed minute is no alarm; a catalogue that cannot be saved holds up nothing', () => {
-  const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 0)])]); w.save(A, { interval_minutes: 1 }).start().run(20); w.fsDown = true; w.run(3); w.fsDown = false; w.run(20); assert.ok(w.pings.every(p => p.path === ''));
-  const v = new World(); v.source = from([show('1920', [cat(3, 'GOLD', 3)])]); const h = v.db.handle.bind(v.db); v.db.handle = (u, o) => (u.endsWith(':commit') && o.payload.includes('/engine_catalogue/') ? { c: 500, b: '{}' } : h(u, o)); v.save(A).start().run(30); assert.equal(v.mails.length, 1); assert.equal(v.status().mode, 'ok'); assert.ok(v.pings.every(p => p.path === ''));
+  const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 0)])]); w.save(A, { interval_minutes: 1 }).start().run(20); w.fsDown = true; w.run(3); w.fsDown = false; w.run(20); assert.equal(w.status().healthy, true);
+  const v = new World(); v.source = from([show('1920', [cat(3, 'GOLD', 3)])]); const h = v.db.handle.bind(v.db); v.db.handle = (u, o) => (u.endsWith(':commit') && o.payload.includes('/engine_catalogue/') ? { c: 500, b: '{}' } : h(u, o)); v.save(A).start().run(30); assert.equal(v.mails.length, 1); assert.equal(v.status().mode, 'ok'); assert.equal(v.status().healthy, true);
 });
 test('a bug that hits one monitor holds back no other, and is told as a failure', () => {
-  const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 0)])]); w.save(A).save(B).start().run(5); const n = w.pings.length;
+  const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 0)])]); w.save(A).save(B).start().run(5);
   const digest = w.ctx.Utilities.computeDigest; w.ctx.Utilities.computeDigest = (x, s, c) => { if (s.includes(A)) throw new Error('x'); return digest(x, s, c); };
   w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.run(40);
-  assert.equal(alerts(w).length, 1, 'the other one is mailed'); assert.ok(w.pings.slice(n).some(p => p.path === '/fail'));
-  w.ctx.Utilities.computeDigest = digest; w.run(20); assert.equal(alerts(w).length, 2, 'found again once the bug is gone'); assert.equal(w.pings[w.pings.length - 1].path, '');
+  assert.equal(alerts(w).length, 1, 'the other one is mailed'); assert.equal(w.status().healthy, false); assert.equal(w.status().failing, 'x'); assert.ok(w.now - Date.parse(w.status().unhealthy_since) > 30 * 6e4, 'since the first failure, across the idle minutes between');
+  w.ctx.Utilities.computeDigest = digest; w.run(20); assert.equal(alerts(w).length, 2, 'found again once the bug is gone'); assert.deepEqual([w.status().healthy, w.status().failing, w.status().unhealthy_since], [true, '', null]);
 });
 test('working copies that vanish are read again, without a second mail', () => {
   const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A, { interval_minutes: 1 }).start().run(60, () => { w.cache = {}; }); assert.equal(w.mails.length, 1);
@@ -268,7 +268,7 @@ test('a second copy of the engine stands by, and takes over when the first is go
 });
 test('a lost trigger is put back; a deliberate stop is left alone', () => {
   const w = made(); w.source = from([]); w.save(A).start().run(5); w.triggers = w.triggers.filter(t => t.getHandlerFunction() !== 'tick'); w.call('guard'); assert.equal(w.triggers.length, 2); w.triggers = w.triggers.filter(t => t.getHandlerFunction() !== 'guard'); w.run(65); assert.equal(w.triggers.length, 2);
-  w.triggers = []; const pings = w.pings.length; w.run(60); assert.equal(w.pings.length, pings, 'with both gone nothing runs: the outside alarm hears silence'); w.wake(A); assert.equal(w.triggers.length, 2, 'the website\'s call puts them back');
+  w.triggers = []; const beat = w.status().heartbeat_at; w.run(60); assert.equal(w.status().heartbeat_at, beat, 'with both gone nothing runs: the watchdog hears silence'); w.wake(A); assert.equal(w.triggers.length, 2, 'the website\'s call puts them back');
   w.call('stopEngine'); w.call('guard'); assert.equal(w.wake(A).why, 'stopped'); assert.equal(w.triggers.length, 0); w.call('tick'); assert.equal(w.asked.length > 0, true);
 });
 test('starting twice makes no second pair of triggers', () => { const w = made(); w.start(); w.start(); assert.deepEqual(w.triggers.map(t => [t.getHandlerFunction(), t.every]), [['tick', 1], ['guard', 360]]); });
@@ -321,7 +321,7 @@ test('the set-up check never creates, changes or deletes a document, whatever is
     'an empty project': () => {}, 'documents everywhere, one of them under the name an earlier check removed': full,
     'after a stop': w => { w.source = from([]); w.save(A).start().run(5); w.call('stopEngine'); full(w); },
     'started, allowed and proven': w => { w.source = from([]); w.save(A).start().run(30); w.db.set('engine_runtime/setup-check', { keep: 'me' }); },
-    'a wrong setting': w => { full(w); w.props.CONFIG = '{'; w.props.WAKE_SECRET = 'short'; delete w.props.HEALTHCHECK_URL; },
+    'a wrong setting': w => { full(w); w.props.CONFIG = '{'; w.props.WAKE_SECRET = 'short'; },
     'accounts that cannot be looked up': w => { full(w); w.idDown = true; }, 'no mail': w => { full(w); w.mailFails = () => true; },
   };
   for (const [name, prepare] of Object.entries(states)) {
@@ -333,7 +333,7 @@ test('the set-up check never creates, changes or deletes a document, whatever is
 });
 test('the set-up check says what is ready, what is not, and what it does not check', () => {
   const w = new World(); const out = [...w.call('checkSetup')]; assert.ok(!out.some(l => l.startsWith('FIX'))); for (const said of [/^OK .*Firestore can be read/, /^NOTE .*right to save records is not checked here/, /^NOTE .*stopped/, /^NOTE .*not allowed yet/, /^NOTE .*catalogue is off/]) assert.ok(out.some(l => said.test(l)), String(said));
-  assert.deepEqual(w.pings.map(p => p.path), ['/log']); w.run(60); assert.equal(w.asked.length, 0);
+  w.run(60); assert.equal(w.asked.length, 0);
   w.db.handle = () => ({ c: 403, b: '{"error":{"status":"PERMISSION_DENIED"}}' }); assert.ok([...w.call('checkSetup')].some(l => /^FIX .*Cloud Datastore User/.test(l)));
 });
 test('a store opened for reading sends no write of any kind', () => {
@@ -359,4 +359,24 @@ test('beside the older website and worker it touches none of their records, what
 test('an ordinary account is not asked for every minute before a show either', () => {
   const count = admin => { const w = made(quiet, '2027-01-02T15:30:00+05:30'); w.owners['uid-owner'] = { email: 'owner@example.com', emailVerified: true, customAttributes: admin ? '{"admin":true}' : '{}' }; w.source = from([show('1920', [cat(3, 'GOLD', 0)])]); w.save(A, { interval_minutes: 10 }).start().run(60); return w.asked.length; };
   assert.equal(count(false), 6); assert.equal(count(true), 60);
+});
+
+// ── What the watchdog on GitHub reads ─────────────────────────────────────
+test('two properties are enough, and the engine talks to Google and BookMyShow only', () => {
+  const w = new World(); delete w.props.ALERT_EMAIL; assert.deepEqual(Object.keys(w.props).sort(), ['FIREBASE_KEY', 'WAKE_SECRET']); const hosts = new Set(), serve = w.serve.bind(w); w.serve = (u, o) => { hosts.add(new URL(u).hostname); return serve(u, o); };
+  assert.ok(![...w.call('checkSetup')].some(l => l.startsWith('FIX'))); w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A).allow(); w.call('startCatalogue'); w.run(120);
+  assert.deepEqual([...hosts].sort(), ['cinemas.bookmyshow.com', 'firestore.googleapis.com', 'identitytoolkit.googleapis.com', 'oauth2.googleapis.com']); assert.equal(alerts(w).length, 2, 'the test email and the alert');
+});
+test('the set-up check finds out whether a time limit of our own is known, without Firestore or a sign-in', () => {
+  const w = new World(); const fetch = w.ctx.UrlFetchApp.fetch; w.ctx.UrlFetchApp.fetch = (u, o) => { if (o && 'timeoutSeconds' in o) throw new Error('Attribute provided with invalid value: timeoutSeconds'); return fetch(u, o); };
+  assert.ok(![...w.call('checkSetup')].some(l => l.startsWith('FIX'))); assert.equal(w.props.NO_TIMEOUT_OPTION, '1'); w.ctx.UrlFetchApp.fetch = fetch; w.call('checkSetup'); assert.equal(w.props.NO_TIMEOUT_OPTION, undefined);
+});
+test('a heartbeat at least every three minutes, with the last valid check; a run that fails reports too', () => {
+  const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 0)])]); w.save(A).start(); let worst = 0; w.run(180, () => { worst = Math.max(worst, w.now - Date.parse(w.status().heartbeat_at)); }); assert.ok(worst <= 3 * 6e4, worst / 6e4 + ' min'); assert.ok(w.now - Date.parse(w.status().last_ok_check_at) < 7 * 6e4);
+  const good = w.status().last_ok_check_at; w.ctx.LockService.getUserLock = null; const plan = w.fn('planChecks'); w.ctx.planChecks = () => { throw new Error('broken'); }; w.run(30);
+  const s = w.status(); assert.deepEqual([s.mode, s.healthy, s.failing, s.last_ok_check_at], ['error', false, 'broken', good]); assert.ok(w.now - Date.parse(s.heartbeat_at) < 3 * 6e4); w.ctx.planChecks = plan; w.run(10); assert.equal(w.status().healthy, true);
+});
+test('the silence of a stop is not counted after a start; a stop Firestore did not hear of is said', () => {
+  const w = made(); w.source = from([]); w.save(A).start().run(20); w.call('stopEngine'); assert.equal(w.status().mode, 'stopped'); w.now += 2 * 864e5; w.source = () => ({ c: 500, b: '' }); w.call('startEngine'); w.run(3); assert.ok(w.now - Date.parse(w.status().watching_since) < 5 * 6e4);
+  w.fsDown = true; w.call('stopEngine'); assert.ok(w.logs.some(l => /^FIX .*not told of the stop/.test(l))); const v = new World(); v.call('stopEngine'); assert.ok(!v.logs.some(l => /FIX/.test(l)), 'nothing to tell where it never ran');
 });

@@ -39,7 +39,7 @@ function loadEngine(opts, now) {
     opts: opts, now: now, all: all, cfg: cfg, db: null, mode: 'ok', error: '', checked: 0, valid: 0, sourceFetches: 0,
     gate: Object.assign(freshGate(), unpack(all, 'gate')), usage: unpack(all, 'usage') || [], plan: unpack(all, 'plan'),
     groups: unpack(all, 'groups') || {}, tally: unpack(all, 'tally') || {}, journal: unpack(all, 'journal') || {},
-    meta: Object.assign({ leaseUntil: 0, statusAt: 0, pingAt: 0, sweepAt: 0, guardAt: 0, crashed: 0, cost: {}, warn: {}, cat: {}, venues: {}, mailAt: 0, offlineSince: 0, lastOk: 0, lastCheck: 0 }, unpack(all, 'meta')),
+    meta: Object.assign({ leaseUntil: 0, statusAt: 0, sweepAt: 0, guardAt: 0, crashed: 0, cost: {}, warn: {}, cat: {}, venues: {}, mailAt: 0, offlineSince: 0, lastOk: 0, lastCheck: 0 }, unpack(all, 'meta')),
     allowedUntil: Math.min(parseTime(all.ACCESS_ALLOWED_AT), now), unproven: !isProven(all), memory: {}, live: {}, quota: null, changed: false,
   };
   const before = Number(all.run) || 0;
@@ -63,7 +63,7 @@ function work(E) {
     if (E.now - E.meta.statusAt < 10 * MIN) { E.quiet = true; return; }
   }
   E.db = openStore(E.all);
-  if (brake) { reportStatus(E); return; }
+  if (brake) return;
   refreshPlan(E);
   const sinceVerified = E.plan ? E.now - E.plan.verifiedAt : Infinity;
   if (E.offline && sinceVerified > E.cfg.unverifiedGraceMin * MIN) {
@@ -81,7 +81,6 @@ function work(E) {
     // The catalogue never stands in the way of a check, a mail or the status.
     try { catalogueStep(E); } catch (e) { log('the catalogue goes on later (' + (e && e.message) + ')'); }
   }
-  if (!E.offline) reportStatus(E);
 }
 
 function elapsed(E) { return (Date.now() - E.now) / 1000; }
@@ -205,6 +204,7 @@ function planChecks(E) {
   const due = [];
   Object.keys(groups).forEach(id => {
     const g = groups[id], rec = E.groups[id] || (E.groups[id] = { t: 0, ok: 0, f: 0, u: 0 });
+    rec.b = rec.b || E.now;
     g.every = effectiveInterval(g, E.quota.step, E.cfg);
     g.want = wantedInterval(g, E.cfg);
     g.forced = g.mons.some(m => wanted[m]);

@@ -13,6 +13,14 @@ function checkSetup() {
   const all = props().getProperties(), out = ['TicketRadar engine ' + ENGINE_VERSION];
   const line = (ok, what) => { out.push((ok ? 'OK    ' : 'FIX   ') + what); return ok; };
   CONTEXT.cfg = mergeConfig(all.CONFIG);
+  // Does this account's Apps Script know a time limit of our own for a
+  // request? Any answer at all says so; nothing is signed in or sent.
+  const reach = o => UrlFetchApp.fetch('https://oauth2.googleapis.com/token', Object.assign({ muteHttpExceptions: true }, o)).getResponseCode();
+  try { reach({ timeoutSeconds: CONTEXT.cfg.fetchTimeoutSec }); CONTEXT.noTimeout = false; props().deleteProperty('NO_TIMEOUT_OPTION'); line(true, 'Google can be reached'); }
+  catch (e) {
+    try { reach({}); CONTEXT.noTimeout = true; props().setProperty('NO_TIMEOUT_OPTION', '1'); line(true, 'Google can be reached (without a time limit of our own)'); }
+    catch (e2) { line(false, 'Google cannot be reached: ' + e2.message); }
+  }
   try {
     const db = openStore(all, true);
     db.getMany([[C.runtime, 'lease']]);
@@ -21,16 +29,6 @@ function checkSetup() {
     catch (e) { line(false, 'Firebase accounts cannot be looked up: give the service account the role "Firebase Authentication Viewer" (' + e.message + ')'); }
   } catch (e) { line(false, 'Firestore: ' + e.message + (e.status === 403 ? '; give the service account the role "Cloud Datastore User"' : '')); }
   line(text(all.WAKE_SECRET).length >= 32, 'WAKE_SECRET has at least 32 characters');
-  const hc = /^https:\/\/hc-ping\.com\/[0-9a-f-]{36}$/.test(text(all.HEALTHCHECK_URL));
-  line(hc, 'HEALTHCHECK_URL is a healthchecks.io ping address');
-  if (hc) {
-    const probe = o => UrlFetchApp.fetch(all.HEALTHCHECK_URL + '/log', Object.assign({ method: 'post', payload: 'set-up check', muteHttpExceptions: true }, o)).getResponseCode();
-    try { line(probe({ timeoutSeconds: CONTEXT.cfg.fetchTimeoutSec }) === 200, 'the alarm answers'); props().deleteProperty('NO_TIMEOUT_OPTION'); }
-    catch (e) {
-      try { line(probe({}) === 200, 'the alarm answers (without a time limit of our own)'); props().setProperty('NO_TIMEOUT_OPTION', '1'); }
-      catch (e2) { line(false, 'the alarm does not answer: ' + e2.message); }
-    }
-  }
   const to = ownerAddress(all);
   if (line(!!to, 'an address for warnings')) {
     try { sendMail(to, { subject: 'TicketRadar engine — test email', text: 'The engine can send email. This is a test, not a ticket alert.', html: '<p>The engine can send email. This is a test, not a ticket alert.</p>' }); line(true, 'a test email was accepted for delivery: look in the inbox'); }
@@ -53,7 +51,8 @@ function describe(all) {
 
 /** Starts the engine: two triggers for everything, once. */
 function startEngine() {
-  props().setProperties({ desired: 'RUNNING' });
+  const now = istIso(Date.now()), again = props().getProperty('desired') === 'RUNNING';
+  props().setProperties(again ? { desired: 'RUNNING' } : { desired: 'RUNNING', STARTED_AT: now });
   repairTriggers();
   log(['Triggers: ' + triggerNames().join(', ')].concat(describe(props().getProperties())).join('\n'));
 }
@@ -67,8 +66,12 @@ function stopEngine() {
   const lock = LockService.getScriptLock(), over = lock.tryLock(30000);
   if (over) lock.releaseLock();
   drop();
-  // For the website, if it has heard from the engine before.
-  try { openStore(props().getProperties()).commit([{ c: C.status, id: 'main', exists: true, mask: ['mode'], fields: { mode: 'stopped' } }]); } catch (e) { /* it shows "offline" in ten minutes */ }
+  // For the website and the watchdog, if they have heard from the engine
+  // before: a stop on purpose is no outage.
+  let told = true;
+  try { openStore(props().getProperties()).commit([{ c: C.status, id: 'main', exists: true, mask: ['mode'], fields: { mode: 'stopped' } }]); }
+  catch (e) { told = e instanceof FsError && e.reason === 'NOT_FOUND'; }
+  if (!told) log('FIX   Firestore was not told of the stop. Run stopEngine once more, or the watchdog will report an outage.');
   log(over ? 'The engine is stopped.' : 'The engine is stopped; its last run is still ending. Wait a minute before you go on.');
 }
 

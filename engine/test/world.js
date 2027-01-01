@@ -7,7 +7,6 @@ const CODE = new vm.Script(fs.readFileSync(process.env.ENGINE_CODE || path.join(
 const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
 const KEY = JSON.stringify({ project_id: 'demo-radar', client_email: 'engine@demo-radar.iam.gserviceaccount.com', private_key_id: 'k1', private_key: privateKey });
 const SECRET = 'a-test-secret-of-more-than-32-characters';
-const HC = 'https://hc-ping.com/00000000-0000-4000-8000-000000000000';
 class Killed extends Error {}
 
 const clone = v => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
@@ -83,8 +82,8 @@ class FakeFirestore {
 
 class World {
   constructor(start = '2026-12-31T06:00:00+05:30', o = {}) {
-    this.now = Date.parse(start); this.props = { FIREBASE_KEY: KEY, WAKE_SECRET: SECRET, HEALTHCHECK_URL: HC, ALERT_EMAIL: 'owner@example.com', ...(o.props || {}) };
-    this.seed = o.seed; this.dead = ''; this.cache = {}; this.triggers = []; this.mails = []; this.pings = []; this.asked = []; this.logs = []; this.locked = false; this.quota = 100; this.mailDay = 0;
+    this.now = Date.parse(start); this.props = { FIREBASE_KEY: KEY, WAKE_SECRET: SECRET, ALERT_EMAIL: 'owner@example.com', ...(o.props || {}) };
+    this.seed = o.seed; this.dead = ''; this.cache = {}; this.triggers = []; this.mails = []; this.asked = []; this.logs = []; this.locked = false; this.quota = 100; this.mailDay = 0;
     this.latency = o.latency ?? 150; this.sourceLatency = o.sourceLatency ?? 400; this.ops = 0; this.killAt = null; this.step = 0; this.owners = { 'uid-owner': { email: 'owner@example.com', emailVerified: true, customAttributes: '{"admin":true}' } };
     this.source = () => ({ c: 200, b: JSON.stringify({ ShowDetails: [] }) });
     this.mailFails = null; this.fsDown = false; this.idDown = false; this.failFetchAll = false;
@@ -149,7 +148,6 @@ class World {
     if (url.startsWith('https://firestore.googleapis.com/') ) return this.fsDown ? fast(this.fsDown === 'throw' ? { throws: 'Address unavailable' } : { c: 503, b: '{"error":{"status":"UNAVAILABLE"}}' }) : fast(this.db.handle(url, o));
     if (url === 'https://oauth2.googleapis.com/token') return fast(this.keyRefused ? { c: 400, b: '{"error":"invalid_grant"}' } : { c: 200, b: '{"access_token":"t"}' });
     if (url.startsWith('https://identitytoolkit.googleapis.com/')) return this.idDown ? fast({ c: 503, b: '' }) : fast({ c: 200, b: JSON.stringify({ users: JSON.parse(o.payload).localId.filter(u => this.owners[u]).map(u => ({ localId: u, ...this.owners[u] })) }) });
-    if (url.startsWith('https://hc-ping.com/')) { this.pings.push({ at: this.now, path: url.slice(HC.length), note: o.payload }); return fast({ c: 200, b: 'OK' }); }
     const m = /^https:\/\/cinemas\.bookmyshow\.com\/api\/getShowtimesByVenue\?venueCode=(\w+)&companyCode=(\w+)&dateCode=(\d{8})$/.exec(url);
     if (!m) throw new Error('an address nobody expected: ' + url);
     const q = { venue: m[1], company: m[2], date: m[3], at: this.now };
@@ -205,4 +203,4 @@ const show = (time, cats, x = {}) => ({ SessionId: '1' + time, ShowTimeCode: tim
 function answer(date, films) {
   return JSON.stringify({ ShowDetails: [{ Date: date, Event: films.map(f => ({ EventTitle: f.title || 'Test Film', ChildEvents: [{ EventName: (f.title || 'Test Film') + ' (' + (f.language || 'English') + ')', EventDimension: f.dimension || '2D', EventCode: f.code || 'ET00000001', ShowTimes: f.shows.map(s => ({ ShowDateCode: date, ShowDateTime: date + s.ShowTimeCode, ...s })) }] })) }] });
 }
-module.exports = { World, monitor, cat, show, answer, iso, HC, SECRET, Killed };
+module.exports = { World, monitor, cat, show, answer, iso, SECRET, Killed };

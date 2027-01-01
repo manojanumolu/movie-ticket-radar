@@ -35,8 +35,6 @@ const DEFAULTS = {
   // Storage.
   planMaxAgeMin: 15, unverifiedGraceMin: 10, identityHours: 6, identityGraceHours: 24,
   statusEverySec: 120, stateEveryMin: 10, leaseMin: 12, outboxSweepMin: 10, keepDays: 45,
-  // Independent alarm.
-  pingEveryMin: 5,
   // Catalogue.
   catalogueSlots: [0, 6, 12, 18], catalogueDays: 5, cataloguePerTick: 2, catalogueGiveUpMin: 180,
 };

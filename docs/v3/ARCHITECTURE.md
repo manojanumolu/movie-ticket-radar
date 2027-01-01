@@ -2,8 +2,11 @@
 
 ```
 Browser -- Streamlit -- Firestore -- Apps Script engine -- cinemas.bookmyshow.com
-               |                        |        |
-               +---- signed "wake" -----+     MailApp      healthchecks.io
+               |              |         |        |
+               |              |         |     MailApp
+               +-- signed "wake" -------+
+                              |
+                       GitHub watchdog (reads only) -- Gmail
 ```
 
 The website saves; the engine finds what is saved, checks, records and mails.
@@ -24,7 +27,8 @@ They meet only in Firestore. The signed call merely saves up to a minute.
    transaction with the event and its outbox record. The same transaction reads
    the monitor: a pause made meanwhile wins.
 7. Mail: claimed, sent, marked. Each step is in Firestore before the next.
-8. What is left goes to the catalogue, the status and the alarm.
+8. What is left goes to the catalogue. Last, and also after a failed run, the
+   engine writes how it is.
 
 ## Documents
 
@@ -35,7 +39,7 @@ They meet only in Firestore. The signed call merely saves up to a minute.
 | `monitor_state` | engine | as before, plus `engine` and its memory |
 | `history` | both | as before |
 | `engine_events`, `engine_outbox` | engine | what was found, and its mail |
-| `engine_status/main` | engine | heartbeat, last valid answer, theatre-dates, quota |
+| `engine_status/main` | engine | heartbeat, last valid answer, failures and since when, theatre-dates, quota. The watchdog reads it |
 | `engine_catalogue` | engine | what the supported theatres show |
 | `engine_venues` | administrator | theatres added |
 | `engine_runtime` | engine | lease and recorded refusal; closed to everybody |

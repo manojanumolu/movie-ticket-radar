@@ -377,5 +377,5 @@ function warn(E, kind, subject, body) {
   const to = ownerAddress(E.all);
   if (!to || mailLeft() < 1) return;
   const html = '<div style="font-family:' + FONT + ';background:' + INK.ink + ';padding:24px;"><div style="max-width:560px;margin:0 auto;background:' + INK.surface + ';border:1px solid ' + INK.line + ';border-radius:16px;padding:26px;color:' + INK.text + ';"><b>Ticket<span style="color:' + INK.accent + ';">Radar</span></b><h2 style="font-size:20px;">' + esc(subject) + '</h2><p style="font-size:14px;line-height:1.6;color:' + INK.text2 + ';">' + esc(body).replace(/\n/g, '<br>') + '</p></div></div>';
-  try { sendMail(to, { subject: 'TicketRadar: ' + subject, html: html, text: body }); E.meta.warn[kind] = E.now; } catch (e) { log('a warning could not be sent (' + e.message + ')'); }
+  try { sendMail(to, { subject: 'TicketRadar: ' + subject, html: html, text: body }); E.meta.warn[kind] = Date.now(); } catch (e) { log('a warning could not be sent (' + e.message + ')'); }
 }

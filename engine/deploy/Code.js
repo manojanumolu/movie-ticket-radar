@@ -49,6 +49,14 @@ function checkSetup() {
   const all = props().getProperties(), out = ['TicketRadar engine ' + ENGINE_VERSION];
   const line = (ok, what) => { out.push((ok ? 'OK    ' : 'FIX   ') + what); return ok; };
   CONTEXT.cfg = mergeConfig(all.CONFIG);
+  // Does this account's Apps Script know a time limit of our own for a
+  // request? Any answer at all says so; nothing is signed in or sent.
+  const reach = o => UrlFetchApp.fetch('https://oauth2.googleapis.com/token', Object.assign({ muteHttpExceptions: true }, o)).getResponseCode();
+  try { reach({ timeoutSeconds: CONTEXT.cfg.fetchTimeoutSec }); CONTEXT.noTimeout = false; props().deleteProperty('NO_TIMEOUT_OPTION'); line(true, 'Google can be reached'); }
+  catch (e) {
+    try { reach({}); CONTEXT.noTimeout = true; props().setProperty('NO_TIMEOUT_OPTION', '1'); line(true, 'Google can be reached (without a time limit of our own)'); }
+    catch (e2) { line(false, 'Google cannot be reached: ' + e2.message); }
+  }
   try {
     const db = openStore(all, true);
     db.getMany([[C.runtime, 'lease']]);
@@ -57,16 +65,6 @@ function checkSetup() {
     catch (e) { line(false, 'Firebase accounts cannot be looked up: give the service account the role "Firebase Authentication Viewer" (' + e.message + ')'); }
   } catch (e) { line(false, 'Firestore: ' + e.message + (e.status === 403 ? '; give the service account the role "Cloud Datastore User"' : '')); }
   line(text(all.WAKE_SECRET).length >= 32, 'WAKE_SECRET has at least 32 characters');
-  const hc = /^https:\/\/hc-ping\.com\/[0-9a-f-]{36}$/.test(text(all.HEALTHCHECK_URL));
-  line(hc, 'HEALTHCHECK_URL is a healthchecks.io ping address');
-  if (hc) {
-    const probe = o => UrlFetchApp.fetch(all.HEALTHCHECK_URL + '/log', Object.assign({ method: 'post', payload: 'set-up check', muteHttpExceptions: true }, o)).getResponseCode();
-    try { line(probe({ timeoutSeconds: CONTEXT.cfg.fetchTimeoutSec }) === 200, 'the alarm answers'); props().deleteProperty('NO_TIMEOUT_OPTION'); }
-    catch (e) {
-      try { line(probe({}) === 200, 'the alarm answers (without a time limit of our own)'); props().setProperty('NO_TIMEOUT_OPTION', '1'); }
-      catch (e2) { line(false, 'the alarm does not answer: ' + e2.message); }
-    }
-  }
   const to = ownerAddress(all);
   if (line(!!to, 'an address for warnings')) {
     try { sendMail(to, { subject: 'TicketRadar engine — test email', text: 'The engine can send email. This is a test, not a ticket alert.', html: '<p>The engine can send email. This is a test, not a ticket alert.</p>' }); line(true, 'a test email was accepted for delivery: look in the inbox'); }
@@ -89,7 +87,8 @@ function describe(all) {
 
 /** Starts the engine: two triggers for everything, once. */
 function startEngine() {
-  props().setProperties({ desired: 'RUNNING' });
+  const now = istIso(Date.now()), again = props().getProperty('desired') === 'RUNNING';
+  props().setProperties(again ? { desired: 'RUNNING' } : { desired: 'RUNNING', STARTED_AT: now });
   repairTriggers();
   log(['Triggers: ' + triggerNames().join(', ')].concat(describe(props().getProperties())).join('\n'));
 }
@@ -103,8 +102,12 @@ function stopEngine() {
   const lock = LockService.getScriptLock(), over = lock.tryLock(30000);
   if (over) lock.releaseLock();
   drop();
-  // For the website, if it has heard from the engine before.
-  try { openStore(props().getProperties()).commit([{ c: C.status, id: 'main', exists: true, mask: ['mode'], fields: { mode: 'stopped' } }]); } catch (e) { /* it shows "offline" in ten minutes */ }
+  // For the website and the watchdog, if they have heard from the engine
+  // before: a stop on purpose is no outage.
+  let told = true;
+  try { openStore(props().getProperties()).commit([{ c: C.status, id: 'main', exists: true, mask: ['mode'], fields: { mode: 'stopped' } }]); }
+  catch (e) { told = e instanceof FsError && e.reason === 'NOT_FOUND'; }
+  if (!told) log('FIX   Firestore was not told of the stop. Run stopEngine once more, or the watchdog will report an outage.');
   log(over ? 'The engine is stopped.' : 'The engine is stopped; its last run is still ending. Wait a minute before you go on.');
 }
 
@@ -211,8 +214,6 @@ const DEFAULTS = {
   // Storage.
   planMaxAgeMin: 15, unverifiedGraceMin: 10, identityHours: 6, identityGraceHours: 24,
   statusEverySec: 120, stateEveryMin: 10, leaseMin: 12, outboxSweepMin: 10, keepDays: 45,
-  // Independent alarm.
-  pingEveryMin: 5,
   // Catalogue.
   catalogueSlots: [0, 6, 12, 18], catalogueDays: 5, cataloguePerTick: 2, catalogueGiveUpMin: 180,
 };
@@ -721,7 +722,7 @@ function used(usage, what, now) {
 
 /** What a run costs, before anything is measured: seconds of a run that asks
  *  nothing, what a run that asks adds, what each venue-day adds to that, and
- *  the engine's own requests an hour (settings, records, alarm). */
+ *  the engine's own requests an hour (settings, records). */
 const COST = { idleSec: 0.9, checkSec: 1.1, perCheckSec: 0.05, idleFetches: 110, fetchesPerCheck: 1 };
 
 /** Slowly from what is measured, so that one slow run changes little and a
@@ -1410,7 +1411,7 @@ function loadEngine(opts, now) {
     opts: opts, now: now, all: all, cfg: cfg, db: null, mode: 'ok', error: '', checked: 0, valid: 0, sourceFetches: 0,
     gate: Object.assign(freshGate(), unpack(all, 'gate')), usage: unpack(all, 'usage') || [], plan: unpack(all, 'plan'),
     groups: unpack(all, 'groups') || {}, tally: unpack(all, 'tally') || {}, journal: unpack(all, 'journal') || {},
-    meta: Object.assign({ leaseUntil: 0, statusAt: 0, pingAt: 0, sweepAt: 0, guardAt: 0, crashed: 0, cost: {}, warn: {}, cat: {}, venues: {}, mailAt: 0, offlineSince: 0, lastOk: 0, lastCheck: 0 }, unpack(all, 'meta')),
+    meta: Object.assign({ leaseUntil: 0, statusAt: 0, sweepAt: 0, guardAt: 0, crashed: 0, cost: {}, warn: {}, cat: {}, venues: {}, mailAt: 0, offlineSince: 0, lastOk: 0, lastCheck: 0 }, unpack(all, 'meta')),
     allowedUntil: Math.min(parseTime(all.ACCESS_ALLOWED_AT), now), unproven: !isProven(all), memory: {}, live: {}, quota: null, changed: false,
   };
   const before = Number(all.run) || 0;
@@ -1434,7 +1435,7 @@ function work(E) {
     if (E.now - E.meta.statusAt < 10 * MIN) { E.quiet = true; return; }
   }
   E.db = openStore(E.all);
-  if (brake) { reportStatus(E); return; }
+  if (brake) return;
   refreshPlan(E);
   const sinceVerified = E.plan ? E.now - E.plan.verifiedAt : Infinity;
   if (E.offline && sinceVerified > E.cfg.unverifiedGraceMin * MIN) {
@@ -1452,7 +1453,6 @@ function work(E) {
     // The catalogue never stands in the way of a check, a mail or the status.
     try { catalogueStep(E); } catch (e) { log('the catalogue goes on later (' + (e && e.message) + ')'); }
   }
-  if (!E.offline) reportStatus(E);
 }
 
 function elapsed(E) { return (Date.now() - E.now) / 1000; }
@@ -1576,6 +1576,7 @@ function planChecks(E) {
   const due = [];
   Object.keys(groups).forEach(id => {
     const g = groups[id], rec = E.groups[id] || (E.groups[id] = { t: 0, ok: 0, f: 0, u: 0 });
+    rec.b = rec.b || E.now;
     g.every = effectiveInterval(g, E.quota.step, E.cfg);
     g.want = wantedInterval(g, E.cfg);
     g.forced = g.mons.some(m => wanted[m]);
@@ -2088,7 +2089,7 @@ function warn(E, kind, subject, body) {
   const to = ownerAddress(E.all);
   if (!to || mailLeft() < 1) return;
   const html = '<div style="font-family:' + FONT + ';background:' + INK.ink + ';padding:24px;"><div style="max-width:560px;margin:0 auto;background:' + INK.surface + ';border:1px solid ' + INK.line + ';border-radius:16px;padding:26px;color:' + INK.text + ';"><b>Ticket<span style="color:' + INK.accent + ';">Radar</span></b><h2 style="font-size:20px;">' + esc(subject) + '</h2><p style="font-size:14px;line-height:1.6;color:' + INK.text2 + ';">' + esc(body).replace(/\n/g, '<br>') + '</p></div></div>';
-  try { sendMail(to, { subject: 'TicketRadar: ' + subject, html: html, text: body }); E.meta.warn[kind] = E.now; } catch (e) { log('a warning could not be sent (' + e.message + ')'); }
+  try { sendMail(to, { subject: 'TicketRadar: ' + subject, html: html, text: body }); E.meta.warn[kind] = Date.now(); } catch (e) { log('a warning could not be sent (' + e.message + ')'); }
 }
 
 // ═══ 42_catalogue.js ═══
@@ -2202,18 +2203,19 @@ function endCatalogue(E, cat) {
 // ═══ 43_status.js ═══
 /** How the engine is, told truthfully: a run that checked nothing is never
  *  shown as a check, and "alive" is kept apart from "answers are coming".
- *  @returns {{ok: boolean, why: string, now?: boolean}} now: not a passing slip */
+ *  The website shows it, and the watchdog on GitHub (monitor/engine_watch.py)
+ *  judges by it from outside. @returns {{ok: boolean, why: string}} */
 
 function engineHealth(E) {
   const active = E.plan ? E.plan.mons.length : 0;
   if (E.mode === 'offline') return { ok: false, why: 'Firestore cannot be read since ' + istIso(E.meta.offlineSince) };
-  if (E.mode === 'quota') return { ok: false, now: true, why: E.error };
+  if (E.mode === 'quota') return { ok: false, why: E.error };
   if (E.mode === 'standby') return { ok: true, why: 'standing by: another copy is at work' };
   // Until a run that checked something went well: the idle minutes between
   // two failing checks prove nothing.
   if (E.meta.failing) return { ok: false, why: 'runs fail: ' + E.meta.failing };
   if (!active) return { ok: true, why: 'nothing to watch' };
-  if (E.held) return { ok: false, now: !E.held.until, why: 'requests are held: ' + E.held.why };
+  if (E.held) return { ok: false, why: 'requests are held: ' + E.held.why };
   const pace = Object.keys(E.active || {}).reduce((m, k) => Math.min(m, E.active[k].every), 60);
   const waiting = !Object.keys(E.active || {}).length;
   if (waiting) return { ok: true, why: 'nothing due: every watched date is over or not begun' };
@@ -2232,14 +2234,15 @@ function quotaReport(E, extra) {
 }
 
 function reportStatus(E) {
-  const key = [E.mode, E.held ? E.held.state : '', E.plan ? E.plan.mons.length : 0, E.quota ? E.quota.step : 0, E.meta.cat.end].join();
+  // A stop that came during this run has the last word.
+  if (E.mode !== 'stopped') calledOff(E);
+  const key = [E.mode, !!E.meta.failing, E.held ? E.held.state : '', E.plan ? E.plan.mons.length : 0, E.quota ? E.quota.step : 0, E.meta.cat.end].join();
   if (key === E.meta.statusKey && !E.changed && E.now - E.meta.statusAt < E.cfg.statusEverySec * 1000 - 15000) return;
-  if (E.valid) E.meta.lastOk = E.now;
   const view = gateView(E.gate, E.allowedUntil, E.now, E.unproven), health = engineHealth(E), cat = E.meta.cat;
   const groups = {};
   Object.keys(E.active || {}).forEach(id => {
     const g = E.active[id], r = E.groups[id] || {};
-    groups[id] = { venue: g.venue, date: g.date, last_try: istIso(r.t), last_ok: istIso(r.ok), state: view.open ? (r.f ? r.s : r.ok ? 'ok' : 'waiting') : view.state, why: r.f ? text(r.w) : '',
+    groups[id] = { venue: g.venue, date: g.date, watched_since: istIso(r.b), last_try: istIso(r.t), last_ok: istIso(r.ok), state: view.open ? (r.f ? r.s : r.ok ? 'ok' : 'waiting') : view.state, why: r.f ? text(r.w) : '',
       wanted_minutes: g.want, effective_minutes: g.every, high_priority: g.high, monitors: g.mons.length };
   });
   const venues = {}, reg = E.plan ? E.plan.reg : {};
@@ -2250,31 +2253,17 @@ function reportStatus(E) {
   try {
     E.db.commit([{ c: C.status, id: 'main', fields: {
       version: ENGINE_VERSION, heartbeat_at: istIso(E.now), mode: E.mode, healthy: health.ok, why: health.why, error: E.error,
+      unhealthy_since: istIso(E.meta.badSince), failing: E.meta.failing || '', watching_since: istIso(E.meta.watchingSince),
       active_monitors: E.plan ? E.plan.mons.length : 0, last_check_at: istIso(E.checked ? E.now : E.meta.lastCheck), last_ok_check_at: istIso(E.meta.lastOk),
-      source: { name: PROVIDER, state: view.state, why: view.why, until: istIso(view.until), refused_at: istIso(Math.max(E.gate.refusedAt, E.gate.legacyAt)), allowed_until: istIso(E.allowedUntil) },
+      source: { name: PROVIDER, state: view.state, why: view.why, until: istIso(view.until), refused_at: istIso(Math.max(E.gate.refusedAt, E.gate.legacyAt)), allowed_until: istIso(E.allowedUntil),
+        // Has the owner had an email about the refusal that holds? If not, the watchdog sends one.
+        told: !(E.gate.refusedAt > E.allowedUntil) || (E.meta.warn.refused || 0) >= E.gate.refusedAt },
       groups: groups, venues: venues, quota: quotaReport(E, true), crashed_runs: E.meta.crashed,
       catalogue: { slot: cat.slot || '', state: E.all.CATALOGUE !== 'ON' ? 'off' : cat.end || (cat.slot ? 'running' : 'never'), complete_at: istIso(cat.okAt || 0), read: cat.read || 0, wanted: cat.all || 0 },
-      alarm: /^https:\/\/hc-ping\.com\//.test(text(E.all.HEALTHCHECK_URL)),
     } }]);
     E.meta.statusAt = E.now;
     E.meta.statusKey = key;
   } catch (e) { log('the status could not be saved (' + e.message + ')'); }
-}
-
-/** The independent alarm: it speaks up when these calls stop, or when one says
- *  that something is wrong. */
-function ping(E) {
-  const url = text(E.all.HEALTHCHECK_URL);
-  if (!/^https:\/\/hc-ping\.com\/[0-9a-f-]{36}$/.test(url)) return;
-  if (E.mode === 'stopped') return;
-  if (E.quiet) return;
-  const h = engineHealth(E), state = h.ok ? 'ok' : 'fail';
-  E.meta.badSince = h.ok ? 0 : E.meta.badSince || E.now;
-  // One failed minute is no outage: silence first, the alarm after ten.
-  if (!h.ok && !h.now && E.now - E.meta.badSince < 10 * MIN) return;
-  if (state === E.meta.pingState && E.now - E.meta.pingAt < E.cfg.pingEveryMin * MIN - 15000) return;
-  const r = request(url + (h.ok ? '' : '/fail'), { method: 'post', payload: h.why.slice(0, 300) });
-  if (!r.error && r.code === 200) { E.meta.pingAt = E.now; E.meta.pingState = state; }
 }
 
 function finishRun(E) {
@@ -2284,10 +2273,14 @@ function finishRun(E) {
   const failure = E.mode === 'error' ? E.error : E.failed;
   if (failure) E.meta.failing = failure.slice(0, 200);
   else if (E.mode === 'ok' && (E.valid || !E.plan || !E.plan.mons.length)) E.meta.failing = '';
-  const watching = E.plan && E.plan.mons.length > 0;
-  E.meta.watchingSince = watching ? E.meta.watchingSince || now : 0;
+  // Since when there has been something to check without a break. A start
+  // begins it anew: the silence of a stop is not an outage.
+  const watching = E.plan && E.plan.mons.length > 0 && (!E.active || Object.keys(E.active).length > 0);
+  E.meta.watchingSince = watching ? Math.max(E.meta.watchingSince || now, parseTime(E.all.STARTED_AT)) : 0;
+  E.meta.badSince = engineHealth(E).ok ? 0 : Math.max(E.meta.badSince || now, parseTime(E.all.STARTED_AT));
+  // Also after a run that failed: that is when it matters most.
+  if (E.db && !E.offline && !E.quiet) { try { reportStatus(E); } catch (e) { log('the status could not be put together (' + e.message + ')'); } }
   if (E.mode !== 'stopped') {
-    try { ping(E); } catch (e) { log('the alarm could not be reached'); }
     try { keepTriggers(E); } catch (e) { log('the triggers could not be looked at (' + e.message + ')'); }
   }
   const sec = elapsed(E);

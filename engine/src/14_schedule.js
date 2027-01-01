@@ -88,7 +88,7 @@ function used(usage, what, now) {
 
 /** What a run costs, before anything is measured: seconds of a run that asks
  *  nothing, what a run that asks adds, what each venue-day adds to that, and
- *  the engine's own requests an hour (settings, records, alarm). */
+ *  the engine's own requests an hour (settings, records). */
 const COST = { idleSec: 0.9, checkSec: 1.1, perCheckSec: 0.05, idleFetches: 110, fetchesPerCheck: 1 };
 
 /** Slowly from what is measured, so that one slow run changes little and a

@@ -43,10 +43,12 @@ def test_the_first_function_of_the_editors_list_is_the_harmless_check():
 
 def test_every_property_of_the_documents_is_read_by_the_code_and_none_is_missing():
     table = set(re.findall(r"^\| `([A-Z_]+)` \|", DOCS["SETUP"], re.M))
-    assert table == {"FIREBASE_KEY", "WAKE_SECRET", "HEALTHCHECK_URL", "ALERT_EMAIL", "CONFIG", "VERIFY_VENUE", "VERIFY_DATE"}
+    assert table == {"FIREBASE_KEY", "WAKE_SECRET", "ALERT_EMAIL", "CONFIG", "VERIFY_VENUE", "VERIFY_DATE"}
+    needed = set(re.findall(r"^\| `([A-Z_]+)` \|.*\| yes \|$", DOCS["SETUP"], re.M))
+    assert needed == {"FIREBASE_KEY", "WAKE_SECRET"}
     assert all(re.search(rf"\b{name}\b", CODE) for name in table)
     read = set(re.findall(r"\ball\.([A-Z][A-Z_]+)\b", CODE))
-    assert read - table == {"NO_TIMEOUT_OPTION", "ACCESS_ALLOWED_AT", "VERIFIED_AT", "CATALOGUE", "FIRESTORE_EMULATOR"}, "set by the engine itself, or by tests"
+    assert read - table == {"NO_TIMEOUT_OPTION", "ACCESS_ALLOWED_AT", "VERIFIED_AT", "STARTED_AT", "CATALOGUE", "FIRESTORE_EMULATOR"}, "set by the engine itself, or by tests"
 
 
 def test_the_manifest_asks_for_what_the_code_uses_and_no_more():

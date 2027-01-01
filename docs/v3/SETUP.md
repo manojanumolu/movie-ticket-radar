@@ -17,20 +17,13 @@ with the Firebase project selected at the top: Create service account.
 - Name: `ticketradar-engine`
 - Roles: **Cloud Datastore User** and **Firebase Authentication Viewer**. No other.
 - Open it, Keys, Add key, Create new key, JSON. A file is downloaded. Its text
-  goes into step 4 and nowhere else: not into the repository, a chat or an
+  goes into step 3 and nowhere else: not into the repository, a chat or an
   email. Delete the file afterwards.
 
 This is a key of its own. The older worker's key is not used or changed, so
 either can be withdrawn without the other.
 
-## 2. The outside alarm
-
-healthchecks.io, Add check: name `TicketRadar engine`, period **5 minutes**,
-grace **15 minutes**, and an email or phone integration. Copy its ping address
-(`https://hc-ping.com/…`). It stays "new" and silent until the engine is
-started.
-
-## 3. The Apps Script project
+## 2. The Apps Script project
 
 In your prepared project (script.google.com):
 
@@ -42,16 +35,16 @@ In your prepared project (script.google.com):
    replace `appsscript.json` with `engine/deploy/appsscript.json`.
 3. Save both.
 
-## 4. Script properties
+## 3. Script properties
 
-Project Settings, Script properties:
+Project Settings, Script properties. Two are needed, the others only to change
+a default:
 
 | Name | Value | Needed |
 | --- | --- | --- |
 | `FIREBASE_KEY` | the whole text of the JSON key from step 1 | yes |
 | `WAKE_SECRET` | 40 or more random characters, for example from a password manager | yes |
-| `HEALTHCHECK_URL` | the ping address from step 2 | yes |
-| `ALERT_EMAIL` | where warnings about the engine go. Best an address outside this Google account | no |
+| `ALERT_EMAIL` | where the engine's own warnings go; this Google account's address if empty | no |
 | `CONFIG` | a JSON object with other thresholds; see OPERATIONS.md | no |
 | `VERIFY_VENUE` | the theatre of the test request; `ALUC` if empty | no |
 | `VERIFY_DATE` | its date, as `20270105`; today if empty, tomorrow after 6 PM | no |
@@ -59,7 +52,7 @@ Project Settings, Script properties:
 Anyone who may edit the script can read these. Share the project with nobody.
 The engine keeps its own notes there too; leave those alone.
 
-## 5. Check it
+## 4. Check it
 
 In the editor choose `checkSetup` (the first in the list), Run, and allow what
 Google asks for. Google says the app is not verified: it is your own script, so
@@ -74,13 +67,13 @@ It starts nothing. It only reads, so it creates, changes or deletes no Firestore
 document; the script refuses it anything else. For that reason it cannot say
 whether the key may also *save*: part B finds that out. A service account is not
 subject to the Firestore rules, so the check works the same before and after
-step 7.
+step 6.
 
 **Stop here** until all points are `OK`.
 
 # Part B: one request
 
-## 6. The decision that only you can make
+## 5. The decision that only you can make
 
 BookMyShow has refused this project on its main site: last on 30 December 2026
 at 21:12 UTC, on the public booking page. The engine asks another BookMyShow
@@ -98,7 +91,7 @@ If you decide to go on:
    sends **one** request to BookMyShow and says what came back. A refusal is
    also recorded, in `engine_runtime/gate`.
 
-- `ANSWERED`: the way is open for step 10. Nothing starts by itself.
+- `ANSWERED`: the way is open for step 9. Nothing starts by itself.
 - `ANSWERED, WITHOUT SHOWS`: opens nothing. Set `VERIFY_DATE` to a day with
   shows and run it once more.
 - `REFUSED`: that is BookMyShow's answer. Everything stops, and it must not be
@@ -114,13 +107,13 @@ any time.
 
 Only when the pull request is approved. See [CUTOVER.md](CUTOVER.md).
 
-## 7. Publish the Firestore rules
+## 6. Publish the Firestore rules
 
 Firebase console, Firestore Database, Rules. First copy the rules shown there
 into a file: that is the way back. Then paste `firestore.rules` and publish.
 The older website and worker keep working with them.
 
-## 8. The website's address for the engine
+## 7. The website's address for the engine
 
 Apps Script, Deploy, New deployment, Web app. Execute as **Me**, access
 **Anyone**. Copy the address that ends in `/exec`. Without the secret a call to
@@ -129,7 +122,7 @@ it does nothing.
 After a later change of the script: Deploy, **Manage deployments**, edit, New
 version. A new deployment would have another address.
 
-## 9. Merge, then switch the website over
+## 8. Merge, then switch the website over
 
 Merge the pull request. The website does what it did. Then add in Streamlit,
 app settings, Secrets:
@@ -143,7 +136,7 @@ secret = "the same text as WAKE_SECRET"
 
 Taking `enabled` out again gives the website as it was.
 
-## 10. Start it
+## 9. Start it
 
 Run `startEngine`. It makes the only two triggers there will ever be, and says
 in the log what it will do. From now on it checks the monitors made for it. The
@@ -151,3 +144,20 @@ older worker's are left alone until you move them.
 
 When the monitors have run well for a day, run `startCatalogue`: the supported
 theatres are read four times a day, 15 requests each time.
+
+## 10. Switch the watchdog on
+
+The engine cannot tell you that it is gone. GitHub does: "Engine watchdog"
+(`.github/workflows/engine-watchdog.yml`) reads the engine's record in Firestore
+about every 15 minutes and mails you once when something is wrong and once when
+it is right again. It uses the secrets this repository already has
+(`FIREBASE_PROJECT_ID`, `FIREBASE_SERVICE_ACCOUNT`, `GMAIL_ADDRESS`,
+`GMAIL_APP_PASSWORD`) and never asks BookMyShow anything. After the merge it is
+there and **off**.
+
+1. GitHub, Actions, "Engine watchdog", Run workflow, with `dry_run` ticked. The
+   log must say `ok`. It sends nothing.
+2. Settings, Secrets and variables, Actions, **Variables**, New repository
+   variable: name `ENGINE_WATCHDOG`, value `on`.
+
+Any other value, or none, switches it off again.
