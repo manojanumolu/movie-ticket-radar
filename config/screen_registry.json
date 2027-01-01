@@ -1,0 +1,36 @@
+{
+  "comment": "What a cinema's auditoriums are called and what is installed in them. For display only: nothing here decides whether a show matches a monitor, whether tickets are available or whether an alert is owed. Keyed by BookMyShow's venue code (the same as config/venue_registry.json) and the screen's number. Every entry names its source and the day it was checked; a screen nobody checked is left out and still shown by its number. The engine's copy is written by tools/build_engine.py.",
+  "fields": {
+    "name": "the auditorium's own brand, only when it has one",
+    "aliases": "other ways BookMyShow or the cinema writes that brand",
+    "large_format": "true when the source calls it a premium large format",
+    "equipment": "installed projection and sound: what the room has, not how a film is shown",
+    "supports": "presentations the room is equipped for; said only for a show that is listed that way"
+  },
+  "venues": {
+    "PRHN": {
+      "source": "https://www.hyderabadtheatres.com/theaters/prasads-multiplex/",
+      "checked": "2026-09-22",
+      "screens": {
+        "4": {"name": "HDR by Barco", "aliases": ["PCX HDR by Barco", "PCX HDR"]},
+        "6": {"name": "PCX", "aliases": ["PCX Screen"], "large_format": true}
+      }
+    },
+    "ALUC": {
+      "source": "https://www.hyderabadtheatres.com/theaters/allu-cinemas/",
+      "checked": "2026-09-22",
+      "screens": {
+        "1": {"name": "Dolby Cinema", "aliases": [], "equipment": ["Dolby Vision", "Dolby Atmos"]}
+      }
+    },
+    "AMBH": {
+      "source": "https://www.hyderabadtheatres.com/theaters/amb-cinemas/",
+      "checked": "2026-09-22",
+      "screens": {
+        "1": {"name": "HDR by Barco", "aliases": []},
+        "5": {"name": "VIP", "aliases": ["VIP Screen"]},
+        "8": {"name": "MB LUXE", "aliases": ["M B LUXE"]}
+      }
+    }
+  }
+}

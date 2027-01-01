@@ -64,7 +64,7 @@ test('film, version, language, format, screen, time and category are all respect
     { title: 'Another Film', code: 'ET00000009', shows: [S('1000')] }, { language: 'Telugu', code: 'ET00000002', shows: [S('1100')] },
     { dimension: 'DOLBY CINEMA 3D', code: 'ET00000003', shows: [S('1200'), S('1300', { ScreenName: 'SCREEN 2' }), S('2200')] }, { shows: [S('1400')] }]) });
   w.save(A, { targets: [{ venue_code: 'ALUC', venue_name: 'ALLU Cinemas', area: '', fmt: 'Dolby Cinema', screen: 'Screen 1' }], categories: ['0000000003|3D GOLD'], watch: { time_from: '1100', time_to: '1800' } }).start().run(2);
-  assert.equal(w.mails.length, 1); const b = w.mails[0].body; assert.match(b, /12:00 PM · SCREEN 1 · GOLD/); for (const no of ['10:00', '11:00', '01:00', '10:00 PM', '02:00', 'PLATINUM']) assert.ok(!b.includes(no), no);
+  assert.equal(w.mails.length, 1); const b = w.mails[0].body; assert.match(b, /SCREEN 1 · Dolby Cinema · 3D\n.*\n  12:00 PM · GOLD/); for (const no of ['10:00', '11:00', '01:00', '10:00 PM', '02:00', 'PLATINUM']) assert.ok(!b.includes(no), no);
 });
 test('20 monitors at one theatre and date cost one request a turn', () => {
   const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 0)])]); for (let i = 0; i < 20; i++) w.save('0000000000' + String(10 + i)); w.start().run(30);

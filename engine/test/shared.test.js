@@ -17,3 +17,7 @@ test('every top-level name in the built script is used once: Apps Script has one
   for (const m of code.matchAll(/^(?:function|const|let|var|class) +([A-Za-z_$][\w$]*)/gm)) seen[m[1]] = (seen[m[1]] || 0) + 1;
   assert.ok(Object.keys(seen).length > 100); assert.deepEqual(Object.keys(seen).filter(k => seen[k] > 1), []);
 });
+test('the engine and the website name the same auditoriums', () => {
+  const rooms = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'tests', 'fixtures', 'engine', 'rooms.json'), 'utf8')).rooms;
+  rooms.forEach(([v, screen, labels, dimension, want]) => { const r = w.fn('roomOf')(v, screen, labels, dimension), got = { number: r.no, name: r.name, large: r.large, listed: r.listed, shown: r.shown }; Object.keys(want).forEach(k => assert.equal(got[k], want[k], [v, screen, labels, k].join(' '))); });
+});

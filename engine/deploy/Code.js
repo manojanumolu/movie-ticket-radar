@@ -46,6 +46,51 @@ const SEAT_SECTIONS = {
     }
   ]
 };
+/** From config/screen_registry.json, where the sources are. */
+const SCREEN_ROOMS = {
+  "ALUC": {
+    "1": {
+      "name": "Dolby Cinema",
+      "equipment": [
+        "Dolby Vision",
+        "Dolby Atmos"
+      ]
+    }
+  },
+  "AMBH": {
+    "1": {
+      "name": "HDR by Barco"
+    },
+    "5": {
+      "name": "VIP",
+      "aliases": [
+        "VIP Screen"
+      ]
+    },
+    "8": {
+      "name": "MB LUXE",
+      "aliases": [
+        "M B LUXE"
+      ]
+    }
+  },
+  "PRHN": {
+    "4": {
+      "name": "HDR by Barco",
+      "aliases": [
+        "PCX HDR by Barco",
+        "PCX HDR"
+      ]
+    },
+    "6": {
+      "name": "PCX",
+      "aliases": [
+        "PCX Screen"
+      ],
+      "large_format": true
+    }
+  }
+};
 
 // ═══ 05_owner.js ═══
 /** The only functions to run by hand, in the Apps Script editor. They stand
@@ -592,7 +637,7 @@ function applyAnswer(mon, ms, group, parsed, now, cfg) {
         if (past || again) { m.o = 1; if (!m.g) m.g = 1; return; }
         const item = type => ({
           type: type, target: target.key, show: key, cat: c.id, name: c.name, area: c.area, price: c.price, tag: c.tag || '', gen: m.g,
-          date: show.date, time: show.time, screen: show.screen, dimension: canonicalFormat(show.dimension), language: show.language,
+          date: show.date, time: show.time, screen: show.screen, dimension: canonicalFormat(show.dimension), labels: show.labels, language: show.language,
         });
         if (!m.o) {
           m.o = 1;
@@ -1154,6 +1199,57 @@ function bookingUrl(target, date) {
   return BOOKING_SITE + '/cinemas/hyderabad/' + target.slug + '/buytickets/' + target.venue + '/' + date;
 }
 
+// ═══ 17_rooms.js ═══
+/** The auditorium a show is in, for the eye only. Its number comes from
+ *  BookMyShow's answer, its name and equipment from config/screen_registry.json.
+ *  Matching, what was told and every event id know nothing of this file: a
+ *  better name for a screen is not news about tickets. config/screens.py
+ *  answers the same cases alike (tests/fixtures/engine/rooms.json). */
+
+/** 'SCREEN 6', 'Audi 06', 'Screen 6 PCX' or '6' -> '6'. */
+function screenNumber(label) {
+  const m = /(?:^|[^a-z])(?:screen|audi|auditorium)\s*[-#:.]?\s*0*(\d{1,2})(?!\d)/i.exec(text(label)) || /^\s*0*(\d{1,2})\s*$/.exec(text(label));
+  return m ? m[1] : '';
+}
+/** As words: 'P[XL]-Screen' -> ' p xl screen '. */
+function asWords(v) { return ' ' + text(v).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() + ' '; }
+function roomNames(r) { return r.name ? [r.name].concat(r.aliases || []) : []; }
+
+/** '2D' or '3D', with whatever else the dimension says beside the room's own
+ *  name: 'DOLBY CINEMA 3D' -> '3D', '4DX 3D' -> '4DX 3D', '' -> ''. */
+function presentationOf(dimension, names) {
+  let s = ' ' + text(canonicalFormat(dimension)).replace(/\s+/g, ' ') + ' ';
+  (names || []).slice().sort((a, b) => b.length - a.length).forEach(n => {
+    const at = s.toLowerCase().indexOf(' ' + n.toLowerCase() + ' ');
+    if (at >= 0) s = s.slice(0, at) + ' ' + s.slice(at + n.length + 1);
+  });
+  return s.replace(/\s+/g, ' ').trim().replace(/\b([23])\s*d\b/gi, (m, d) => d + 'D');
+}
+
+/** @returns {{no: string, name: string, large: boolean, gear: string[], listed: string, shown: string}}
+ *   `listed`: what BookMyShow itself writes about the room, where nothing was
+ *   checked or where the two disagree: then only its own words are shown. */
+function roomOf(venue, screen, labels, dimension) {
+  const rooms = SCREEN_ROOMS[venue] || {}, no = screenNumber(screen), own = rooms[no] || null;
+  const said = [screen].concat(labels || [], [dimension]).map(text).filter(Boolean), all = said.map(asWords);
+  const says = r => roomNames(r).some(n => all.some(s => s.indexOf(asWords(n)) >= 0));
+  const named = Object.keys(rooms).filter(k => says(rooms[k])).map(k => rooms[k]);
+  const differs = own && named.length && named.indexOf(own) < 0;
+  const room = differs ? null : own || (named.length === 1 ? named[0] : null);
+  // A name from the answer on another number than the one checked: the name is
+  // BookMyShow's own word, the equipment is not known.
+  const gear = room && (own || !no) ? (room.equipment || []).slice() : [];
+  const shown = presentationOf(dimension, room ? roomNames(room) : []);
+  (room && room.supports || []).forEach(x => { if (shown && asWords(x).indexOf(asWords(shown)) >= 0) gear.push(x); });
+  const rest = Array.from(new Set((labels || []).map(text))).filter(l => l && l.toLowerCase() !== text(dimension).toLowerCase() &&
+    squash(l) !== squash(canonicalFormat(dimension)) && !/^[23]\s*d$/i.test(l) && asWords(l) !== asWords(screen) && !(room && roomNames(room).some(n => asWords(n) === asWords(l))));
+  return { no: no, name: room ? text(room.name) : '', large: !!(room && room.large_format && room.name), gear: gear, listed: gear.length ? '' : rest.slice(0, 3).join(' · ').slice(0, 120), shown: shown };
+}
+/** 'SCREEN 6'; or what the answer calls it; or ''. */
+function screenLabel(screen, room) { return room.no ? 'SCREEN ' + room.no : text(screen).toUpperCase().slice(0, 40); }
+/** 'Screen 6 PCX', for one line of text. */
+function roomLine(screen, room) { const s = screenLabel(screen, room).replace(/^SCREEN /, 'Screen '); return [s, asWords(s).indexOf(asWords(room.name)) >= 0 ? '' : room.name].filter(Boolean).join(' '); }
+
 // ═══ 20_mail.js ═══
 /** The alert email: the website's own ticket-stub design
  *  (notifications/email.py), rendered here because this is where it is sent. */
@@ -1172,6 +1268,10 @@ function rupees(p) { return p === null || p === undefined ? '' : '₹' + Number(
 /** "3D GOLD (upper seating)": two sections of one name are two things. */
 function seatName(c) { return c.tag ? c.name.replace(/\.+$/, '') + ' (' + c.tag + ')' : c.name; }
 
+/** The room of a show in an alert. One that was kept by an older engine has
+ *  no more than its screen and dimension. */
+function alertRoom(a, s) { return s.room || roomOf(a.venue_code, s.screen, [], s.dimension); }
+
 /** What an alert says, from what was seen. Kept with the event, so a later
  *  attempt sends the same words. */
 function buildAlert(mon, venue, items, now) {
@@ -1181,7 +1281,7 @@ function buildAlert(mon, venue, items, now) {
   const kind = has('live') ? 'live' : has('initial') ? 'initial' : has('new_show') ? 'new_show' : has('opened') ? 'opened' : has('reopened') ? 'reopened' : 'still';
   const shows = {};
   items.forEach(i => {
-    const s = shows[i.show] || (shows[i.show] = { date: i.date, time: i.time, screen: i.screen, dimension: i.dimension, url: bookingUrl(first, i.date), cats: [] });
+    const s = shows[i.show] || (shows[i.show] = { date: i.date, time: i.time, screen: i.screen, dimension: i.dimension, room: roomOf(venue, i.screen, i.labels, i.dimension), url: bookingUrl(first, i.date), cats: [] });
     if (i.name && !s.cats.some(c => c.name === i.name && c.area === i.area)) s.cats.push({ name: i.name, area: i.area, price: i.price, tag: i.tag || '' });
   });
   const list = Object.keys(shows).map(k => shows[k]).sort((a, b) => (a.date + a.time < b.date + b.time ? -1 : 1));
@@ -1215,38 +1315,54 @@ function renderAlert(a, how) {
   const eyebrow = (how.repeat ? 'POSSIBLE REPEAT · ' : '') + w[0];
   const accent = live ? INK.success : INK.accent, onAccent = live ? '#04120C' : '#FFFFFF';
   const place = [a.language, a.city].filter(Boolean).join(' · ');
-  const dateText = a.dates.map(dateLabel).join(' · ');
+  const dateText = a.dates.map(dateLabel).join(' · '), many = a.dates.length > 1;
   const book = safeLink(a.booking_url), poster = safePoster(a.poster);
-  const label = s => (a.dates.length > 1 ? dateLabel(s.date).replace(/ \d{4}$/, '') + ' · ' : '') + timeLabel(s.time);
+  const label = s => (many ? dateLabel(s.date).replace(/ \d{4}$/, '') + ' · ' : '') + timeLabel(s.time);
   const seats = s => s.cats.map(c => seatName(c) + (c.price ? ' ' + rupees(c.price) : '')).join(', ');
   const shown = a.shows.slice(0, 12), more = a.shows.length - shown.length;
+  // One block for each auditorium and way of showing the film, its times under it.
+  const blocks = [];
+  shown.forEach(s => {
+    const room = alertRoom(a, s), key = JSON.stringify([screenLabel(s.screen, room), room.name, room.shown]);
+    const old = blocks.find(x => x.key === key);
+    if (old) { old.shows.push(s); return; }
+    const named = room.name && asWords(screenLabel(s.screen, room)).indexOf(asWords(room.name)) < 0 ? room.name : '';
+    blocks.push({ key: key, shows: [s], screen: screenLabel(s.screen, room), name: named, large: room.large, shown: room.shown, gear: (room.gear || []).join(' · '), listed: room.listed });
+  });
   const small = 'font-family:' + MONO + ';font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:' + INK.text3 + ';';
-  const rows = shown.map(s => {
-    const link = safeLink(s.url), chip = 'display:inline-block;padding:9px 14px;border-radius:9px;background:#17171C;border:1px solid ' + INK.line + ';font-family:' + FONT + ';font-size:14px;font-weight:700;color:' + INK.text + ';white-space:nowrap;text-decoration:none;';
-    return '<tr><td valign="top" style="padding:0 12px 10px 0;">' + (link ? '<a href="' + esc(link) + '" style="' + chip + '">' + esc(label(s)) + ' &#8599;</a>' : '<span style="' + chip + '">' + esc(label(s)) + '</span>') +
-      '</td><td valign="top" style="padding:4px 0 10px;font-family:' + FONT + ';font-size:13px;line-height:1.5;color:' + INK.text2 + ';">' +
-      esc([s.screen, s.dimension].filter(Boolean).join(' · ')) + (s.cats.length ? '<br><span style="color:' + INK.success + ';font-weight:700;">' + esc(seats(s)) + '</span>' : '') + '</td></tr>';
-  }).join('');
+  const pill = (words, strong) => '<span style="display:inline-block;margin:0 6px 6px 0;padding:5px 11px;border-radius:8px;font-family:' + FONT + ';font-size:12.5px;font-weight:800;letter-spacing:.03em;' +
+    (strong ? 'background:#2A2210;border:1px solid #6B5520;color:#FFD479;' : 'background:#17171C;border:1px solid ' + INK.line + ';color:' + INK.text + ';') + '">' + esc(words) + '</span>';
+  const rows = blocks.map((x, i) => '<div style="' + (i ? 'margin-top:14px;padding-top:18px;border-top:1px solid ' + INK.line + ';' : '') + '">' +
+    (x.screen ? pill(x.screen) : '') + (x.name ? pill(x.name.toUpperCase() + (x.large ? ' · PREMIUM LARGE FORMAT' : ''), true) : '') + (x.shown ? pill(x.shown) : '') +
+    (x.gear || x.listed ? '<div style="margin:2px 0 10px;font-family:' + FONT + ';font-size:12px;line-height:1.5;color:' + INK.text3 + ';">' + esc(x.gear ? 'Auditorium equipment: ' + x.gear : 'Listed on BookMyShow as: ' + x.listed) + '</div>' : '<div style="height:6px;line-height:6px;">&nbsp;</div>') +
+    '<table role="presentation" cellpadding="0" cellspacing="0">' + x.shows.map(s => {
+      const link = safeLink(s.url), chip = 'display:inline-block;padding:9px 14px;border-radius:9px;background:#17171C;border:1px solid ' + INK.line + ';font-family:' + FONT + ';font-size:14px;font-weight:700;color:' + INK.text + ';white-space:nowrap;text-decoration:none;';
+      return '<tr><td valign="top" style="padding:0 12px 10px 0;">' + (link ? '<a href="' + esc(link) + '" style="' + chip + '">' + esc(label(s)) + ' &#8599;</a>' : '<span style="' + chip + '">' + esc(label(s)) + '</span>') +
+        '</td><td valign="top" style="padding:9px 0 10px;font-family:' + FONT + ';font-size:13px;line-height:1.5;color:' + INK.success + ';font-weight:700;">' + esc(seats(s)) + '</td></tr>';
+    }).join('') + '</table></div>').join('');
   const watched = a.watched_dates && a.watched_dates.length ? 'Watching shows on ' + a.watched_dates.map(d => dateLabel(d).replace(/^\w+, /, '')).join(', ') + ' only.' : '';
   const note = 'BookMyShow says which seat categories can be booked, not which rows or seats, nor how many. Open the seat map to choose.' +
-    (a.shows.some(s => s.cats.some(c => /^section /.test(c.tag || ''))) ? ' Sections A, B and so on share one name there; the letters follow its own area numbers, and where they are is not known.' : '');
+    (a.shows.some(s => s.cats.some(c => /^section /.test(c.tag || ''))) ? ' Sections A, B and so on share one name there; the letters follow its own area numbers, and where they are is not known.' : '') +
+    (blocks.some(x => x.gear) ? ' The equipment is the auditorium\'s; how this film is shown is what stands beside the screen.' : '');
   const html = '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"></head>' +
     '<body style="margin:0;padding:24px 12px;background:' + INK.ink + ';"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;margin:0 auto;background:' + INK.surface + ';border:1px solid ' + INK.line + ';border-radius:20px;overflow:hidden;font-family:' + FONT + ';">' +
-    '<tr><td style="padding:22px 30px 0;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="font-size:15px;font-weight:800;color:' + INK.text + ';">Ticket<span style="color:' + INK.accent + ';">Radar</span></td><td align="right" style="' + small + '">' + esc(place) + '</td></tr></table></td></tr>' +
+    '<tr><td style="padding:22px 30px 0;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="font-size:15px;font-weight:800;color:' + INK.text + ';">Ticket<span style="color:' + INK.accent + ';">Radar</span></td><td align="right" style="' + small + '">Ticket alert</td></tr></table></td></tr>' +
     '<tr><td style="padding:22px 30px 0;"><div style="display:inline-block;padding:7px 14px;border-radius:999px;background:' + (live ? '#0F2A1F' : '#2A0D14') + ';border:1px solid ' + accent + ';font-family:' + MONO + ';font-size:11px;letter-spacing:.2em;color:' + accent + ';">' + esc(eyebrow) + '</div></td></tr>' +
     '<tr><td style="padding:20px 30px 0;"><table role="presentation" cellpadding="0" cellspacing="0"><tr>' +
     (poster ? '<td width="112" valign="top" style="padding:0 18px 0 0;"><img src="' + esc(poster) + '" width="112" height="160" alt="" style="display:block;width:112px;height:160px;border-radius:12px;border:1px solid ' + INK.line + ';object-fit:cover;background:#16161C;"></td>' : '') +
     '<td valign="top"><div style="font-size:30px;font-weight:800;letter-spacing:-.03em;color:' + INK.text + ';line-height:1.12;">' + esc(a.title) + '</div>' +
-    '<div style="font-size:15px;font-weight:600;color:' + INK.text2 + ';margin-top:12px;line-height:1.5;">' + esc(a.venue) + '<br><span style="color:' + INK.text3 + ';font-weight:500;">' + esc(a.formats.concat(place ? [place] : []).join(' · ')) + '</span></div>' +
+    '<div style="font-size:15px;font-weight:600;color:' + INK.text2 + ';margin-top:12px;line-height:1.5;">' + esc(a.venue) + '<br><span style="color:' + INK.text3 + ';font-weight:500;">' + esc(place) + '</span></div>' +
     '<div style="font-size:13.5px;color:' + INK.text3 + ';margin-top:12px;line-height:1.55;">' + esc(lede) + '</div></td></tr></table></td></tr>' +
     '<tr><td style="padding:22px 30px 0;"><div style="height:1px;background:' + INK.line + ';"></div></td></tr>' +
     '<tr><td style="padding:20px 30px 4px;"><div style="' + small + '">' + (a.dates.length > 1 ? 'Dates' : 'Date') + '</div><div style="font-size:19px;font-weight:800;color:' + INK.text + ';margin:6px 0 18px;line-height:1.3;">' + esc(dateText) + '</div>' +
-    '<div style="' + small + 'margin-bottom:10px;">Showtimes</div><table role="presentation" cellpadding="0" cellspacing="0">' + rows + '</table>' + (more > 0 ? '<div style="font-size:13px;color:' + INK.text3 + ';">+' + more + ' more</div>' : '') + '</td></tr>' +
+    '<div style="' + small + 'margin-bottom:10px;">Showtimes</div>' + rows + (more > 0 ? '<div style="font-size:13px;color:' + INK.text3 + ';">+' + more + ' more</div>' : '') + '</td></tr>' +
     (book ? '<tr><td style="padding:24px 30px 4px;"><a href="' + esc(book) + '" style="display:block;padding:18px;border-radius:14px;background:' + accent + ';color:' + onAccent + ';font-size:16px;font-weight:800;letter-spacing:.06em;text-align:center;text-decoration:none;">BOOK ON BOOKMYSHOW &#8599;</a></td></tr>' : '') +
     '<tr><td style="padding:16px 30px 24px;"><div style="font-size:12.5px;color:' + INK.text3 + ';line-height:1.7;">Seen at ' + esc(momentLabel(detected)) + ' IST.<br>' + esc(note) + '<br>' + (watched ? esc(watched) + '<br>' : '') + 'Monitoring continues until ' + esc(momentLabel(parseTime(a.until))) + ' IST.</div></td></tr>' +
     '<tr><td style="padding:14px 30px;background:' + INK.sunken + ';border-top:1px solid ' + INK.line + ';font-family:' + MONO + ';font-size:10.5px;color:#5A5A64;letter-spacing:.14em;">TICKETRADAR &middot; ' + esc(text(a.city).toUpperCase()) + '</td></tr></table></body></html>';
-  const lines = [eyebrow, '', a.title, [a.venue].concat(a.formats, place ? [place] : []).join(' · '), '', lede, '', (a.dates.length > 1 ? 'Dates: ' : 'Date: ') + dateText, 'Showtimes:']
-    .concat(shown.map(s => '  ' + label(s) + (s.screen ? ' · ' + s.screen : '') + (s.cats.length ? ' · ' + seats(s) : '')), more > 0 ? ['  +' + more + ' more'] : [], ['']);
+  const lines = [eyebrow, '', a.title, [a.venue].concat(place ? [place] : []).join(' · '), '', lede, '', (a.dates.length > 1 ? 'Dates: ' : 'Date: ') + dateText, 'Showtimes:']
+    .concat([].concat.apply([], blocks.map(x => [
+      [x.screen, x.name + (x.large ? ' (Premium Large Format)' : ''), x.shown].filter(Boolean).join(' · ')].filter(Boolean)
+      .concat(x.gear ? ['  Auditorium equipment: ' + x.gear] : x.listed ? ['  Listed on BookMyShow as: ' + x.listed] : [], x.shows.map(s => '  ' + label(s) + (s.cats.length ? ' · ' + seats(s) : ''))))), more > 0 ? ['  +' + more + ' more'] : [], ['']);
   if (book) lines.push('Book: ' + book, '');
   lines.push('Seen at ' + momentLabel(detected) + ' IST.', note);
   if (watched) lines.push(watched);
@@ -1258,8 +1374,9 @@ function renderAlert(a, how) {
 /** One line for the website's history. */
 function alertLine(a) {
   const w = WORDING[a.kind] || WORDING.live;
+  const rooms = Array.from(new Set(a.shows.map(s => { const r = alertRoom(a, s); return [roomLine(s.screen, r), r.shown].filter(Boolean).join(', '); })));
   const what = a.shows.slice(0, 4).map(s => dateLabel(s.date).replace(/^\w+, (.*) \d{4}$/, '$1') + ' ' + timeLabel(s.time)).join(', ') + (a.shows.length > 4 ? ' and more' : '');
-  return (a.venue + ' — ' + w[0].toLowerCase().replace(/^./, c => c.toUpperCase()) + ': ' + what + (a.categories.length ? ' · ' + a.categories.join(', ') : '')).slice(0, 480);
+  return (a.venue + ' — ' + w[0].toLowerCase().replace(/^./, c => c.toUpperCase()) + ': ' + what + (rooms.length === 1 && rooms[0] ? ' · ' + rooms[0] : '') + (a.categories.length ? ' · ' + a.categories.join(', ') : '')).slice(0, 480);
 }
 
 // ═══ 30_google.js ═══
@@ -2335,14 +2452,16 @@ function catalogueFilms(parsed) {
   const films = {};
   parsed.shows.forEach(s => {
     const key = [squash(s.title), s.code, squash(s.language || s.name)].join('~');
-    const f = films[key] || (films[key] = { title: s.title, name: s.name, code: s.code, language: s.language, formats: [], screens: [], times: [], categories: [] });
+    const f = films[key] || (films[key] = { title: s.title, name: s.name, code: s.code, language: s.language, formats: [], screens: [], times: [], categories: [], shows: [] });
     const add = (list, v) => { if (v && list.indexOf(v) < 0) list.push(v); };
     s.labels.forEach(l => add(f.formats, l));
     add(f.screens, s.screen);
     add(f.times, s.time);
+    // Which time is on which screen, and how the film is shown there.
+    if (f.shows.length < 40 && !f.shows.some(x => x.time === s.time && x.screen === s.screen)) f.shows.push({ time: s.time, screen: s.screen, dimension: s.dimension, labels: s.labels.filter(l => l !== s.dimension) });
     s.cats.forEach(c => { if (!f.categories.some(x => x.area === c.area && x.name === c.name && x.screen === s.screen)) f.categories.push({ area: c.area, name: c.name, price: c.price, screen: s.screen }); });
   });
-  return Object.keys(films).sort().map(k => { films[k].times.sort(); return films[k]; });
+  return Object.keys(films).sort().map(k => { films[k].times.sort(); films[k].shows.sort((a, b) => (a.time + a.screen < b.time + b.screen ? -1 : 1)); return films[k]; });
 }
 
 function storeCatalogue(E, cat, got) {
