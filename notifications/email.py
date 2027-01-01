@@ -787,19 +787,18 @@ def _text(*, eyebrow: str, title: str, lede: str, venue: str, fmt: str, city: st
 # ──────────────────────────────────────────────────────────────────────────
 def send_test_email(to: str) -> None:
     now = now_ist()
-    html = f"""<!doctype html><html><body style="margin:0;padding:28px;background:{INK};
-  font-family:'Segoe UI',Helvetica,Arial,sans-serif;color:{TEXT};">
-  <div style="max-width:520px;margin:0 auto;background:{SURFACE};border:1px solid {HAIRLINE};
-    border-radius:18px;padding:28px;">
-    <div style="font-size:11px;letter-spacing:.2em;color:{ACCENT};font-family:Consolas,monospace;">TEST</div>
-    <div style="font-size:24px;font-weight:800;letter-spacing:-.02em;margin-top:14px;">Email is working</div>
-    <div style="font-size:14px;color:{TEXT_3};margin-top:10px;line-height:1.6;">
-      Movie Ticket Radar can reach your inbox. Real alerts only arrive when a theatre
-      you're watching actually becomes bookable — not on every check.
-    </div>
-    <div style="font-size:12px;color:#5A5A64;margin-top:22px;font-family:Consolas,monospace;">
-      {escape(fmt_datetime(now))}</div>
-  </div></body></html>"""
+    font = "'Manrope','Segoe UI',Helvetica,Arial,sans-serif"
+    mono = "'DM Mono',Consolas,'Courier New',monospace"
+    html = f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;padding:24px 12px;background:{INK};">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;margin:0 auto;background:{SURFACE};border:1px solid {HAIRLINE};border-radius:20px;overflow:hidden;font-family:{font};">
+<tr><td style="padding:22px 30px 0;font-size:15px;font-weight:800;color:{TEXT};">Ticket<span style="color:{ACCENT};">Radar</span></td></tr>
+<tr><td style="padding:22px 30px 0;"><div style="display:inline-block;padding:7px 14px;border-radius:999px;background:#0F2A1F;border:1px solid {SUCCESS};font-family:{mono};font-size:11px;letter-spacing:.2em;color:{SUCCESS};">TEST MESSAGE</div></td></tr>
+<tr><td style="padding:20px 30px 0;font-size:30px;font-weight:800;letter-spacing:-.03em;color:{TEXT};line-height:1.12;">Email is working</td></tr>
+<tr><td style="padding:12px 30px 24px;font-size:14px;color:{TEXT_3};line-height:1.6;">Movie Ticket Radar can reach your inbox. This is no ticket alert: those come
+only when a show you're watching can be booked, not on every check.<br><br>Sent {escape(fmt_datetime(now))} IST.</td></tr>
+<tr><td style="padding:14px 30px;background:#0A0A0D;border-top:1px solid {HAIRLINE};font-family:{mono};font-size:10.5px;color:#5A5A64;letter-spacing:.14em;">TICKETRADAR</td></tr>
+</table></body></html>"""
     text = (
         "Email is working.\n\n"
         "Movie Ticket Radar can reach your inbox. Real alerts only arrive when a "

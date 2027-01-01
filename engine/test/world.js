@@ -83,7 +83,7 @@ class FakeFirestore {
 class World {
   constructor(start = '2026-12-31T06:00:00+05:30', o = {}) {
     this.now = Date.parse(start); this.props = { FIREBASE_KEY: KEY, WAKE_SECRET: SECRET, ALERT_EMAIL: 'owner@example.com', ...(o.props || {}) };
-    this.seed = o.seed; this.dead = ''; this.cache = {}; this.triggers = []; this.mails = []; this.asked = []; this.logs = []; this.locked = false; this.quota = 100; this.mailDay = 0;
+    this.code = o.code; this.seed = o.seed; this.dead = ''; this.cache = {}; this.triggers = []; this.mails = []; this.asked = []; this.logs = []; this.locked = false; this.quota = 100; this.mailDay = 0;
     this.latency = o.latency ?? 150; this.sourceLatency = o.sourceLatency ?? 400; this.ops = 0; this.killAt = null; this.step = 0; this.owners = { 'uid-owner': { email: 'owner@example.com', emailVerified: true, customAttributes: '{"admin":true}' } };
     this.source = () => ({ c: 200, b: JSON.stringify({ ShowDetails: [] }) });
     this.mailFails = null; this.fsDown = false; this.idDown = false; this.failFetchAll = false;
@@ -140,7 +140,7 @@ class World {
         fetchAll: rs => { w.point('before fetch'); const all = rs.map(r => w.serve(r.url, r)); w.now += Math.max(...all.map(s => s.ms)); if (w.failFetchAll || all.some(s => s.throws)) throw new Error('Address unavailable'); w.point('fetch'); return all.map(wrap); },
       },
     });
-    CODE.runInContext(this.ctx);
+    (this.code || CODE).runInContext(this.ctx);
     let r = this.seed || 7; vm.runInContext('Math', this.ctx).random = () => { r = (Math.imul(r, 1664525) + 1013904223) >>> 0; return r / 4294967296; };      // the same every time
   }
   serve(url, o) {
@@ -167,6 +167,9 @@ class World {
     return this;
   }
   start() { this.props.ACCESS_ALLOWED_AT ??= new Date(this.now - 1000).toISOString(); this.props.VERIFIED_AT ??= this.props.ACCESS_ALLOWED_AT; this.props.CATALOGUE ??= 'ON'; this.call('startEngine'); return this; }
+  /** Another Code.js is pasted into the same project: properties, triggers,
+   *  cache and Firestore stay as they are. */
+  paste(code) { this.code = code; this.boot(); return this; }
   /** What the owner does before the first real request, and after a refusal. */
   allow() { for (const f of ['stopEngine', 'authoriseCinemaAccess', 'verifyOneTheatre', 'startEngine']) this.call(f); return this; }
   /** What the website does when a monitor is saved. */
@@ -203,4 +206,6 @@ const show = (time, cats, x = {}) => ({ SessionId: '1' + time, ShowTimeCode: tim
 function answer(date, films) {
   return JSON.stringify({ ShowDetails: [{ Date: date, Event: films.map(f => ({ EventTitle: f.title || 'Test Film', ChildEvents: [{ EventName: (f.title || 'Test Film') + ' (' + (f.language || 'English') + ')', EventDimension: f.dimension || '2D', EventCode: f.code || 'ET00000001', ShowTimes: f.shows.map(s => ({ ShowDateCode: date, ShowDateTime: date + s.ShowTimeCode, ...s })) }] })) }] });
 }
-module.exports = { World, monitor, cat, show, answer, iso, SECRET, Killed };
+/** The script as it was installed on 1 January 2027 (commit 71a0327). */
+const INSTALLED = new vm.Script(require('node:zlib').gunzipSync(fs.readFileSync(path.join(__dirname, 'fixtures', 'Code-3.0.0.js.gz'))).toString(), { filename: 'Code-3.0.0.js' });
+module.exports = { INSTALLED, CURRENT: CODE, World, monitor, cat, show, answer, iso, SECRET, Killed };

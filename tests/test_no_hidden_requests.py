@@ -65,7 +65,9 @@ def test_nothing_can_switch_a_workflow_on():
 
 #: Every workflow that is started by a clock or by another run, and what it
 #: is allowed to start.
-STARTS = {"bookmyshow-monitor.yml": {"monitor-supervisor.yml"}}
+STARTS = {"bookmyshow-monitor.yml": {"monitor-supervisor.yml"},
+          # Its own successor, before GitHub's time limit ends it (monitor/engine_watch.py).
+          "engine-watchdog.yml": {"engine-watchdog.yml"}}
 
 
 def test_the_workflows_that_start_others_are_known():

@@ -64,8 +64,23 @@ function matchesShow(mon, target, show) {
   return movieMatches(mon, show) && formatMatches(target, show) && screenMatches(target, show) && timeMatches(mon, show.time);
 }
 
+/** What tells sections of one name apart: BookMyShow may list "3D GOLD" twice
+ *  for one show, as two areas. Where an auditorium was verified it is said
+ *  ("upper seating"); elsewhere they are A, B, … in the order of BookMyShow's own
+ *  area numbers, and nothing is claimed about where they are. For the eye only:
+ *  what a category is, and whether it was told, does not depend on it.
+ *  @returns {string} '' for a name that stands alone */
+function sectionTag(cat, show, venue) {
+  const plain = c => squash(categoryName(c.name));
+  const areas = Array.from(new Set(show.cats.filter(c => plain(c) === plain(cat) && c.area).map(c => c.area))).sort();
+  if (!cat.area || areas.length < 2) return '';
+  const room = (SEAT_SECTIONS[venue] || []).find(r => show.labels.concat([show.screen]).some(l => squash(l).indexOf(r.screen) >= 0));
+  if (room && areas.every(a => room.areas[a])) return room.areas[cat.area];
+  return 'section ' + String.fromCharCode(65 + areas.indexOf(cat.area));
+}
+
 /** Can the engine tell anything about this show for this monitor?
- *  @returns {Array<{id, name, area, price, open: boolean|null}>} */
+ *  @returns {Array<{id, name, area, price, tag, open: boolean|null}>} */
 function watchedCategories(mon, show, venue) {
   let cats = show.cats;
   if (mon.cats.length) cats = cats.filter(c => mon.cats.some(e => categoryMatches(e, c, show, venue)));
@@ -75,7 +90,7 @@ function watchedCategories(mon, show, venue) {
     return [{ id: '*', name: '', area: '', price: null, open: show.status === 0 ? false : null }];
   }
   return cats.map(c => ({
-    id: (c.area || '-') + '|' + categoryName(c.name), name: c.name, area: c.area, price: c.price,
+    id: (c.area || '-') + '|' + categoryName(c.name), name: c.name, area: c.area, price: c.price, tag: sectionTag(c, show, venue),
     open: c.status === null ? null : c.status > 0,
   }));
 }

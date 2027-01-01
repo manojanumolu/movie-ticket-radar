@@ -39,8 +39,9 @@ function clearOld(all) {
 }
 
 // ── The website's call ────────────────────────────────────────────────────
-/** "Check now": a signed message, good for two minutes and once. The only
- *  thing it can ask for is a look at a monitor that is already saved. */
+/** A signed message, good for two minutes and once. It can ask for a look at a
+ *  monitor that is already saved, or for a round of the catalogue. Nothing it
+ *  says starts a stopped engine, gives permission or ends a refusal. */
 function doPost(e) {
   const say = o => ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
   try {
@@ -52,9 +53,10 @@ function doPost(e) {
     if (!sameText(hmacHex(fields.join('\n'), secret), text(m.sig))) return say({ ok: false });
     if (fields[0] !== '1' || Math.abs(now - Number(m.ts) * 1000) > 120000 || !/^[0-9a-f]{32}$/.test(fields[4])) return say({ ok: false, why: 'expired' });
     if (!once(fields[4], now)) return say({ ok: false, why: 'seen' });
-    if (fields[1] !== 'check' || (fields[2] && !RE.monitorId.test(fields[2]))) return say({ ok: false, why: 'unknown' });
+    if (['check', 'sync'].indexOf(fields[1]) < 0 || (fields[2] && !RE.monitorId.test(fields[2]))) return say({ ok: false, why: 'unknown' });
     if (all.desired !== 'RUNNING') return say({ ok: false, why: 'stopped' });
     if (tooMany(now)) return say({ ok: false, why: 'busy' });
+    if (fields[1] === 'sync') return say(askForCatalogue(all, now));
     repairTriggers();
     const r = runEngine({ wake: true, monitorId: fields[2] });
     return say({ ok: true, status: r.status, checked: r.checked || 0, valid: r.valid || 0 });
@@ -62,6 +64,20 @@ function doPost(e) {
     log('a call could not be answered (' + (err && err.message) + ')');
     return say({ ok: false });
   }
+}
+/** One more round of the catalogue, by the same gate, in the same small steps
+ *  and behind the same monitors as the four of the day. Once in half an hour:
+ *  a theatre's answer is not asked for again sooner than that anyway. */
+function askForCatalogue(all, now) {
+  const meta = unpack(all, 'meta') || {}, cat = meta.cat || {}, gate = Object.assign(freshGate(), unpack(all, 'gate'));
+  if (all.CATALOGUE !== 'ON') return { ok: false, why: 'catalogue_off' };
+  const view = gateView(gate, Math.min(parseTime(all.ACCESS_ALLOWED_AT), now), now, !isProven(all));
+  if (!view.open) return { ok: false, why: view.state };
+  if (cat.slot && !cat.end) return { ok: true, status: 'running' };
+  const last = Math.max(parseTime(all.SYNC_ASKED_AT), cat.began || 0);
+  if (now - last < 30 * MIN) return { ok: false, why: 'recent', minutes: Math.ceil((30 * MIN - (now - last)) / MIN) };
+  props().setProperty('SYNC_ASKED_AT', istIso(now));
+  return { ok: true, status: 'asked' };
 }
 function doGet() { return ContentService.createTextOutput('TicketRadar engine'); }
 

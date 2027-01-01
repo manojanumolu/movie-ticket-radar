@@ -32,6 +32,20 @@ const BUILTIN_VENUES = {
     }
   }
 };
+/** From config/seat_sections.py, where the evidence is. */
+const SEAT_SECTIONS = {
+  "ALUC": [
+    {
+      "screen": "dolbycinema",
+      "areas": {
+        "0000000002": "recliners",
+        "0000000003": "upper seating",
+        "0000000004": "between the two gold areas",
+        "0000000005": "lower seating"
+      }
+    }
+  ]
+};
 
 // ═══ 05_owner.js ═══
 /** The only functions to run by hand, in the Apps Script editor. They stand
@@ -188,7 +202,7 @@ function verifyOneTheatre() {
  * tested in Node on their own. Files from 30 on talk to Google.
  */
 
-const ENGINE_VERSION = '3.0.0';
+const ENGINE_VERSION = '3.1.0';
 
 /** Every threshold that may be tuned. The script property CONFIG (a JSON
  *  object) overrides any of these numbers; an unknown name or a value of
@@ -498,8 +512,23 @@ function matchesShow(mon, target, show) {
   return movieMatches(mon, show) && formatMatches(target, show) && screenMatches(target, show) && timeMatches(mon, show.time);
 }
 
+/** What tells sections of one name apart: BookMyShow may list "3D GOLD" twice
+ *  for one show, as two areas. Where an auditorium was verified it is said
+ *  ("upper seating"); elsewhere they are A, B, … in the order of BookMyShow's own
+ *  area numbers, and nothing is claimed about where they are. For the eye only:
+ *  what a category is, and whether it was told, does not depend on it.
+ *  @returns {string} '' for a name that stands alone */
+function sectionTag(cat, show, venue) {
+  const plain = c => squash(categoryName(c.name));
+  const areas = Array.from(new Set(show.cats.filter(c => plain(c) === plain(cat) && c.area).map(c => c.area))).sort();
+  if (!cat.area || areas.length < 2) return '';
+  const room = (SEAT_SECTIONS[venue] || []).find(r => show.labels.concat([show.screen]).some(l => squash(l).indexOf(r.screen) >= 0));
+  if (room && areas.every(a => room.areas[a])) return room.areas[cat.area];
+  return 'section ' + String.fromCharCode(65 + areas.indexOf(cat.area));
+}
+
 /** Can the engine tell anything about this show for this monitor?
- *  @returns {Array<{id, name, area, price, open: boolean|null}>} */
+ *  @returns {Array<{id, name, area, price, tag, open: boolean|null}>} */
 function watchedCategories(mon, show, venue) {
   let cats = show.cats;
   if (mon.cats.length) cats = cats.filter(c => mon.cats.some(e => categoryMatches(e, c, show, venue)));
@@ -509,7 +538,7 @@ function watchedCategories(mon, show, venue) {
     return [{ id: '*', name: '', area: '', price: null, open: show.status === 0 ? false : null }];
   }
   return cats.map(c => ({
-    id: (c.area || '-') + '|' + categoryName(c.name), name: c.name, area: c.area, price: c.price,
+    id: (c.area || '-') + '|' + categoryName(c.name), name: c.name, area: c.area, price: c.price, tag: sectionTag(c, show, venue),
     open: c.status === null ? null : c.status > 0,
   }));
 }
@@ -562,7 +591,7 @@ function applyAnswer(mon, ms, group, parsed, now, cfg) {
         if (mon.repeat && !past) attention = true;
         if (past || again) { m.o = 1; if (!m.g) m.g = 1; return; }
         const item = type => ({
-          type: type, target: target.key, show: key, cat: c.id, name: c.name, area: c.area, price: c.price, gen: m.g,
+          type: type, target: target.key, show: key, cat: c.id, name: c.name, area: c.area, price: c.price, tag: c.tag || '', gen: m.g,
           date: show.date, time: show.time, screen: show.screen, dimension: canonicalFormat(show.dimension), language: show.language,
         });
         if (!m.o) {
@@ -1056,6 +1085,9 @@ function safeLink(url) { return /^https:\/\/(?:[a-z0-9-]+\.)?bookmyshow\.com\/[^
 function safePoster(url) { return /^https:\/\/[a-z0-9.-]+\.bmscdn\.com\/[^\s"'<>]*$/i.test(text(url)) ? url : ''; }
 function rupees(p) { return p === null || p === undefined ? '' : '₹' + Number(p); }
 
+/** "3D GOLD (upper seating)": two sections of one name are two things. */
+function seatName(c) { return c.tag ? c.name.replace(/\.+$/, '') + ' (' + c.tag + ')' : c.name; }
+
 /** What an alert says, from what was seen. Kept with the event, so a later
  *  attempt sends the same words. */
 function buildAlert(mon, venue, items, now) {
@@ -1066,11 +1098,11 @@ function buildAlert(mon, venue, items, now) {
   const shows = {};
   items.forEach(i => {
     const s = shows[i.show] || (shows[i.show] = { date: i.date, time: i.time, screen: i.screen, dimension: i.dimension, url: bookingUrl(first, i.date), cats: [] });
-    if (i.name && !s.cats.some(c => c.name === i.name && c.area === i.area)) s.cats.push({ name: i.name, area: i.area, price: i.price });
+    if (i.name && !s.cats.some(c => c.name === i.name && c.area === i.area)) s.cats.push({ name: i.name, area: i.area, price: i.price, tag: i.tag || '' });
   });
   const list = Object.keys(shows).map(k => shows[k]).sort((a, b) => (a.date + a.time < b.date + b.time ? -1 : 1));
   const cats = [];
-  list.forEach(s => s.cats.forEach(c => { if (cats.indexOf(c.name) < 0) cats.push(c.name); }));
+  list.forEach(s => s.cats.forEach(c => { if (cats.indexOf(seatName(c)) < 0) cats.push(seatName(c)); }));
   return {
     kind: kind, title: mon.title, language: mon.lang || (items[0] && items[0].language) || '', city: mon.city, poster: mon.poster,
     venue: first.name, venue_code: venue, formats: Array.from(new Set(mon.targets.filter(t => items.some(i => i.target === t.key)).map(t => t.fmt))),
@@ -1102,7 +1134,7 @@ function renderAlert(a, how) {
   const dateText = a.dates.map(dateLabel).join(' · ');
   const book = safeLink(a.booking_url), poster = safePoster(a.poster);
   const label = s => (a.dates.length > 1 ? dateLabel(s.date).replace(/ \d{4}$/, '') + ' · ' : '') + timeLabel(s.time);
-  const seats = s => s.cats.map(c => c.name + (c.price ? ' ' + rupees(c.price) : '')).join(', ');
+  const seats = s => s.cats.map(c => seatName(c) + (c.price ? ' ' + rupees(c.price) : '')).join(', ');
   const shown = a.shows.slice(0, 12), more = a.shows.length - shown.length;
   const small = 'font-family:' + MONO + ';font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:' + INK.text3 + ';';
   const rows = shown.map(s => {
@@ -1112,7 +1144,8 @@ function renderAlert(a, how) {
       esc([s.screen, s.dimension].filter(Boolean).join(' · ')) + (s.cats.length ? '<br><span style="color:' + INK.success + ';font-weight:700;">' + esc(seats(s)) + '</span>' : '') + '</td></tr>';
   }).join('');
   const watched = a.watched_dates && a.watched_dates.length ? 'Watching shows on ' + a.watched_dates.map(d => dateLabel(d).replace(/^\w+, /, '')).join(', ') + ' only.' : '';
-  const note = 'BookMyShow says which seat categories can be booked, not which rows or seats, nor how many. Open the seat map to choose.';
+  const note = 'BookMyShow says which seat categories can be booked, not which rows or seats, nor how many. Open the seat map to choose.' +
+    (a.shows.some(s => s.cats.some(c => /^section /.test(c.tag || ''))) ? ' Sections A, B and so on share one name there; the letters follow its own area numbers, and where they are is not known.' : '');
   const html = '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"></head>' +
     '<body style="margin:0;padding:24px 12px;background:' + INK.ink + ';"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;margin:0 auto;background:' + INK.surface + ';border:1px solid ' + INK.line + ';border-radius:20px;overflow:hidden;font-family:' + FONT + ';">' +
     '<tr><td style="padding:22px 30px 0;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="font-size:15px;font-weight:800;color:' + INK.text + ';">Ticket<span style="color:' + INK.accent + ';">Radar</span></td><td align="right" style="' + small + '">' + esc(place) + '</td></tr></table></td></tr>' +
@@ -2107,7 +2140,8 @@ function catalogueStep(E) {
   if (E.all.CATALOGUE !== 'ON') return;
   const slot = catalogueSlot(E.now, E.cfg.catalogueSlots), today = istDate(E.now);
   let cat = E.meta.cat;
-  if (cat.slot !== slot) {
+  // A new slot, or the owner asked for a round and none is under way.
+  if (cat.slot !== slot || (cat.end && parseTime(E.all.SYNC_ASKED_AT) > cat.began)) {
     const todo = [];
     Object.keys(E.plan.reg).sort().forEach(v => { for (let i = 0; i < E.cfg.catalogueDays; i++) todo.push(groupId(v, E.plan.reg[v].company, addDays(today, i))); });
     cat = E.meta.cat = { slot: slot, began: E.now, todo: todo, again: [], read: 0, kept: 0, all: todo.length, okAt: cat.okAt || 0, end: '', hashes: cat.hashes || {} };
@@ -2173,7 +2207,7 @@ function storeCatalogue(E, cat, got) {
   const news = got.map((x, i) => i).filter(i => cat.hashes[id(got[i].g)] !== hash[i]);
   cat.read += got.length;
   if (!news.length) return;
-  const old = E.db.getMany(news.map(i => [C.catalogue, id(got[i].g)])), writes = [];
+  const old = E.db.getMany(news.map(i => [C.catalogue, id(got[i].g)]).concat([[C.catalogue, 'films']])), writes = [];
   news.forEach(i => {
     const g = got[i].g, before = old[C.catalogue + '/' + id(g)];
     if (!films[i].length && before && (before.films || []).length && !(before.empties >= 1)) {
@@ -2185,7 +2219,28 @@ function storeCatalogue(E, cat, got) {
     cat.hashes[id(g)] = hash[i];
     writes.push({ c: C.catalogue, id: id(g), fields: { kind: 'day', venue: g.venue, date: g.date, films: films[i], read_at: istIso(E.now), empties: films[i].length ? 0 : 2 } });
   });
+  const seen = rememberFilms(old[C.catalogue + '/films'], news.map(i => ({ venue: got[i].g.venue, date: got[i].g.date, films: films[i] })), istDate(E.now));
+  if (seen) writes.push({ c: C.catalogue, id: 'films', fields: seen });
   E.db.commit(writes);
+}
+
+/** Every film the theatres have shown, with when it was first seen and the
+ *  latest date it was listed for: a day that is over is deleted, the film is
+ *  not forgotten. @returns {Object|null} the record, or null if nothing changed */
+function rememberFilms(before, days, today) {
+  const began = text(before && before.began) || today, list = (before && Array.isArray(before.films) ? before.films : []).map(f => Object.assign({}, f));
+  const was = JSON.stringify(list), key = f => [squash(f.title), f.code, squash(f.language || f.name)].join('~');
+  const by = {};
+  list.forEach(f => { by[key(f)] = f; });
+  days.forEach(d => d.films.forEach(f => {
+    let k = by[key(f)];
+    if (!k) { k = by[key(f)] = { title: f.title, name: f.name, code: f.code, language: f.language, first_seen: today, last_date: d.date, venues: [] }; list.push(k); }
+    if (d.date > k.last_date) k.last_date = d.date;
+    if (k.venues.indexOf(d.venue) < 0) k.venues.push(d.venue);
+  }));
+  if (JSON.stringify(list) === was) return null;
+  list.sort((a, b) => (a.last_date > b.last_date ? -1 : a.last_date < b.last_date ? 1 : 0));
+  return { kind: 'films', began: began, films: list.slice(0, 400) };
 }
 
 function endCatalogue(E, cat) {
@@ -2252,14 +2307,14 @@ function reportStatus(E) {
   });
   try {
     E.db.commit([{ c: C.status, id: 'main', fields: {
-      version: ENGINE_VERSION, heartbeat_at: istIso(E.now), mode: E.mode, healthy: health.ok, why: health.why, error: E.error,
+      version: ENGINE_VERSION, can: ['check', 'sync'], heartbeat_at: istIso(E.now), mode: E.mode, healthy: health.ok, why: health.why, error: E.error,
       unhealthy_since: istIso(E.meta.badSince), failing: E.meta.failing || '', watching_since: istIso(E.meta.watchingSince),
       active_monitors: E.plan ? E.plan.mons.length : 0, last_check_at: istIso(E.checked ? E.now : E.meta.lastCheck), last_ok_check_at: istIso(E.meta.lastOk),
       source: { name: PROVIDER, state: view.state, why: view.why, until: istIso(view.until), refused_at: istIso(Math.max(E.gate.refusedAt, E.gate.legacyAt)), allowed_until: istIso(E.allowedUntil),
         // Has the owner had an email about the refusal that holds? If not, the watchdog sends one.
         told: !(E.gate.refusedAt > E.allowedUntil) || (E.meta.warn.refused || 0) >= E.gate.refusedAt },
       groups: groups, venues: venues, quota: quotaReport(E, true), crashed_runs: E.meta.crashed,
-      catalogue: { slot: cat.slot || '', state: E.all.CATALOGUE !== 'ON' ? 'off' : cat.end || (cat.slot ? 'running' : 'never'), complete_at: istIso(cat.okAt || 0), read: cat.read || 0, wanted: cat.all || 0 },
+      catalogue: { slot: cat.slot || '', state: E.all.CATALOGUE !== 'ON' ? 'off' : cat.end || (cat.slot ? 'running' : 'never'), complete_at: istIso(cat.okAt || 0), read: cat.read || 0, wanted: cat.all || 0, began_at: istIso(cat.began || 0) },
     } }]);
     E.meta.statusAt = E.now;
     E.meta.statusKey = key;
@@ -2338,8 +2393,9 @@ function clearOld(all) {
 }
 
 // ── The website's call ────────────────────────────────────────────────────
-/** "Check now": a signed message, good for two minutes and once. The only
- *  thing it can ask for is a look at a monitor that is already saved. */
+/** A signed message, good for two minutes and once. It can ask for a look at a
+ *  monitor that is already saved, or for a round of the catalogue. Nothing it
+ *  says starts a stopped engine, gives permission or ends a refusal. */
 function doPost(e) {
   const say = o => ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
   try {
@@ -2351,9 +2407,10 @@ function doPost(e) {
     if (!sameText(hmacHex(fields.join('\n'), secret), text(m.sig))) return say({ ok: false });
     if (fields[0] !== '1' || Math.abs(now - Number(m.ts) * 1000) > 120000 || !/^[0-9a-f]{32}$/.test(fields[4])) return say({ ok: false, why: 'expired' });
     if (!once(fields[4], now)) return say({ ok: false, why: 'seen' });
-    if (fields[1] !== 'check' || (fields[2] && !RE.monitorId.test(fields[2]))) return say({ ok: false, why: 'unknown' });
+    if (['check', 'sync'].indexOf(fields[1]) < 0 || (fields[2] && !RE.monitorId.test(fields[2]))) return say({ ok: false, why: 'unknown' });
     if (all.desired !== 'RUNNING') return say({ ok: false, why: 'stopped' });
     if (tooMany(now)) return say({ ok: false, why: 'busy' });
+    if (fields[1] === 'sync') return say(askForCatalogue(all, now));
     repairTriggers();
     const r = runEngine({ wake: true, monitorId: fields[2] });
     return say({ ok: true, status: r.status, checked: r.checked || 0, valid: r.valid || 0 });
@@ -2361,6 +2418,20 @@ function doPost(e) {
     log('a call could not be answered (' + (err && err.message) + ')');
     return say({ ok: false });
   }
+}
+/** One more round of the catalogue, by the same gate, in the same small steps
+ *  and behind the same monitors as the four of the day. Once in half an hour:
+ *  a theatre's answer is not asked for again sooner than that anyway. */
+function askForCatalogue(all, now) {
+  const meta = unpack(all, 'meta') || {}, cat = meta.cat || {}, gate = Object.assign(freshGate(), unpack(all, 'gate'));
+  if (all.CATALOGUE !== 'ON') return { ok: false, why: 'catalogue_off' };
+  const view = gateView(gate, Math.min(parseTime(all.ACCESS_ALLOWED_AT), now), now, !isProven(all));
+  if (!view.open) return { ok: false, why: view.state };
+  if (cat.slot && !cat.end) return { ok: true, status: 'running' };
+  const last = Math.max(parseTime(all.SYNC_ASKED_AT), cat.began || 0);
+  if (now - last < 30 * MIN) return { ok: false, why: 'recent', minutes: Math.ceil((30 * MIN - (now - last)) / MIN) };
+  props().setProperty('SYNC_ASKED_AT', istIso(now));
+  return { ok: true, status: 'asked' };
 }
 function doGet() { return ContentService.createTextOutput('TicketRadar engine'); }
 

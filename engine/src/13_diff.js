@@ -45,7 +45,7 @@ function applyAnswer(mon, ms, group, parsed, now, cfg) {
         if (mon.repeat && !past) attention = true;
         if (past || again) { m.o = 1; if (!m.g) m.g = 1; return; }
         const item = type => ({
-          type: type, target: target.key, show: key, cat: c.id, name: c.name, area: c.area, price: c.price, gen: m.g,
+          type: type, target: target.key, show: key, cat: c.id, name: c.name, area: c.area, price: c.price, tag: c.tag || '', gen: m.g,
           date: show.date, time: show.time, screen: show.screen, dimension: canonicalFormat(show.dimension), language: show.language,
         });
         if (!m.o) {

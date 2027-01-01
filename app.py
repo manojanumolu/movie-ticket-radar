@@ -54,6 +54,7 @@ from auth import session as auth_session  # noqa: E402
 from auth.gate import app_container, require_user  # noqa: E402
 from config.firestore import FirestoreError  # noqa: E402
 from config.locations import get_location  # noqa: E402
+from config.version import VERSION  # noqa: E402
 from config.store import (  # noqa: E402
     github_status,
     github_token,
@@ -108,7 +109,7 @@ from ui.theme import inject  # noqa: E402
 
 _stale_modules.remember()
 
-APP_VERSION = "2.6.0"
+APP_VERSION = VERSION
 
 inject()
 
@@ -232,7 +233,7 @@ def refresh_from_github() -> None:
 VIEW_KEY = "_tr_view_snapshot"
 #: What the Apps Script engine last said of itself (``monitor.engine``), read
 #: with the page; None while it is switched off or has never run.
-ENGINE_KEY = "_tr_engine_status"
+ENGINE_KEY = cv.STATUS_KEY
 
 #: The only pages that show history: Home (the rail's "Recent history") and
 #: History. Everywhere else the read is skipped — on Firestore it is a query
@@ -286,6 +287,7 @@ def load_view(page: str = "Home"):
     states = engine.overlay(monitors, data["state"], st.session_state[ENGINE_KEY]) if engine.enabled() else data["state"]
     # ``None``: not read on this page (never an empty history standing in for it).
     view = (monitors, states, data.get("history"), data["settings"])
+    st.session_state[cv.ADDED_KEY] = list(data["settings"].get(engine_panel.ADDED_FILMS) or []) if isinstance(data["settings"], dict) else []
     st.session_state[VIEW_KEY] = (auth_session.current_uid(), view)
     return view
 
@@ -662,7 +664,7 @@ def request_check(monitor_id: str = "") -> tuple[bool, str]:
 
 def retry_check(monitor: Monitor) -> None:
     """Ask for a check again and clear a stale problem if that worked."""
-    home.busy("Asking the worker to check again")
+    home.busy("Asking for another check")
     try:
         ok, msg = dispatcher.check_now(monitor.id)
     except dispatcher.DispatchNotAllowed as exc:
@@ -705,7 +707,7 @@ def problem_panel(monitor: Monitor, state: MonitorState) -> None:
     if st.session_state.get(key):
         C.problem_card(problems)
         if st.button("Retry now", key=f"retry_{monitor.id}", use_container_width=True, icon=":material/refresh:",
-                     help="Ask the background worker to check this monitor again now"):
+                     help="Check this monitor again now"):
             retry_check(monitor)
 
 
@@ -830,7 +832,7 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
     # starts, so no run is ever interrupted part-way through.
     st.button("Stop monitoring", key=f"stop_{monitor.id}", use_container_width=True, icon=":material/stop:",
               on_click=do_stop_monitor_from_rail, args=(monitor.id,),
-              help="Stop checking this monitor. The background worker skips it from now on.")
+              help="Stop checking this monitor. Nothing is asked for it from now on.")
 
     C.target_rows(monitor, fresh)
 
@@ -918,8 +920,13 @@ def page_home(monitors, states, history, settings) -> None:
             drain_flash()
 
             C.rule("Platform")
-            C.platform_selector(PLATFORMS, "bookmyshow", cv.view(city.slug).theatre_count, city.name,
-                                listings=catalogue_health.listings_age(cv.view(city.slug)))
+            if engine.enabled():
+                known = flow.engine_health()
+                C.platform_selector(PLATFORMS, "bookmyshow", 0, city.name, listings=engine_panel.updated_pill(known),
+                                    coverage=f"{city.name} · {known.cinemas} supported cinema{'s' if known.cinemas != 1 else ''}")
+            else:
+                C.platform_selector(PLATFORMS, "bookmyshow", cv.view(city.slug).theatre_count, city.name,
+                                    listings=catalogue_health.listings_age(cv.view(city.slug)))
             engine_panel.strip(st.session_state.get(ENGINE_KEY), monitors)
 
         if live_monitor is not None:
@@ -983,7 +990,7 @@ def wizard(monitors, *, settings: dict) -> None:
                               dates_by_venue={c: cv.listed_dates(movie_id, slug, c) for c in codes},
                               dates=dates,
                               release=cv.release_watch_formats(movie_id, slug),
-                              unsure=flow.part_unread(cv.entry(movie_id, slug), dates))
+                              unsure=flow.unsure(movie_id, slug, codes, dates))
         else:
             # Alerts go to the address the person signed in with — from
             # Firebase's record, never from anything typed here. The box
@@ -1532,7 +1539,7 @@ def page_history(history, monitors) -> None:
     C.history_rows(history, limit=50, languages=languages_of(monitors))
 
 
-def page_settings(settings, monitors=()) -> None:
+def page_settings(settings, monitors=(), states=None) -> None:
     C.hero("Settings", "Where alerts go, and what's wired up.",
            "Credentials live in secrets — never in this repository.")
     drain_flash()
@@ -1569,10 +1576,25 @@ def page_settings(settings, monitors=()) -> None:
             else:
                 flash("success", f"Test email sent to {sent_to}.")
             st.rerun()
-        C.status_line("ok" if is_configured() else "wait",
+        if engine.enabled():
+            C.status_line("info", "Ticket alerts are sent by the engine from its own Google account. This button tests the website's "
+                          "own sender, which the watchdog uses too." if is_configured() else
+                          "Ticket alerts are sent by the engine from its own Google account. The website has no sender of its own, "
+                          "so this button cannot send.")
+        else:
+            C.status_line("ok" if is_configured() else "wait",
                       "Gmail credentials are present here." if is_configured() else
                       "No Gmail credentials here. The UI only needs them for the test button; "
                       "the worker reads them from GitHub Actions secrets.")
+
+    if engine.enabled():
+        # The engine's catalogue and theatres. The older job's card, below, is
+        # about a catalogue nothing refreshes any more.
+        slug, status = st.session_state.get("location") or "hyderabad", st.session_state.get(ENGINE_KEY)
+        with right:
+            engine_panel.catalogue_card(status, settings, slug=slug, is_admin=auth_session.is_admin(), notify=flash, mirror=mirrored())
+        engine_panel.theatres(status, list(monitors), states or {}, slug=slug, is_admin=auth_session.is_admin(), notify=flash)
+        return
 
     with right, st.container(border=True, key="trcard_storage"):
         C.step_header("catalogue", "Movie catalogue", "What the movie and theatre pickers read.")
@@ -1723,7 +1745,7 @@ def main() -> None:
         elif page == "History":
             page_history(history, monitors)
         else:
-            page_settings(settings, monitors)
+            page_settings(settings, monitors, states)
 
         C.html(
             '<div class="tr-version tr-page-foot">'

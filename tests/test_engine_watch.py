@@ -393,11 +393,89 @@ def test_the_workflow_is_off_until_switched_on_and_may_do_little():
     on = flow.get("on", flow.get(True))
     assert on["schedule"] == [{"cron": "4,19,34,49 * * * *"}] and set(on) == {"schedule", "workflow_dispatch"}
     assert on["workflow_dispatch"]["inputs"]["dry_run"]["default"] is True
-    assert flow["permissions"] == {"contents": "read", "issues": "write"} and flow["concurrency"]["cancel-in-progress"] is False
+    assert flow["permissions"] == {"contents": "read", "issues": "write", "actions": "write"} and flow["concurrency"]["cancel-in-progress"] is False
     (job,) = flow["jobs"].values()
-    assert job["if"] == "github.event_name == 'workflow_dispatch' || vars.ENGINE_WATCHDOG == 'on'" and job["environment"] == "production"
-    assert job["timeout-minutes"] <= 5 and job["steps"][-1]["run"] == "python -m monitor.engine_watch"
+    assert job["if"] == "(github.event_name == 'workflow_dispatch' && inputs.dry_run) || vars.ENGINE_WATCHDOG == 'on' || vars.ENGINE_WATCHDOG == 'light'" and job["environment"] == "production"
+    *_, looks, next_ = job["steps"]
+    assert looks["run"] == "python -m monitor.engine_watch" and W.STAY < timedelta(minutes=job["timeout-minutes"] - 10) and job["timeout-minutes"] < 360
+    assert re.findall(r"actions/workflows/([\w.-]+)/dispatches", FLOW) == ["engine-watchdog.yml"], "its own successor, and no other workflow"
+    assert "steps.look.outputs.again == 'true'" in next_["if"] and "refs/heads/main" in next_["if"]
     assert set(re.findall(r"secrets\.(\w+)", FLOW)) == {"FIREBASE_PROJECT_ID", "FIREBASE_SERVICE_ACCOUNT", "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD"}, "the ones the older watchdog has"
+
+
+class Clock:
+    def __init__(self):
+        self.at, self.looks = AT, []
+
+    def now(self):
+        return self.at
+
+    def sleep(self, seconds):
+        assert seconds >= 0
+        self.at += timedelta(seconds=seconds)
+
+    def watch(self, *answers, **options):
+        """``answers``: (fine, worth staying) per look; the last one stays."""
+        def one(at):
+            self.looks.append(at)
+            self.at += timedelta(seconds=40)                    # a look takes its time
+            return answers[min(len(self.looks), len(answers)) - 1]
+        return W.watch(one, now=self.now, sleep=self.sleep, **options)
+
+
+def test_it_stays_while_something_is_watched_and_hands_over_before_the_limit():
+    c = Clock()
+    assert c.watch((True, True)) == (True, True)
+    gaps = {b - a for a, b in zip(c.looks, c.looks[1:])}
+    assert gaps == {timedelta(minutes=15)} and timedelta(hours=5) < c.at - AT <= W.STAY
+
+
+def test_with_nothing_to_watch_it_ends_at_once_and_starts_no_other():
+    c = Clock()
+    assert c.watch((True, False)) == (True, False) and len(c.looks) == 1
+    c = Clock()
+    assert c.watch((True, True), (True, True), (True, False)) == (True, False) and len(c.looks) == 3
+
+
+def test_a_light_watch_looks_once_and_never_starts_another():
+    c = Clock()
+    assert c.watch((True, True), stay=timedelta(0)) == (True, False) and len(c.looks) == 1
+
+
+def test_a_fault_in_one_look_makes_the_run_red_at_its_end_and_stops_no_look():
+    c = Clock()
+    assert c.watch((True, True), (False, True), (True, True)) == (False, True) and len(c.looks) > 20
+
+
+def test_what_is_worth_staying_for():
+    w = World()
+    look = lambda **o: W.look(read=lambda: w.health(), api=w.github, send=w.send, at=w.at, say=w.log.append, **o)[1]      # noqa: E731
+    assert look() and not look(dry_run=True)
+    w.ok(active_monitors=0, groups={})
+    assert not look(), "an idle engine"
+    w.ok(mode="stopped")
+    assert not look()
+    w.ok(mode="quota", error="x")
+    assert look(), "an outage is seen to its end"
+    w.ok(active_monitors=0, groups={})
+    assert look(), "its end is told only after a second look"
+    w.look(2)
+    assert not look()
+
+
+def test_an_outage_in_the_middle_of_a_long_run_is_told_within_the_half_hour():
+    w, seen = World(), []
+
+    def one(at):
+        w.at = at
+        if at - AT > timedelta(hours=2) and not seen:
+            seen.append(at)
+            w.frozen()
+        return W.look(read=lambda: w.health(), api=w.github, send=lambda s, t: w.mails.append((at, s)), at=at, say=w.log.append)
+
+    c = Clock()
+    W.watch(one, now=c.now, sleep=c.sleep)
+    assert len(w.mails) == 1 and w.mails[0][0] - seen[0] <= timedelta(minutes=35)
 
 
 def test_nothing_else_watches_from_outside():

@@ -46,9 +46,9 @@ def test_the_watchdog_reads_with_the_worker_credential_and_mails_with_the_existi
     assert checkout["with"]["persist-credentials"] is False
 
 
-def test_the_engine_watchdog_holds_the_same_four_secrets_and_starts_nothing():
+def test_the_engine_watchdog_holds_the_same_four_secrets_and_starts_only_itself():
     doc = load("engine-watchdog.yml")
-    assert doc["permissions"] == {"contents": "read", "issues": "write"}            # no right to start a workflow
+    assert doc["permissions"] == {"contents": "read", "issues": "write", "actions": "write"}
     (job,) = doc["jobs"].values()
     assert job["environment"] == "production" and secrets_used(job) == set(PRODUCTION_SECRETS)
     checkout = next(step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/checkout@"))

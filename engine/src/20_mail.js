@@ -12,6 +12,9 @@ function safeLink(url) { return /^https:\/\/(?:[a-z0-9-]+\.)?bookmyshow\.com\/[^
 function safePoster(url) { return /^https:\/\/[a-z0-9.-]+\.bmscdn\.com\/[^\s"'<>]*$/i.test(text(url)) ? url : ''; }
 function rupees(p) { return p === null || p === undefined ? '' : '₹' + Number(p); }
 
+/** "3D GOLD (upper seating)": two sections of one name are two things. */
+function seatName(c) { return c.tag ? c.name.replace(/\.+$/, '') + ' (' + c.tag + ')' : c.name; }
+
 /** What an alert says, from what was seen. Kept with the event, so a later
  *  attempt sends the same words. */
 function buildAlert(mon, venue, items, now) {
@@ -22,11 +25,11 @@ function buildAlert(mon, venue, items, now) {
   const shows = {};
   items.forEach(i => {
     const s = shows[i.show] || (shows[i.show] = { date: i.date, time: i.time, screen: i.screen, dimension: i.dimension, url: bookingUrl(first, i.date), cats: [] });
-    if (i.name && !s.cats.some(c => c.name === i.name && c.area === i.area)) s.cats.push({ name: i.name, area: i.area, price: i.price });
+    if (i.name && !s.cats.some(c => c.name === i.name && c.area === i.area)) s.cats.push({ name: i.name, area: i.area, price: i.price, tag: i.tag || '' });
   });
   const list = Object.keys(shows).map(k => shows[k]).sort((a, b) => (a.date + a.time < b.date + b.time ? -1 : 1));
   const cats = [];
-  list.forEach(s => s.cats.forEach(c => { if (cats.indexOf(c.name) < 0) cats.push(c.name); }));
+  list.forEach(s => s.cats.forEach(c => { if (cats.indexOf(seatName(c)) < 0) cats.push(seatName(c)); }));
   return {
     kind: kind, title: mon.title, language: mon.lang || (items[0] && items[0].language) || '', city: mon.city, poster: mon.poster,
     venue: first.name, venue_code: venue, formats: Array.from(new Set(mon.targets.filter(t => items.some(i => i.target === t.key)).map(t => t.fmt))),
@@ -58,7 +61,7 @@ function renderAlert(a, how) {
   const dateText = a.dates.map(dateLabel).join(' · ');
   const book = safeLink(a.booking_url), poster = safePoster(a.poster);
   const label = s => (a.dates.length > 1 ? dateLabel(s.date).replace(/ \d{4}$/, '') + ' · ' : '') + timeLabel(s.time);
-  const seats = s => s.cats.map(c => c.name + (c.price ? ' ' + rupees(c.price) : '')).join(', ');
+  const seats = s => s.cats.map(c => seatName(c) + (c.price ? ' ' + rupees(c.price) : '')).join(', ');
   const shown = a.shows.slice(0, 12), more = a.shows.length - shown.length;
   const small = 'font-family:' + MONO + ';font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:' + INK.text3 + ';';
   const rows = shown.map(s => {
@@ -68,7 +71,8 @@ function renderAlert(a, how) {
       esc([s.screen, s.dimension].filter(Boolean).join(' · ')) + (s.cats.length ? '<br><span style="color:' + INK.success + ';font-weight:700;">' + esc(seats(s)) + '</span>' : '') + '</td></tr>';
   }).join('');
   const watched = a.watched_dates && a.watched_dates.length ? 'Watching shows on ' + a.watched_dates.map(d => dateLabel(d).replace(/^\w+, /, '')).join(', ') + ' only.' : '';
-  const note = 'BookMyShow says which seat categories can be booked, not which rows or seats, nor how many. Open the seat map to choose.';
+  const note = 'BookMyShow says which seat categories can be booked, not which rows or seats, nor how many. Open the seat map to choose.' +
+    (a.shows.some(s => s.cats.some(c => /^section /.test(c.tag || ''))) ? ' Sections A, B and so on share one name there; the letters follow its own area numbers, and where they are is not known.' : '');
   const html = '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"></head>' +
     '<body style="margin:0;padding:24px 12px;background:' + INK.ink + ';"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;margin:0 auto;background:' + INK.surface + ';border:1px solid ' + INK.line + ';border-radius:20px;overflow:hidden;font-family:' + FONT + ';">' +
     '<tr><td style="padding:22px 30px 0;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="font-size:15px;font-weight:800;color:' + INK.text + ';">Ticket<span style="color:' + INK.accent + ';">Radar</span></td><td align="right" style="' + small + '">' + esc(place) + '</td></tr></table></td></tr>' +

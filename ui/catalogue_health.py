@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-from config.timezone import fmt_datetime, now_ist, parse_iso
+from config.timezone import fmt_datetime, fmt_time, now_ist, parse_iso
 from explorer import snapshot as snap_store
 from monitor import catalogue, refresh
 
@@ -153,6 +153,95 @@ def banner(state: dict[str, Any], now: Health) -> tuple[str, str]:
     return ("PARTIAL" if message else "OK"), message
 
 
+# ── The engine's catalogue (monitor/engine.py, engine/src/42_catalogue.js) ──
+#: When its rounds begin, hours IST, and how long one may take to begin.
+ROUNDS = (0, 6, 12, 18)
+LATE = timedelta(minutes=45)
+
+
+@dataclass(frozen=True)
+class EngineCatalogue:
+    """``state``: complete, partial, failed, running, delayed, unavailable,
+    refused, waiting, off or never. ``title`` and ``lines`` say only what the
+    engine recorded."""
+    state: str
+    tone: str                       # ok · warn · bad · info
+    title: str
+    lines: tuple[str, ...] = ()
+    complete_at: datetime | None = None
+    read: int = 0
+    wanted: int = 0
+    next_at: datetime | None = None
+    cinemas: int = 0
+
+
+def next_round(at: datetime) -> datetime:
+    day = at.replace(minute=0, second=0, microsecond=0)
+    return next(t for t in ((day.replace(hour=0) + timedelta(days=d, hours=h)) for d in (0, 1) for h in ROUNDS) if t > at)
+
+
+def _round_begun(at: datetime) -> datetime:
+    return max(t for t in ((at.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(hours=h)) for h in ROUNDS) if t <= at)
+
+
+def said(moment: datetime, at: datetime) -> str:
+    """"10:43 PM", with the day when it was not today."""
+    return fmt_time(moment) if moment.date() == at.date() else f"{fmt_time(moment)} on {moment.day} {moment.strftime('%b')}"
+
+
+def engine_catalogue(status: Any, cinemas: int, at: datetime | None = None) -> EngineCatalogue:
+    """How the catalogue of the engine's theatres stands. Pure: everything is
+    from the engine's own status (``monitor.engine.EngineStatus``)."""
+    at = at or now_ist()
+    one = f"{cinemas} cinema{'s' if cinemas != 1 else ''} currently configured"
+    if status is None or not status.raw:
+        return EngineCatalogue("unavailable", "warn", "Supported cinemas: not available", ("The engine has not reported yet.", one), cinemas=cinemas)
+    c = status.catalogue
+    done = parse_iso(c.get("complete_at")) if isinstance(c.get("complete_at"), str) else None
+    read, wanted = (v if isinstance(v := c.get(k), int) and not isinstance(v, bool) else 0 for k in ("read", "wanted"))
+    updated = f"Supported cinemas updated at {said(done, at)}" if done else "Supported cinemas: not read in full yet"
+    state, source = str(c.get("state") or "never"), str(status.source.get("state") or "")
+    online, upcoming = status.online(at), next_round(at)
+    pairs = f"{read} of {wanted} cinema-date combinations"
+
+    def made(name: str, tone: str, *lines: str, expect: bool = True) -> EngineCatalogue:
+        return EngineCatalogue(name, tone, updated, tuple(x for x in (*lines, one) if x), done, read, wanted, upcoming if expect else None, cinemas)
+
+    if status.mode == "stopped":
+        return made("off", "info", "The engine is stopped, so nothing new is read.", expect=False)
+    if not online:
+        return made("unavailable", "bad", "The engine is offline, so nothing new is read. What was read before is kept.", expect=False)
+    if source == "refused":
+        return made("refused", "bad", "BookMyShow refuses the engine's requests. What was read before is kept.", expect=False)
+    if source in ("not_authorised", "unverified"):
+        return made("waiting", "warn", "The engine waits for the owner's permission.", expect=False)
+    if state == "off":
+        return made("off", "info", "Automatic updates are switched off.", expect=False)
+    if source == "rate_limited":
+        return made("waiting", "warn", "BookMyShow asked the engine to wait. It goes on by itself.")
+    if state == "running":
+        return made("running", "info", f"Being refreshed now: {pairs} read")
+    slot, begun = str(c.get("slot") or ""), _round_begun(at)
+    if slot != begun.strftime("%Y%m%d%H") and at - begun > LATE:
+        return made("delayed", "warn", f"The round of {fmt_time(begun)} has not begun yet.")
+    if state == "complete":
+        return made("complete", "ok", f"{pairs} refreshed")
+    if state == "partial":
+        return made("partial", "warn", f"{pairs} refreshed. The others keep what was read before.")
+    if state == "failed":
+        return made("failed", "bad", "The last round read nothing. What was read before is kept.")
+    return made("never", "info", "No round has run yet.")
+
+
+def older_catalogue(view, now: Health) -> str:
+    """What is said of the city-wide catalogue beside the engine's: that it is
+    there, from when it is, and that it is history."""
+    read = now.newest or max((t for e in view.entries if (t := parse_iso(e.get("resolved_at")))), default=None)
+    when = f", last read on {read.day} {read.strftime('%b %Y')}" if read else ""
+    films = sum(1 for m in view.movies if m.shelf == "saved") if any(m.shelf for m in view.movies) else len(view.movies)
+    return f"Historical Hyderabad catalogue available: {_films(films)}{when}. It is not being updated and says nothing about today."
+
+
 def _n(record: dict[str, Any], name: str) -> str:
     value = record.get(name)
     return str(value) if isinstance(value, int) and not isinstance(value, bool) else "not recorded"
@@ -182,4 +271,5 @@ def diagnostics(record: dict[str, Any], now: Health) -> list[tuple[str, str]]:
     ]
 
 
-__all__ = ["GOAL", "Health", "banner", "diagnostics", "goal_line", "health", "held", "listings_age", "measure"]
+__all__ = ["EngineCatalogue", "GOAL", "Health", "ROUNDS", "banner", "diagnostics", "engine_catalogue", "goal_line", "health", "held", "listings_age",
+           "measure", "next_round", "older_catalogue", "said"]

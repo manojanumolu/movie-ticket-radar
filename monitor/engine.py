@@ -199,7 +199,7 @@ def headline(status: EngineStatus | None, active: int, at: datetime) -> tuple[st
     if state == "unavailable":
         return "warn", "BookMyShow is not answering", "It is tried again by itself. This is not a “no tickets” answer."
     if not active and not status.raw.get("active_monitors"):
-        return "info", "Engine online, nothing to watch", "No ticket is being checked, because no monitor is running."
+        return "info", "Engine online, nothing to watch", "That is healthy: no monitor is running, so no ticket is being checked."
     ok = status.last_ok_check
     if ok is None:
         return "warn", "Engine online, no answer yet", "No check has had a valid answer so far."
@@ -268,8 +268,8 @@ def slower_because(monitor: Monitor, state: MonitorState) -> str:
 
 
 # ── "Check now" ───────────────────────────────────────────────────────────
-def signed(monitor_id: str, secret: str, *, now: float | None = None, nonce: str = "") -> dict[str, str]:
-    message = {"v": "1", "action": "check", "monitor_id": monitor_id, "ts": str(int(now if now is not None else time.time())),
+def signed(monitor_id: str, secret: str, *, now: float | None = None, nonce: str = "", action: str = "check") -> dict[str, str]:
+    message = {"v": "1", "action": action, "monitor_id": monitor_id, "ts": str(int(now if now is not None else time.time())),
                "nonce": nonce or secrets.token_hex(16)}
     text = "\n".join(message[k] for k in ("v", "action", "monitor_id", "ts", "nonce"))
     return {**message, "sig": hmac.new(secret.encode(), text.encode(), hashlib.sha256).hexdigest()}
@@ -325,6 +325,71 @@ def wake(monitor_id: str = "", *, call: Callable[[str, dict[str, str], float], d
     return True, "The engine is checking now."
 
 
-__all__ = ["ANY_DATE_SPAN", "ENGINE_DEFAULT_INTERVAL", "ENGINE_INTERVALS", "EngineStatus", "HIGH_WINDOW_HOURS", "Settings",
+#: What the engine answers to a request for a round of its catalogue.
+_SYNC_SAID = {
+    "stopped": "The engine is stopped. Its owner starts it, not this page.",
+    "catalogue_off": "The engine's catalogue is switched off.",
+    "refused": "BookMyShow refuses the engine's requests, so none is sent.",
+    "not_authorised": "The engine waits for its owner's permission.",
+    "rate_limited": "BookMyShow asked the engine to wait, so none is sent now.",
+    "unavailable": "BookMyShow is not answering the engine at the moment.",
+    "busy": "The engine was called often just now. Try again in a minute.",
+    "unknown": "The installed engine does not know this request yet. It needs the 3.1 update.",
+}
+
+
+def can_sync(status: EngineStatus | None) -> bool:
+    """Does the installed engine take a request for a round (3.1 on)?"""
+    able = status.raw.get("can") if status is not None else None
+    return isinstance(able, list) and "sync" in able
+
+
+def request_sync(*, call: Callable[[str, dict[str, str], float], dict[str, Any]] | None = None) -> tuple[bool, str]:
+    """Ask the engine for one more round of its catalogue. It decides: behind
+    its monitors, through its own gate, once in half an hour."""
+    at = settings()
+    if not at.can_wake:
+        return False, "The engine cannot be called from here."
+    try:
+        answer = (call or _call)(at.url, signed("", at.secret, action="sync"), WAKE_TIMEOUT)
+    except Exception as exc:  # noqa: BLE001 - said, not raised
+        print(f"[engine] the call did not get through ({type(exc).__name__})", flush=True)
+        answer = {}
+    if answer.get("ok"):
+        return True, ("A round is under way already." if answer.get("status") == "running" else
+                      "Asked. The engine reads its cinemas over the next minutes; this page shows them as they come.")
+    if answer.get("why") == "recent":
+        return False, f"They were read a moment ago. Try again in {answer.get('minutes') or 30} minutes."
+    return False, _SYNC_SAID.get(str(answer.get("why")), "The engine did not answer. Its next round runs by itself.")
+
+
+# ── What it is doing, in one word ─────────────────────────────────────────
+def activity(status: EngineStatus | None, active: int, at: datetime) -> str:
+    """ONLINE, IDLE, CHECKING, DELAYED, STOPPED or OFFLINE. Idle is healthy:
+    there is nothing to check."""
+    if status is None or not status.heartbeat:
+        return "OFFLINE"
+    if status.mode == "stopped":
+        return "STOPPED"
+    if not status.online(at):
+        return "OFFLINE"
+    if headline(status, active, at)[0] in ("warn", "bad"):
+        return "DELAYED"
+    if not active and not status.groups:
+        return "IDLE"
+    return "CHECKING" if status.last_ok_check and at - status.last_ok_check < timedelta(minutes=2) else "ONLINE"
+
+
+def next_check(status: EngineStatus | None) -> datetime | None:
+    """When the first of the engine's theatre-dates is due again."""
+    due = []
+    for group in (status.groups if status is not None else {}).values():
+        tried, every_ = parse_iso(group.get("last_try")) if isinstance(group.get("last_try"), str) else None, group.get("effective_minutes")
+        if tried and isinstance(every_, int) and not isinstance(every_, bool):
+            due.append(tried + timedelta(minutes=every_))
+    return min(due, default=None)
+
+
+__all__ = ["ANY_DATE_SPAN", "activity", "can_sync", "next_check", "request_sync", "ENGINE_DEFAULT_INTERVAL", "ENGINE_INTERVALS", "EngineStatus", "HIGH_WINDOW_HOURS", "Settings",
            "VENUE_STATES", "builtin_venues", "enabled", "every", "headline", "overlay", "read_status", "settings", "signed",
            "slower_because", "venue_state", "venues", "wake"]

@@ -338,18 +338,20 @@ def status_line(kind: str, text: str) -> None:
 
 
 def platform_selector(platforms, active_slug: str, theatre_count: int, city: str,
-                      listings: tuple[str, str] = ("neutral", "")) -> None:
+                      listings: tuple[str, str] = ("neutral", ""), coverage: str = "") -> None:
     """The platform lockups: the platform's own logo, never redrawn type.
     ``listings``: (css, text), how old what the pickers show is
     (``ui.catalogue_health.listings_age``). A fact read from the catalogue; no
-    page has a connection to BookMyShow, so none says "Connected"."""
+    page has a connection to BookMyShow, so none says "Connected".
+    ``coverage``: what is really checked, said instead of the count of every
+    theatre ever seen."""
     css, text = listings
     age = (f'<span class="tr-pill {e(css)} connected">{CHECK_CIRCLE if css == "ok" else ""}{e(text)}</span>'
            if text else "")
     cards = []
     for p in platforms:
         if p.slug == "bookmyshow":
-            known = (
+            known = coverage or (
                 f"{city} · {theatre_count} theatres tracked"
                 if theatre_count
                 else f"{city} · theatres appear once a movie is synced"
@@ -569,8 +571,12 @@ def selected_movie_card(title: str, meta: str, poster_url: str = "") -> None:
 
 
 def poster_tile(title: str, meta: str, selected: bool, poster_url: str = "",
-                compact: bool = False) -> None:
+                compact: bool = False, new: bool = False) -> None:
     art = _poster(poster_url, 22)
+    if art == FILM_GLYPH.format(size=22):                   # drawn: there is no poster
+        art += f'<span class="ini" aria-hidden="true">{e(title.strip()[:1].upper())}</span>'
+    if new:
+        art += '<span class="new">NEW</span>'
     check = f'<div class="tr-check">{icon("check", 12, "#fff", "2.4")}</div>' if selected else ""
     html(
         f"""<div class="tr-poster{' selected' if selected else ''}{' compact' if compact else ''}">
@@ -615,6 +621,13 @@ def catalogue_banner(status, message: str, when: str, count: int) -> None:
           <div><div class="t">{title}</div><div class="s">{sub}</div></div>
         </div>"""
     )
+
+
+def notice(tone: str, title: str, text: str) -> None:
+    """The catalogue banner's box with words of its own: ok · warn · bad · info."""
+    glyph = {"ok": "✓", "warn": "!", "bad": "!"}.get(tone, "◷")
+    html(f'<div class="tr-banner {tone if tone in ("ok", "warn", "bad") else ""}"><div class="g">{glyph}</div>'
+         f'<div><div class="t">{e(title)}</div><div class="s">{e(text)}</div></div></div>')
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -906,6 +919,8 @@ def next_check_text(monitor: Monitor, state: MonitorState, at: datetime) -> tupl
         return (f"after {fmt_time(state.held_until)}", "amber") if held == HELD_PAUSED else ("stopped", "bad")
     if state.is_blocked:
         return "stopped", "bad"
+    if monitor.on_engine and state.engine.get("online") is False:
+        return "when the engine is back", "amber"           # no countdown to a check nobody will make
     next_at = state.next_check_at(check_every(monitor, state))
     if next_at is None:
         requested = monitor.first_check_requested_at
@@ -1052,7 +1067,7 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
             </div>
           </div>
           <div class="tr-metrics">
-            <div class="tr-metric" title="When the worker last checked successfully"><div class="k">Last successful check</div>
+            <div class="tr-metric" title="When a check last had a valid answer"><div class="k">Last successful check</div>
               <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state, at)))}</div></div>
             <div class="tr-metric"><div class="k">Next check</div>
               <div class="v {next_class}">{e(next_value)}</div></div>
@@ -1262,7 +1277,7 @@ def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None =
             <div class="tr-metric"><div class="k">Show dates</div><div class="v soft">{e(dates)}</div></div>
             <div class="tr-metric" title="The monitor stops itself after this time"><div class="k">Monitoring until</div>
               <div class="v soft">{e(fmt_datetime(monitor.monitor_until))}</div></div>
-            <div class="tr-metric" title="When the background worker last checked successfully"><div class="k">Last successful check</div>
+            <div class="tr-metric" title="When a check last had a valid answer"><div class="k">Last successful check</div>
               <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state, at)))}</div></div>
             <div class="tr-metric" title="When the next check is due"><div class="k">Next check</div>
               <div class="v {next_class}">{e(next_value)}</div></div>

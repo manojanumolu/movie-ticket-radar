@@ -1,18 +1,32 @@
 # What has been shown, and what has not
 
-State of 1 January 2027, branch `ticket-radar-v3`. No request was sent to
-BookMyShow, no mail was sent, nothing was deployed.
+State of 1 January 2027, branch `ticket-radar-v3.1`.
+
+## Seen in production, by its owner
+
+On 1 January 2027, with engine 3.0.0: `checkSetup` passed; ALLU answered with 20
+shows of 9 films on screens 1 to 4, with the codes 0, 1, 2 and 3; a monitor made on
+the website (ALLU, Dolby Cinema 3D, 2 January, 2 minutes) found tickets at its
+first check and its mail arrived in the inbox; a round of the catalogue read 15 of
+15 theatre-dates. **Not** seen yet: an alert for AMB or Prasads, one for tickets
+that open during a watch, a day or a week of running, a scheduled run of the
+engine watchdog, and anything of version 3.1.
+
+Everything below is offline: made-up answers, no request to BookMyShow.
 
 ## Shown offline
 
 | Check | How | Result |
 | --- | --- | --- |
-| Engine: matching, changes, scheduling, faults | `engine/run_tests.sh` | 108 of 108 |
+| Engine: matching, changes, scheduling, faults | `engine/run_tests.sh` | 125 of 125 |
 | Engine against real Firestore behaviour | emulator, `engine/test/emulator.js` | 6 of 6 |
-| Firestore rules | emulator, `tests/firestore_rules` | 33 of 33 |
+| Firestore rules | emulator, `tests/firestore_rules` | 34 of 34 |
 | Same fixtures in Python and JavaScript | `tests/test_engine_shared.py` | passes |
 | Website with the engine on, and its call given to the engine's own `doPost` | `tests/test_engine_site.py` | passes |
 | Watchdog, on records the real engine wrote in 25 situations | `tests/test_engine_watch.py` | passes |
+| This version pasted over the installed 3.0.0, and back | `engine/test/upgrade.test.js` | no mail again, no trigger or property changed |
+| The engine's catalogue on the website | `tests/test_engine_catalogue_page.py` | passes |
+| The pages with the engine on, at five widths, clicked through in a browser | `tests/test_engine_browser.py`, by hand | passes |
 | The whole Python suite | `pytest`, in one process, at `fd4c16d`; the workflow runs it for every later commit | 4,371 passed, 129 skipped: they need the Firestore emulator or Windows (the workflow has a job for each) or a browser (run by hand) |
 
 ## Simulated days
@@ -44,8 +58,8 @@ missed.
 Its judgement is tested on what `engine/deploy/Code.js` itself writes when it is
 stopped, paused, refused, killed, out of quota or failing. Outages of two days
 give one warning and one recovery. A whole run with the network cut off looks up
-four hosts: Firestore, Google's sign-in, GitHub and Gmail. It has not run on
-GitHub yet, and GitHub's punctuality is not in our hands.
+four hosts: Firestore, Google's sign-in, GitHub and Gmail. A run by hand passed on
+GitHub; one that GitHub's schedule started has not been seen yet.
 
 ## The set-up check
 

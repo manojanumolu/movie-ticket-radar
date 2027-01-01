@@ -146,7 +146,7 @@ TRUTHFUL_LOGIN = ["ui/login.py"]
 #: The Apps Script engine (engine/, docs/v3): the website's side of it. Off
 #: without the [engine] secrets. The other files it touches are listed above.
 V3_ENGINE = ["config/venue_registry.json", "monitor/engine.py", "monitor/engine_catalogue.py", "monitor/engine_watch.py",
-             "ui/engine_panel.py"]
+             "ui/engine_panel.py", "ui/watchdog_runs.py", "config/version.py"]
 EVIDENCE = ["config/publiclog.py", "monitor/evidence.py", "monitor/metrics.py"]
 #: GitHub ends Node.js 20 (30 Dec 2026): the actions' versions in these three,
 #: and nothing else (test_the_node_24_workflows_changed_nothing_else).

@@ -12,7 +12,7 @@ import {
   assertFails,
   assertSucceeds,
 } from "@firebase/rules-unit-testing";
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, query, where, getDocs, serverTimestamp } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, query, where, limit, getDocs, serverTimestamp } from "firebase/firestore";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const rules = readFileSync(join(here, "..", "..", "firestore.rules"), "utf8");
@@ -137,6 +137,16 @@ test("engine: its records are read, never written, and a person's only by that p
   await assertSucceeds(getDocs(query(collection(me, "engine_outbox"), where("owner_uid", "==", ALICE.uid), where("open", "==", true))));
   await assertFails(getDocs(collection(me, "engine_outbox")));
   await assertSucceeds(deleteDoc(doc(me, "engine_events/e1")));
+});
+
+test("engine: an ordinary account lists the catalogue as the website asks for it, and keeps films it added by link", async () => {
+  for (const d of ["ALUC-20270102", "films", "index"]) await seed(`engine_catalogue/${d}`, { kind: "day" });
+  const all = await assertSucceeds(getDocs(query(collection(db(BOB), "engine_catalogue"), limit(100))));
+  assert.equal(all.size, 3);
+  await assertFails(getDocs(query(collection(db(BOB, { verified: false }), "engine_catalogue"), limit(100))));
+  await assertFails(setDoc(doc(db(ALICE, { admin: true }), "engine_catalogue/ALUC-20270102"), { kind: "day" }));
+  await assertSucceeds(setDoc(doc(db(BOB), "users/uid-bob"), { owner_uid: BOB.uid, added_films: [{ code: "ET00900099", title: "A Film", language: "Telugu" }] }));
+  await assertFails(getDoc(doc(db(ALICE), "users/uid-bob")));
 });
 
 test("engine: only the administrator adds a theatre, and never an address", async () => {

@@ -76,6 +76,10 @@ def check_now(monitor_id: str = "", *, force: bool = True) -> tuple[bool, str]:
     if not monitor_id:
         if not scope.admin:
             raise DispatchNotAllowed("Only the admin account can run a check of every monitor.")
+        from monitor import engine
+
+        if engine.enabled():
+            return engine.wake()
     else:
         owned = state.get_monitor(monitor_id)   # the store reads this person's own only
         if owned is None or not owned.is_running():
@@ -85,6 +89,7 @@ def check_now(monitor_id: str = "", *, force: bool = True) -> tuple[bool, str]:
 
             if not scope.admin:
                 _cooldown(scope.uid, monitor_id)
+            watch_engine()
             return engine.wake(monitor_id)
     if monitor_id:
         if not scope.admin:
@@ -100,6 +105,44 @@ def refresh_catalogue(city: str) -> tuple[bool, str]:
         raise DispatchNotAllowed("Only the admin account can refresh the catalogue.")
     with store.dispatch_grant():
         return store.dispatch_workflow(CATALOGUE_WORKFLOW, {"city": city})
+
+
+WATCHDOG_WORKFLOW = "engine-watchdog.yml"
+#: GitHub keeps one waiting run beside the one at work; more are of no use.
+WATCHDOG_COOLDOWN = 1800.0
+
+
+def watch_engine() -> bool:
+    """Have the watchdog on GitHub look from now on, because a monitor began:
+    its schedule alone may be hours away. Only a hint, never waited for, and
+    nothing of the monitor is told. Without a GitHub token here the schedule
+    remains."""
+    _scope()                                               # somebody is signed in
+    with _lock:
+        last, now = _last.get(("", WATCHDOG_WORKFLOW)), _clock()
+        if last is not None and now - last < WATCHDOG_COOLDOWN:
+            return False
+        _last[("", WATCHDOG_WORKFLOW)] = now
+    if not store.github_token():
+        return False
+
+    def go() -> None:
+        with store.dispatch_grant():
+            ok, _ = store.dispatch_workflow(WATCHDOG_WORKFLOW, {"dry_run": "false"})
+        print(f"[dispatch] engine watchdog {'asked to look' if ok else 'not started; its schedule remains'}", flush=True)
+
+    threading.Thread(target=go, name="tr-watchdog", daemon=True).start()
+    return True
+
+
+def sync_engine_catalogue() -> tuple[bool, str]:
+    """Ask the Apps Script engine for one more round of its catalogue. The
+    administrator only; the engine has limits of its own."""
+    from monitor import engine
+
+    if not _scope().admin:
+        raise DispatchNotAllowed("Only the admin account can ask for a catalogue round.")
+    return engine.request_sync()
 
 
 def add_film(link: str) -> tuple[bool, str]:
@@ -119,4 +162,4 @@ def add_film(link: str) -> tuple[bool, str]:
         return store.dispatch_workflow(CATALOGUE_WORKFLOW, {"link": url})
 
 
-__all__ = ["CATALOGUE_WORKFLOW", "DispatchNotAllowed", "MEMBER_COOLDOWN", "add_film", "check_now", "refresh_catalogue"]
+__all__ = ["CATALOGUE_WORKFLOW", "DispatchNotAllowed", "MEMBER_COOLDOWN", "add_film", "check_now", "refresh_catalogue", "sync_engine_catalogue", "watch_engine"]
