@@ -573,7 +573,7 @@ def selected_movie_card(title: str, meta: str, poster_url: str = "") -> None:
 def poster_tile(title: str, meta: str, selected: bool, poster_url: str = "",
                 compact: bool = False, new: bool = False) -> None:
     art = _poster(poster_url, 22)
-    if not art.startswith("<img"):
+    if art == FILM_GLYPH.format(size=22):                   # drawn: there is no poster
         art += f'<span class="ini" aria-hidden="true">{e(title.strip()[:1].upper())}</span>'
     if new:
         art += '<span class="new">NEW</span>'
@@ -919,6 +919,8 @@ def next_check_text(monitor: Monitor, state: MonitorState, at: datetime) -> tupl
         return (f"after {fmt_time(state.held_until)}", "amber") if held == HELD_PAUSED else ("stopped", "bad")
     if state.is_blocked:
         return "stopped", "bad"
+    if monitor.on_engine and state.engine.get("online") is False:
+        return "when the engine is back", "amber"           # no countdown to a check nobody will make
     next_at = state.next_check_at(check_every(monitor, state))
     if next_at is None:
         requested = monitor.first_check_requested_at

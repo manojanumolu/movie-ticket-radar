@@ -104,7 +104,7 @@ def markup(status: EngineStatus | None, monitors: list[Monitor], at: datetime, c
                 ("Last ticket check", _when(status.last_ok_check), bool(mine) and tone != "ok"),
                 ("Active monitors", str(len(mine)), False),
                 ("Cinema-dates checked", str(len(status.groups)), False),
-                ("Next ticket check", _when(due) if due and due > at else "due now" if due and status.online(at) else "nothing due", False)]
+                ("Next ticket check", "none while it is off" if not status.online(at) else _when(due) if due and due > at else "due now" if due else "nothing due", False)]
         if pace := _pace(mine, status):
             rows.append(("Interval", pace, any(g.get("effective_minutes", 0) > g.get("wanted_minutes", 0) for g in status.groups.values()
                                                if type(g.get("effective_minutes")) is int and type(g.get("wanted_minutes")) is int)))
@@ -203,7 +203,7 @@ def watchdog_line(runs: list[dict[str, Any]] | None, at: datetime) -> tuple[str,
     live = next((r for r in runs if r.get("status") == "in_progress"), None)
     if live:
         return "ok", f"Watchdog: watching now, since {_when(live.get('created_at'))}. Started by {by(live)}."
-    done = next((r for r in runs if r.get("status") == "completed" and r.get("conclusion") != "skipped"), None)
+    done = next((r for r in runs if r.get("status") == "completed" and r.get("conclusion") not in ("skipped", "cancelled")), None)
     if done is None:
         return "wait", "Watchdog: no run has looked yet. GitHub starts one within some hours, TicketRadar with the next monitor."
     good, when = done.get("conclusion") == "success", parse_iso(str(done.get("updated_at")))

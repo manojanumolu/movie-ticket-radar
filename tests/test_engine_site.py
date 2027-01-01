@@ -342,6 +342,15 @@ def test_a_heartbeat_is_never_shown_as_a_check():
     assert shown(raw, two)[1].last_success_at == before, "one theatre does not speak for the other"
 
 
+def test_no_countdown_runs_to_a_check_nobody_will_make():
+    old = to_iso(now_ist() - timedelta(minutes=30))
+    _, state, m = shown(status(heartbeat_at=old))
+    assert C.next_check_text(m, state, now_ist())[0] == "when the engine is back"
+    assert "none while it is off" in engine_panel.markup(engine.read_status(status(heartbeat_at=old)), [m], now_ist())
+    _, state, m = shown(status())
+    assert C.next_check_text(m, state, now_ist())[1] == "mono"
+
+
 @pytest.mark.parametrize("changes, tone, words", [
     ({}, "ok", "Engine online"), ({"active_monitors": 0}, "info", "nothing to watch"), ({"last_ok_check_at": None}, "warn", "no answer yet"),
     ({"mode": "stopped"}, "warn", "owner stopped it"), ({"source": {"state": "refused"}}, "bad", "refuses"), ({"mode": "quota"}, "bad", "quota"), ({"mode": "offline"}, "bad", "unreachable"),

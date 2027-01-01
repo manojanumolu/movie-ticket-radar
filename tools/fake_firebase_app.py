@@ -97,7 +97,8 @@ def _install_fake() -> None:
     # ``TR_SEED_DIR``: a folder a test filled with synthetic monitors, history
     # or listings; what it does not hold comes from the repository's catalogue.
     seed = os.environ.get("TR_SEED_DIR")
-    for name in ("catalogue.json", "showtimes.json", "monitors.json", "state.json", "history.json"):
+    for name in ("catalogue.json", "showtimes.json", "monitors.json", "state.json", "history.json",
+                 "engine_status.local.json", "engine_catalogue.local.json"):
         src = Path(seed) / name if seed else None
         if src is None or not src.exists():
             src = ROOT / "data" / name if name == "catalogue.json" else None

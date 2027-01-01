@@ -215,20 +215,33 @@ class EngineReadings:
     today: str
     read_at: datetime | None = None
     problem: str = ""         # why these are not the newest, "" when they are
+    digest: str = ""
+
+
+@dataclass(frozen=True)
+class _Stored:
+    days: list[dict[str, Any]]
+    memory: dict[str, Any]
+    digest: str
+    read_at: datetime | None
 
 
 #: The last readings that could be read, for when Firestore cannot be: about
 #: theatres, nobody's data.
-_last_good: tuple[dict[str, Any], datetime] | None = None
+_last_good: _Stored | None = None
 
 
-@st.cache_data(ttl=1800, show_spinner=False, max_entries=8)
-def _engine_read(revision: str) -> tuple[dict[str, Any], datetime]:
-    """The engine's stored readings, about twenty small documents, once per
-    revision for every session together. Only a read that worked is kept."""
+@st.cache_resource(ttl=1800, show_spinner=False, max_entries=8)
+def _engine_read(revision: str) -> _Stored:
+    """The engine's stored readings, about twenty small documents, read, sorted
+    out and hashed once per revision for every session together: a page asks
+    for them dozens of times. Nobody changes what it gets. Only a read that
+    worked is kept."""
     from monitor import state
 
-    return state.load_engine_catalogue() or {}, now_ist()
+    raw = state.load_engine_catalogue() or {}
+    days, memory = engine_catalogue.days(raw), engine_catalogue.remembered(raw)
+    return _Stored(days, memory, engine_catalogue.fingerprint(days, memory), now_ist())
 
 
 def _status() -> Any:
@@ -245,16 +258,16 @@ def engine_readings() -> EngineReadings | None:
         return None
     status, problem = _status(), ""
     try:
-        raw, read_at = _last_good = _engine_read(engine_catalogue.revision(status.catalogue if status is not None else None))
+        kept = _last_good = _engine_read(engine_catalogue.revision(getattr(status, "catalogue", None)))
     except Exception as exc:  # noqa: BLE001 - the last good one and the repository's catalogue still stand
         print(f"[catalogue] the engine's readings are not available ({type(exc).__name__})", flush=True)
         problem = type(exc).__name__
-        raw, read_at = _last_good or ({}, None)
+        kept = _last_good or _Stored([], {}, "", None)
     from ui import engine_panel
 
     today = now_ist().strftime("%Y%m%d")
-    return EngineReadings([d for d in engine_catalogue.days(raw) if d["date"] >= today], engine_catalogue.remembered(raw),
-                          engine.venues(engine_panel.added_venues()), today, read_at, problem)
+    return EngineReadings([d for d in kept.days if d["date"] >= today], kept.memory,
+                          engine.venues(engine_panel.added_venues()), today, kept.read_at, problem, kept.digest)
 
 
 def engine_days() -> list[dict[str, Any]]:
@@ -348,7 +361,7 @@ def signature(platform: str = DEFAULT_PLATFORM, found: EngineReadings | None = N
     found = found or (engine_readings() if platform == DEFAULT_PLATFORM else None)
     if found is None:
         return path, digest
-    return path, f"{digest}+{engine_catalogue.fingerprint(found.days, found.memory)}+{found.today}+{','.join(sorted(found.venues))}"
+    return path, f"{digest}+{found.digest}+{found.today}+{','.join(sorted(found.venues))}"
 
 
 def view(slug: str, platform: str | None = None) -> CatalogueView:

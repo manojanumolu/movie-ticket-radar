@@ -402,11 +402,7 @@ def _set_shelf(value: str) -> None:
 
 
 def engine_health():
-    from monitor.engine import EngineStatus
-
-    status = st.session_state.get(cv.STATUS_KEY)
-    return catalogue_health.engine_catalogue(status if isinstance(status, EngineStatus) else None,
-                                             len(cv.engine_readings().venues))
+    return catalogue_health.engine_catalogue(st.session_state.get(cv.STATUS_KEY), len(cv.engine_readings().venues))
 
 
 def step_engine_movie(location) -> bool:

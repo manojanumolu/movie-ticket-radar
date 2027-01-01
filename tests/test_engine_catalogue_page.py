@@ -399,6 +399,7 @@ def test_the_engine_in_one_word(changes, active, word):
     ([{"event": "schedule", "status": "completed", "conclusion": "success", "updated_at": "2026-09-25T16:00:00Z"}], "ok", "GitHub's schedule"),
     ([{"event": "schedule", "status": "completed", "conclusion": "failure", "updated_at": "2026-09-25T16:00:00Z"}], "warn", "failure"),
     ([{"event": "schedule", "status": "completed", "conclusion": "success", "updated_at": "2026-09-23T16:00:00Z"}], "warn", "long ago"),
+    ([{"event": "schedule", "status": "completed", "conclusion": "cancelled", "updated_at": "2026-09-25T16:30:00Z"}, {"event": "schedule", "status": "completed", "conclusion": "success", "updated_at": "2026-09-25T16:00:00Z"}], "ok", "last looked"),
     ([{"event": "schedule", "status": "in_progress", "created_at": "2026-09-25T16:00:00Z"}], "ok", "watching now")])
 def test_the_watchdog_is_shown_by_what_github_lists(runs, kind, words):
     said = engine_panel.watchdog_line(runs, now_ist())
@@ -458,3 +459,14 @@ def test_the_websites_test_mail_wears_the_alerts_clothes(monkeypatch):
     email.send_test_email("a@example.com")
     (_, subject, html, plain), = sent
     assert "test" in subject and "Ticket<span" in html and "TEST MESSAGE" in html and "no ticket alert" in html and "Email is working" in plain
+
+
+def test_a_page_works_the_stored_days_out_once_however_often_it_asks(site, monkeypatch):
+    done, real = [], engine_catalogue.fingerprint
+    monkeypatch.setattr(engine_catalogue, "fingerprint", lambda *a: done.append(1) or real(*a))
+    run(step=2, location="hyderabad")
+    run("Settings")
+    assert len(done) == 1
+    before = json.dumps(cv.engine_days(), sort_keys=True)
+    run(step=3, location="hyderabad", movie_id="bookmyshow:ET00439706")
+    assert json.dumps(cv.engine_days(), sort_keys=True) == before, "what every session shares is changed by none"

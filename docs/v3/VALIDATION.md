@@ -26,6 +26,7 @@ Everything below is offline: made-up answers, no request to BookMyShow.
 | Watchdog, on records the real engine wrote in 25 situations | `tests/test_engine_watch.py` | passes |
 | This version pasted over the installed 3.0.0, and back | `engine/test/upgrade.test.js` | no mail again, no trigger or property changed |
 | The engine's catalogue on the website | `tests/test_engine_catalogue_page.py` | passes |
+| The pages with the engine on, at five widths, clicked through in a browser | `tests/test_engine_browser.py`, by hand | passes |
 | The whole Python suite | `pytest`, in one process, at `fd4c16d`; the workflow runs it for every later commit | 4,371 passed, 129 skipped: they need the Firestore emulator or Windows (the workflow has a job for each) or a browser (run by hand) |
 
 ## Simulated days
