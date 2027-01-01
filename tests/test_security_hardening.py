@@ -735,7 +735,13 @@ def test_the_wizard_offers_no_end_date_beyond_the_limit(seeded):
 def test_the_rules_file_states_the_policys_limits():
     rules = (ROOT / "firestore.rules").read_text(encoding="utf-8")
     fields = re.search(r"function monitorFields\(\) \{\s*return \[(.*?)\];", rules, re.S).group(1)
-    assert set(re.findall(r"'([a-z_]+)'", fields)) == policy.ALLOWED_MONITOR_FIELDS
+    assert set(re.findall(r"'([a-z_]+)'", fields)) == policy.ALLOWED_MONITOR_FIELDS | policy.ENGINE_FIELDS
+    # The Apps Script engine's monitors: the same bounds on both sides, and the
+    # added fields on no other monitor.
+    assert f"isAdmin() && onEngine(d) && d.interval_minutes in {list(policy.ENGINE_INTERVALS)}" in rules
+    assert f"!d.keys().hasAny({['engine', 'watch', 'paused_at']})" in rules
+    assert f"w.keys().hasOnly({list(policy.WATCH_FIELDS)})" in rules
+    assert f"d.targets.size() <= {policy.ENGINE_MAX_TARGETS}" in rules and f"d.date_codes.size() <= {policy.ENGINE_MAX_DATES}" in rules
     assert f"d.interval_minutes in {list(policy.MEMBER_INTERVALS)}" in rules
     assert f"isAdmin() && d.interval_minutes in {list(policy.ADMIN_ONLY_INTERVALS)}" in rules
     assert list(policy.ADMIN_ONLY_INTERVALS) == [2, 5] and min(policy.ADMIN_INTERVALS) == 2

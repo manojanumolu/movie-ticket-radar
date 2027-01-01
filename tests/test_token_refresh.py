@@ -53,17 +53,13 @@ def test_a_transient_failure_is_not_retried_on_every_request(signed_in, monkeypa
 
 def test_the_refresh_is_tried_again_after_the_wait(signed_in, monkeypatch, fake):  # noqa: F811
     state, clock = signed_in
-    calls = outage(monkeypatch)
-    session.id_token()
-    clock[0] += session.REFRESH_RETRY_SECONDS - 1
-    session.id_token()
-    assert len(calls) == 1
-    monkeypatch.undo()                                               # Google answers again
-    import streamlit as st
-
-    monkeypatch.setattr(st, "session_state", state)
-    monkeypatch.setattr(session, "_now", lambda: clock[0])
-    monkeypatch.setenv("FIREBASE_WEB_API_KEY", "test-web-api-key")
+    with monkeypatch.context() as down:                              # undone alone: the rest of the isolation stays
+        calls = outage(down)
+        session.id_token()
+        clock[0] += session.REFRESH_RETRY_SECONDS - 1
+        session.id_token()
+        assert len(calls) == 1
+    monkeypatch.setenv("FIREBASE_WEB_API_KEY", "test-web-api-key")   # Google answers again
     monkeypatch.setattr(firebase, "_post", fake)
     clock[0] += 2
     assert session.id_token() == "id.uid-ravi"                       # refreshed

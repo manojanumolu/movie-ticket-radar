@@ -249,7 +249,7 @@ def radar_state(monitors: list[Monitor], states: dict[str, MonitorState], *, at=
               for m in monitors if m.is_running(at)]
     if "available" in phases:
         return "success"
-    return "scanning" if any(p != "stale" for p in phases) else "idle"
+    return "scanning" if any(p not in ("stale", "offline") for p in phases) else "idle"
 
 
 def live_status(monitors: list[Monitor], states: dict[str, MonitorState], *, at=None) -> tuple:

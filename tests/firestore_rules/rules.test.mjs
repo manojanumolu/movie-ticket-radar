@@ -12,7 +12,7 @@ import {
   assertFails,
   assertSucceeds,
 } from "@firebase/rules-unit-testing";
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, query, where, getDocs } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, query, where, getDocs, serverTimestamp } from "firebase/firestore";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const rules = readFileSync(join(here, "..", "..", "firestore.rules"), "utf8");
@@ -85,6 +85,67 @@ test("an unverified account cannot write monitors, settings or history", async (
   await assertFails(setDoc(doc(me, "monitors/m1"), monitor(ALICE)));
   await assertFails(setDoc(doc(me, "users/uid-alice"), { owner_uid: ALICE.uid }));
   await assertFails(setDoc(doc(me, "history/h1"), { owner_uid: ALICE.uid, kind: "CREATED" }));
+});
+
+// ── The Apps Script engine ──────────────────────────────────────────────
+const V3 = { engine: "v3", watch: { high_priority: true, high_window_min: 240, repeat_minutes: 0, times: ["1920"], time_from: "", time_to: "" }, paused_at: null, interval_minutes: 5 };
+
+test("engine: the administrator may choose 1, 2, 5, 10 and 15 minutes, and nothing else", async () => {
+  const me = db(ALICE, { admin: true });
+  for (const n of [1, 2, 5, 10, 15]) await assertSucceeds(setDoc(doc(me, `monitors/e${n}`), monitor(ALICE, { ...V3, id: `e${n}`, interval_minutes: n })));
+  for (const n of [0, 3, 4, 20]) await assertFails(setDoc(doc(me, `monitors/e${n}`), monitor(ALICE, { ...V3, id: `e${n}`, interval_minutes: n })));
+  await assertFails(setDoc(doc(me, "monitors/w1"), monitor(ALICE, { id: "w1", interval_minutes: 1 })));
+  await assertFails(setDoc(doc(db(BOB), "monitors/b1"), monitor(BOB, { ...V3, id: "b1", interval_minutes: 10 })));
+});
+
+test("engine: only its own fields, within their bounds, and only on its monitors", async () => {
+  const me = db(ALICE, { admin: true });
+  const bad = [{ watch: { url: "https://evil.example" } }, { watch: { times: "1920" } }, { watch: { high_window_min: 5 } }, { watch: { repeat_minutes: 1 } }, { watch: { time_from: "abc" } }, { watch: "x" }, { engine: "v4" }, { paused_at: 5 },
+    { date_codes: Array.from({ length: 32 }, () => "20270101") }];
+  for (const [i, b] of bad.entries()) await assertFails(setDoc(doc(me, `monitors/x${i}`), monitor(ALICE, { ...V3, id: `x${i}`, ...b })));
+  await assertFails(setDoc(doc(me, "monitors/y1"), monitor(ALICE, { id: "y1", watch: {} })));
+});
+
+test("engine: an owner without the admin claim may pause and resume, not change the watch", async () => {
+  await seed("monitors/p1", monitor(BOB, { ...V3, id: "p1", interval_minutes: 10 }));
+  const me = db(BOB);
+  await assertSucceeds(updateDoc(doc(me, "monitors/p1"), { status: "STOPPED", stopped_at: iso(0), stopped_reason: "Paused.", paused_at: iso(0) }));
+  await assertSucceeds(updateDoc(doc(me, "monitors/p1"), { status: "ACTIVE", stopped_at: null, stopped_reason: "", paused_at: null }));
+  await assertFails(updateDoc(doc(me, "monitors/p1"), { watch: { repeat_minutes: 10 } }));
+  await assertFails(updateDoc(doc(me, "monitors/p1"), { engine: "" }));
+  await assertFails(updateDoc(doc(db(ALICE), "monitors/p1"), { status: "STOPPED" }));
+});
+
+test("engine: a revision is one's own, holds nothing else, and carries the server's time", async () => {
+  const me = db(ALICE);
+  await assertSucceeds(setDoc(doc(me, "config_rev/uid-alice"), { owner_uid: ALICE.uid, at: serverTimestamp() }));
+  await assertSucceeds(setDoc(doc(me, "config_rev/uid-alice"), { owner_uid: ALICE.uid, at: serverTimestamp() }));
+  await assertFails(setDoc(doc(me, "config_rev/uid-alice"), { owner_uid: ALICE.uid, at: new Date(2030, 1, 1) }));
+  await assertFails(setDoc(doc(me, "config_rev/uid-alice"), { owner_uid: ALICE.uid, at: serverTimestamp(), x: 1 }));
+  await assertFails(setDoc(doc(me, "config_rev/uid-bob"), { owner_uid: BOB.uid, at: serverTimestamp() }));
+  await assertFails(getDoc(doc(db(BOB), "config_rev/uid-alice")));
+});
+
+test("engine: its records are read, never written, and a person's only by that person", async () => {
+  for (const p of ["engine_status/main", "engine_catalogue/index", "engine_runtime/gate"]) await seed(p, { a: 1 });
+  for (const p of ["engine_events/e1", "engine_outbox/o1"]) await seed(p, { owner_uid: ALICE.uid, open: true });
+  const me = db(ALICE, { admin: true });
+  for (const p of ["engine_status/main", "engine_catalogue/index", "engine_events/e1", "engine_outbox/o1"]) { await assertSucceeds(getDoc(doc(me, p))); await assertFails(updateDoc(doc(me, p), { a: 2 })); }
+  await assertFails(getDoc(doc(me, "engine_runtime/gate"))); await assertFails(setDoc(doc(me, "engine_runtime/gate"), {}));
+  await assertFails(getDoc(doc(db(BOB), "engine_events/e1"))); await assertFails(getDoc(doc(db(BOB), "engine_outbox/o1")));
+  await assertFails(getDoc(doc(db(BOB, { verified: false }), "engine_status/main")));
+  await assertSucceeds(getDocs(query(collection(me, "engine_outbox"), where("owner_uid", "==", ALICE.uid), where("open", "==", true))));
+  await assertFails(getDocs(collection(me, "engine_outbox")));
+  await assertSucceeds(deleteDoc(doc(me, "engine_events/e1")));
+});
+
+test("engine: only the administrator adds a theatre, and never an address", async () => {
+  const good = { owner_uid: ALICE.uid, company_code: "TEST", name: "Some Cinema", slug: "some-cinema", enabled: true, added_at: iso(0) };
+  const me = db(ALICE, { admin: true });
+  await assertSucceeds(setDoc(doc(me, "engine_venues/SOME"), good)); await assertSucceeds(getDoc(doc(db(BOB), "engine_venues/SOME")));
+  await assertFails(setDoc(doc(db(BOB), "engine_venues/SOMB"), { ...good, owner_uid: BOB.uid }));
+  for (const b of [{ company_code: "A&x=1" }, { slug: "../x" }, { url: "https://evil.example" }, { name: 5 }]) await assertFails(setDoc(doc(me, "engine_venues/SOMC"), { ...good, ...b }));
+  await assertFails(setDoc(doc(me, "engine_venues/bad-code"), good));
 });
 
 // ── Ownership (unchanged) ───────────────────────────────────────────────

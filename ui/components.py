@@ -32,7 +32,7 @@ from config.timezone import (
 )
 from monitor import evidence
 from monitor.models import Availability, Monitor, MonitorStatus, describe_date_codes
-from monitor.state import HELD_PAUSED, HELD_REFUSED, HELD_STOPPED, MonitorState
+from monitor.state import HELD_PAUSED, HELD_REFUSED, HELD_STOPPED, MonitorState, check_every
 from platforms import access, is_platform_url, platform_name
 
 ASSETS = Path(__file__).parent / "assets"
@@ -539,7 +539,7 @@ def choice_tile(label: str, sub: str, selected: bool) -> None:
 def interval_tile(minutes: int, selected: bool) -> None:
     html(
         f'<div class="tr-interval{" selected" if selected else ""}">'
-        f'<div class="num">{int(minutes)}</div><div class="unit">minutes</div></div>'
+        f'<div class="num">{int(minutes)}</div><div class="unit">minute{"s" if int(minutes) != 1 else ""}</div></div>'
     )
 
 
@@ -659,7 +659,7 @@ def results_fresh(monitor: Monitor, state: MonitorState, at: datetime) -> bool:
     from monitor.watchdog import stale_after
 
     success = last_successful_check(state, at)
-    return success is not None and at - success <= stale_after(monitor.interval_minutes)
+    return success is not None and at - success <= stale_after(check_every(monitor, state))
 
 
 def live_target_keys(monitor: Monitor, state: MonitorState, at: datetime | None = None) -> list[str]:
@@ -727,7 +727,7 @@ def checks_overdue(monitor: Monitor, state: MonitorState, at: datetime) -> bool:
         return False
     if state.last_check_at - at > FUTURE_TOLERANCE:
         return True                                        # not a real check time
-    if at - state.last_check_at > stale_after(monitor.interval_minutes):
+    if at - state.last_check_at > stale_after(check_every(monitor, state)):
         return True                                        # the worker stopped reporting
     if state.consecutive_errors:
         return False                                       # checks run and fail: ERROR says so
@@ -737,10 +737,18 @@ def checks_overdue(monitor: Monitor, state: MonitorState, at: datetime) -> bool:
 def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = None) -> Phase:
     """Single decision point for a monitor's current phase."""
     at = at or now_ist()
+    if monitor.is_paused:
+        return Phase("paused", "PAUSED", "neutral", False)
     if monitor.status is MonitorStatus.STOPPED:
         return Phase("stopped", "STOPPED", "neutral", False)
     if monitor.status is MonitorStatus.EXPIRED or monitor.is_expired(at):
         return Phase("expired", "EXPIRED", "warn", False)
+    if monitor.on_engine:
+        if state.engine.get("state") == "rejected":
+            return Phase("problem", "NOT MONITORED", "bad", False)
+        if state.engine.get("online") is False:
+            # Whatever was last seen: nothing looks now, and that comes first.
+            return Phase("offline", "ENGINE OFFLINE", "bad", False)
     held = state.held_at(at)
     if held and not (results_fresh(monitor, state, at)
                      and any(_on_sale(monitor, state, ts, at) for ts in state.targets.values())):
@@ -766,7 +774,11 @@ def phase_for(monitor: Monitor, state: MonitorState, *, at: datetime | None = No
             return Phase("problem", "PROBLEM OCCURRED", "bad", False)
         return Phase("waiting", "WAITING FOR FIRST CHECK", "warn", True)
     if fresh and availabilities and all(a is Availability.SOLD_OUT for a in availabilities):
-        return Phase("sold_out", "SOLD OUT", "warn", True)
+        # The engine's source says "unavailable", which may also be "not opened".
+        return Phase("sold_out", "TICKETS UNAVAILABLE" if monitor.on_engine else "SOLD OUT", "warn", True)
+    if monitor.on_engine and fresh and availabilities and all(
+            a in (Availability.SHOW_NOT_AVAILABLE, Availability.THEATRE_NOT_AVAILABLE) for a in availabilities):
+        return Phase("not_found", "SHOW NOT FOUND", "neutral", True)
     return Phase("not_released", "MONITORING ACTIVE", "ok", True)
 
 
@@ -801,6 +813,8 @@ def status_for(monitor: Monitor, state: MonitorState) -> str:
     key = phase_for(monitor, state).key
     if key in ("stopped", "expired"):
         return key
+    if key == "paused":
+        return "stopped"
     if key == "available":
         return "live"
     if key in ("error", "blocked"):
@@ -825,6 +839,16 @@ def problems_for(monitor: Monitor, state: MonitorState, *, at: datetime | None =
         }.get(str(monitor.problem.get("kind", "")), "Monitoring problem")
         when = fmt_time(_parse(monitor.problem.get("at")))
         out.append((title, f"{monitor.problem.get('message', '')} (at {when})"))
+    elif monitor.on_engine and state.engine.get("state") == "rejected":
+        out.append(("The engine does not check this monitor", state.last_error or "Its settings are not usable."))
+        return out
+    elif monitor.on_engine and state.engine.get("online") is False:
+        out.append(("The monitoring engine is offline",
+                    "It has stopped reporting, so nothing is checked. The monitor is saved and goes on when the engine does."))
+    elif (state.last_check_at is None and not state.held_at(at) and monitor.first_check_requested_at
+          and monitor.on_engine and at - monitor.first_check_requested_at > FIRST_CHECK_GRACE):
+        out.append(("No first check yet", f"It was asked for at {fmt_time(monitor.first_check_requested_at)}. The engine looks "
+                    "for new monitors every minute; see Settings, Monitoring engine."))
     elif (state.last_check_at is None and not state.held_at(at) and monitor.first_check_requested_at
           and at - monitor.first_check_requested_at > FIRST_CHECK_GRACE):
         out.append(("The worker hasn't picked this monitor up",
@@ -882,7 +906,7 @@ def next_check_text(monitor: Monitor, state: MonitorState, at: datetime) -> tupl
         return (f"after {fmt_time(state.held_until)}", "amber") if held == HELD_PAUSED else ("stopped", "bad")
     if state.is_blocked:
         return "stopped", "bad"
-    next_at = state.next_check_at(monitor.interval_minutes)
+    next_at = state.next_check_at(check_every(monitor, state))
     if next_at is None:
         requested = monitor.first_check_requested_at
         if monitor.problem:
@@ -930,6 +954,18 @@ def _note(monitor: Monitor, state: MonitorState, phase: Phase, at: datetime) -> 
         return (f'<div class="tr-note {phase.css}"><span style="color:{"#FF6B85" if phase.css == "bad" else "#FFB020"};'
                 f'font-size:14px;">!</span><div><div class="t">{e(held[0])}</div>'
                 f'<div class="s">{e(held[1])}</div></div></div>')
+    if monitor.on_engine and phase.key in ("problem", "offline"):
+        title, cause = (problems_for(monitor, state, at=at) or [(phase.label.capitalize(), "")])[0]
+        return ('<div class="tr-note bad"><span style="color:#FF6B85;font-size:14px;">!</span>'
+                f'<div><div class="t">{e(title)}</div><div class="s">{e(cause)}</div></div></div>')
+    if monitor.on_engine and phase.key == "not_found":
+        return ('<div class="tr-note"><span class="tr-spin"></span>'
+                '<div><div class="t">Show not found yet</div>'
+                f'<div class="s">The theatre lists no show like the one you watch. You\'ll be emailed when it does · {e(checks)}</div></div></div>')
+    if monitor.on_engine and phase.key == "sold_out":
+        return ('<div class="tr-note warn"><span class="tr-spin amber"></span>'
+                '<div><div class="t">Tickets unavailable — watching for them to open</div>'
+                f'<div class="s">You\'ll be emailed when a seat category can be booked · {e(checks)}</div></div></div>')
     if phase.key == "problem":
         return ('<div class="tr-note bad"><span style="color:#FF6B85;font-size:14px;">!</span>'
                 '<div><div class="t">The first check never started</div>'
@@ -993,7 +1029,7 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
     phase = phase_for(monitor, state, at=at)
     next_value, next_class = next_check_text(monitor, state, at)
     card_class = {"waiting": " waiting", "stale": " waiting", "held": " waiting", "error": " bad", "blocked": " bad",
-                  "problem": " bad"}.get(phase.key, "")
+                  "problem": " bad", "offline": " bad"}.get(phase.key, "")
     dates = monitor.date_range_label
     dates_metric = (
         f'<div class="tr-metric wide"><div class="k">Show dates</div><div class="v">{e(dates)}</div></div>'
@@ -1020,8 +1056,8 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
               <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state, at)))}</div></div>
             <div class="tr-metric"><div class="k">Next check</div>
               <div class="v {next_class}">{e(next_value)}</div></div>
-            <div class="tr-metric"{f' title="You chose every {monitor.interval_minutes} minutes. BookMyShow limits requests."' if pace else ""}><div class="k">{"About every" if pace else "Every"}</div>
-              <div class="v{" amber" if pace else ""}">{pace or monitor.interval_minutes} minutes</div></div>
+            <div class="tr-metric"{f' title="You chose every {monitor.interval_minutes} minutes. {"The daily quota limits checks." if monitor.on_engine else "BookMyShow limits requests."}"' if pace else ""}><div class="k">{"About every" if pace else "Every"}</div>
+              <div class="v{" amber" if pace else ""}">{(shown := pace or check_every(monitor, state))} minute{"s" if shown != 1 else ""}</div></div>
             <div class="tr-metric"><div class="k">Checks run</div>
               <div class="v">{e(checked)}</div></div>
             <div class="tr-metric wide"><div class="k">Monitoring until</div>
@@ -1033,18 +1069,24 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
     )
 
 
+#: What the engine's source really says, where its word is not the usual one.
+ENGINE_WORDS = {Availability.SOLD_OUT: "Unavailable", Availability.SHOW_NOT_AVAILABLE: "Show not found"}
+
+
 def target_row_markup(monitor: Monitor, state: MonitorState, target, finished: str = "") -> str:
     """One theatre/format row. ``finished`` is 'stopped' / 'expired' / ''."""
     ts = state.targets.get(target.key)
     availability = ts.availability if ts else Availability.UNKNOWN
     label, cls, glyph = AVAILABILITY_UI.get(availability, ("Watching", "", "◌"))
+    if monitor.on_engine:
+        label = ENGINE_WORDS.get(availability, label)
     stale_live = (not finished and availability is Availability.AVAILABLE
                   and target.key not in live_target_keys(monitor, state))
 
     if finished:
         # A stopped or expired monitor is not watching anything — and does not
         # advertise tickets, whatever its last answer was.
-        word = "Expired" if finished == "expired" else "Stopped"
+        word = {"expired": "Expired", "paused": "Paused"}.get(finished, "Stopped")
         last = label.lower() if ts else "never checked"
         sub = f"{target.fmt} · last answer {last}" if availability is Availability.AVAILABLE \
             else f"{target.fmt} · {last}"
@@ -1100,6 +1142,7 @@ def target_rows(monitor: Monitor, state: MonitorState) -> None:
 
 #: The short word the My Monitors pills use for each phase.
 PILL_LABEL = {
+    "paused": "PAUSED", "offline": "ENGINE OFFLINE", "not_found": "SHOW NOT FOUND",
     "available": "AVAILABLE", "sold_out": "SOLD OUT", "stopped": "STOPPED", "expired": "EXPIRED",
     "problem": "PROBLEM", "blocked": "BLOCKED", "error": "ERROR", "waiting": "WAITING",
     "not_released": "ACTIVE", "stale": "DELAYED", "partial": "PARTLY CHECKED", "held": "ON HOLD",
@@ -1107,6 +1150,9 @@ PILL_LABEL = {
 #: One plain sentence per status, shown on hover of the pill and the Status
 #: cell. Beginner-friendly; nothing about how the check is made.
 PILL_HELP = {
+    "paused": "You paused this monitor. Resume it to go on with what it already knows.",
+    "offline": "The monitoring engine has stopped reporting. Nothing is checked until it is back.",
+    "not_found": "The theatre answered, and lists no show like the one you watch. You are emailed when it does.",
     "available": "Tickets are on sale at one or more of your targets. You have been emailed.",
     "sold_out": "Shows are listed but every seat is taken. We keep checking.",
     "stopped": "You stopped this monitor. Extend it to start checking again.",
@@ -1120,6 +1166,15 @@ PILL_HELP = {
     "not_released": "Being checked on schedule. You are emailed the moment tickets open.",
     "stale": "No check has reported in on schedule. The last result may be out of date.",
 }
+
+
+def pill_text(monitor: Monitor, phase: Phase) -> str:
+    """The pill's word. The engine's source says "unavailable", never why."""
+    if monitor.on_engine and phase.key == "sold_out":
+        return "UNAVAILABLE"
+    if phase.key == "problem":
+        return phase.label if monitor.on_engine else PILL_LABEL["problem"]
+    return PILL_LABEL.get(phase.key, phase.label)
 
 
 def category_pill(monitor: Monitor) -> str:
@@ -1157,7 +1212,8 @@ def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None =
     phase = phase_for(monitor, state, at=at)
     finished = phase.key if not monitor.is_running(at) else ""
     tone = {"available": "ok", "sold_out": "warn", "waiting": "warn", "expired": "warn", "held": "warn",
-            "problem": "bad", "blocked": "bad", "error": "bad", "partial": "warn", "stopped": "muted"}.get(phase.key, "ok")
+            "problem": "bad", "blocked": "bad", "error": "bad", "partial": "warn", "stopped": "muted",
+            "paused": "muted", "offline": "bad"}.get(phase.key, "ok")
     next_value, next_class = next_check_text(monitor, state, at) if not finished else ("—", "soft")
 
     venues = dedupe_names([t.venue_name for t in monitor.targets])
@@ -1169,7 +1225,11 @@ def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None =
     )
     rows = "".join(target_row_markup(monitor, state, t, finished) for t in monitor.targets)
 
-    if finished == "stopped":
+    if finished == "paused":
+        note = ('<div class="tr-note"><span style="color:#C9C9D2;">❚❚</span>'
+                f'<div><div class="t">Paused</div><div class="s">Since {e(fmt_datetime(monitor.paused_at))}. Nothing is checked '
+                'and nothing is mailed. What opened meanwhile is mailed after you resume.</div></div></div>')
+    elif finished == "stopped":
         note = ('<div class="tr-note"><span style="color:#C9C9D2;">■</span>'
                 f'<div><div class="t">Monitoring stopped</div><div class="s">You stopped this alert at '
                 f'{e(fmt_time(monitor.stopped_at))}. We are no longer checking {e(_pname(monitor))}.</div></div></div>')
@@ -1185,8 +1245,8 @@ def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None =
           <div class="top">
             {thumb(monitor.movie.poster_url)}
             <div class="info">
-              <div class="pills"><span class="tr-pill {phase.css} lg" title="{e(PILL_HELP.get(phase.key, ''))}">{'<span class="tr-dot ok live"></span>' if phase.key == 'available' else ''}{e(PILL_LABEL.get(phase.key, phase.label))}</span>
-                {pace_pill(monitor, None if finished else pace)}
+              <div class="pills"><span class="tr-pill {phase.css} lg" title="{e(PILL_HELP.get(phase.key, ''))}">{'<span class="tr-dot ok live"></span>' if phase.key == 'available' else ''}{e(pill_text(monitor, phase))}</span>
+                {pace_pill(monitor, None if finished else pace) if not monitor.on_engine else engine_pace_pill(monitor, state, bool(finished))}
                 <span class="tr-pill neutral" title="Each theatre × format is watched on its own">{len(monitor.targets)} TARGET{'S' if len(monitor.targets) != 1 else ''}</span>{category_pill(monitor)}</div>
               <div class="title">{e(monitor.movie.title)}</div>
               {language_line(monitor.movie.language)}
@@ -1252,11 +1312,36 @@ def _chip(label: str, url: str) -> str:
     return f'<span class="tr-chip">{e(label)}</span>'
 
 
+def engine_pace_pill(monitor: Monitor, state: MonitorState, finished: bool) -> str:
+    """How often the engine really checks it, and why that is not what was
+    chosen: its high-priority window, or a quota."""
+    from monitor.engine import slower_because
+
+    real, chosen = check_every(monitor, state), monitor.interval_minutes
+    if finished or real == chosen:
+        return f'<span class="tr-pill neutral" title="How often the engine checks this monitor">EVERY {chosen} MIN</span>'
+    if why := slower_because(monitor, state):
+        return (f'<span class="tr-pill warn" title="You chose every {chosen} minutes. Slowed down to stay within the {e(why)}.">'
+                f'EVERY {real} MIN · {e(why.upper())}</span>')
+    if state.engine.get("high_priority"):
+        return (f'<span class="tr-pill ok" title="You chose every {chosen} minutes. In the hours before a chosen show it is checked more often.">'
+                f'EVERY {real} MIN · HIGH PRIORITY</span>')
+    return f'<span class="tr-pill neutral" title="Another monitor of the same theatre and date shares its checks">EVERY {real} MIN</span>'
+
+
 def email_status(monitor: Monitor, state: MonitorState, ts) -> tuple[str, str]:
     """What happened to the alert for a live target: (label, colour).
 
     Sent, failed and being retried, or pending — read from the state the
     worker wrote."""
+    if monitor.on_engine:
+        mail = state.engine.get("mail") if isinstance(state.engine.get("mail"), dict) else {}
+        when = fmt_time(_parse(mail.get("at"))) if mail.get("at") else ""
+        return {"accepted": (f"✓ Email accepted for delivery · {when}", "#3ED598"),
+                "retry": ("◷ Email delayed · tried again by itself", "#E8B25C"),
+                "failed": ("✗ Email failed", "#FF8A8A"),
+                "uncertain": ("? Email not confirmed · look in your inbox", "#E8B25C")}.get(
+                    str(mail.get("status") or ""), ("◷ Email pending", "#E8B25C"))
     if ts is not None and ts.notified_at:
         return f"✓ Email sent · {fmt_time(ts.notified_at)}", "#3ED598"
     if state.last_email_error:
@@ -1409,6 +1494,11 @@ def history_rows(history: list[dict], limit: int = 3,
         "ERROR": ("bad", "Check failed"),
         "CREATED": ("neutral", "Monitor created"),
         "EMAIL": ("warn", "Email not confirmed"),
+        "MAILED": ("ok", "Email accepted"),
+        "PAUSED": ("neutral", "Paused"),
+        "RESUMED": ("neutral", "Resumed"),
+        "EDITED": ("neutral", "Edited"),
+        "MOVED": ("neutral", "Moved to the engine"),
     }
     for item in history[:limit]:
         css, label = kind_style.get(item.get("kind", ""), ("neutral", item.get("kind", "")))
@@ -1418,7 +1508,7 @@ def history_rows(history: list[dict], limit: int = 3,
             stamp = datetime.fromisoformat(when).strftime("%d %b · %I:%M %p").lstrip("0") if when else ""
         except ValueError:
             stamp = ""
-        targets = (item.get("message", "") if item.get("kind") == "EMAIL" else
+        targets = (item.get("message", "") if item.get("kind") in ("EMAIL", "MAILED") else
                    " · ".join(item.get("targets", [])[:2]) or item.get("message", ""))
         language = item.get("language") or (languages or {}).get(item.get("monitor_id", ""), "")
         title = e(item.get("movie", "Monitor")) + (f' <span class="lang">· {e(language)}</span>' if language else "")

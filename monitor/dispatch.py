@@ -80,6 +80,12 @@ def check_now(monitor_id: str = "", *, force: bool = True) -> tuple[bool, str]:
         owned = state.get_monitor(monitor_id)   # the store reads this person's own only
         if owned is None or not owned.is_running():
             raise DispatchNotAllowed("That isn't one of your running monitors.")
+        if owned.on_engine:
+            from monitor import engine
+
+            if not scope.admin:
+                _cooldown(scope.uid, monitor_id)
+            return engine.wake(monitor_id)
     if monitor_id:
         if not scope.admin:
             _cooldown(scope.uid, monitor_id)

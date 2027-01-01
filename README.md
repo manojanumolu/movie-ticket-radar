@@ -20,6 +20,15 @@ a booking page open and refreshing.
 
 Currently supports BookMyShow listings, starting with Hyderabad.
 
+## Monitoring engine (V3)
+
+A Google Apps Script in `engine/` can check the monitors in place of GitHub
+Actions. It is off until its owner sets it up, and it asks BookMyShow nothing
+without the owner's recorded decision. [Architecture](docs/v3/ARCHITECTURE.md),
+[set-up](docs/v3/SETUP.md), [running it](docs/v3/OPERATIONS.md),
+[cutover and way back](docs/v3/CUTOVER.md),
+[what has been shown](docs/v3/VALIDATION.md).
+
 ## Live App
 
 https://movie-ticket-radar.streamlit.app/

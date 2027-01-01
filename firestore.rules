@@ -61,7 +61,33 @@ service cloud.firestore {
               'start_immediately', 'notify_email', 'date_codes', 'status',
               'created_at', 'stopped_at', 'stopped_reason',
               'first_check_requested_at', 'problem', 'owner_uid',
-              'categories', 'show_time'];
+              'categories', 'show_time',
+              // Monitors of the Apps Script engine only (onEngine).
+              'engine', 'watch', 'paused_at'];
+    }
+
+    // A monitor the Apps Script engine checks (engine/), and what it may
+    // carry. The numbers are monitor/policy.py's (ENGINE_*, WATCH_FIELDS).
+    function onEngine(d) {
+      return d.get('engine', '') == 'v3';
+    }
+    function validWatch(w) {
+      return w is map
+        && w.keys().hasOnly(['times', 'time_from', 'time_to', 'high_priority', 'high_window_min', 'repeat_minutes'])
+        && (!('times' in w) || (w.times is list && w.times.size() <= 20))
+        && (!('time_from' in w) || (w.time_from is string && w.time_from.matches('^([0-9]{4})?$')))
+        && (!('time_to' in w) || (w.time_to is string && w.time_to.matches('^([0-9]{4})?$')))
+        && (!('high_priority' in w) || w.high_priority is bool)
+        && (!('high_window_min' in w) || (w.high_window_min is int && w.high_window_min >= 30 && w.high_window_min <= 1440))
+        && (!('repeat_minutes' in w) || (w.repeat_minutes is int
+            && (w.repeat_minutes == 0 || (w.repeat_minutes >= 10 && w.repeat_minutes <= 1440))));
+    }
+    function validEngineShape(d) {
+      return onEngine(d)
+        ? validWatch(d.get('watch', {}))
+            && (d.get('paused_at', null) == null || (d.paused_at is string && d.paused_at.size() <= 40))
+            && d.targets.size() <= 40 && (!('date_codes' in d) || d.date_codes.size() <= 31)
+        : !d.keys().hasAny(['engine', 'watch', 'paused_at']);
     }
 
     function hasNoneOrEmptyList(d, key) {
@@ -108,7 +134,8 @@ service cloud.firestore {
         && d.monitor_until is string
         && (!('date_codes' in d) || (d.date_codes is list && d.date_codes.size() <= 62))
         && (!('categories' in d) || (d.categories is list && d.categories.size() <= 20))
-        && (!('show_time' in d) || d.show_time is string);
+        && (!('show_time' in d) || d.show_time is string)
+        && validEngineShape(d);
     }
 
     // 'YYYY-MM-DD' for a timestamp, zero-padded.
@@ -135,11 +162,14 @@ service cloud.firestore {
     function runningAllowed(d, keptWatch) {
       return d.status != 'ACTIVE' || (
         d.notify_email.lower() == request.auth.token.email.lower()
-        && (d.interval_minutes in [10, 15, 30] || (isAdmin() && d.interval_minutes in [2, 5]))
+        && (d.interval_minutes in [10, 15, 30] || (isAdmin() && d.interval_minutes in [2, 5])
+            || (isAdmin() && onEngine(d) && d.interval_minutes in [1, 2, 5, 10, 15]))
         && (isAdmin() || keptWatch
             || (hasNoneOrEmptyList(d, 'categories') && hasNoneOrEmptyString(d, 'show_time')))
         && endsWithinLimit(d.monitor_until)
-        && requestCost(d) <= 120
+        // The engine asks once for a theatre and date, whatever the film's
+        // versions; validEngineShape bounds those.
+        && (onEngine(d) || requestCost(d) <= 120)
       );
     }
 
@@ -159,7 +189,9 @@ service cloud.firestore {
     function isStopOrExpiry() {
       return request.resource.data.status in ['STOPPED', 'EXPIRED']
         && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['status', 'stopped_at', 'stopped_reason'])
+             .hasOnly(['status', 'stopped_at', 'stopped_reason', 'paused_at'])
+        && (request.resource.data.get('paused_at', null) == null
+            || (onEngine(resource.data) && request.resource.data.paused_at is string && request.resource.data.paused_at.size() <= 40))
         && (!('stopped_reason' in request.resource.data) || request.resource.data.stopped_reason == null
             || (request.resource.data.stopped_reason is string && request.resource.data.stopped_reason.size() <= 500))
         && (!('stopped_at' in request.resource.data) || request.resource.data.stopped_at == null
@@ -183,7 +215,7 @@ service cloud.firestore {
     // adding a real category or show time is still a change of watch.
     function keepsWatchIdentity() {
       return !request.resource.data.diff(resource.data).affectedKeys()
-          .hasAny(['id', 'movie', 'targets', 'date_codes', 'created_at'])
+          .hasAny(['id', 'movie', 'targets', 'date_codes', 'created_at', 'engine', 'watch'])
         && request.resource.data.get('categories', []) == resource.data.get('categories', [])
         && request.resource.data.get('show_time', '') == resource.data.get('show_time', '');
     }
@@ -193,10 +225,12 @@ service cloud.firestore {
     match /monitors/{id} {
       allow read: if ownsExisting();
       allow create: if ownsIncoming() && isAdmin() && validMonitor(request.resource.data, id);
+      // The contents are judged once, for either kind of account: a rule may
+      // evaluate 1,000 expressions, and judging them twice went over that. For
+      // the administrator validKeptMonitor allows what validMonitor does.
       allow update: if ownsExisting() && ownsIncoming()
-        && ((isAdmin() && validMonitor(request.resource.data, id))
-            || (keepsWatchIdentity() && validKeptMonitor(request.resource.data, id))
-            || isStopOrExpiry());
+        && (isStopOrExpiry()
+            || ((isAdmin() || keepsWatchIdentity()) && validKeptMonitor(request.resource.data, id)));
       allow delete: if ownsExisting();
     }
 
@@ -233,6 +267,49 @@ service cloud.firestore {
       allow create: if ownsIncoming() && validHistory(request.resource.data);
       allow delete: if ownsExisting();
       allow update: if false;
+    }
+
+    // ── The Apps Script engine (engine/, docs/v3) ────────────────────────
+    // It writes with its own service account, which bypasses these rules.
+
+    // config_rev/{uid}: "something of mine changed", at the server's own time.
+    // Nothing else may stand in it, and nobody can set another time.
+    match /config_rev/{uid} {
+      allow read, delete: if signedIn() && request.auth.uid == uid;
+      allow create, update: if ownsIncoming() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['owner_uid', 'at'])
+        && request.resource.data.at == request.time;
+    }
+
+    // How the engine is, and what the supported theatres show: no person's data.
+    match /engine_status/{id} {
+      allow read: if verified();
+    }
+    match /engine_catalogue/{id} {
+      allow read: if verified();
+    }
+
+    // What was found for a person, and how its email went. The engine's to
+    // write; the person's to read, and to erase with the account.
+    match /engine_events/{id} {
+      allow read, delete: if ownsExisting();
+    }
+    match /engine_outbox/{id} {
+      allow read, delete: if ownsExisting();
+    }
+
+    // Theatres the administrator adds: two codes and a name, never an address.
+    match /engine_venues/{code} {
+      allow read: if verified();
+      allow delete: if verified() && isAdmin();
+      allow create, update: if ownsIncoming() && isAdmin()
+        && code.matches('^[A-Z0-9]{3,6}$')
+        && request.resource.data.keys().hasOnly(['owner_uid', 'company_code', 'name', 'slug', 'enabled', 'added_at'])
+        && request.resource.data.company_code is string && request.resource.data.company_code.matches('^[A-Z0-9]{3,6}$')
+        && request.resource.data.name is string && request.resource.data.name.size() <= 80
+        && request.resource.data.get('slug', '') is string && request.resource.data.get('slug', '').matches('^[a-z0-9-]{0,80}$')
+        && request.resource.data.get('enabled', true) is bool
+        && request.resource.data.get('added_at', '') is string && request.resource.data.get('added_at', '').size() <= 40;
     }
 
     // Everything else (the catalogue stays in the repository) is closed.

@@ -143,6 +143,10 @@ QUIET_TOOLS = ["tools/grant_admin.py"]
 #: whatever ran. Its words only; everything else of the September product that
 #: was restored is in files listed above (tests/test_original_model.py).
 TRUTHFUL_LOGIN = ["ui/login.py"]
+#: The Apps Script engine (engine/, docs/v3): the website's side of it. Off
+#: without the [engine] secrets. The other files it touches are listed above.
+V3_ENGINE = ["config/venue_registry.json", "monitor/engine.py", "monitor/engine_catalogue.py", "monitor/engine_watch.py",
+             "ui/engine_panel.py"]
 EVIDENCE = ["config/publiclog.py", "monitor/evidence.py", "monitor/metrics.py"]
 #: GitHub ends Node.js 20 (30 Dec 2026): the actions' versions in these three,
 #: and nothing else (test_the_node_24_workflows_changed_nothing_else).
@@ -162,7 +166,7 @@ def test_production_runtime_files_match_the_baseline():
                              + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING
                              + CATALOGUE_RECOVERY + WORKER_WITHOUT_PAGE_PACKAGES
                              + ACCESS_SWITCH + DRY_RUN_COUNTS + ANSWERS + ANSWERS_SHARED + BOOKING_PAGE + REVISION
-                             + EVIDENCE + QUIET_TOOLS + TRUTHFUL_LOGIN + NODE_24_ACTIONS), changed
+                             + EVIDENCE + QUIET_TOOLS + TRUTHFUL_LOGIN + NODE_24_ACTIONS + V3_ENGINE), changed
 
 
 def test_the_node_24_workflows_changed_nothing_else():
@@ -202,9 +206,11 @@ def test_only_test_ci_can_change_on_release():
     # grant-admin.yml, pvr-diagnose.yml, rules-audit.yml: the actions' versions only.
     # mail-diagnostic.yml: one mail to the owner that says it is a test, by hand.
     # access-check.yml: one booking page read by hand, before a monitor is activated.
+    # engine-watchdog.yml: looks at the Apps Script engine's health (monitor/engine_watch.py); off without ENGINE_WATCHDOG.
     assert changed == [".github/workflows/access-check.yml", ".github/workflows/bms-diagnose.yml", ".github/workflows/bookmyshow-monitor.yml",
                        ".github/workflows/catalogue-sync.yml", ".github/workflows/dependency-audit.yml",
-                       ".github/workflows/grant-admin.yml", ".github/workflows/mail-diagnostic.yml",
+                       ".github/workflows/engine-watchdog.yml", ".github/workflows/grant-admin.yml",
+                       ".github/workflows/mail-diagnostic.yml",
                        ".github/workflows/monitor-maintenance.yml", ".github/workflows/monitor-supervisor.yml",
                        ".github/workflows/monitor-watchdog.yml", ".github/workflows/pvr-diagnose.yml",
                        ".github/workflows/resolve-movie.yml", ".github/workflows/rules-audit.yml",

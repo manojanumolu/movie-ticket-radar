@@ -1,0 +1,8 @@
+{
+  "comment": "Theatres the engine can ask for by themselves. Both codes must come from evidence, never from a guess: a wrong company code gives an empty answer that looks like 'no shows'. 'source' says where they are from. Whether a theatre really answers is not said here: the engine records that when it sees it.",
+  "venues": {
+    "ALUC": {"name": "ALLU Cinemas", "company_code": "ALCC", "slug": "allu-cinemas-kokapet", "source": "the owner's own scripts for ALLU (December 2026); venue code also in data/catalogue.json"},
+    "AMBH": {"name": "AMB Cinemas", "company_code": "ASMB", "slug": "amb-cinemas-gachibowli", "source": "the owner's own script for AMB (December 2026); venue code also in data/catalogue.json"},
+    "PRHN": {"name": "Prasads Multiplex", "company_code": "PRSD", "slug": "prasads-multiplex-hyderabad", "source": "the owner's own script for Prasads (December 2026); venue code also in data/catalogue.json"}
+  }
+}

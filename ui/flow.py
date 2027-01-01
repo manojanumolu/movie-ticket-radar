@@ -40,7 +40,7 @@ from config.theatre_capabilities import format_aliases, premium_formats
 from platforms import DEFAULT_PLATFORM, enabled_platforms, platform_name
 from config.timezone import IST, now_ist, parse_iso
 from explorer.snapshot import MAX_AGE
-from monitor import policy
+from monitor import engine, policy
 from monitor.models import (ANY_FORMAT, Venue, date_codes_between, dedupe, describe_date_codes, is_infinity_vision,
                             is_marvel_title, normalise_format, short_date)
 from ui import catalogue_health
@@ -75,6 +75,7 @@ DEFAULTS = {
     "theatres": [],
     "formats": {},
     "interval": 10,
+    "engine_interval": policy.ENGINE_DEFAULT_INTERVAL,   # the same choice while the engine checks (monitor.engine)
     "movie_query": None,    # the search box: a catalogue label, free text, or nothing
     "theatre_nonce": 0,     # bumps to clear the theatre search box after a pick
     "show_all_theatres": False,   # the full movie-specific list, behind "View all"
@@ -91,10 +92,11 @@ DEFAULTS = {
 #: the keys above, so a reset has to drop them too.
 WIDGET_KEYS = ("notify_email", "notify_email_draft", "until_date", "until_time",
                "start_now_toggle", "show_date_single", "show_date_range",
-               "catwatch_categories", "catwatch_show_time")
+               "catwatch_categories", "catwatch_show_time",
+               "eng_times_mode", "eng_from", "eng_to", "eng_high", "eng_high_hours", "eng_repeat")
 #: Prefixes of the per-venue / per-nonce widget keys (format checkboxes,
 #: theatre search boxes) — the exact keys depend on what was picked.
-WIDGET_PREFIXES = ("fmt_", "theatre_query_", "catwatch_dim_")
+WIDGET_PREFIXES = ("fmt_", "theatre_query_", "catwatch_dim_", "eng_screen_")
 RESET_FLAG = "wizard_reset_pending"
 #: Set by a wizard callback whose entire effect is a change to *this
 #: session's own* picks — the city, the film, a theatre, a format, an
@@ -668,6 +670,7 @@ def step_theatres() -> list[Venue]:
     picked = cv.selected_venues(movie.id, slug, chosen)
     if picked:
         st.caption(f"{len(picked)} theatre(s) selected: " + ", ".join(v.name for v in picked))
+        engine_support_note(picked)
         st.button("Continue to formats", type="primary", use_container_width=True,
                   key="th_continue", icon=":material/arrow_forward:", on_click=_go, args=(4,))
     else:
@@ -918,24 +921,111 @@ def _set(key: str, value) -> None:
     st.session_state[key] = value
 
 
+def unsupported(venues: list[Venue]) -> list[Venue]:
+    """The chosen theatres the engine cannot ask for; none while it is off."""
+    if not engine.enabled():
+        return []
+    from ui import engine_panel
+
+    known = engine.venues(engine_panel.added_venues())
+    return [v for v in venues if v.code not in known]
+
+
+def engine_support_note(venues: list[Venue]) -> None:
+    """Said where the theatre is chosen, not after the monitor is saved."""
+    if missing := unsupported(venues):
+        st.warning(f"Not supported by the monitoring engine yet: {', '.join(v.name for v in missing)}. Its company code on "
+                   "BookMyShow is not known, so it cannot be checked. Take it out to go on; see Settings, Monitoring engine.")
+
+
+#: Reminders while tickets stay available: minutes, and how it is said.
+REMINDERS = {0: "No reminders", 30: "Every 30 minutes", 60: "Every hour", 180: "Every 3 hours"}
+
+
+def _hm(value) -> str:
+    return value.strftime("%H%M") if value is not None else ""
+
+
+def step_engine_options(venues: list[Venue], dates: list[str], interval: int) -> tuple[dict, dict[str, str]]:
+    """What the engine's monitors have beyond the others: show times, one
+    auditorium, the high-priority hours and reminders. Returns
+    ``(Monitor.watch, {venue code: screen})``."""
+    C.rule("Show times and priority")
+    C.step_header("clock", "Which show times?", "Shows outside these times are left out. You don't need to know a show yet.")
+    watch: dict = {}
+    mode = st.radio("Show times", ["Any time", "Between two times"], horizontal=True, key="eng_times_mode", label_visibility="collapsed")
+    if mode == "Between two times":
+        a, b = st.columns(2, gap="small")
+        first = a.time_input("From", value=dtime(9, 0), step=timedelta(minutes=15), key="eng_from")
+        last = b.time_input("To", value=dtime(23, 45), step=timedelta(minutes=15), key="eng_to")
+        if first and last and first > last:
+            st.warning("The first time is after the last one.")
+        watch.update(time_from=_hm(first), time_to=_hm(last))
+    screens: dict[str, str] = {}
+    known = engine_screens()
+    choices = [(v, known.get(v.code, [])) for v in venues if known.get(v.code)]
+    for column, (venue, names) in grid(choices, 2, "engscreens"):
+        with column:
+            picked = st.selectbox(f"Screen at {venue.name}", ["Any screen", *names], key=f"eng_screen_{venue.code}",
+                                  help="The screens seen in this theatre's own listings")
+            if picked != "Any screen":
+                screens[venue.code] = picked
+    left, right = st.columns(2, gap="large")
+    with left:
+        high = st.toggle("High priority before the show", value=True, key="eng_high",
+                         help="Theatres sometimes release blocked seats a few hours before a show. In those hours it is checked "
+                              "every minute, whatever interval you chose.")
+        watch["high_priority"] = bool(high)
+        if high:
+            hours = st.slider("Hours before the show", 1, 12, engine.HIGH_WINDOW_HOURS, key="eng_high_hours")
+            watch["high_window_min"] = int(hours) * 60
+    with right:
+        repeat = st.selectbox("Remind me while tickets stay available", list(REMINDERS), format_func=REMINDERS.get, key="eng_repeat",
+                              help="Off by default. Reminders stop by themselves when few emails are left for the day.")
+        if repeat:
+            watch["repeat_minutes"] = int(repeat)
+    asks = len({v.code for v in venues}) * (len(dates) or engine.ANY_DATE_SPAN)
+    st.caption(f"This monitor covers {asks} theatre-and-date pair{'s' if asks != 1 else ''}: {asks} request{'s' if asks != 1 else ''} every "
+               f"{interval} minute{'s' if interval != 1 else ''}, shared with your other monitors of the same theatre and date.")
+    if asks * (60 / interval) > 300:
+        st.warning("That is a lot for one day's quota, so the engine would check less often than you chose, and say so. "
+                   "Fewer dates or a longer interval keep your choice.")
+    return watch, screens
+
+
+def engine_screens() -> dict[str, list[str]]:
+    """The auditoriums seen in the engine's own readings, by theatre."""
+    out: dict[str, list[str]] = {}
+    for day in cv.engine_days():
+        for film in day.get("films") or []:
+            for name in film.get("screens") or []:
+                if isinstance(name, str) and name and name not in out.setdefault(str(day.get("venue")), []):
+                    out[str(day.get("venue"))].append(name)
+    return {code: sorted(names) for code, names in out.items()}
+
+
 def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int, datetime, str, bool, list[str]]:
+    on_engine = engine.enabled()
     C.rule("Schedule")
     left, right = st.columns(2, gap="large")
 
     with left:
         C.step_header(5, "How often should I check?", "Checks run automatically in the background.")
         intervals = ADMIN_INTERVALS if is_admin else INTERVALS
-        current = st.session_state.get("interval", 10)
+        chosen_key, current = "interval", st.session_state.get("interval", 10)
+        if on_engine:
+            intervals = [n for n in policy.ENGINE_INTERVALS if is_admin or n in policy.MEMBER_INTERVALS]
+            chosen_key, current = "engine_interval", st.session_state.get("engine_interval", policy.ENGINE_DEFAULT_INTERVAL)
         if current not in intervals:
-            current = 10
-        for column, minutes in grid(intervals, len(intervals), "interval"):
+            current = policy.ENGINE_DEFAULT_INTERVAL if policy.ENGINE_DEFAULT_INTERVAL in intervals and on_engine else 10
+        for column, minutes in grid(intervals, min(len(intervals), 3), "interval"):
             with column:
-                pick(f"interval_{minutes}", f"Every {minutes} minutes",
+                pick(f"interval_{minutes}", f"Every {minutes} minute{'s' if minutes != 1 else ''}",
                      lambda m=minutes, sel=(minutes == current): C.interval_tile(m, sel),
-                     on_click=_set, args=("interval", minutes))
+                     on_click=_set, args=(chosen_key, minutes))
         interval = current
         st.caption("The first check runs as soon as you start; after that, about every "
-                   f"{interval} minutes.")
+                   + (f"{interval} minutes." if interval != 1 else "minute."))
 
     with right:
         C.step_header("clock", "Monitor until", "The monitor stops itself after this time.")
@@ -966,6 +1056,8 @@ def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int,
     # Which *show* dates to watch — a different thing from how long to monitor.
     C.rule("Show dates")
     C.step_header("calendar", "Which show dates?",
+                  f"Only shows on these dates count. Any date watches today and the next {engine.ANY_DATE_SPAN - 1} days, moving on "
+                  "every day; to be told about a later day, pick it here." if on_engine else
                   "Only shows on these dates count. Any date reads the first date on sale at each check; "
                   "to be told about a later day, pick it here.")
     mode = st.session_state.get("date_mode", "any")
@@ -996,6 +1088,8 @@ def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int,
         st.caption(f"Watching shows on {describe_date_codes(show_dates)} "
                    f"({len(show_dates)} day{'s' if len(show_dates) != 1 else ''}).")
         date_listing_note(show_dates)
+    elif on_engine:
+        st.caption(f"Watching today and the next {engine.ANY_DATE_SPAN - 1} days. Pick dates to watch later ones.")
     else:
         st.caption(f"Watching the first date {_platform_label()} has on sale at each check. Pick dates to watch later ones.")
 
@@ -1138,6 +1232,8 @@ def step_category_watch(venues: list[Venue], *, is_admin: bool = False) -> tuple
         return [], ""
     C.rule(f"{CATEGORY_WATCH_TITLE} · admin")
     C.step_header("ticket", "Watch specific seat categories?",
+                  "Leave empty for every category. With categories chosen, you're emailed only about those: at once if one "
+                  "is already available, then when one opens or comes back." if engine.enabled() else
                   "Leave empty for a normal monitor. With categories chosen, you're emailed only when one "
                   "of them opens up — not on the first check, and not again while it stays open.")
     chosen_formats = st.session_state.get("formats", {}) or {}
@@ -1256,6 +1352,7 @@ __all__ = [
     "request_reset",
     "reset_from",
     "reset_wizard",
+    "step_engine_options",
     "step_formats",
     "step_location",
     "step_monitoring",

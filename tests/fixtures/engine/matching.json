@@ -1,0 +1,16 @@
+{
+  "comment": "Cases that the website's models (Python) and the engine (JavaScript) must answer alike. tests/test_engine_shared.py and engine/test/shared.test.js run every one.",
+  "format": [
+    ["ALUC", "Any format", ["2D"], true], ["ALUC", "Dolby Cinema", ["DOLBY CINEMA 3D"], true], ["ALUC", "Dolby Cinema 3D", ["DOLBY CINEMA 3D"], true],
+    ["ALUC", "Dolby Cinema 2D", ["DOLBY CINEMA 3D"], false], ["ALUC", "3D", ["DOLBY CINEMA 3D"], true], ["ALUC", "2D", ["3D"], false],
+    ["PRHN", "PCX", ["3D", "PCX Screen"], true], ["PRHN", "HDR By Barco", ["HDR by BARCO"], true], ["PRHN", "PCX", ["2D"], false],
+    ["AMBH", "MB LUXE", ["2D", "M B LUXE"], true], ["AMBH", "VIP", ["Vip Screen"], true], ["ALUC", "IMAX", [""], false]
+  ],
+  "screen_key": [["Dolby Cinema", "dolbycinema"], ["DOLBY CINEMA 3D", "dolbycinema"], ["3D Dolby-Cinema", "dolbycinema"], ["3D", ""], ["HDR By Barco", "hdrbybarco"]],
+  "show_time": [["7:15 PM", "1915", true], ["07:15 PM", "1915", true], ["1915", "1915", true], ["12:05 AM", "0005", true], ["12:30 PM", "1230", true], ["7:15 PM", "0715", false], ["", "1915", true]],
+  "category": [
+    ["GOLD", "0000000003", "GOLD", true], ["gold", "0000000003", "GOLD", true], ["GOLD", "0000000005", "GOLD.", false], ["0000000005|3D GOLD.", "0000000005", "3D GOLD.", true],
+    ["0000000003|3D GOLD", "0000000005", "3D GOLD.", false], ["0000000003|3D GOLD", "0000000005", "3D GOLD", false], ["@ALUC|Dolby Cinema|0000000003", "0000000003", "3D GOLD", true],
+    ["@ALUC|Dolby Cinema|0000000005", "0000000003", "3D GOLD", false], ["@AMBH|Dolby Cinema|0000000003", "0000000003", "3D GOLD", false], ["PLATINUM", "0000000003", "GOLD", false]
+  ]
+}

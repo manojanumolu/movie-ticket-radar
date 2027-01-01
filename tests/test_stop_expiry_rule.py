@@ -73,14 +73,15 @@ def test_extending_is_not_covered_by_the_exception():
 def test_the_exception_is_exactly_the_tested_design():
     body = RULES.split("function isStopOrExpiry()")[1].split("\n    }\n")[0]
     assert "request.resource.data.status in ['STOPPED', 'EXPIRED']" in body
-    assert ".hasOnly(['status', 'stopped_at', 'stopped_reason'])" in body
+    assert ".hasOnly(['status', 'stopped_at', 'stopped_reason', 'paused_at'])" in body
+    # A pause is a stop of an engine monitor that names its time.
+    assert "onEngine(resource.data) && request.resource.data.paused_at is string" in body
     assert "stopped_reason.size() <= 500" in body and "stopped_at.size() <= 40" in body
     monitors = RULES.split("match /monitors/{id} {")[1].split("\n    }\n")[0]
     update = re.search(r"allow update: if (.*?);", monitors, re.S).group(1)
     assert re.sub(r"\s+", " ", update) == (
-        "ownsExisting() && ownsIncoming() && ((isAdmin() && validMonitor(request.resource.data, id)) "
-        "|| (keepsWatchIdentity() && validKeptMonitor(request.resource.data, id)) "
-        "|| isStopOrExpiry())")
+        "ownsExisting() && ownsIncoming() && (isStopOrExpiry() "
+        "|| ((isAdmin() || keepsWatchIdentity()) && validKeptMonitor(request.resource.data, id)))")
     # Creation never uses it: a new monitor must pass every check, and only an
     # admin (the server-set claim) may create one.
     assert "allow create: if ownsIncoming() && isAdmin() && validMonitor(request.resource.data, id);" in monitors

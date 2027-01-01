@@ -28,7 +28,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 
 from monitor.models import Availability, Monitor
-from monitor.state import MonitorState, TargetState
+from monitor.state import MonitorState, TargetState, check_every
 
 #: An event read this shortly before the check belongs to it.
 SAME_CHECK = timedelta(minutes=2)
@@ -92,7 +92,7 @@ def answer(monitor: Monitor, state: MonitorState, key: str, at: datetime) -> Evi
     old_list = (monitor.movie.platform == "bookmyshow" and target.availability in (
         Availability.SHOW_NOT_AVAILABLE, Availability.THEATRE_NOT_AVAILABLE)
                 and (state.listed_at is None or seen - state.listed_at > LISTED_FOR))
-    if at - seen > stale_after(monitor.interval_minutes):
+    if at - seen > stale_after(check_every(monitor, state)):
         kind = Answer.STALE
     elif state.consecutive_errors:
         kind = Answer.PARTIAL if state.is_partial else Answer.FAILED

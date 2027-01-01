@@ -853,6 +853,7 @@ HTTP_SITES = {
     "tools/bms_diagnose.py": "gated: ratelimit.require in main; sends through the adapter",
     # (In GitHub Actions the catalogue, resolve and diagnose workflows hold no
     # production credential, so their gate fails closed: test_15f.)
+    "monitor/engine.py": "not BookMyShow: the owner's Apps Script web app, on script.google.com only",
     "platforms/pvr_inox.py": "not BookMyShow: PVR INOX's own API",
     "monitor/policy.py": "not BookMyShow: Firebase identity lookup",
     "monitor/supervisor.py": "not BookMyShow: the GitHub API",

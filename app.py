@@ -63,8 +63,17 @@ from datetime import datetime, timedelta  # noqa: E402
 from config.timezone import fmt_datetime, fmt_time, now_ist, parse_iso  # noqa: E402
 from monitor import catalogue  # noqa: E402
 from monitor import dispatch as dispatcher  # noqa: E402
+from monitor import engine  # noqa: E402
 from monitor import policy  # noqa: E402
-from monitor.models import ANY_FORMAT, Monitor, MonitorStatus, TheatreTarget  # noqa: E402
+from monitor.models import (  # noqa: E402
+    ANY_FORMAT,
+    ENGINE_V3,
+    Monitor,
+    MonitorStatus,
+    TheatreTarget,
+    Venue,
+    category_display,
+)
 from monitor import state as state_store  # noqa: E402
 from monitor.state import (  # noqa: E402
     MonitorLimitError,
@@ -86,6 +95,7 @@ from ui import avatar  # noqa: E402
 from ui import live_poll  # noqa: E402
 from ui import save_errors  # noqa: E402
 from ui import detail  # noqa: E402
+from ui import engine_panel  # noqa: E402
 from ui import explorer  # noqa: E402
 from ui import home  # noqa: E402
 from ui import catalogue_schedule as schedule  # noqa: E402
@@ -220,6 +230,9 @@ def refresh_from_github() -> None:
 
 #: The last view this session drew, with the UID it was read for.
 VIEW_KEY = "_tr_view_snapshot"
+#: What the Apps Script engine last said of itself (``monitor.engine``), read
+#: with the page; None while it is switched off or has never run.
+ENGINE_KEY = "_tr_engine_status"
 
 #: The only pages that show history: Home (the rail's "Recent history") and
 #: History. Everywhere else the read is skipped — on Firestore it is a query
@@ -263,10 +276,16 @@ def load_view(page: str = "Home"):
             return snapshot[1]
     refresh_from_github()
     kinds = ("monitors", "state", "history", "settings") if needs_history else ("monitors", "state", "settings")
+    if engine.enabled():
+        kinds += ("engine",)
     data = state_store.load_many(*kinds)
     monitors, _ = expire_due_monitors(data["monitors"], mirror=mirrored())
+    # The engine's own word over the stored records (monitor.engine.overlay):
+    # a record is written when something changes, not at every check.
+    st.session_state[ENGINE_KEY] = engine.read_status(data.get("engine"))
+    states = engine.overlay(monitors, data["state"], st.session_state[ENGINE_KEY]) if engine.enabled() else data["state"]
     # ``None``: not read on this page (never an empty history standing in for it).
-    view = (monitors, data["state"], data.get("history"), data["settings"])
+    view = (monitors, states, data.get("history"), data["settings"])
     st.session_state[VIEW_KEY] = (auth_session.current_uid(), view)
     return view
 
@@ -448,7 +467,8 @@ def account_bar(settings: dict | None = None) -> None:
 def start_monitor(interval: int, until, email: str, start_now: bool,
                   date_codes: list[str] | None = None,
                   settings: dict | None = None,
-                  categories: list[str] | None = None, show_time: str = "") -> None:
+                  categories: list[str] | None = None, show_time: str = "",
+                  watch: dict | None = None, screens: dict[str, str] | None = None) -> None:
     """Save a monitor and get its first check moving.
 
     ``settings`` is the page's already-loaded settings. It is passed in rather
@@ -506,6 +526,11 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
                                        cv.release_watch_formats(movie_id, slug))
         if unknown:
             problems.append(f"{venue.name} isn't known to run {', '.join(unknown)} — pick a format it lists")
+    # The engine checks new monitors while it is switched on (monitor.engine);
+    # a theatre it cannot ask for would never be checked, so it is not saved.
+    on_engine = engine.enabled()
+    for venue in flow.unsupported([v for c, v in venues.items() if c in codes_chosen]):
+        problems.append(f"{venue.name} isn't supported by the monitoring engine yet")
     if problems:
         flash("warning", "Almost — " + ", ".join(problems) + ".")
         st.rerun()
@@ -520,8 +545,8 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
             continue
         for fmt in formats.get(code) or [ANY_FORMAT]:
             targets.append(
-                TheatreTarget(venue_code=venue.code, venue_name=venue.name,
-                              area=venue.area, fmt=fmt)
+                TheatreTarget(venue_code=venue.code, venue_name=venue.name, area=venue.area, fmt=fmt,
+                              screen=(screens or {}).get(venue.code, "") if on_engine else "")
             )
     if not targets:
         flash("warning", "Pick at least one format.")
@@ -544,6 +569,8 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
         # It reads BookMyShow's seat categories, so it is BookMyShow's alone too.
         categories=[c for c in (categories or []) if c] if category_watch_allowed else [],
         show_time=(show_time or "").strip() if category_watch_allowed else "",
+        engine=ENGINE_V3 if on_engine else "",
+        watch=dict(watch or {}) if on_engine else {},
     )
     # 1. Persist. In Firestore the monitor is the signed-in person's and the
     #    worker reads it from there; with the JSON store it is mirrored to
@@ -594,22 +621,24 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
         if ok:
             started_by = started_by or "dispatch"
         elif not started_by:
-            reasons.append(f"Starting the worker on demand failed — {why}")
+            reasons.append(f"Starting the {'engine' if on_engine else 'worker'} on demand failed — {why}")
         if not started_by:
             # Only that, on the stored record: written whole it would undo what
             # was changed meanwhile, and bring a deleted monitor back.
             state_store.record_first_check_problem(monitor.id, " ".join(reasons) or "Unknown reason.", mirror=mirrored())
 
     where = (f"Watching **{monitor.movie.title}** across {len(targets)} theatre/format "
-             f"combination(s), every {interval} minutes, until {fmt_datetime(until)}"
+             f"combination(s), every {interval} minute{'s' if interval != 1 else ''}, until {fmt_datetime(until)}"
              + (f", shows on {monitor.date_range_label}" if monitor.date_range_label else "") + ".")
-    if started_by:
+    if started_by and on_engine:
+        flash("success", f"{where} {why} The card says so when the first valid answer is in.")
+    elif started_by:
         flash("success", where + " First check is starting now.")
     elif start_now:
         flash("error", where + " PROBLEM: the first check could not be started — see the "
               "monitor card for the reason.")
     else:
-        flash("success", where + " The scheduled worker will pick it up.")
+        flash("success", where + (" The engine finds it within a minute." if on_engine else " The scheduled worker will pick it up."))
 
     # The monitor is saved; nothing about it belongs in the wizard any more.
     # Applied at the top of the next run (widget keys are on screen now), so
@@ -648,7 +677,7 @@ def retry_check(monitor: Monitor) -> None:
         if stored is None:
             flash("warning", "That monitor is no longer here.")
         elif ok:
-            flash("success", "Retry requested — the worker is checking again.")
+            flash("success", msg if monitor.on_engine else "Retry requested — the worker is checking again.")
         else:
             flash("error", f"PROBLEM: {msg}")
     except (MonitorLimitError, policy.MonitorNotAllowed) as exc:
@@ -747,6 +776,13 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
     read_failed = False
     try:
         fresh_states = state_store.load_states_for(asked) if asked else {}
+        if any(m.on_engine for m in watched.values()):
+            # One small document, whatever is due: how the engine is now.
+            st.session_state[ENGINE_KEY] = engine.read_status(state_store.load_engine_status())
+            known_now = {**poll.known, **fresh_states}
+            seen = engine.overlay(watched.values(), {i: known_now[i] for i in watched if i in known_now}, st.session_state[ENGINE_KEY], at)
+            fresh_states = {i: s for i, s in seen.items() if i in asked or watched[i].on_engine}
+            asked = list(dict.fromkeys([*asked, *fresh_states]))
         live_poll.record(poll, watched.values(), asked, fresh_states, at)
     except (FirestoreError, auth_session.TokenUnavailable) as exc:
         read_failed = True
@@ -884,6 +920,7 @@ def page_home(monitors, states, history, settings) -> None:
             C.rule("Platform")
             C.platform_selector(PLATFORMS, "bookmyshow", cv.view(city.slug).theatre_count, city.name,
                                 listings=catalogue_health.listings_age(cv.view(city.slug)))
+            engine_panel.strip(st.session_state.get(ENGINE_KEY), monitors)
 
         if live_monitor is not None:
             with st.container(key="trlive"):
@@ -905,6 +942,10 @@ def page_home(monitors, states, history, settings) -> None:
 def achieved_pace(monitor: Monitor, monitors) -> int | None:
     """Minutes between checks as they really were, once there have been a
     dozen, when that is more than the chosen interval; else None."""
+    if monitor.on_engine:
+        # Said by the engine itself, with its reason (C.engine_pace_pill).
+        state = next((s for i, s in (st.session_state.get(VIEW_KEY) or (0, (0, {})))[1][1].items() if i == monitor.id), None)
+        return engine.every(monitor, state) if state is not None and engine.slower_because(monitor, state) else None
     try:
         state = state_store.get_monitor_state(monitor.id)
         if state.pace and state.check_count >= 12:
@@ -960,6 +1001,12 @@ def wizard(monitors, *, settings: dict) -> None:
                     cv.selected_venues(st.session_state.get("movie_id", ""), st.session_state.get("location", ""),
                                        st.session_state.get("theatres", [])),
                     is_admin=True)
+            watch, screens = {}, {}
+            if engine.enabled():
+                chosen_venues = cv.selected_venues(st.session_state.get("movie_id", ""), st.session_state.get("location", ""),
+                                                   st.session_state.get("theatres", []))
+                watch, screens = flow.step_engine_options(chosen_venues, dates, interval)
+                flow.engine_support_note(chosen_venues)
             # Ordinary accounts have a ceiling on running monitors; the
             # store refuses past it whatever this page shows, so this is
             # the explanation, not the enforcement. An admin account has
@@ -979,7 +1026,8 @@ def wizard(monitors, *, settings: dict) -> None:
                              help="Save this monitor. The first check runs right away, then on the "
                                   "schedule you chose, until the end time."):
                     start_monitor(interval, until, email, start_now, dates,
-                                  settings=settings, categories=categories, show_time=show_time)
+                                  settings=settings, categories=categories, show_time=show_time,
+                                  watch=watch, screens=screens)
             with helper:
                 C.html(
                     f'<div class="tr-cta-help">{C.icon("bolt", 15, "#E8B25C")}<span>You\'ll get an email the second '
@@ -1096,6 +1144,109 @@ def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | Non
               "could not be started right away. Use \"Run a ticket check now\" in Settings to start one.")
 
 
+def do_pause_monitor(monitor_id: str) -> None:
+    _told(lambda: state_store.pause_monitor(monitor_id, mirror=mirrored()), {
+        "paused": ("success", "Paused. Nothing is checked or mailed until you resume it."),
+        "finished": ("warning", "That monitor was not running any more.")})
+
+
+def do_resume_monitor(monitor_id: str) -> None:
+    said = _told(lambda: state_store.resume_monitor(monitor_id, mirror=mirrored()), {
+        "resumed": ("success", "Resumed. It is checked again now; what opened meanwhile is mailed."),
+        "ended": ("warning", "Its end time has passed. Extend it to start it again."),
+        "running": ("warning", "That monitor is not paused.")})
+    if said == "resumed":
+        request_check(monitor_id)
+
+
+def do_move_to_engine(monitor_id: str) -> None:
+    said = _told(lambda: state_store.move_to_engine(monitor_id, mirror=mirrored()), {
+        "moved": ("success", "Moved to the new engine. If tickets are on sale already, you may get one more email about them."),
+        "finished": ("warning", "Only a running monitor can be moved.")})
+    if said == "moved":
+        request_check(monitor_id)
+
+
+def _told(change, words: dict[str, tuple[str, str]]) -> str:
+    """Run one change of a stored monitor and say what became of it. Never
+    says it is done when that is not known."""
+    try:
+        said = change()
+    except (MonitorLimitError, policy.MonitorNotAllowed, ValueError) as exc:
+        flash("error", str(exc))
+        return "refused"
+    except (FirestoreError, state_store.StoreWriteError) as exc:
+        print(f"[app] change not confirmed: {type(exc).__name__} {getattr(exc, 'status', '')}", flush=True)
+        flash("error", "Couldn't confirm the change just now. Refresh My Monitors to see what is saved.")
+        return "unknown"
+    flash(*words.get(said, {"missing": ("warning", "That monitor is no longer here."),
+                            "same": ("warning", "Nothing was different, so nothing was changed."),
+                            "other": ("warning", "Not changed: it was changed elsewhere meanwhile. Please look again.")}.get(
+                                said, ("warning", "Not changed."))))
+    return said
+
+
+EDIT_KEY = "m_edit_open"
+
+
+def open_edit(monitor_id: str) -> None:
+    st.session_state[EDIT_KEY] = None if st.session_state.get(EDIT_KEY) == monitor_id else monitor_id
+
+
+def edit_panel(monitor: Monitor) -> None:
+    """What an engine monitor looks for: dates, times, categories, priority and
+    reminders. Another film or theatre is another monitor."""
+    if st.session_state.get(EDIT_KEY) != monitor.id:
+        return
+    now, watch, mid = now_ist(), monitor.watch, monitor.id
+    days = sorted({*monitor.date_codes, *((now + timedelta(days=i)).strftime("%Y%m%d") for i in range(30))})
+    slot = "%H%M"
+    with st.form(f"edit_{mid}", border=True):
+        st.multiselect("Show dates (none: today and the next days)", days, default=monitor.date_codes, format_func=detail.short_date,
+                               key=f"ed_dates_{mid}")
+        a, b = st.columns(2, gap="small")
+        a.time_input("Shows from (empty: any time)", value=datetime.strptime(watch["time_from"], slot).time() if watch.get("time_from") else None,
+                             step=timedelta(minutes=15), key=f"ed_from_{mid}")
+        b.time_input("Shows until", value=datetime.strptime(watch["time_to"], slot).time() if watch.get("time_to") else None,
+                            step=timedelta(minutes=15), key=f"ed_to_{mid}")
+        venue_codes = {t.venue_code for t in monitor.targets}
+        entry = cv.entry(monitor.movie.id, monitor.movie.region_slug)
+        listed = {c.key: c.label for v in (catalogue.venues_from_entry(entry) if entry else []) if v.code in venue_codes for c in v.categories}
+        choices = {**{c: category_display(c) for c in monitor.categories}, **{k: v for k, v in listed.items() if k not in monitor.categories}}
+        st.multiselect("Seat categories (none: every one)", list(choices), default=list(monitor.categories),
+                                    format_func=choices.get, key=f"ed_cats_{mid}")
+        a.toggle("High priority before the show", value=watch.get("high_priority", True), key=f"ed_high_{mid}")
+        a.slider("Hours before the show", 1, 24, max(1, round(watch.get("high_window_min", 60 * engine.HIGH_WINDOW_HOURS) / 60)), key=f"ed_hours_{mid}")
+        reminders = sorted({*flow.REMINDERS, watch.get("repeat_minutes", 0)})
+        b.selectbox("Reminders while available", reminders, index=reminders.index(watch.get("repeat_minutes", 0)),
+                             format_func=lambda n: flow.REMINDERS.get(n, f"Every {n} minutes"), key=f"ed_rep_{mid}")
+        st.caption("Changing dates, times or categories starts the watch anew: tickets already available are mailed once more.")
+        stored = monitor.to_dict()
+        st.form_submit_button("Save changes", type="primary", use_container_width=True, on_click=do_edit_monitor,
+                              args=(mid, {k: stored[k] for k in ("date_codes", "categories", "watch")}))
+
+
+def do_edit_monitor(monitor_id: str, seen: dict) -> None:
+    """The form's own values, read before the page is drawn again. ``seen`` is
+    what it was filled with: anything else stored by now is left alone."""
+    form = {k: st.session_state.get(f"ed_{k}_{monitor_id}") for k in ("dates", "from", "to", "cats", "high", "hours", "rep")}
+    watch = {**{k: v for k, v in seen["watch"].items() if k == "times"}, "high_priority": bool(form["high"]),
+             "high_window_min": int(form["hours"] or engine.HIGH_WINDOW_HOURS) * 60}
+    watch.update({k: v.strftime("%H%M") for k, v in (("time_from", form["from"]), ("time_to", form["to"])) if v is not None})
+    if form["rep"]:
+        watch["repeat_minutes"] = int(form["rep"])
+    said = _told(lambda: state_store.edit_monitor(
+        monitor_id, {"date_codes": sorted(form["dates"] or []), "categories": list(form["cats"] or []), "watch": watch}, seen=seen, mirror=mirrored()),
+        {"changed": ("success", "Saved. The engine uses it from its next look."),
+         "finished": ("warning", "That monitor has finished, so it was not changed.")})
+    if said == "changed":
+        st.session_state[EDIT_KEY] = None
+        try:
+            dispatcher.check_now(monitor_id)
+        except dispatcher.DispatchNotAllowed:
+            pass                                   # paused: it is looked at when it goes on
+
+
 def extend_panel(monitor: Monitor, monitors) -> None:
     """Choose 1–5 days, see the exact new end time, then confirm."""
     if st.session_state.get(EXTEND_KEY) != monitor.id:
@@ -1152,7 +1303,7 @@ def do_change_interval(monitor_id: str, minutes: int, seen: int) -> None:
         flash("error", "Couldn't confirm the change just now. Refresh My Monitors to see the saved interval.")
         return
     if said == "changed":
-        flash("success", f"Now set to a check every {minutes} minutes. Nothing else about the monitor changed.")
+        flash("success", f"Now set to a check every {minutes} minute{'s' if minutes != 1 else ''}. Nothing else about the monitor changed.")
     else:
         flash("warning", {"missing": "That monitor no longer exists, so nothing was changed.",
                           "finished": "That monitor has finished, so its interval was not changed."}.get(
@@ -1165,8 +1316,10 @@ def interval_panel(monitor: Monitor, monitors) -> None:
     if st.session_state.get(INTERVAL_KEY) != monitor.id:
         return
     options = list(policy.ADMIN_INTERVALS if auth_session.is_admin() else policy.MEMBER_INTERVALS)
+    if monitor.on_engine:
+        options = [n for n in policy.ENGINE_INTERVALS if auth_session.is_admin() or n in policy.MEMBER_INTERVALS]
     with st.container(border=True, key=f"trcard_int_{monitor.id}"):
-        st.markdown(f"**Set to:** a check every {monitor.interval_minutes} minutes")
+        st.markdown(f"**Set to:** a check every {monitor.interval_minutes} minute{'s' if monitor.interval_minutes != 1 else ''}")
         if monitor.interval_minutes not in options:
             st.caption(f"Every {monitor.interval_minutes} minutes can only be set by the administrator. Once you choose another "
                        "interval you can't set it back yourself.")
@@ -1175,10 +1328,52 @@ def interval_panel(monitor: Monitor, monitors) -> None:
                            key=f"m_intsel_{monitor.id}")
         same = minutes in (None, monitor.interval_minutes)
         a, b, _ = st.columns([1.4, 1, 1.6], gap="small")
-        a.button("Confirm" if same else f"Confirm: every {minutes} minutes", key=f"m_intok_{monitor.id}", type="primary", use_container_width=True,
+        a.button("Confirm" if same else f"Confirm: every {minutes} minute{'s' if minutes != 1 else ''}", key=f"m_intok_{monitor.id}", type="primary", use_container_width=True,
                  disabled=same, on_click=do_change_interval,
                  args=(monitor.id, minutes, monitor.interval_minutes))
         b.button("Cancel", key=f"m_intno_{monitor.id}", use_container_width=True, on_click=cancel_interval)
+
+
+def do_check_now(monitor_id: str) -> None:
+    """ "Check now" on one monitor of the engine: written on the record, so the
+    engine sees it within a minute even if the call does not get through."""
+    ok, said = request_check(monitor_id)
+    if ok:
+        _told(lambda: "asked" if state_store.record_retry(monitor_id, ok=True, mirror=mirrored()) else "missing", {"asked": ("success", said)})
+    else:
+        flash("warning", said)
+
+
+def engine_actions(monitor: Monitor) -> None:
+    """The second row of a running card: what only the engine's monitors can
+    do, or, for the older worker's, the way to it."""
+    if monitor.on_engine:
+        p, q, r = st.columns(3, gap="small")
+        p.button("Pause", key=f"m_pause_{monitor.id}", use_container_width=True, icon=":material/pause:",
+                 on_click=do_pause_monitor, args=(monitor.id,), help="Check nothing until you resume it. It remembers what it has seen.")
+        if auth_session.is_admin():
+            q.button("Edit", key=f"m_edit_{monitor.id}", use_container_width=True, icon=":material/edit:",
+                     on_click=open_edit, args=(monitor.id,), help="Dates, show times, seat categories, priority and reminders")
+        r.button("Check now", key=f"m_check_{monitor.id}", use_container_width=True, icon=":material/bolt:",
+                 on_click=do_check_now, args=(monitor.id,), help="Ask the engine to look at this monitor now")
+        edit_panel(monitor)
+    elif engine.enabled() and auth_session.is_admin() and not flow.unsupported(
+            [Venue(t.venue_code, t.venue_name) for t in monitor.targets]):
+        # It stays the older worker's until it is moved.
+        st.button("Move to the new engine", key=f"m_move_{monitor.id}", use_container_width=True, icon=":material/swap_horiz:",
+                  on_click=do_move_to_engine, args=(monitor.id,), help="The Apps Script engine checks it from then on")
+
+
+def paused_actions(monitor: Monitor) -> None:
+    if not monitor.is_paused:
+        return
+    a, b = st.columns(2, gap="small")
+    a.button("Resume", key=f"m_resume_{monitor.id}", type="primary", use_container_width=True, icon=":material/play_arrow:",
+             on_click=do_resume_monitor, args=(monitor.id,), help="Go on checking, with what it already knows")
+    if auth_session.is_admin():
+        b.button("Edit", key=f"m_edit_{monitor.id}", use_container_width=True, icon=":material/edit:", on_click=open_edit,
+                 args=(monitor.id,), help="Dates, show times, seat categories, priority and reminders")
+    edit_panel(monitor)
 
 
 def monitor_actions(monitor: Monitor, state: MonitorState, monitors) -> None:
@@ -1202,7 +1397,9 @@ def monitor_actions(monitor: Monitor, state: MonitorState, monitors) -> None:
                      on_click=open_interval, args=(monitor.id,),
                      help="Check this monitor more or less often. You see what it means before anything changes.")
             interval_panel(monitor, monitors)
+            engine_actions(monitor)
         else:
+            paused_actions(monitor)
             a, b, _ = st.columns([1.3, 1, 1.9], gap="small")
             a.button("Extend", key=f"m_ext_{monitor.id}", use_container_width=True,
                      icon=":material/more_time:", on_click=open_extend, args=(monitor.id,),
@@ -1300,6 +1497,15 @@ def page_monitors(monitors, states) -> None:
             C.monitor_card(monitor, state, pace=achieved_pace(monitor, active))
             monitor_actions(monitor, state, monitors)
 
+    paused = [m for m in finished if m.is_paused]
+    finished = [m for m in finished if not m.is_paused]
+    if paused:
+        C.rule(f"Paused · {len(paused)}")
+    for monitor in paused:
+        with st.container(key=f"trcard_mon_{monitor.id}"):
+            C.monitor_card(monitor, states.get(monitor.id, MonitorState()))
+            monitor_actions(monitor, states.get(monitor.id, MonitorState()), monitors)
+
     if finished:
         C.rule(f"Finished · {len(finished)}")
         shown = min(len(finished), max(FINISHED_PAGE, int(st.session_state.get(FINISHED_KEY) or 0)))
@@ -1326,11 +1532,12 @@ def page_history(history, monitors) -> None:
     C.history_rows(history, limit=50, languages=languages_of(monitors))
 
 
-def page_settings(settings) -> None:
+def page_settings(settings, monitors=()) -> None:
     C.hero("Settings", "Where alerts go, and what's wired up.",
            "Credentials live in secrets — never in this repository.")
     drain_flash()
 
+    engine_panel.details(st.session_state.get(ENGINE_KEY), list(monitors), is_admin=auth_session.is_admin(), notify=flash)
     left, right = st.columns(2, gap="large")
 
     user = auth_session.current_user()
@@ -1516,7 +1723,7 @@ def main() -> None:
         elif page == "History":
             page_history(history, monitors)
         else:
-            page_settings(settings)
+            page_settings(settings, monitors)
 
         C.html(
             '<div class="tr-version tr-page-foot">'
