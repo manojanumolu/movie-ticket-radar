@@ -45,10 +45,10 @@ def engine_on(monkeypatch):
     from ui import catalogue_view
 
     engine_panel._venues.clear()
-    catalogue_view._engine_days_read.clear()
+    catalogue_view._engine_read.clear()
     yield calls
     engine_panel._venues.clear()
-    catalogue_view._engine_days_read.clear()
+    catalogue_view._engine_read.clear()
 
 
 def watch(**changes) -> Monitor:
@@ -68,7 +68,7 @@ def status(**changes) -> dict:
             "venues": {"ALUC": {"name": "ALLU Cinemas", "company": "ALCC", "state": "verified"}},
             "quota": {"fetches": 3200, "fetch_target": 16000, "fetch_limit": 20000, "runtime_s": 1500, "runtime_target_s": 4320, "mail_left": 97,
                       "mail_reserve": 10, "mail_limit": 100, "step": 0, "reason": ""},
-            "catalogue": {"state": "complete", "read": 15, "wanted": 15, "complete_at": to_iso(at)}, **changes}
+            "catalogue": {"slot": f"{at:%Y%m%d}{at.hour // 6 * 6:02d}", "state": "complete", "read": 15, "wanted": 15, "complete_at": to_iso(at)}, **changes}
 
 
 def record(availability=Availability.SOLD_OUT, **changes) -> MonitorState:
@@ -377,7 +377,7 @@ def test_accepted_is_never_called_delivered():
 def test_unreadable_status_never_breaks_a_page():
     for raw in ({"groups": 5, "quota": "x", "venues": [1], "source": None, "heartbeat_at": 3}, {"a": 1}, [], "x", None):
         markup = engine_panel.markup(engine.read_status(raw), [watch()], now_ist())
-        assert "NOT CHECKING" in markup
+        assert ">OFFLINE<" in markup
         shown(raw)
 
 
@@ -491,8 +491,8 @@ def test_the_card_can_pause_resume_edit_and_check(engine_on, at_theatres):
 
 def test_home_and_settings_show_the_engine(engine_on, at_theatres):
     upsert_monitor(watch(), mirror=False)
-    for page, words in (("Home", ("Engine online", "Last valid answer", "3,200 of 16,000", "25 of 72 min", "97 left")),
-                        ("Settings", ("ALLU Cinemas · 26 Sep 2026", "Verified: it has answered", "Not verified yet", "Catalogue of the supported theatres"))):
+    for page, words in (("Home", ("Engine online", "Last valid answer", "3,200 of 16,000", "25 of 72 min", "97 of 100 left")),
+                        ("Settings", ("ALLU Cinemas · 26 Sep 2026", "No answer with shows seen yet", "Supported cinemas updated at", "15 of 15 cinema-date combinations refreshed", "3 cinemas currently configured"))):
         app = run(page)
         assert not app.exception, [str(e) for e in app.exception]
         for word in words:

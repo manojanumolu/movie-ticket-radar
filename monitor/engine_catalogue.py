@@ -9,7 +9,10 @@ poster, no release date and no film that is not on sale yet. So:
   formats at those theatres;
 * a film it does not know is added with what there is, marked ``partial``;
 * nothing is ever taken away from another theatre, and at a supported theatre
-  only a day that was read replaces what was known of that day.
+  only a day that was read replaces what was known of that day;
+* every film the theatres list from today on carries ``engine``: where, when
+  and whether it is new. That, not its place in an older catalogue, is what
+  "now showing" means on the page.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import copy
 import hashlib
 import json
 import re
+from datetime import datetime
 from typing import Any, Iterable
 
 from config.locations import get_location
@@ -38,8 +42,23 @@ def days(raw: dict[str, Any] | None) -> list[dict[str, Any]]:
     return sorted(out, key=lambda d: (d["date"], d["venue"]))
 
 
-def fingerprint(found: Iterable[dict[str, Any]]) -> str:
-    text = json.dumps([[d["venue"], d["date"], d["films"]] for d in found], sort_keys=True, default=str)
+def remembered(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """The engine's memory of films (version 3.1 on), {} before it."""
+    found = (raw or {}).get("films")
+    return found if isinstance(found, dict) and found.get("kind") == "films" and isinstance(found.get("films"), list) else {}
+
+
+def revision(catalogue: dict[str, Any] | None) -> str:
+    """Changes when the stored readings may have: taken from the engine's own
+    status, which every page load reads anyway. While a round is under way,
+    every fifth reading counts as a change, not each."""
+    c = catalogue or {}
+    read = c.get("read") if isinstance(c.get("read"), int) else 0
+    return f"{c.get('slot')}|{c.get('state')}|{c.get('complete_at')}|{read // 5 if c.get('state') == 'running' else read}"
+
+
+def fingerprint(found: Iterable[dict[str, Any]], films: dict[str, Any] | None = None) -> str:
+    text = json.dumps([[[d["venue"], d["date"], d["films"]] for d in found], films or {}], sort_keys=True, default=str)
     return hashlib.blake2b(text.encode(), digest_size=8).hexdigest()
 
 
@@ -81,6 +100,22 @@ def _new_entry(film: dict[str, Any], spoken: str, slug: str) -> dict[str, Any] |
             "partial": True}
 
 
+def link_film(link: str, title: str = "", spoken: str = "") -> dict[str, str]:
+    """A film from its BookMyShow link, with nobody asked: the event code and,
+    unless one is given, the title as the link spells it. Raises
+    :class:`platforms.base.PlatformError` for any other text."""
+    from monitor.catalogue import link_parts
+
+    parts = link_parts(link)
+    words = re.search(r"/movies/[a-z0-9-]+/([a-z0-9-]+)/buytickets/", parts["url"])
+    title = " ".join((title or "").split()) or (words.group(1).replace("-", " ").title() if words else "")
+    return {"code": parts["event_code"], "title": title[:120], "language": spoken.strip().title()[:30]}
+
+
+def link_entry(film: dict[str, Any]) -> dict[str, Any] | None:
+    return _new_entry(film, str(film.get("language") or ""), "hyderabad")
+
+
 def _venue(entry: dict[str, Any], code: str, names: dict[str, dict[str, str]]) -> dict[str, Any]:
     for venue in entry["venues"]:
         if venue.get("code") == code:
@@ -106,10 +141,31 @@ def _add_categories(venue: dict[str, Any], film: dict[str, Any], formats: list[s
                 held.append(found)
 
 
-def merged(entries: list[dict[str, Any]], found: list[dict[str, Any]], slug: str) -> list[dict[str, Any]]:
+#: A film counts as new this long after the engine first saw it.
+NEW_DAYS = 7
+
+
+def _is_new(film: dict[str, Any], memory: dict[str, Any], today: str, known_before: bool) -> bool:
+    """By the engine's memory where there is one; else, a film the older
+    catalogue does not have. What was there on the day the memory began is
+    not new: everything was seen for the first time then."""
+    for kept in memory.get("films") or []:
+        if isinstance(kept, dict) and kept.get("code") == film.get("code") and _same(str(kept.get("title") or ""), str(film.get("title") or "")):
+            first = str(kept.get("first_seen") or "")
+            if first > str(memory.get("began") or ""):
+                return _DATE.match(first) is not None and (datetime.strptime(today, "%Y%m%d") - datetime.strptime(first, "%Y%m%d")).days <= NEW_DAYS
+            break
+    return not known_before
+
+
+def merged(entries: list[dict[str, Any]], found: list[dict[str, Any]], slug: str, *, today: str = "",
+           memory: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """``entries`` with the engine's days over them. The given ones are not
-    touched. Theatres the engine reads are all in Hyderabad."""
-    if not found or slug not in ("", "hyderabad"):
+    touched. Theatres the engine reads are all in Hyderabad. ``today``: days
+    before it are over and say nothing any more."""
+    memory = memory or {}
+    found = [d for d in found if d["date"] >= today]
+    if (not found and not memory) or slug not in ("", "hyderabad"):
         return entries
     out = [copy.deepcopy(e) for e in entries]
     for entry in out:
@@ -156,7 +212,17 @@ def merged(entries: list[dict[str, Any]], found: list[dict[str, Any]], slug: str
             entry["bookable_dates"] = sorted({*(entry.get("bookable_dates") or []), date})
             if entry.get("partial"):
                 entry["showtime_count"] = int(entry.get("showtime_count") or 0) + len(film.get("times") or [])
+            seen = entry.setdefault("engine", {"dates": {}, "times": 0, "new": False})
+            if code not in seen["dates"].setdefault(date, []):
+                seen["dates"][date].append(code)
+            seen["times"] += len(film.get("times") or [])
+            seen["new"] = seen["new"] or _is_new(film, memory, today or date, known_before=not entry.get("partial"))
+    for film in memory.get("films") or []:
+        # Shown once and over now: still a film one can find and wait for.
+        if isinstance(film, dict) and _find(out, film, language(film)) is None and (kept := _new_entry(film, language(film), "hyderabad")):
+            kept["last_listed"] = str(film.get("last_date") or "")
+            out.append(kept)
     return out
 
 
-__all__ = ["days", "fingerprint", "language", "merged"]
+__all__ = ["NEW_DAYS", "days", "fingerprint", "language", "link_entry", "link_film", "merged", "remembered", "revision"]

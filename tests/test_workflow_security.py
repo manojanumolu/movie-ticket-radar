@@ -35,8 +35,8 @@ def test_permissions_are_declared_and_narrow(path):
         # must still be unable to write repository contents or start workers.
         assert grants == {"contents": "read", "actions": "read", "issues": "write"}
     elif path.name == "engine-watchdog.yml":
-        # The same for the Apps Script engine's: its memory, and nothing else.
-        assert grants == {"contents": "read", "issues": "write"}
+        # The same for the Apps Script engine's: its memory, and its own successor.
+        assert grants == {"contents": "read", "issues": "write", "actions": "write"}
     elif path.name == "monitor-supervisor.yml":
         # Read the worker's runs, restart the chain (bounded) and keep the
         # outage issue. It can never write repository contents.

@@ -5,9 +5,14 @@ name: Engine watchdog
 # BookMyShow anything, and sends one email per outage and one when it is over.
 # Ticket checks stay in Apps Script.
 #
-# Off until the owner sets the repository variable ENGINE_WATCHDOG to "on"
-# (Settings, Secrets and variables, Actions, Variables). Run by hand it looks
-# and says what it sees, and sends nothing unless dry_run is unticked.
+# Off until the owner sets the repository variable ENGINE_WATCHDOG (Settings,
+# Secrets and variables, Actions, Variables). Run by hand it looks and says what
+# it sees, and sends nothing unless dry_run is unticked.
+#
+# GitHub starts a schedule of this repository about every six hours, not every
+# 15 minutes. With "on" a run therefore stays while a monitor is active, looks
+# every 15 minutes, and starts its successor before the time limit. Without an
+# active monitor it ends at once. With "light" every run looks once and ends.
 on:
   schedule:
     - cron: "4,19,34,49 * * * *"
@@ -24,13 +29,14 @@ concurrency:
 
 permissions:
   contents: read
-  issues: write   # its memory: one managed issue
+  issues: write    # its memory: one managed issue
+  actions: write   # starts its own successor, and nothing else
 
 jobs:
   look:
-    if: github.event_name == 'workflow_dispatch' || vars.ENGINE_WATCHDOG == 'on'
+    if: (github.event_name == 'workflow_dispatch' && inputs.dry_run) || vars.ENGINE_WATCHDOG == 'on' || vars.ENGINE_WATCHDOG == 'light'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 350
     environment: production
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -45,7 +51,9 @@ jobs:
       - run: pip install --require-hashes -r ci/requirements-worker.lock
 
       - name: Look at the engine's health
+        id: look
         env:
+          ENGINE_WATCHDOG: ${{ vars.ENGINE_WATCHDOG }}
           FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
@@ -54,3 +62,9 @@ jobs:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
           TZ: Asia/Kolkata
         run: python -m monitor.engine_watch
+
+      - name: Go on in a run of its own
+        if: ${{ !cancelled() && steps.look.outputs.again == 'true' && github.ref == 'refs/heads/main' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/engine-watchdog.yml/dispatches" -f ref=main -F "inputs[dry_run]=false" --silent

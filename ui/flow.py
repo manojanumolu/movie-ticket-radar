@@ -387,12 +387,89 @@ def _poster_grid(cards: list[cv.MovieCard], selected: str, *, compact: bool = Fa
             is_sel = card.id == selected
             pick(f"{prefix}{card.id}", "Selected" if is_sel else f"Select {card.title}",
                  lambda c=card, is_sel=is_sel: C.poster_tile(
-                     c.title, c.meta, is_sel, c.poster_url, compact=compact),
+                     c.title, c.meta, is_sel, c.poster_url, compact=compact, new=c.new),
                  on_click=_select_movie, args=(card.id,))
+
+
+#: Tiles of one section before "Show all".
+SHELF_TILES = GRID_COLUMNS * 3
+
+
+def _set_shelf(value: str) -> None:
+    mark_ui_only()
+    st.session_state["movie_shelf"] = value
+    st.session_state["show_all_movies"] = False
+
+
+def engine_health():
+    from monitor.engine import EngineStatus
+
+    status = st.session_state.get(cv.STATUS_KEY)
+    return catalogue_health.engine_catalogue(status if isinstance(status, EngineStatus) else None,
+                                             len(cv.engine_readings().venues))
+
+
+def step_engine_movie(location) -> bool:
+    """The movie step while the engine is on: what its theatres list comes
+    first, and a film known only from before is never called current."""
+    C.step_header(2, "Select movie", "What's on at the cinemas TicketRadar checks, and every film it knows from before.")
+    found = cv.view(location.slug)
+    health = engine_health()
+    C.notice(health.tone, health.title, " · ".join(health.lines))
+    if not found.movies:
+        st.caption("No film is known yet. They appear here by themselves after the next round.")
+        return False
+
+    selected = st.session_state.get("movie_id", "")
+    C.html('<div class="tr-field-label">Search movies</div>')
+    choice = st.selectbox(
+        "Search movies", [m.label for m in found.movies], index=None, key="movie_query",
+        placeholder="Search every film, new ones included…", label_visibility="collapsed",
+        accept_new_options=True, filter_mode="contains", on_change=_pick_from_movie_search,
+    )
+    query = "" if cv.movie_for_label(choice or "", location.slug) else (choice or "")
+    if selected and (current := cv.card(selected, location.slug)) is not None:
+        C.selected_movie_card(current.title, current.meta, current.poster_url)
+        st.button("Continue to theatres", type="primary", use_container_width=True,
+                  key="movie_continue", icon=":material/arrow_forward:", on_click=_go, args=(3,))
+    if query:
+        matches = cv.search_movies(query, location.slug)
+        if not matches:
+            st.caption(f"No film matches “{query}”. An admin can add one by its link in Settings.")
+            return bool(selected)
+        st.caption(f"{len(matches)} film(s) matching “{query}” · tap a poster to select it")
+        _poster_grid(matches[:GRID_COLUMNS * 4], selected)
+        return bool(selected)
+
+    shelves = {name: cv.on_shelf(location.slug, name) for name in cv.SHELF_NAMES}
+    open_ = st.session_state.get("movie_shelf")
+    if open_ not in shelves or not shelves[open_]:
+        open_ = next((name for name, cards in shelves.items() if cards), "saved")
+    with st.container(key="trshelves"):
+        for column, name in zip(st.columns(len(shelves), gap="small"), shelves):
+            column.button(f"{cv.SHELF_NAMES[name]} · {len(shelves[name])}", key=f"shelf_{name}", use_container_width=True,
+                          type="primary" if name == open_ else "secondary", disabled=not shelves[name],
+                          on_click=_set_shelf, args=(name,))
+    st.caption({
+        "now": "Listed today at a supported cinema, as it was last read.",
+        "new": "Seen at a supported cinema for the first time lately.",
+        "soon": "Listed for a later date, at a supported cinema or in the older catalogue.",
+        "saved": "Known from before. Nothing says that they are showing now; one can still be watched for.",
+    }[open_])
+    cards = shelves[open_]
+    all_ = st.session_state.get("show_all_movies", False) or len(cards) <= SHELF_TILES
+    _poster_grid(cards if all_ else cards[:SHELF_TILES], selected, compact=open_ == "saved", prefix=f"{open_}_")
+    if not all_:
+        with st.container(key="trbrowseall"):
+            st.button(f"Show all {len(cards)}", key="browse_all_movies", use_container_width=True, icon=":material/expand_more:",
+                      on_click=_set_show_all_movies, args=(True,))
+    return bool(selected)
 
 
 def step_movie() -> bool:
     location = get_location(st.session_state["location"])
+    if engine.enabled() and cv.current_platform() == "bookmyshow":
+        return step_engine_movie(location)
     C.step_header(2, "Select movie", f"What's on in {location.name} right now.")
 
     catalogue = cv.view(location.slug)
@@ -541,12 +618,65 @@ def part_unread(entry: dict | None, dates: list[str]) -> bool:
                 or (pending & set(dates) if dates else pending))
 
 
+def unsure(movie_id: str, slug: str, codes: list[str], dates: list[str]) -> bool:
+    """May one of these theatres be selling the film without our knowing? By
+    the engine's own readings while it is on, by the city catalogue's age
+    otherwise (:func:`part_unread`)."""
+    if engine.enabled() and cv.current_platform() == "bookmyshow":
+        return cv.engine_unread(codes, dates)
+    return part_unread(cv.entry(movie_id, slug), dates)
+
+
+def step_engine_theatres(movie, slug: str) -> list[Venue]:
+    """The theatre step while the engine is on: the theatres it can check.
+    The city's others are named for what they are, and cannot be picked into
+    a monitor nobody could run."""
+    dates = list(st.session_state.get("show_dates", []))
+    every = cv.engine_venues(slug)
+    codes = [v.code for v in every]
+    missing = cv.coming_soon_codes(movie.id, slug, codes, dates)
+    own = {v.code: v for v in cv.selected_venues(movie.id, slug, codes, dates)}
+    shown = sorted((own.get(v.code, v) for v in every), key=lambda v: (v.code in missing, v.name.lower()))
+    listed = [v for v in shown if v.code not in missing]
+    head, action = st.columns([3.2, 1], vertical_alignment="center")
+    with head:
+        C.step_header(3, "Where do you want to watch?",
+                      f"The cinemas TicketRadar can check. One that doesn't list {movie.title} yet is watched until it does.")
+    with action:
+        st.button("Select all", key="select_all", use_container_width=True, icon=":material/done_all:",
+                  on_click=_select_all, args=(shown,), help="Select every cinema here (again to clear)")
+    chosen = list(st.session_state.get("theatres", []))
+    C.rule(f"Supported cinemas · {len(shown)}")
+    for column, venue in grid(shown, 3, "feat"):
+        with column:
+            is_sel, here = venue.code in chosen, venue.code not in missing
+            pick(f"feat_{venue.code}", "Selected ✓" if is_sel else f"Select {venue.name}" if here else f"Watch {venue.name} for release",
+                 lambda v=venue, is_sel=is_sel, here=here: C.featured_tile(
+                     v.name, v.area, v, is_sel, released=here, unsure=cv.engine_unread([v.code], dates)),
+                 on_click=_toggle_theatre, args=(venue.code, listed))
+    others = len(set(cv.view(slug).directory) - set(codes))
+    if others:
+        st.caption(f"{others} other Hyderabad theatres are known from the historical catalogue only. They cannot be checked yet: "
+                   "see Settings, Theatres.")
+    picked = cv.selected_venues(movie.id, slug, chosen)
+    if picked:
+        st.caption(f"{len(picked)} theatre(s) selected: " + ", ".join(v.name for v in picked))
+        engine_support_note(picked)
+        st.button("Continue to formats", type="primary", use_container_width=True,
+                  key="th_continue", icon=":material/arrow_forward:", on_click=_go, args=(4,))
+    else:
+        st.caption("Select at least one theatre to continue.")
+    return picked
+
+
 def step_theatres() -> list[Venue]:
     slug = st.session_state.get("location", "")
     movie = cv.movie(st.session_state.get("movie_id", ""), slug)
     if movie is None:
         st.caption("Pick a movie first.")
         return []
+    if engine.enabled() and movie.platform == "bookmyshow":
+        return step_engine_theatres(movie, slug)
 
     catalogue_view = cv.view(slug)
     entry = catalogue_view.by_id.get(movie.id, {})
@@ -1118,7 +1248,7 @@ def date_listing_note(show_dates: list[str]) -> None:
     if not (movie_id and codes):
         return
     known = cv.listings(movie_id, slug)
-    if not any(d in known for d in show_dates) or part_unread(cv.entry(movie_id, slug), show_dates):
+    if (not any(d in known for d in show_dates) and not engine.enabled()) or unsure(movie_id, slug, codes, show_dates):
         return                                   # the catalogue has not read these dates: nothing to say
     listed = cv.listed_formats(movie_id, slug, codes, show_dates)
     names = {v.code: v.name for v in cv.selected_venues(movie_id, slug, codes)}

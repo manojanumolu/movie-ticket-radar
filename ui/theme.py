@@ -575,7 +575,7 @@ __APP_ENTRANCE__
 }
 .tr-hero-inner { position:relative; display:flex; justify-content:space-between; gap:28px; flex-wrap:nowrap; align-items:flex-end; min-width:0; }
 .tr-hero-inner > div:first-child { min-width:0; }
-.tr-hero h1 { font-size:50px; font-weight:800; letter-spacing:-.045em; line-height:1.0; margin:0; padding:0;
+.tr-hero h1 { font-size:50px; font-weight:800; letter-spacing:-.045em; line-height:1.0; margin:0 0 -.16em; padding:0 0 .16em;
   background:linear-gradient(180deg,#FFFFFF 0%,#E4E4EC 60%,#B9B9C6 100%); -webkit-background-clip:text; background-clip:text; color:transparent; }
 .tr-hero-lede { font-size:19px; color:#F0F0F4; margin-top:12px; font-weight:700; letter-spacing:-.02em; }
 .tr-hero-sub { font-size:14px; color:var(--tr-text-3); margin-top:6px; font-weight:500; }
@@ -1035,6 +1035,11 @@ __APP_ENTRANCE__
   transition:transform .22s var(--tr-ease); }
 [class*="st-key-pick_"]:hover .tr-poster .art img { transform:scale(1.04); }
 .tr-poster .art svg { opacity:.9; }
+/* No poster, or one that does not load: the same quiet card, with the film's first letter. */
+.tr-poster .art:not(:has(img)), .tr-poster .art img::after { background:radial-gradient(120% 90% at 20% 0%,rgba(255,51,85,.20),transparent 60%),linear-gradient(160deg,#1A1A21,#0E0E12); }
+.tr-poster .art img::after { content:''; position:absolute; inset:0; }
+.tr-poster .art .ini { position:absolute; right:10px; bottom:6px; font-size:44px; font-weight:800; line-height:1; color:rgba(255,255,255,.10); letter-spacing:-.04em; pointer-events:none; }
+.tr-poster .art .new { position:absolute; left:8px; top:8px; z-index:2; font-size:10px; font-weight:800; letter-spacing:.06em; padding:3px 8px; border-radius:999px; background:#FF3355; color:#fff; }
 .tr-poster .body { padding:10px 11px 10px; min-width:0; height:88px; box-sizing:border-box; display:flex; flex-direction:column; }
 .tr-poster .t { font-size:13.5px; font-weight:800; letter-spacing:-.01em; line-height:1.25; overflow-wrap:anywhere;
   display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; height:2.5em; }
@@ -1253,6 +1258,17 @@ __APP_ENTRANCE__
 [data-testid="stExpander"] summary::after { content:'BROWSE ALL'; margin-left:auto; white-space:nowrap; flex:none; font-family:var(--tr-mono) !important; font-size:9.5px; letter-spacing:.18em;
   color:var(--tr-text-3); padding:3px 8px; border:1px solid var(--tr-border); border-radius:6px; }
 [data-testid="stExpander"] details[open] summary::after { content:'COLLAPSE'; }
+/* In a settings card an expander holds text or a form, not a grid to browse. */
+[class*="st-key-trcard_"] [data-testid="stExpander"] summary::after { content:'OPEN'; }
+[class*="st-key-trcard_"] [data-testid="stExpander"] details[open] summary::after { content:'CLOSE'; }
+[data-testid="stExpander"] summary [data-testid="stExpanderIcon"] { color:var(--tr-accent-soft); font-size:20px; line-height:1; overflow:hidden; flex:none; }
+/* The movie step's sections: one row of equal tabs, two by two on a phone. */
+[class*="st-key-trshelves"] .stButton button, [class*="st-key-trshelves"] .stButton button[kind="primary"] { min-height:44px; padding:8px 10px; border-radius:12px; box-shadow:none; letter-spacing:0; text-transform:none; }
+[class*="st-key-trshelves"] .stButton button p, [class*="st-key-trshelves"] .stButton button[kind="primary"] p { font-size:13px; font-weight:700; letter-spacing:0; text-transform:none; white-space:nowrap; }
+@media (max-width:640px) {
+  [class*="st-key-trshelves"] [data-testid="stHorizontalBlock"] { flex-wrap:wrap; gap:8px; }
+  [class*="st-key-trshelves"] [data-testid="stColumn"] { flex:1 1 calc(50% - 8px) !important; min-width:calc(50% - 8px) !important; width:auto !important; }
+}
 
 /* "Browse all" on the movie step: the same row as the expander above, but
    a button, so the grid underneath is drawn only once it is asked for. */
@@ -1950,7 +1966,9 @@ a.tr-sx-time:hover { border-color:rgba(255,51,85,.6); background:rgba(255,51,85,
   .tr-rule .tr-eyebrow, .tr-pill:not(.connected), .tr-feat .k, .tr-count, .tr-row .r, .tr-history .when, .tr-auth-count, .tr-auth-diag, .tr-loc.disabled .s, .tr-summary-strip .n, .tr-craft .tr-sub .by, .tr-admin-tag, code, kbd, pre, .tr-mono) {
   font-family: var(--tr-mono) !important;
 }
-.stApp :is([data-testid="stIconMaterial"], .material-symbols-rounded, span[data-testid="stIconMaterial"]) {
+/* An expander's own icon is no stIconMaterial: left out, its name ("monitoring")
+   was written over the heading in the page's font. */
+.stApp :is([data-testid="stIconMaterial"], .material-symbols-rounded, span[data-testid="stIconMaterial"], [data-testid="stExpanderIcon"]) {
   font-family: 'Material Symbols Rounded' !important;
 }
 </style>

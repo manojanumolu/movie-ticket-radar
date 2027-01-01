@@ -18,7 +18,8 @@ and the worker, and everything below is derived from what it stored.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from typing import Any
 
 import streamlit as st
@@ -26,9 +27,10 @@ import streamlit as st
 from config import store
 from config.theatre_capabilities import premium_formats
 from monitor import catalogue, engine, engine_catalogue
-from monitor.models import MovieRef, Venue, dedupe, is_infinity_vision, normalise_format
+from config.timezone import now_ist, parse_iso
+from monitor.models import MovieRef, Venue, dedupe, describe_date_codes, is_infinity_vision, normalise_format
 from platforms import DEFAULT_PLATFORM, is_enabled
-from platforms.bookmyshow import clean_format
+from platforms.bookmyshow import clean_format, split_venue_name
 
 
 @dataclass(frozen=True)
@@ -42,10 +44,26 @@ class MovieCard:
     venue_count: int
     showtime_count: int
     rank: int                 # position in BookMyShow's own listing order
+    #: Only while the engine is on (``monitor.engine_catalogue``): ``now``,
+    #: ``soon`` (listed, from a later date on) or ``saved`` (known from before).
+    shelf: str = ""
+    new: bool = False
+    cinemas: int = 0          # the engine's theatres that list it from today on
+    first_date: str = ""      # the first of those dates
+    saved_from: str = ""      # a saved film: what it is known from
+    tell: str = ""            # what tells it apart from another of the same name
+
+    def _when(self) -> str:
+        if self.shelf == "saved":
+            return self.saved_from
+        where = f"{self.cinemas} cinema{'s' if self.cinemas != 1 else ''}"
+        return f"{where} · from {describe_date_codes([self.first_date])}" if self.shelf == "soon" else where
 
     @property
     def label(self) -> str:
         """What the search box shows: title · language · theatre count. Never a code."""
+        if self.shelf:
+            return " · ".join(p for p in (self.title, self.language, self.tell, "new" if self.new else "", self._when()) if p)
         parts = [self.title]
         if self.language:
             parts.append(self.language)
@@ -55,6 +73,8 @@ class MovieCard:
 
     @property
     def meta(self) -> str:
+        if self.shelf:
+            return " · ".join(p for p in (self.language, self.tell, self._when()) if p)
         if not self.venue_count:
             return f"{self.language} · no theatres yet" if self.language else "no theatres yet"
         theatres = f"{self.venue_count} theatre{'s' if self.venue_count != 1 else ''}"
@@ -124,13 +144,16 @@ def _signature(platform: str = DEFAULT_PLATFORM) -> tuple[str, str]:
     return str(path), _last_digest
 
 
-@st.cache_resource(show_spinner=False)
-def _build(signature: tuple[str, str], slug: str, platform: str = DEFAULT_PLATFORM) -> CatalogueView:
-    """Parse once per (file content, city). ``signature`` is only the cache key."""
+@st.cache_resource(show_spinner=False, max_entries=16)
+def _build(signature: tuple[str, str], slug: str, platform: str = DEFAULT_PLATFORM,
+           _engine: Any = None) -> CatalogueView:
+    """Parse once per (file content, city). ``signature`` is only the cache
+    key; ``_engine`` is what its engine part stands for, given by the caller:
+    sessions that hold different readings must never share one."""
     entries = catalogue.list_entries(slug, platform)
-    if "+" in signature[1]:
+    if _engine is not None:
         # What the engine read at its theatres since (monitor.engine_catalogue).
-        entries = engine_catalogue.merged(entries, _engine_days_now, slug)
+        entries = engine_catalogue.merged(entries, _engine.days, slug, today=_engine.today, memory=_engine.memory)
     by_id: dict[str, dict[str, Any]] = {}
     venues_by_id: dict[str, list[Venue]] = {}
     movies: list[MovieCard] = []
@@ -145,7 +168,12 @@ def _build(signature: tuple[str, str], slug: str, platform: str = DEFAULT_PLATFO
             poster_url=movie.poster_url, venue_count=len(venues),
             showtime_count=int(entry.get("showtime_count", 0) or 0), rank=rank,
         )
+        if _engine is not None:
+            card = replace(card, **_shelf(entry, _engine.today))
         movies.append(card)
+    if _engine is not None:
+        movies = _told_apart(sorted(movies, key=_order), by_id)
+    for card in movies:
         labels.setdefault(card.label, card.id)
     directory: dict[str, Venue] = {}
     for venues in venues_by_id.values():
@@ -159,6 +187,10 @@ def _build(signature: tuple[str, str], slug: str, platform: str = DEFAULT_PLATFO
                     formats=tuple(dict.fromkeys((*known.formats, *v.formats))),
                     categories=tuple({c.key: c for c in (*known.categories, *v.categories)}.values()),
                 )
+    for code, v in (_engine.venues if _engine is not None else {}).items():
+        if code not in directory:                          # one the administrator added, not read yet
+            name, area = split_venue_name(str(v.get("name") or code))
+            directory[code] = Venue(code=code, name=name, area=area)
     return CatalogueView(
         slug=slug, entries=entries, movies=movies, by_id=by_id, venues_by_id=venues_by_id,
         theatre_count=len(directory), sync=catalogue.sync_state(slug, platform), labels=labels,
@@ -166,42 +198,157 @@ def _build(signature: tuple[str, str], slug: str, platform: str = DEFAULT_PLATFO
     )
 
 
-#: The engine's days behind the views now cached, and their fingerprint.
-_engine_days_now: list[dict[str, Any]] = []
+# ──────────────────────────────────────────────────────────────────────────
+# What the engine read (monitor/engine_catalogue.py)
+# ──────────────────────────────────────────────────────────────────────────
+#: The engine's status as the page holds it (``app.ENGINE_KEY``), and the films
+#: this account added by link (``app.load_view``).
+STATUS_KEY = "_tr_engine_status"
+ADDED_KEY = "_tr_added_films"
 
 
-@st.cache_data(ttl=600, show_spinner=False)
-def _engine_days_read() -> list[dict[str, Any]]:
-    """Shared by every session for ten minutes: a few documents about
-    theatres, nobody's data. Only a read that worked is kept."""
+@dataclass(frozen=True)
+class EngineReadings:
+    days: list[dict[str, Any]]
+    memory: dict[str, Any]
+    venues: dict[str, dict[str, Any]]
+    today: str
+    read_at: datetime | None = None
+    problem: str = ""         # why these are not the newest, "" when they are
+
+
+#: The last readings that could be read, for when Firestore cannot be: about
+#: theatres, nobody's data.
+_last_good: tuple[dict[str, Any], datetime] | None = None
+
+
+@st.cache_data(ttl=1800, show_spinner=False, max_entries=8)
+def _engine_read(revision: str) -> tuple[dict[str, Any], datetime]:
+    """The engine's stored readings, about twenty small documents, once per
+    revision for every session together. Only a read that worked is kept."""
     from monitor import state
 
-    return engine_catalogue.days(state.load_engine_catalogue())
+    return state.load_engine_catalogue() or {}, now_ist()
+
+
+def _status() -> Any:
+    try:
+        return st.session_state.get(STATUS_KEY)
+    except Exception:  # noqa: BLE001 - no Streamlit session
+        return None
+
+
+def engine_readings() -> EngineReadings | None:
+    """What the engine's catalogue holds, from today on; None while it is off."""
+    global _last_good
+    if not engine.enabled():
+        return None
+    status, problem = _status(), ""
+    try:
+        raw, read_at = _last_good = _engine_read(engine_catalogue.revision(status.catalogue if status is not None else None))
+    except Exception as exc:  # noqa: BLE001 - the last good one and the repository's catalogue still stand
+        print(f"[catalogue] the engine's readings are not available ({type(exc).__name__})", flush=True)
+        problem = type(exc).__name__
+        raw, read_at = _last_good or ({}, None)
+    from ui import engine_panel
+
+    today = now_ist().strftime("%Y%m%d")
+    return EngineReadings([d for d in engine_catalogue.days(raw) if d["date"] >= today], engine_catalogue.remembered(raw),
+                          engine.venues(engine_panel.added_venues()), today, read_at, problem)
 
 
 def engine_days() -> list[dict[str, Any]]:
-    """What the engine's catalogue holds; [] while it is off or unreadable."""
-    if not engine.enabled():
-        return []
+    """The engine's days from today on; [] while it is off or unreadable."""
+    found = engine_readings()
+    return found.days if found else []
+
+
+def refresh_engine() -> None:
+    """Forget what was read, so the next look reads Firestore again. Asks no
+    cinema anything."""
+    from monitor import state
+
+    _engine_read.clear()
+    state.invalidate_cache("engine")
+
+
+def _shelf(entry: dict[str, Any], today: str) -> dict[str, Any]:
+    """Where a film stands in the picker. Only a listing the engine read says
+    "now"; that an old catalogue has a film says nothing about today."""
+    seen = entry.get("engine") or {}
+    dates = sorted(d for d in seen.get("dates") or {} if d >= today)
+    if dates:
+        return {"shelf": "now" if dates[0] == today else "soon", "new": bool(seen.get("new")), "first_date": dates[0],
+                "cinemas": len({c for d in dates for c in seen["dates"][d]}), "showtime_count": int(seen.get("times") or 0)}
+    if entry.get("added"):
+        return {"shelf": "saved", "saved_from": "added by link"}
+    if entry.get("last_listed"):
+        return {"shelf": "saved", "saved_from": f"last listed {describe_date_codes([entry['last_listed']])}"}
+    ahead = sorted(d for d in entry.get("bookable_dates") or [] if d > today)
+    read = parse_iso(entry.get("resolved_at"))
+    if ahead and ahead[0] == min(entry.get("bookable_dates") or [""]):
+        return {"shelf": "saved", "first_date": ahead[0], "saved_from": f"was listed for {describe_date_codes([ahead[0]])}"}
+    return {"shelf": "saved", "saved_from": f"saved {read.day} {read.strftime('%b')}" if read else "saved"}
+
+
+_SHELVES = {"now": 0, "soon": 1, "saved": 2}
+
+
+def _order(m: MovieCard) -> tuple:
+    return (_SHELVES.get(m.shelf, 3), m.first_date if m.shelf == "soon" else "", -m.cinemas, -m.showtime_count if m.shelf != "saved" else 0, m.rank)
+
+
+def _told_apart(cards: list[MovieCard], by_id: dict[str, dict[str, Any]]) -> list[MovieCard]:
+    """Two films of one name and language are two events of BookMyShow that
+    nothing proves to be one: both can be picked, each by what it is shown in."""
+    seen: dict[str, int] = {}
+    out = []
+    for card in cards:
+        key = f"{card.title}|{card.language}".casefold()
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] > 1:
+            formats = dedupe(f for v in by_id[card.id].get("venues") or [] for f in v.get("formats") or [])
+            card = replace(card, tell=formats[0] if formats else f"version {seen[key]}")
+        out.append(card)
+    return out
+
+
+def added_films() -> list[dict[str, Any]]:
+    """The films this account added by their link, newest first."""
     try:
-        return _engine_days_read()
-    except Exception as exc:  # noqa: BLE001 - the repository's catalogue still stands
-        print(f"[catalogue] the engine's readings are not available ({type(exc).__name__})", flush=True)
-        return _engine_days_now
+        kept = st.session_state.get(ADDED_KEY)
+    except Exception:  # noqa: BLE001 - no Streamlit session
+        kept = None
+    return [f for f in kept or [] if isinstance(f, dict) and f.get("code") and f.get("title")]
 
 
-def _with_engine(signature: tuple[str, str], platform: str) -> tuple[str, str]:
-    """The cache key with the engine's readings in it; unchanged without any."""
-    global _engine_days_now
-    if platform != DEFAULT_PLATFORM or not (found := engine_days()):
-        return signature
-    _engine_days_now = found
-    return signature[0], f"{signature[1]}+{engine_catalogue.fingerprint(found)}"
+def _with_added(found: CatalogueView) -> CatalogueView:
+    """This account's own additions, over the view every session shares."""
+    extra = []
+    for film in added_films():
+        entry = engine_catalogue.link_entry(film)
+        movie = catalogue.movie_from_entry(entry) if entry else None
+        known = {movie.event_code, *(c for c, _ in movie.variants)} if movie else set()
+        if movie and not any(known & {e["movie"].get("event_code"), *(v[0] for v in e["movie"].get("variants") or [] if v)} for e in found.entries):
+            extra.append((movie, {**entry, "added": True}))
+    if not extra:
+        return found
+    cards = [MovieCard(id=m.id, title=m.title, language=m.language, poster_url="", venue_count=0, showtime_count=0, rank=len(found.movies) + i,
+                       **_shelf(e, "")) for i, (m, e) in enumerate(extra)]
+    first_saved = next((i for i, m in enumerate(found.movies) if m.shelf == "saved"), len(found.movies))
+    return replace(found, entries=[*found.entries, *(e for _, e in extra)], movies=[*found.movies[:first_saved], *cards, *found.movies[first_saved:]],
+                   by_id={**found.by_id, **{m.id: e for m, e in extra}}, venues_by_id={**found.venues_by_id, **{m.id: [] for m, _ in extra}},
+                   labels={**found.labels, **{c.label: c.id for c in cards}})
 
 
 def view(slug: str, platform: str | None = None) -> CatalogueView:
     platform = platform or current_platform()
-    return _build(_with_engine(_signature(platform), platform), slug, platform)
+    path, digest = _signature(platform)
+    found = engine_readings() if platform == DEFAULT_PLATFORM else None
+    if found is None:
+        return _build((path, digest), slug, platform)
+    key = f"{digest}+{engine_catalogue.fingerprint(found.days, found.memory)}+{found.today}+{','.join(sorted(found.venues))}"
+    return _with_added(_build((path, key), slug, platform, found))
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -215,7 +362,7 @@ def entry(movie_id: str, slug: str = "") -> dict[str, Any] | None:
         found = view(slug).by_id.get(movie_id)
         if found is not None:
             return found
-    return _build(_with_engine(_signature(), DEFAULT_PLATFORM), "").by_id.get(movie_id)
+    return view("", DEFAULT_PLATFORM).by_id.get(movie_id)
 
 
 def movie(movie_id: str, slug: str = "") -> MovieRef | None:
@@ -229,13 +376,13 @@ def venues(movie_id: str, slug: str = "") -> list[Venue]:
         return []
     if slug and movie_id in view(slug).venues_by_id:
         return view(slug).venues_by_id[movie_id]
-    return _build(_with_engine(_signature(), DEFAULT_PLATFORM), "").venues_by_id.get(movie_id, [])
+    return view("", DEFAULT_PLATFORM).venues_by_id.get(movie_id, [])
 
 
 def current_film(film: MovieRef) -> MovieRef:
     """The film with its sibling events as the catalogue lists them today, or
     as given when the catalogue no longer has it."""
-    found = _build(_with_engine(_signature(), DEFAULT_PLATFORM), "").by_id.get(film.id)
+    found = view("", DEFAULT_PLATFORM).by_id.get(film.id)
     return catalogue.movie_from_entry(found) if found else film
 
 
@@ -253,7 +400,7 @@ def other_language_listings(movie: MovieRef, venue_code: str, slug: str = "",
         return ()
     key = " ".join((movie.title or "").casefold().split())
     if rows is None:
-        rows = view(slug).entries if slug else _build(_with_engine(_signature(), DEFAULT_PLATFORM), "").entries
+        rows = view(slug).entries if slug else view("", DEFAULT_PLATFORM).entries
     out: list[str] = []
     for row in rows:
         other = catalogue.movie_from_entry(row)
@@ -292,6 +439,11 @@ def listings(movie_id: str, slug: str = "") -> dict[str, dict[str, tuple[str, ..
     if not found:
         return {}
     dated = catalogue.listings_from_entry(found)
+    if engine.enabled() and catalogue.platform_of(movie_id) == DEFAULT_PLATFORM:
+        # A day that is over lists nothing, and a theatre's old formats are
+        # no listing either.
+        today = now_ist().strftime("%Y%m%d")
+        return {d: day for d, day in dated.items() if d >= today}
     if dated:
         return dated
     undated = {v.code: v.formats for v in catalogue.venues_from_entry(found)}
@@ -410,6 +562,44 @@ def coming_soon_codes(movie_id: str, slug: str, codes: list[str],
 
 def card(movie_id: str, slug: str) -> MovieCard | None:
     return next((m for m in view(slug).movies if m.id == movie_id), None)
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# The engine's theatres in the picker
+# ──────────────────────────────────────────────────────────────────────────
+def engine_venues(slug: str) -> list[Venue]:
+    """The theatres the engine can check, as the picker shows them."""
+    found = engine_readings()
+    directory = view(slug).directory
+    return [directory[c] for c in (found.venues if found else {}) if c in directory]
+
+
+def engine_unread(codes: list[str], dates: list[str]) -> bool:
+    """Has the engine not read one of these theatres on one of these dates
+    (any date: today and the two after it)? Then that a film is not listed
+    there says nothing."""
+    found = engine_readings()
+    if found is None:
+        return True
+    read = {(d["venue"], d["date"]) for d in found.days}
+    start = datetime.strptime(found.today, "%Y%m%d")
+    wanted = [d for d in dates if d >= found.today] or [(start + timedelta(days=i)).strftime("%Y%m%d") for i in range(engine.ANY_DATE_SPAN)]
+    return any((c, d) not in read for c in codes for d in wanted)
+
+
+#: The picker's sections, in order, and how each is called.
+SHELF_NAMES = {"now": "Now showing", "new": "New", "soon": "Upcoming", "saved": "Saved"}
+
+
+def on_shelf(slug: str, shelf: str) -> list[MovieCard]:
+    """``new`` cuts across the others: a new film is also showing, or soon.
+    ``soon`` ends with the saved ones that were listed for a date ahead."""
+    cards = view(slug).movies
+    if shelf == "new":
+        return [m for m in cards if m.new]
+    if shelf == "soon":
+        return [m for m in cards if m.shelf == "soon" or (m.shelf == "saved" and m.first_date)]
+    return [m for m in cards if m.shelf == shelf and not (shelf == "saved" and m.first_date)]
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -535,8 +725,12 @@ def featured(candidates: list[Venue], directory: dict[str, Venue] | None = None)
 
 
 __all__ = [
+    "ADDED_KEY",
     "FEATURED",
+    "SHELF_NAMES",
+    "STATUS_KEY",
     "CatalogueView",
+    "EngineReadings",
     "Featured",
     "FeaturedMatch",
     "MovieCard",
@@ -559,5 +753,12 @@ __all__ = [
     "search_venues",
     "selected_venues",
     "venues",
+    "added_films",
+    "engine_days",
+    "engine_readings",
+    "engine_unread",
+    "engine_venues",
+    "on_shelf",
+    "refresh_engine",
     "view",
 ]

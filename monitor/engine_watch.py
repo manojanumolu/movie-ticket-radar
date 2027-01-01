@@ -2,10 +2,16 @@
 
 The engine writes how it is to one Firestore document, ``engine_status/main``,
 every two minutes. Nothing inside Google can report that the engine itself is
-gone, so this runs on GitHub's schedule (``.github/workflows/
-engine-watchdog.yml``, about every 15 minutes), reads that one document, and
-sends the operator one email when something is wrong and one when it is right
-again.
+gone, so this runs on GitHub (``.github/workflows/engine-watchdog.yml``), reads
+that one document, and sends the operator one email when something is wrong and
+one when it is right again.
+
+GitHub starts a scheduled run of this repository every six hours or so,
+whatever the schedule says (60 runs of December 2026: 5.9 hours in the middle,
+12.3 at worst). So a run that finds something being watched stays, looks every
+15 minutes and hands over to a run of its own before GitHub's time limit ends
+it. With nothing to watch it ends at once: an idle engine needs no eye on it
+all day, and the next run looks again.
 
 It looks and tells, no more. It never asks BookMyShow anything, never checks a
 ticket, never starts or repairs the engine, and never writes Firestore: what it
@@ -24,6 +30,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -279,8 +286,10 @@ def step(memory: Memory, record: Record, verdict: Verdict, at: datetime, send: C
     return True
 
 
-def run(*, read: Callable[[], Any], api: Callable[..., Any], send: Callable[[str, str], None], at: datetime,
-        say: Callable[[str], None] = print, dry_run: bool = False) -> bool:
+def look(*, read: Callable[[], Any], api: Callable[..., Any], send: Callable[[str, str], None], at: datetime,
+         say: Callable[[str], None] = print, dry_run: bool = False) -> tuple[bool, bool]:
+    """One look. ``(no fault, worth staying for)``: something is being watched,
+    or an outage is open."""
     try:
         verdict = judge(read(), at)
     except Exception as exc:  # noqa: BLE001 - whatever it was, the record was not read
@@ -288,14 +297,45 @@ def run(*, read: Callable[[], Any], api: Callable[..., Any], send: Callable[[str
     # The log is public: kinds and general words only.
     say(f"[engine-watchdog] {verdict.state}" + (f": {verdict.kind}" if verdict.kind else f": {verdict.detail}"))
     if dry_run:
-        return True
+        return True, False
+    stay = verdict.watching or verdict.state in ("problem", "unsettled")
     try:
         memory = Memory(api)
-        return step(memory, memory.load(), verdict, at, send, say)
+        record = memory.load()
+        return step(memory, record, verdict, at, send, say), stay or (verdict.state == "ok" and record.phase != "quiet")
     except Exception as exc:  # noqa: BLE001 - without its memory it sends nothing: it might repeat itself
         say("::error::[engine-watchdog] could not read or save its memory on GitHub, so nothing was sent "
             f"({exc if isinstance(exc, StateUnavailable) else type(exc).__name__})")
-        return False
+        return False, stay
+
+
+def run(**options: Any) -> bool:
+    return look(**options)[0]
+
+
+#: Between two looks, and how long a run stays at most: GitHub ends a job
+#: after six hours.
+EVERY = timedelta(minutes=15)
+STAY = timedelta(hours=5, minutes=30)
+#: A run hands over only after it has really stayed: two that ended at once
+#: could otherwise start each other for ever.
+HAND_OVER_AFTER = timedelta(minutes=30)
+
+
+def watch(one: Callable[[datetime], tuple[bool, bool]], *, now: Callable[[], datetime], sleep: Callable[[float], None],
+          stay: timedelta = STAY) -> tuple[bool, bool]:
+    """Look, and again every 15 minutes while it is worth it. ``(no fault,
+    hand over)``."""
+    began, well = now(), True
+    while True:
+        at = now()
+        fine, worth = one(at)
+        well = well and fine
+        if not worth:
+            return well, False
+        if now() - began + EVERY > stay:
+            return well, now() - began >= HAND_OVER_AFTER
+        sleep(max(0.0, (at + EVERY - now()).total_seconds()))
 
 
 def _read() -> Any:
@@ -327,8 +367,14 @@ def main() -> int:
     if not token or not repo:
         print("::error::[engine-watchdog] GitHub credentials or repository not configured")
         return 1
-    return 0 if run(read=_read, api=watchdog.github(token, repo), send=_send, at=now_ist(),
-                    dry_run=os.environ.get("DRY_RUN", "").strip().lower() == "true") else 1
+    dry, api = os.environ.get("DRY_RUN", "").strip().lower() == "true", watchdog.github(token, repo)
+    light = os.environ.get("ENGINE_WATCHDOG", "").strip().lower() != "on"
+    well, again = watch(lambda at: look(read=_read, api=api, send=_send, at=at, dry_run=dry), now=now_ist, sleep=time.sleep,
+                        stay=timedelta(0) if light else STAY)
+    if again and (out := os.environ.get("GITHUB_OUTPUT")):
+        with open(out, "a", encoding="utf-8") as f:
+            f.write("again=true\n")
+    return 0 if well else 1
 
 
 if __name__ == "__main__":

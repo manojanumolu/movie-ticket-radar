@@ -338,18 +338,20 @@ def status_line(kind: str, text: str) -> None:
 
 
 def platform_selector(platforms, active_slug: str, theatre_count: int, city: str,
-                      listings: tuple[str, str] = ("neutral", "")) -> None:
+                      listings: tuple[str, str] = ("neutral", ""), coverage: str = "") -> None:
     """The platform lockups: the platform's own logo, never redrawn type.
     ``listings``: (css, text), how old what the pickers show is
     (``ui.catalogue_health.listings_age``). A fact read from the catalogue; no
-    page has a connection to BookMyShow, so none says "Connected"."""
+    page has a connection to BookMyShow, so none says "Connected".
+    ``coverage``: what is really checked, said instead of the count of every
+    theatre ever seen."""
     css, text = listings
     age = (f'<span class="tr-pill {e(css)} connected">{CHECK_CIRCLE if css == "ok" else ""}{e(text)}</span>'
            if text else "")
     cards = []
     for p in platforms:
         if p.slug == "bookmyshow":
-            known = (
+            known = coverage or (
                 f"{city} · {theatre_count} theatres tracked"
                 if theatre_count
                 else f"{city} · theatres appear once a movie is synced"
@@ -569,8 +571,12 @@ def selected_movie_card(title: str, meta: str, poster_url: str = "") -> None:
 
 
 def poster_tile(title: str, meta: str, selected: bool, poster_url: str = "",
-                compact: bool = False) -> None:
+                compact: bool = False, new: bool = False) -> None:
     art = _poster(poster_url, 22)
+    if not art.startswith("<img"):
+        art += f'<span class="ini" aria-hidden="true">{e(title.strip()[:1].upper())}</span>'
+    if new:
+        art += '<span class="new">NEW</span>'
     check = f'<div class="tr-check">{icon("check", 12, "#fff", "2.4")}</div>' if selected else ""
     html(
         f"""<div class="tr-poster{' selected' if selected else ''}{' compact' if compact else ''}">
@@ -615,6 +621,13 @@ def catalogue_banner(status, message: str, when: str, count: int) -> None:
           <div><div class="t">{title}</div><div class="s">{sub}</div></div>
         </div>"""
     )
+
+
+def notice(tone: str, title: str, text: str) -> None:
+    """The catalogue banner's box with words of its own: ok · warn · bad · info."""
+    glyph = {"ok": "✓", "warn": "!", "bad": "!"}.get(tone, "◷")
+    html(f'<div class="tr-banner {tone if tone in ("ok", "warn", "bad") else ""}"><div class="g">{glyph}</div>'
+         f'<div><div class="t">{e(title)}</div><div class="s">{e(text)}</div></div></div>')
 
 
 # ──────────────────────────────────────────────────────────────────────────
