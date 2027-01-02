@@ -153,7 +153,7 @@ ROOMS = ["config/screen_registry.json", "config/screens.py", "explorer/current.p
 #: 3.3 (2 Jan 2027): the website alone. Navigation with the administrator's
 #: page, the shared pieces, what everybody is told, a person's preferences and
 #: the history as a timeline. The engine, the rules and the emails are as they were.
-WEBSITE_33 = ["ui/account.py", "ui/control.py", "ui/design.py", "ui/nav.py", "ui/notices.py", "ui/prefs.py", "ui/timeline.py"]
+WEBSITE_33 = ["ui/account.py", "ui/avatar.py", "ui/control.py", "ui/design.py", "ui/nav.py", "ui/notices.py", "ui/prefs.py", "ui/timeline.py"]
 EVIDENCE = ["config/publiclog.py", "monitor/evidence.py", "monitor/metrics.py"]
 #: GitHub ends Node.js 20 (30 Dec 2026): the actions' versions in these three,
 #: and nothing else (test_the_node_24_workflows_changed_nothing_else).

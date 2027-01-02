@@ -9,6 +9,7 @@ the parser under test is the production one. The suite's clock is pinned at
 
 from __future__ import annotations
 
+import re
 import json
 import threading
 from datetime import datetime, time as dtime
@@ -630,7 +631,7 @@ def run(**session):
 
 def body(app) -> str:
     """The page's markup without the theme's stylesheet."""
-    return " ".join(m.value for m in app.markdown if "<style>" not in m.value[:400])
+    return " ".join(re.sub(r"<style>.*?</style>", "", m.value, flags=re.S) for m in app.markdown)
 
 
 def ok(app):
