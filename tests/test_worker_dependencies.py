@@ -50,7 +50,7 @@ def programs() -> list[str]:
 
 def test_the_worker_lock_is_the_app_requirements_without_the_page():
     app, worker = ranges("requirements.txt"), ranges("ci/requirements-worker.in")
-    assert app - worker == {"streamlit>=1.42,<2", "watchdog>=6.0,<7"} and worker <= app
+    assert app - worker == {"streamlit>=1.42,<2", "watchdog>=6.0,<7", "pillow>=13.1,<14"} and worker <= app
 
 
 def test_the_worker_lock_holds_no_page_package_and_the_app_lock_is_audited():
