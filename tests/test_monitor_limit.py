@@ -362,12 +362,10 @@ def _five_running_for(uid: str, data_dir) -> None:
 def test_my_monitors_still_lists_everything_at_the_limit(isolated_data, signed_in, seeded_app):
     """The limit is on *starting* monitors. Five active ones are listed as
     always, with Stop and Delete — nothing about what a person sees changes."""
-    from tests.test_app import section, text
-
     _five_running_for(signed_in.uid, isolated_data)
     app = seeded_app(page="My Monitors")
     assert not app.exception
-    assert section(text(app), "Active") == "5"
+    assert app.button(key="monitors_tab_active").label == "Active (5)"
     assert sum(1 for b in app.button if b.key.startswith("m_stop_")) == ACTIVE_MONITOR_LIMIT
 
 

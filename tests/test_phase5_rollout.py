@@ -82,7 +82,7 @@ def test_extend_on_a_pre_limit_monitor_says_so_instead_of_reaching_the_rules(leg
     stopped.id = legacy.id
     stopped.stop()
     store.write_json(store.MONITORS_FILE, [stopped.to_dict()], mirror=False)
-    app = _my_monitors()
+    app = _my_monitors(monitors_tab="completed")
     app.button(key=f"m_ext_{legacy.id}").click().run()
     app.button(key=f"m_extok_{legacy.id}").click().run()
     assert not app.exception
@@ -97,7 +97,7 @@ def test_an_ordinary_expired_monitor_still_extends(make_monitor):
     monitor = make_monitor(until=now_ist() - timedelta(minutes=5))
     upsert_monitor(monitor, mirror=False)
     _my_monitors(page="Home")
-    app = _my_monitors()
+    app = _my_monitors(monitors_tab="completed")
     app.button(key=f"m_ext_{monitor.id}").click().run()
     agree(app).button(key=f"m_extok_{monitor.id}").click().run()
     assert not app.exception

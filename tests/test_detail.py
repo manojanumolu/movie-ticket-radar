@@ -82,14 +82,14 @@ def test_a_live_target_gets_the_emails_booking_link_and_nothing_else_does(make_m
     assert body.count('class="tr-chip"') == 2
     # the not-yet-released theatre shows a state, never a broken button
     assert "No tickets seen: as of" in body and "emailed when a check finds some" in body
-    assert body.count("BOOK ON BOOKMYSHOW") == 1
+    assert body.count("Book on BookMyShow") == 1
 
 
 def test_a_link_that_is_not_bookmyshow_is_never_rendered(make_monitor, at):
     monitor = make_monitor()
     body = detail.markup(monitor, _live_state(at, url="http://evil.example/steal"), at=at)
     assert "evil.example" not in body
-    assert "BOOK ON BOOKMYSHOW" not in body
+    assert "Book on BookMyShow" not in body
     assert "Booking link not available yet" in body
 
 
@@ -98,7 +98,7 @@ def test_a_stopped_monitor_reads_as_finished(make_monitor, at):
     monitor.stop(at)
     body = detail.markup(monitor, MonitorState(last_check_at=at, check_count=3, success_count=3), at=at)
     assert "Stopped" in body and "Not being checked" in body
-    assert "BOOK ON BOOKMYSHOW" not in body and "Next check" in body
+    assert "Book on BookMyShow" not in body and "Next check" in body
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -112,14 +112,14 @@ def test_the_rail_offers_view_details_and_the_dialog_draws_from_page_data(make_m
     app = run()
     assert not app.exception, [str(e) for e in app.exception]
     button = app.button(key=f"detail_{monitor.id}")
-    assert button.label == "View details"
+    assert button.label == "Details"
     assert "tr-det-head" not in text(app)                     # nothing drawn until asked
 
     button.click().run()
     assert not app.exception, [str(e) for e in app.exception]
     assert app.session_state[detail.OPEN_KEY] == monitor.id
     body = text(app)
-    assert "tr-det-head" in body and "BOOK ON BOOKMYSHOW" in body
+    assert "tr-det-head" in body and "Book on BookMyShow" in body
     assert "AMB Cinemas" in body and "Monitoring until" in body
 
     app.button(key="close_detail").click().run()
@@ -136,8 +136,7 @@ def test_the_dialog_is_a_view_over_loaded_data_not_a_second_read():
 
     import app
 
-    rail = inspect.getsource(app.live_monitor_panel)
-    assert "on_click=detail.open_detail" in rail
+    assert "on_click=detail.open_detail" in inspect.getsource(app.mini_monitor)
     assert "detail.dialog(monitors, states)" in inspect.getsource(app.page_home)
     assert 'st.rerun(scope="app")' in inspect.getsource(detail.open_detail)   # a fragment asks for the app
     assert "on_dismiss=close" in inspect.getsource(detail.dialog)              # the X clears the key
@@ -147,7 +146,6 @@ def test_the_dialog_stylesheet_is_small_and_folds_on_a_phone():
     assert detail.CSS.startswith("<style>") and len(detail.CSS) < 24000
     assert "@media (max-width: 768px)" in detail.CSS
     assert ".tr-det-grid { grid-template-columns:1fr; gap:12px; }" in detail.CSS
-    assert "[class*=\"st-key-detail_\"] .stButton button" in __import__("ui.theme", fromlist=["CSS"]).CSS
 
 
 @pytest.mark.parametrize("minutes, error, says", [

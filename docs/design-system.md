@@ -8,6 +8,27 @@ unless a later phase says otherwise.
 Status: **Phase 2 — avatars done.** The Login page and the avatar
 preference are built on this document; the rest of the app is still V1.
 
+**Since 3.3 (2 January 2027) this section comes first**, and what is below holds
+where it does not disagree:
+
+- *Calm before clever.* One reel far behind Home and one radar in its hero. No
+  reels in the sidebar, no film strip, no formats riding a reel, no scan lines
+  over cards; the twenty-four crafts are one quiet row at a page's foot.
+- *Words are read.* Labels, pills and badges are sentences in Manrope, 12 px or
+  more. DM Mono and capitals stay for versions, step numbers and counts.
+- *One button* in three weights: plain, chosen or primary (crimson), and
+  destructive (said by the colour of its words). 44 px high, corners 10 px;
+  cards 14 and 18 px (`--tr-r-s`, `--tr-r-m`, `--tr-r-l`, `--tr-tap`).
+- *Colour means something.* Emerald: tickets, success. Amber: slower, waiting.
+  Coral: a problem. Crimson: what is chosen, and the one thing to do.
+- *Everyday words.* No heartbeat, budget, runtime or watchdog outside Engine
+  Control (`ui/control.py`). What doesn't work is said all the same (`ui/notices.py`).
+- *A phone first.* A bar with five places at the foot (`ui/nav.py`), nothing
+  that scrolls sideways but rows of tabs, questions open where the thumb is.
+- *Still when asked*: by the device, or under Settings, Preferences.
+
+Tokens are in `ui/theme.py`, the shared pieces in `ui/design.py`.
+
 ## 1. Identity
 
 > **TicketRadar = premium cinema × futuristic radar × dark glass × restrained

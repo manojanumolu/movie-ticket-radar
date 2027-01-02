@@ -211,7 +211,7 @@ def _app_with(monitor):
 
     upsert_monitor(monitor, mirror=False)
     run()
-    return run("My Monitors")
+    return run("My Monitors", monitors_tab="active" if monitor.is_running() else "completed")
 
 
 def _shown(app) -> str:
@@ -419,7 +419,7 @@ def test_a_restart_whose_check_cannot_be_started_says_so(make_monitor, monkeypat
     assert not app.exception
     assert get_monitor(monitor.id).status is MonitorStatus.ACTIVE
     warning = " ".join(w.value for w in app.warning)
-    assert "could not be started" in warning and "Run a ticket check now" in warning
+    assert "could not be started" in warning and "The next scheduled run checks it" in warning
 
 
 def test_a_store_error_during_an_extension_is_shown_not_raised(make_monitor, monkeypatch, checks):

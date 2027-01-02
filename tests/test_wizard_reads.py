@@ -46,7 +46,7 @@ def counted(monkeypatch):
 # The click that changes nothing stored
 # ──────────────────────────────────────────────────────────────────────────
 def test_choosing_a_movie_makes_no_store_read_at_all(seeded, counted):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     counted.clear()
     app.selectbox(key="movie_query").select(HANUMAN).run()
     assert on_theatre_step(app), "the click must still do its job"
@@ -54,25 +54,25 @@ def test_choosing_a_movie_makes_no_store_read_at_all(seeded, counted):
 
 
 def test_a_poster_tile_costs_no_read_either(seeded, counted):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     counted.clear()
     app.button(key=f"movie_{seeded}").click().run()
-    assert app.session_state["step"] == 3
+    assert app.session_state["step"] == 2
     assert counted == []
 
 
 def test_moving_between_steps_costs_no_read(seeded, counted):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     app.selectbox(key="movie_query").select(HANUMAN).run()
     counted.clear()
     app.button(key="back").click().run()                 # back to the movie step
-    assert app.session_state["step"] == 2
+    assert app.session_state["step"] == 1
     assert counted == []
 
 
 def test_the_picks_survive_the_reused_snapshot(seeded, counted):
     """Skipping the read must change nothing about what the click did."""
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     app.selectbox(key="movie_query").select(HANUMAN).run()
     app.button(key="select_all").click().run()
     assert app.session_state["theatres"], "theatres did not select"
@@ -85,12 +85,12 @@ def test_the_picks_survive_the_reused_snapshot(seeded, counted):
 # ──────────────────────────────────────────────────────────────────────────
 def test_a_fresh_page_still_reads(seeded, counted):
     counted.clear()
-    run(step=2, location="hyderabad")
+    run(step=1, location="hyderabad")
     assert counted, "the first paint must read the account's records"
 
 
 def test_changing_page_still_reads(seeded, counted):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     counted.clear()
     app.session_state["page"] = "My Monitors"
     app.run()
@@ -99,7 +99,7 @@ def test_changing_page_still_reads(seeded, counted):
 
 def test_the_mark_is_consumed_by_the_run_it_was_set_for(seeded):
     """One skipped read per click, never two: a second run reads again."""
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     app.selectbox(key="movie_query").select(HANUMAN).run()
     assert flow.UI_ONLY_KEY not in app.session_state
     assert app.session_state.get("_tr_view_snapshot") is not None
@@ -127,13 +127,11 @@ def test_the_snapshot_is_keyed_on_the_account_it_was_read_for():
 # ──────────────────────────────────────────────────────────────────────────
 # The bytes a rerun carries
 # ──────────────────────────────────────────────────────────────────────────
-def test_the_platform_logos_are_served_not_carried_in_every_rerun(seeded):
-    """Three PNGs as base64 were 50 KB inside the markup of every single
-    rerun. They are files the browser fetches once now, like the avatars."""
-    app = run()
-    page = " ".join(m.value for m in app.markdown)
-    assert "app/static/branding/bookmyshow.png" in page
-    assert "data:image/png;base64" not in page, "an image is riding inside the page again"
+def test_no_picture_rides_inside_the_page(seeded):
+    """Pictures are files that the browser fetches once, never base64 inside
+    the markup of every rerun."""
+    page = " ".join(m.value for m in run().markdown)
+    assert "data:image/png;base64" not in page and "data:image/jpeg" not in page
 
 
 def test_the_brand_marks_are_where_the_registry_says(seeded):

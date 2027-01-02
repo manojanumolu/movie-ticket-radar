@@ -215,7 +215,7 @@ def all_markdown(app) -> str:
 
 
 def main_markdown(app) -> str:
-    return re.sub(r"<style>.*?</style>", "", " ".join(m.value for m in app.main.markdown), flags=re.S)
+    return re.sub(r"<style>.*?</style>", "", " ".join(m.value for m in [*app.sidebar.markdown, *app.main.markdown]), flags=re.S)
 
 
 def test_an_existing_account_without_a_key_shows_the_initial_and_writes_nothing(isolated_data):
@@ -272,7 +272,7 @@ def test_the_choice_is_there_after_a_fresh_run_and_the_same_choice_is_not_rewrit
     seed(isolated_data, notify_email="me@example.com", avatar_key="doraemon")
     app = run("Home")
     main = main_markdown(app)
-    assert main.count("doraemon.webp") == 2                               # the chip and the menu header
+    assert main.count("doraemon.webp") == 3                               # the account, its menu, and Home's first line
     calls = []
     real = state_mod.save_settings
     monkeypatch.setattr(state_mod, "save_settings", lambda s, *, mirror=True: (calls.append(s), real(s, mirror=mirror)))

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from datetime import timedelta
 
 import pytest
@@ -18,11 +17,12 @@ import pytest
 from config.timezone import to_iso
 from monitor.models import Availability, Monitor, MovieRef, TheatreTarget, now_ist
 from monitor.state import MonitorState, TargetState
-from tests.test_auth_bridge_browser import ADA, Server, chromium, sign_in  # noqa: F401 - a fixture
+from tests.test_auth_bridge_browser import ADA, RAVI as MEMBER, Server, chromium, sign_in, wait_for  # noqa: F401 - a fixture
 from tests.test_layout_browser import audit, go, settled
 
 pytestmark = pytest.mark.skipif(os.environ.get("TR_BROWSER_TESTS") != "1", reason="browser tests: set TR_BROWSER_TESTS=1")
-WIDTHS = (320, 390, 768, 1024, 1280, 1920)
+#: width, height: phones, a phone on its side, tablets and desktops.
+SIZES = ((320, 640), (360, 740), (390, 844), (412, 915), (430, 932), (844, 390), (768, 1024), (1024, 768), (1366, 768), (1440, 900), (1920, 1080))
 
 
 def film(title, language, code, formats, screens, times, cats):
@@ -67,7 +67,14 @@ def seed(folder) -> None:
               "pace": {"rest_s": 0.4, "idle_s": 1.6, "ask_s": 3.1, "per_date_s": 0.3, "extra_s": 0.2, "startup_s": 0.4, "runs": {"rest": 310, "idle": 90, "ask": 210}, "recent_s": [3.2, 3.0, 4.1, 3.3, 3.1]},
               "last_failure": {"at": to_iso(now - timedelta(hours=2)), "venue": "AMBH", "date": days[1], "why": "HTTP 502"},
               "catalogue": {"slot": f"{now:%Y%m%d}{now.hour // 6 * 6:02d}", "state": "complete", "read": 15, "wanted": 15, "complete_at": to_iso(now)}}
-    history = [{"at": to_iso(now), "kind": "MAILED", "message": "Email accepted for delivery", "monitor_id": stopped.id, "movie": avengers.title, "owner_uid": "uid-admin"}]
+    def event(kind, hours, message, m, movie=avengers.title, targets=()):
+        return {"at": to_iso(now - timedelta(hours=hours)), "kind": kind, "message": message, "monitor_id": m.id, "movie": movie, "language": "English", "targets": list(targets), "owner_uid": "uid-admin"}
+    history = [event("MAILED", 0, "Email accepted for delivery — ALLU Cinemas — Tickets are live: 3 Jan 9:30 AM · Screen 1, Dolby Cinema, 3D", monitors[0]),
+               event("TICKETS_LIVE", 0, "ALLU Cinemas — Tickets are live: 3 Jan 9:30 AM", monitors[0], targets=["ALLU Cinemas — Tickets are live: 3 Jan 9:30 AM · Screen 1, Dolby Cinema, 3D"]),
+               event("CREATED", 2, "Monitor created.", monitors[0], targets=["ALLU Cinemas · Dolby Cinema 3D"]),
+               event("STOPPED", 26, "Monitoring stopped — you stopped this alert.", stopped, targets=["ALLU Cinemas · Dolby Cinema 3D"]),
+               event("MAILED", 27, "Email accepted for delivery — Prasads Multiplex — New showtime: 3 Jan 7:00 PM · Screen 6, PCX, 3D", monitors[1]),
+               event("NEW_SHOWTIME", 27, "Prasads Multiplex — New showtime: 3 Jan 7:00 PM", monitors[1], targets=["Prasads Multiplex — New showtime: 3 Jan 7:00 PM · Screen 6, PCX, 3D"])]
     for name, data in (("engine_catalogue.local", stored), ("engine_status.local", status), ("monitors", [m.to_dict() for m in (*monitors, stopped)]), ("history", history),
                        ("state", {monitors[0].id: state(monitors[0], Availability.AVAILABLE, mail), monitors[1].id: state(monitors[1], Availability.SHOW_NOT_AVAILABLE), stopped.id: state(stopped, Availability.AVAILABLE, mail)})):
         (folder / f"{name}.json").write_text(json.dumps(data), encoding="utf-8")
@@ -110,17 +117,39 @@ BROKEN = r"""() => {
 }"""
 
 
+#: A control that a finger cannot hit: under 40 px high or wide, or under the
+#: phone's navigation bar when the page is scrolled to its end.
+SMALL = r"""() => {
+  const out = [], bar = document.querySelector('[class*="st-key-trbottom"]'), phone = bar && getComputedStyle(bar).display !== 'none';
+  if (!phone) return out;
+  const main = document.querySelector('[data-testid="stMain"]');
+  main.scrollTop = main.scrollHeight;
+  const top = bar.getBoundingClientRect().top;
+  document.querySelectorAll('[data-testid="stMain"] .stButton button, [data-testid="stMain"] .tr-book, [data-testid="stPopoverButton"]').forEach(b => {
+    const r = b.getBoundingClientRect();
+    if (r.width < 2 || b.closest('[data-testid="stSidebar"]')) return;
+    if (r.height < 38 || r.width < 38) out.push('small: ' + b.textContent.trim().slice(0, 30) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height));
+    if (!bar.contains(b) && r.bottom > top + 1 && r.top < innerHeight) out.push('under the bar at the end of the page: ' + b.textContent.trim().slice(0, 30)); });
+  main.scrollTop = 0;
+  return out;
+}"""
+
+
 def check(tab, where: str) -> list[str]:
     problems = []
     folder = os.environ.get("TR_BROWSER_SHOTS")
-    for width in WIDTHS:
-        tab.set_viewport_size({"width": width, "height": 844 if width < 768 else 1000})
-        tab.wait_for_timeout(450)
-        problems += audit(tab, f"{where} at {width}") + [f"{where} at {width}: {b}" for b in tab.evaluate(BROKEN)]
-        if folder and width in (390, 1280):
-            height = tab.evaluate("() => Math.max(...[...document.querySelectorAll('[data-testid=\"stMainBlockContainer\"]')].map(e => e.scrollHeight), 900)")
-            tab.set_viewport_size({"width": width, "height": min(int(height) + 40, 4200)})
-            tab.wait_for_timeout(500)
+    for width, high in SIZES:
+        tab.set_viewport_size({"width": width, "height": high})
+        tab.wait_for_timeout(350)
+        name = f"{where} at {width}x{high}"
+        problems += audit(tab, name) + [f"{name}: {b}" for b in tab.evaluate(BROKEN) + tab.evaluate(SMALL)]
+        bar = tab.locator('[class*="st-key-trbottom"]').first.is_visible()
+        if bar != (width <= 768):
+            problems.append(f"{name}: the phone's bar is {'there' if bar else 'missing'}")
+        if folder and width in (390, 1440):
+            height = tab.evaluate("() => Math.max(...[...document.querySelectorAll('[data-testid=\"stMainBlockContainer\"]')].map(e => e.scrollHeight), 800)")
+            tab.set_viewport_size({"width": width, "height": min(int(height) + 10, 4200)})
+            tab.wait_for_timeout(400)
             tab.screenshot(path=os.path.join(folder, f"{where.replace(' ', '-').lower()}-{width}.png"))
     tab.set_viewport_size({"width": 1280, "height": 900})
     tab.wait_for_timeout(300)
@@ -133,41 +162,110 @@ def test_no_page_is_broken_at_any_width(tab, name):
     assert check(tab, name) == []
 
 
-def test_the_explorers_results_and_the_open_diagnostics(tab):
-    go(tab, "Showtime Explorer")
-    tab.locator('[class*="st-key-sxdate_"] button').nth(1).click()
+@pytest.mark.parametrize("part", ["overview", "performance", "catalogue", "theatres", "watchdog"])
+def test_engine_control_is_whole_at_any_width(tab, part):
+    go(tab, "Engine Control")
+    press(tab, f"control_tab_{part}")
+    assert check(tab, f"Control {part}") == []
+
+
+def press(tab, key: str, n: int = 0) -> None:
+    tab.locator(f'[class*="st-key-{key}"] button').nth(n).click()
     settled(tab)
+
+
+def test_the_explorers_results(tab):
+    go(tab, "Showtime Explorer")
+    press(tab, "sxdate_", 1)
     tab.locator('[data-testid="stSelectbox"] input').first.click()
     tab.keyboard.type("Avengers")
     tab.wait_for_timeout(500)
     tab.keyboard.press("Enter")
     settled(tab)
     assert tab.get_by_text("large format").count() and tab.get_by_text("Supported cinemas, read").count()
-    problems = check(tab, "Explorer results")
-    go(tab, "Settings")
-    tab.get_by_text("Engine diagnostics").first.click()
-    settled(tab)
-    assert tab.get_by_text("Forecast of the fullest 24 hours, estimated").count()
-    assert problems + check(tab, "Diagnostics") == []
+    assert check(tab, "Explorer results") == []
 
 
-def test_from_a_new_film_to_the_formats(tab):
+def test_from_a_film_to_the_review(tab):
     """The steps a person takes, by clicking."""
     go(tab, "Home")
-    tab.locator('[class*="st-key-pick_loc_hyderabad"] button, [class*="st-key-loc_hyderabad"] button').first.click()
-    settled(tab)
-    tab.get_by_text("Supported cinemas updated at").first.wait_for(timeout=15000)
-    assert tab.get_by_text("Supported cinemas updated at").count() and not tab.get_by_text("Listings from 25 Dec").count()
-    problems = check(tab, "Select movie")
-    tab.locator('[class*="st-key-shelf_new"] button').click()
-    settled(tab)
-    tab.locator('[class*="st-key-new_bookmyshow-ET00900001"] button').first.click()
-    settled(tab)
+    press(tab, "hero_start")
+    tab.get_by_text("Listings from 3 cinemas, updated").first.wait_for(timeout=15000)
+    problems = check(tab, "Step 1")
+    press(tab, "shelf_new")
+    press(tab, "new_bookmyshow-ET00900001")
     assert tab.get_by_text("Where do you want to watch?").count()
-    problems += check(tab, "Theatres")
-    tab.locator('[class*="st-key-feat_ALUC"] button').first.click()
+    press(tab, "feat_ALUC")
+    press(tab, "feat_AMBH")
+    problems += check(tab, "Step 2")
+    press(tab, "th_continue")
+    press(tab, "datemode_single")
+    problems += check(tab, "Step 3")
+    press(tab, "dates_continue")
+    for code in ("ALUC", "AMBH"):
+        tab.locator(f'[class*="st-key-fmt_{code}"] label').first.click()
+        settled(tab)
+    problems += check(tab, "Step 4")
+    press(tab, "fmt_continue")
+    assert tab.get_by_text("Your monitor", exact=True).count() and tab.get_by_text("ALLU Cinemas: Any format").count()
+    problems += check(tab, "Step 5")
+    press(tab, "wizard_leave")
+    assert tab.get_by_text("Never miss your favourite show.").count()
+    assert problems == []
+
+
+def test_the_phones_bar_goes_everywhere_and_the_sidebar_stays_the_administrators_way(tab):
+    tab.set_viewport_size({"width": 390, "height": 844})
+    tab.wait_for_timeout(500)
+    for key, heading in (("explore", "Showtime Explorer"), ("monitors", "My Monitors"), ("history", "History"), ("settings", "Settings"), ("home", "Good ")):
+        press(tab, f"nav_{key}")
+        wait_for(tab, lambda t, h=heading: t.locator(".tr-page-head h1, .tr-hello h1").first.inner_text().startswith(h), 15, heading)
+        assert tab.evaluate("() => document.querySelector('[data-testid=\"stMain\"]').scrollTop") < 5
+    press(tab, "nav_settings")
+    press(tab, "set_control")
+    wait_for(tab, lambda t: t.locator(".tr-page-head h1").first.inner_text() == "Engine Control", 15, "Engine Control")
+
+
+def test_the_keyboard_reaches_and_shows_every_way_on(tab):
+    """Tab goes through the page, what has the focus can be seen, and Enter
+    presses it; the arrow keys walk the navigation."""
+    go(tab, "Home")
+    tab.locator('[class*="st-key-hero_start"] button').focus()
+    tab.keyboard.press("Tab")
+    tab.keyboard.press("Shift+Tab")
+    seen = tab.evaluate("() => { const e = document.activeElement, s = getComputedStyle(e); return [e.textContent, s.outlineStyle, parseFloat(s.outlineWidth)]; }")
+    assert "Start monitoring" in seen[0] and seen[1] == "solid" and seen[2] >= 2, seen
+    tab.keyboard.press("Enter")
     settled(tab)
-    tab.locator('[class*="st-key-th_continue"] button').first.click()
-    settled(tab)
-    problems += check(tab, "Formats")
-    assert problems == [] and re.search("Dolby Cinema", tab.content())
+    assert tab.get_by_text("New monitor", exact=True).count()
+    press(tab, "wizard_leave")
+    tab.locator('[data-testid="stSidebar"] [role="radiogroup"] input').first.focus()
+    tab.keyboard.press("ArrowDown")
+    wait_for(tab, lambda t: t.locator(".tr-page-head h1").count() and t.locator(".tr-page-head h1").first.inner_text() == "Showtime Explorer", 15, "the next page")
+
+
+def test_nothing_moves_for_somebody_who_asked_for_less_motion(chromium, server):  # noqa: F811
+    context = chromium.new_context(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
+    page = context.new_page()
+    page.viewport_name = "still"
+    sign_in(page, server, ADA)
+    settled(page)
+    moving = page.evaluate("""() => document.getAnimations().filter(a => a.playState === 'running' && a.effect.getComputedTiming().duration > 50
+        && a.effect.target && !a.effect.target.closest('[data-testid="stStatusWidget"]')).map(a => a.effect.target.className.toString().slice(0, 60))""")
+    context.close()
+    assert moving == []
+
+
+def test_a_member_sees_the_same_site_without_engine_control(chromium, server):  # noqa: F811
+    context = chromium.new_context(viewport={"width": 1280, "height": 900})
+    page = context.new_page()
+    page.viewport_name = "member"
+    sign_in(page, server, MEMBER)
+    settled(page)
+    labels = page.locator('[data-testid="stSidebar"] [role="radiogroup"] label').all_inner_texts()
+    page.goto(f"{server.url}?page=Engine+Control&control_tab=performance")
+    wait_for(page, lambda t: "Never miss your favourite show." in t.inner_text("body"), 30, "Home")
+    inside = page.inner_text("body")
+    context.close()
+    assert [t.strip() for t in labels] == ["Home", "Showtime Explorer", "My Monitors", "History", "Settings"]
+    assert "Engine Control" not in inside and "Never miss your favourite show." in inside

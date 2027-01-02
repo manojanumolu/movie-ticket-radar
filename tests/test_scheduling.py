@@ -121,7 +121,7 @@ def test_a_failed_dispatch_still_creates_the_monitor_and_shows_a_problem(seeded,
 
     body = body_of(app)
     assert "PROBLEM OCCURRED" in body
-    assert "WAITING FOR FIRST CHECK" not in body
+    assert "aiting for first check" not in body
     assert "not started" in body
     fresh = run_app()  # a new session sees the persisted problem too
     prob = next(b for b in fresh.button if b.key == f"prob_{monitor.id}")
@@ -481,7 +481,7 @@ def test_rail_shows_waiting_for_first_check_after_dispatch(make_monitor, monkeyp
     monitor.first_check_requested_at = now_ist()
     upsert_monitor(monitor, mirror=False)
     body = body_of(run_app())
-    assert "WAITING FOR FIRST CHECK" in body
+    assert "Waiting for first check" in body
     assert "any moment now" in body
     assert "on next run" not in body
 
@@ -506,7 +506,7 @@ def test_rail_distinguishes_blocked_from_error(make_monitor, at):
     )}, mirror=False)
     body = body_of(run_app())
     assert "BookMyShow refused the check" in body
-    assert "BLOCKED" in body
+    assert ">Blocked</span>" in body
 
 
 def test_rail_shows_sold_out_state(make_monitor, at):
@@ -517,7 +517,7 @@ def test_rail_shows_sold_out_state(make_monitor, at):
         state.target(key).availability = Availability.SOLD_OUT
     save_state({monitor.id: state}, mirror=False)
     body = body_of(run_app())
-    assert "SOLD OUT" in body and "watching for a reopen" in body
+    assert ">Sold out</span>" in body and "watching for a reopen" in body
 
 
 def test_live_card_showtimes_are_links(make_monitor, at):
@@ -652,11 +652,12 @@ def test_email_shows_every_available_date_and_the_watched_range(make_monitor, at
 
 
 def test_ui_stores_a_single_show_date_on_the_monitor(seeded, dispatches):
-    app = run_app(step=5, location="hyderabad", movie_id=seeded,
+    app = run_app(step=3, furthest=5, location="hyderabad", movie_id=seeded,
                   theatres=["ALLU"], formats={"ALLU": ["Dolby Cinema"]}, date_mode="single")
     app.run()
     app.date_input(key="show_date_single").set_value(_date(2026, 9, 25)).run()
     assert "Watching shows on 25 Sep 2026" in body_of(app)
+    app.button(key="step_5").click().run()
     app.button(key="start").click().run()
     monitor = load_monitors()[0]
     assert monitor.date_codes == ["20260925"]
@@ -664,11 +665,12 @@ def test_ui_stores_a_single_show_date_on_the_monitor(seeded, dispatches):
 
 
 def test_ui_stores_a_show_date_range_on_the_monitor(seeded, dispatches):
-    app = run_app(step=5, location="hyderabad", movie_id=seeded,
+    app = run_app(step=3, furthest=5, location="hyderabad", movie_id=seeded,
                   theatres=["ALLU"], formats={"ALLU": ["Dolby Cinema"]}, date_mode="range")
     app.run()
     app.date_input(key="show_date_range").set_value((_date(2026, 9, 25), _date(2026, 9, 28))).run()
     assert "Watching shows on 25–28 Sep 2026 (4 days)" in body_of(app)
+    app.button(key="step_5").click().run()
     app.button(key="start").click().run()
     monitor = load_monitors()[0]
     assert monitor.date_codes == ["20260925", "20260926", "20260927", "20260928"]
@@ -763,7 +765,7 @@ def test_email_failure_is_persisted_and_shown_as_a_problem(make_monitor, provide
 
     app = run_app()
     body = body_of(app)
-    assert "WAITING FOR FIRST CHECK" not in body
+    assert "aiting for first check" not in body
     prob = next(b for b in app.button if b.key == f"prob_{monitor.id}")
     opened = body_of(prob.click().run())
     assert "Email could not be sent" in opened and "Gmail rejected the login" in opened

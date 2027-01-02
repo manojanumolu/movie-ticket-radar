@@ -126,7 +126,7 @@ def test_a_refresh_timing_out_after_expiry_shows_the_renewal_warning(cloud, monk
     assert calls == ["timeout"]
     assert cloud.tokens_sent == []                                       # nothing reached Firestore: not the expired token, not anything
     body = _body(app)
-    assert "Active monitor" not in body and "No active monitors" not in body   # not drawn as an empty account
+    assert "Active monitor" not in body and "Nothing is being watched yet" not in body   # not drawn as an empty account
     assert app.session_state[session.USER_KEY] is not None              # not signed out
 
 

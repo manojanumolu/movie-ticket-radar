@@ -1,19 +1,16 @@
-"""The Explorer's atmosphere: Home's twenty-four crafts, explaining formats,
-and a line of recent Indian cinema.
+"""The Explorer's atmosphere: twenty-four marks that explain cinema formats, in
+one strip under the results, and a line of recent Indian cinema under the page's
+head, one at a time by CSS alone.
 
-Home places its twenty-four craft marks in the page's negative space; the
-Explorer does the same with the same marks — eight in the band above the hero
-(Home's own band coordinates), sixteen in a ledge under the results. Each mark
-explains one cinema format (``content.format_directory``) in Home's card, on
-hover, keyboard focus or a tap. Under the hero's copy, one fixed slot shows a
-line from recent Indian cinema (``content.explorer_dialogues``), with its
-film, year, speaker and language, one at a time by CSS alone.
+Each mark explains one format (``content.format_directory``) in Home's card, on
+hover, keyboard focus or a tap. The lines are ``content.explorer_dialogues``,
+each with its film, year, speaker and language.
 """
 
 from __future__ import annotations
 
 import re
-from pathlib import Path
+from html import escape
 
 from content import explorer_dialogues, format_directory, home_dialogues
 from tests.test_explorer_by_theatre import amb_page, ok, run  # noqa: F401 - fixture
@@ -25,38 +22,15 @@ def main_markup(app) -> str:
     return re.sub(r"<style>.*?</style>", "", " ".join(m.value for m in app.main.markdown), flags=re.DOTALL)
 
 
-def test_all_twenty_four_crafts_once_each_band_and_ledge():
-    keys = [k for zone in ("band", "foot") for k, _x, _y in ux.CRAFT_ROWS[zone]]
-    assert len(keys) == 24 and set(keys) == set(crafts.BY_KEY)
-    assert [(k, x, y) for k, x, y in ux.CRAFT_ROWS["band"]] == [
-        (k, x, y) for k, (z, x, y) in home.HOME_LAYOUT.items() if z == "band"]          # Home's own band
-    for zone in ("band", "foot"):
-        for _k, x, y in ux.CRAFT_ROWS[zone]:
-            assert 0 <= x <= 100 and 0 <= y <= 100
-
-
-def test_the_crafts_are_homes_marks_and_now_explain_formats():
-    band = ux.craft_zone("band")
-    marks = re.findall(r'<span class="tr-craft[^"]*" style="left:([\d.]+)%;top:(\d+)%" tabindex="0" role="img"', band)
-    assert [(float(x), int(y)) for x, y in marks] == [(x, round(y)) for _k, x, y in ux.CRAFT_ROWS["band"]]
-    for key, _x, _y in ux.CRAFT_ROWS["band"]:
-        assert home._icon(crafts.BY_KEY[key]) in band                                   # Home's icon, as is
-        assert f'<span class="t">{format_directory.BY_CRAFT[key].name.replace("&", "&amp;")}</span>' in band
-    assert "data-tip" not in band                                                       # one card, not two
-    css = ux.AMBIENCE_CSS
-    assert ".tr-sx-crafts .tr-craft { opacity:.42; pointer-events:auto;" in css          # Home's resting opacity
-    assert ".tr-sx-crafts { position:relative; pointer-events:none; }" in css           # the zone itself stays out of the way
+def test_the_strip_holds_every_mark_once_and_explains_its_format():
+    strip = ux.format_strip()
+    assert strip.count('<span class="tr-craft" tabindex="0" role="img"') == 24 == len(crafts.BY_KEY)
+    for key, craft in crafts.BY_KEY.items():
+        assert home._icon(craft) in strip                                               # Home's icon, as is
+        assert f'<span class="t">{escape(format_directory.BY_CRAFT[key].name)}</span>' in strip
+    assert "data-tip" not in strip                                                      # one card, not two
     for state in (":hover", ":focus", ":focus-visible"):
-        assert f".tr-sx-crafts .tr-craft{state} .tr-sub" in css
-    assert ".tr-sx-crafts .tr-craft.tip-b .tr-sub { bottom:auto; top:calc(100% + 12px); }" in css
-
-
-def test_the_explorer_marks_keep_the_exact_positions_of_the_approved_baseline():
-    import subprocess
-
-    old = subprocess.run(["git", "show", "080ce6e:ui/explorer.py"], capture_output=True, encoding="utf-8", check=True).stdout
-    start = old.index("CRAFT_ROWS = {")
-    assert old[start:old.index("\n}\n", start) + 2] in Path("ui/explorer.py").read_text(encoding="utf-8")
+        assert f".tr-sx-fxstrip .tr-craft{state} .tr-sub" in ux.AMBIENCE_CSS
 
 
 def test_the_tribute_lines_are_recent_indian_and_credited():
@@ -77,7 +51,7 @@ def test_the_rotation_is_css_only_fixed_height_and_still_when_asked():
     css = ux.AMBIENCE_CSS
     assert "<script" not in css and "setInterval" not in css
     slot = re.search(r"\.tr-sx-lines \{([^}]*)\}", css).group(1)
-    assert "height:50px" in slot and "overflow:hidden" in slot                           # no layout shift
+    assert "height:38px" in slot and "overflow:hidden" in slot                           # no layout shift
     assert f"animation: tr-sx-line {len(ux.LINES) * ux.LINE_SECONDS}s linear infinite" in css
     keyframes = re.search(r"@keyframes tr-sx-line \{(.*)\}", css).group(1)
     props = {d.split(":")[0].strip() for d in re.findall(r"\{([^}]*)\}", keyframes) for d in d.split(";") if ":" in d}
@@ -85,26 +59,23 @@ def test_the_rotation_is_css_only_fixed_height_and_still_when_asked():
     reduced = css[css.index("@media (prefers-reduced-motion: reduce)"):]
     assert ".tr-sx-lines .ln" in reduced and ".tr-sx-lines .ln:first-child { opacity:1; }" in reduced
     phone = css[css.index("@media (max-width: 768px)"):]
-    assert ".tr-sx-hero-radar, .tr-sx-crafts { display:none; }" in phone                 # the positioned zones rest on a phone
-    assert ".tr-sx-lines { height:90px;" in phone                                        # wrapped lines, fixed
+    assert ".tr-sx-lines { height:56px;" in phone                                        # wrapped lines, fixed
 
 
-def test_a_phone_gets_the_same_24_marks_as_a_strip_with_unclipped_cards():
-    strip = ux.format_strip()
-    assert strip.count('tabindex="0"') == 24
+def test_an_open_card_is_never_clipped_by_the_strip_that_scrolls():
     phone = ux.AMBIENCE_CSS[ux.AMBIENCE_CSS.index("@media (max-width: 768px)"):]
-    assert ".tr-sx-fxstrip { display:block; position:relative;" in phone
-    assert ".tr-sx-fxstrip .tr-craft { position:static;" in phone                        # the card anchors to the box
-    assert "left:0; right:0; top:auto; bottom:calc(100% + 6px); width:auto; max-width:none;" in phone   # opens upward, over the page
+    css = ux.AMBIENCE_CSS
+    assert ".tr-sx-fxstrip { position:relative;" in css and ".tr-sx-fxstrip .tr-craft { position:static;" in css      # the card anchors to the box
+    assert "top:auto; bottom:calc(100% + 6px);" in css                                   # opens upward, over the page
+    assert ".tr-sx-fxstrip .tr-craft .tr-sub { left:0; right:0; width:auto; max-width:none;" in phone
 
 
 def test_the_page_draws_its_atmosphere_and_keeps_its_controls(amb_page):
     app = ok(run())
     html = main_markup(app)
-    assert html.count('class="tr-sx-crafts band"') == 1 and html.count('class="tr-sx-crafts foot"') == 1
-    assert html.count('<span class="tr-craft') == 48                                      # 24 placed, 24 in the phone strip
+    assert html.count('class="tr-sx-fxstrip"') == 1 and html.count('<span class="tr-craft') == 24
     assert 'class="tr-sx-lines"' in html and "Devara: Part 1 · 2024 · Devara (Jr NTR) · Telugu" in html
-    assert "<h1>Showtime Explorer</h1>" in html and "tr-hero-mark" in html
+    assert "<h1>Showtime Explorer</h1>" in html
     # nothing of the interface moved
     for key in ("sxmode_movie", "sxmode_theatre"):
         assert app.button(key=key) is not None
@@ -121,5 +92,5 @@ def test_every_line_and_card_is_escaped(monkeypatch):
     assert "<b>" not in markup and "&lt;b&gt;" in markup and "&lt;i&gt;" in markup
     evil = format_directory.Format("<b>X</b>", format_directory.SOUND, format_directory.INTERNATIONAL, "<i>d</i>", "s")
     monkeypatch.setitem(format_directory.BY_CRAFT, "direction", evil)
-    mark = ux.craft_zone("band")
+    mark = ux.format_strip()
     assert "<b>X</b>" not in mark and "&lt;b&gt;X" in mark and "<i>d</i>" not in mark

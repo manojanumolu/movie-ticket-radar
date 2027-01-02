@@ -34,14 +34,14 @@ def history_reads(monkeypatch):
     return calls
 
 
-@pytest.mark.parametrize("page", ["Showtime Explorer", "My Monitors", "Settings"])
+@pytest.mark.parametrize("page", ["Home", "Showtime Explorer", "My Monitors", "Settings", "Engine Control"])
 def test_pages_without_history_do_not_read_it(history_reads, page):
     app = run(page)
     assert not app.exception
     assert history_reads == []
 
 
-@pytest.mark.parametrize("page", ["Home", "History"])
+@pytest.mark.parametrize("page", ["History"])
 def test_pages_with_history_still_read_it(history_reads, page):
     app = run(page)
     assert not app.exception
@@ -60,13 +60,13 @@ def test_history_still_renders_in_order_on_the_history_page(make_monitor):
     app = run("History")
     assert not app.exception
     page = text(app)
-    assert "Stopped manually" in page and "Expired" in page
-    assert page.index("Expired") < page.index("Stopped manually")     # newest first, as before
+    assert "Monitoring stopped" in page and "Monitoring ended" in page
+    assert page.index("Monitoring ended") < page.index("Monitoring stopped")     # newest first, as before
 
 
-def test_navigating_from_a_page_without_history_to_home_reads_it(history_reads):
+def test_navigating_from_a_page_without_history_to_history_reads_it(history_reads):
     app = run("My Monitors")
     assert history_reads == []
-    app.session_state["page"] = "Home"
+    app.session_state["page"] = "History"
     app.run()
     assert not app.exception and len(history_reads) == 1

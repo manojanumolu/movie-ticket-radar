@@ -139,7 +139,7 @@ def text(page):
 
 def test_the_movie_step_shows_the_live_count():
     seed(film("ET1", 2), film("ET2", 40), film("ET3", 40), message=STORED)
-    body = text(app(page="Home", step=2, furthest=2, location="hyderabad"))
+    body = text(app(page="Home", step=1, furthest=1, location="hyderabad"))
     assert "2 films last read more than 30 hours ago" in body and "1 movie(s) have" not in body
 
 
@@ -150,14 +150,14 @@ def test_unread_listings_are_not_called_coming_soon():
     other_entry["venues"] = [{"code": "ALUC", "name": "Allu Cinemas", "area": "Kokapet", "formats": ["2D"]}]
     entry["detail_incomplete"] = True
     seed((movie, entry, rec), (other, other_entry, other_rec))
-    page = app(page="Home", step=3, furthest=3, location="hyderabad", movie_id=movie.id)
+    page = app(page="Home", step=2, furthest=2, location="hyderabad", movie_id=movie.id)
     body = text(page)
     assert C.UNCONFIRMED in body and "may already be on sale here" in body
     assert 'tr-badge soon">Coming soon' not in body
     assert "haven't been read lately" in " ".join(c.value for c in page.caption)
     entry.pop("detail_incomplete")
     seed((movie, entry, rec), (other, other_entry, other_rec))
-    assert 'tr-badge soon">Coming soon' in text(app(page="Home", step=3, furthest=3, location="hyderabad", movie_id=movie.id))
+    assert 'tr-badge soon">Coming soon' in text(app(page="Home", step=2, furthest=2, location="hyderabad", movie_id=movie.id))
 
 
 def test_a_listed_theatre_with_unread_formats_is_not_called_unlisted():
@@ -208,13 +208,13 @@ def test_finished_monitors_are_drawn_ten_at_a_time(make_monitor):
         m.stop()
         done.append(m)
     save_monitors(done, mirror=False)
-    page = app(page="My Monitors")
+    page = app(page="My Monitors", monitors_tab="completed")
 
     def cards():
         return len([b for b in page.button if re.match("m_del_", b.key or "")])
 
-    assert section(text(page), "Finished") == "23" and cards() == 10
+    assert page.button(key="monitors_tab_completed").label == "Completed (23)" and cards() == 10
     page.button(key="m_more_finished").click().run()
-    assert cards() == 20 and page.button(key="m_more_finished").label == "Show 3 more finished"
+    assert cards() == 20 and page.button(key="m_more_finished").label == "Show 3 more"
     page.button(key="m_more_finished").click().run()
     assert cards() == 23 and not [b for b in page.button if b.key == "m_more_finished"]

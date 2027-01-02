@@ -130,9 +130,9 @@ def test_the_card_shows_delayed_and_the_last_successful_check(monkeypatch):
     state = checked(timedelta(hours=3))
     C.active_monitor_card(monitor(), state, at=AT)
     page = "".join(rendered)
-    assert "Checks are delayed" in page and "DELAYED" in page
-    assert "Last successful check" in page
-    assert "MONITORING ACTIVE" not in page
+    assert "Checks are delayed" in page and ">Checks delayed</span>" in page
+    assert "last successful check" in page
+    assert "Monitoring active" not in page
     value, css = C.next_check_text(monitor(), state, AT)
     assert (value, css) == ("overdue", "amber")
 
@@ -149,7 +149,7 @@ def test_a_fresh_card_is_unchanged_in_meaning(monkeypatch):
     monkeypatch.setattr(C, "html", lambda markup, **k: rendered.append(markup))
     C.active_monitor_card(monitor(), checked(timedelta(minutes=2)), at=AT)
     page = "".join(rendered)
-    assert "MONITORING ACTIVE" in page and "Checks are delayed" not in page
+    assert ">Monitoring active</span>" in page and "Checks are delayed" not in page
 
 
 # ── The Home hero radar agrees with the cards ────────────────────────────

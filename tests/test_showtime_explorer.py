@@ -622,6 +622,7 @@ def page_env(monkeypatch):
 def run(**session):
     app = AppTest.from_file(APP_SCRIPT, default_timeout=60)
     app.session_state["page"] = "Showtime Explorer"
+    session = {"sx_view": "time", **session}              # the rows; the page opens with the cards
     for k, v in session.items():
         app.session_state[k] = v
     return app.run()
@@ -644,9 +645,9 @@ def pick_movie(app, title="Ramayana"):
 
 def test_the_page_opens_inside_the_shell_with_both_modes(page_env):
     app = ok(run())
-    assert list(app.radio(key="page").options) == ["Home", "Showtime Explorer", "My Monitors", "History", "Settings"]
+    assert list(app.radio(key="page").options) == ["Home", "Showtime Explorer", "My Monitors", "History", "Settings", "Engine Control"]
     html = body(app)
-    assert "Showtime Explorer" in html and "Find your movie. Find your theatre. Find your time." in html
+    assert "Showtime Explorer" in html and "What is on at the cinemas in Hyderabad" in html
     assert "By movie" in html and "By theatre" in html and "tr-sx-mode selected" in html
     assert "Choose a movie to begin" in html
     assert page_env[0].calls == []                       # nothing read until something is chosen

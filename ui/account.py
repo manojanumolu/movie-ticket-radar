@@ -140,21 +140,19 @@ def settings_card(user, settings: dict, *, mirror: bool,
     or the monitor list is disturbed.
     """
     with st.container(border=True, key="trcard_profile"):
-        C.step_header("user", "Profile", "The name TicketRadar calls you by.")
-        C.html('<div class="tr-field-label">Display name</div>')
+        from ui import avatar
+
+        C.step_header("user", "Profile", "Your name and face on TicketRadar.")
+        C.html(f'<div class="tr-me">{avatar.mark(user, settings)}<div style="min-width:0;"><div class="n">{C.e(display_name(user, settings))}</div>'
+               f'<div class="m">{C.e(getattr(user, "email", ""))}</div></div></div>')
+        st.button("Change avatar", key="set_avatar", use_container_width=True, icon=":material/face:", on_click=avatar.open_picker, args=(settings,))
         st.text_input("Display name", value=display_name(user, settings),
-                      key=NAME_INPUT, max_chars=MAX_NAME, placeholder="Your name",
-                      label_visibility="collapsed")
-        st.caption("This name appears across TicketRadar — the account menu, "
-                   "your avatar and your alerts. It is only your TicketRadar "
-                   "name; the account you sign in with doesn't change.")
+                      key=NAME_INPUT, max_chars=MAX_NAME, placeholder="Your name")
+        st.caption("Only your TicketRadar name. The account you sign in with doesn't change.")
         st.button("Save changes", key="save_display_name", type="primary",
                   use_container_width=True, icon=":material/save:",
                   help="Use this name across TicketRadar",
                   on_click=_save_name, args=(user, settings, mirror, notify))
-        if is_admin(user):
-            C.status_line("info", "This is the admin account. The menu says so "
-                                  "whatever name you choose.")
 
 
 def _save_name(user, settings: dict, mirror: bool, notify) -> None:

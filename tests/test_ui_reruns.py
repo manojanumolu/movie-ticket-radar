@@ -71,16 +71,14 @@ def reruns(monkeypatch):
 # One run per click, through the whole wizard
 # ──────────────────────────────────────────────────────────────────────────
 def test_every_wizard_tile_is_one_run_no_rerun(seeded, reruns):
-    app = run()                                                   # step 1
-    assert reruns == []
-
-    app.button(key="loc_hyderabad").click().run()                 # city tile -> step 2
-    assert app.session_state["step"] == 2 and app.session_state["location"] == "hyderabad"
+    app = run()
+    app.button(key="hero_start").click().run()                    # Start monitoring -> step 1
+    assert app.session_state["step"] == 1 and app.session_state["location"] == "hyderabad"
     assert reruns == []
 
     poster = next(b for b in app.button if b.key.startswith("movie_") and b.key != "movie_continue")
-    app.button(key=poster.key).click().run()                      # poster tile -> step 3
-    assert app.session_state["step"] == 3 and app.session_state["movie_id"]
+    app.button(key=poster.key).click().run()                      # poster tile -> step 2
+    assert app.session_state["step"] == 2 and app.session_state["movie_id"]
     assert reruns == []
 
     theatre = next(b for b in app.button if b.key.startswith(("th_", "feat_")) and b.key != "th_continue")
@@ -92,12 +90,14 @@ def test_every_wizard_tile_is_one_run_no_rerun(seeded, reruns):
     assert reruns == []
 
     app.button(key=theatre.key).click().run() if not app.session_state["theatres"] else None
-    app.button(key="th_continue").click().run()                   # Continue -> step 4
+    app.button(key="th_continue").click().run()                   # Continue -> step 3
+    assert app.session_state["step"] == 3
+    app.button(key="dates_continue").click().run()                # …and -> step 4
     assert app.session_state["step"] == 4
     assert reruns == []
 
-    app.button(key="step_2").click().run()                        # step rail back to 2
-    assert app.session_state["step"] == 2 and app.session_state["movie_id"]   # nothing reset
+    app.button(key="step_1").click().run()                        # step rail back to 1
+    assert app.session_state["step"] == 1 and app.session_state["movie_id"]   # nothing reset
     app.button(key="step_4").click().run()                        # …and forward again
     assert app.session_state["step"] == 4
     app.button(key="back").click().run()                          # Back button
@@ -105,12 +105,15 @@ def test_every_wizard_tile_is_one_run_no_rerun(seeded, reruns):
     assert reruns == []
 
 
-def test_step_five_tiles_are_one_run_no_rerun(seeded, reruns):
-    app = run(step=5, location="hyderabad", movie_id=seeded, theatres=["ALLU"], formats={"ALLU": [ANY_FORMAT]})
+def test_the_later_steps_tiles_are_one_run_no_rerun(seeded, reruns):
+    app = run(step=5, furthest=5, location="hyderabad", movie_id=seeded, theatres=["ALLU"], formats={"ALLU": [ANY_FORMAT]})
     app.button(key="interval_15").click().run()
     assert app.session_state["interval"] == 15
     app.button(key="interval_30").click().run()
     assert app.session_state["interval"] == 30
+    # The selection is what the page draws on that same run.
+    assert "every 30 minutes" in text(app)
+    app.button(key="step_3").click().run()
     app.button(key="datemode_single").click().run()
     assert app.session_state["date_mode"] == "single"
     app.button(key="datemode_range").click().run()
@@ -118,12 +121,10 @@ def test_step_five_tiles_are_one_run_no_rerun(seeded, reruns):
     app.button(key="datemode_any").click().run()
     assert app.session_state["date_mode"] == "any"
     assert reruns == []
-    # The selection is what the page draws on that same run.
-    assert "every 30 minutes" in text(app)
 
 
 def test_the_search_box_still_picks_a_theatre_in_one_run(seeded, reruns):
-    app = run(step=3, location="hyderabad", movie_id=seeded, theatres=[])
+    app = run(step=2, location="hyderabad", movie_id=seeded, theatres=[])
     box = next(s for s in app.selectbox if s.key.startswith("theatre_query_"))
     box.select_index(0).run()
     assert len(app.session_state["theatres"]) == 1
@@ -147,7 +148,7 @@ def test_starting_a_monitor_still_reruns_into_step_one(seeded, reruns):
 # ──────────────────────────────────────────────────────────────────────────
 # Exactly one wizard, whatever happened last
 # ──────────────────────────────────────────────────────────────────────────
-WIZARD = ("How often should I check?", "Monitor until", "Which show dates?", "Where should we email you?")
+WIZARD = ("How often should I check?", "Monitor until", "Your monitor<")
 
 
 def _wizards(app) -> dict[str, int]:
@@ -167,11 +168,11 @@ def test_the_wizard_renders_exactly_once_after_every_interaction(seeded, signed_
     app = run(**wiz)
     assert _wizards(app) == once
     app.button(key="interval_15").click().run();          assert _wizards(app) == once
-    app.button(key="datemode_single").click().run();      assert _wizards(app) == once
+    app.button(key="interval_30").click().run();          assert _wizards(app) == once
     app.run(); assert _wizards(app) == once
     app.run();                                             assert _wizards(app) == once
-    app.button(key="step_3").click().run()
-    assert _wizards(app)["start buttons"] == 0             # step 3 is not the wizard's last step
+    app.button(key="step_2").click().run()
+    assert _wizards(app)["start buttons"] == 0             # step 2 is not the wizard's last step
     app.button(key="step_5").click().run();               assert _wizards(app) == once
 
     # …with the live rail (its fragment) on the page as well.

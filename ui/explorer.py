@@ -47,7 +47,7 @@ from ui import catalogue_view as cv
 from ui import components as C
 from ui import flow
 from content import explorer_dialogues, format_directory as fmtdir
-from ui import crafts, radar
+from ui import crafts, design, radar
 from ui import home as home_ui
 from ui import widget_state
 from ui.theme import sheet
@@ -71,7 +71,7 @@ DEFAULTS = {
     "sx_type": TYPE_CHOICES[0],
     "sx_lang": [],
     "sx_fmt": [],
-    "sx_view": "time",
+    "sx_view": "group",
     "sx_limit": PAGE_SIZE,
 }
 #: Filters that only mean something across many theatres (By movie).
@@ -335,8 +335,8 @@ def _active_formats(available: list[str]) -> None:
 def _filters(mode: str, shows: list[Q.ExplorerShow], languages: list[str], *, date_code: str = "",
              venue_code: str = "") -> dict[str, list[str]]:
     opts = Q.options(shows, date_code=date_code, venue_code=venue_code)
-    with st.container(key="sxfilters"):
-        C.html(f'<div class="tr-sx-refine">{C.icon("filter", 13)}<span>Refine</span></div>')
+    used = any(st.session_state.get(k) for k in ("sx_area", "sx_ops", "sx_lang", "sx_fmt")) or st.session_state.get("sx_type") not in (None, TYPE_CHOICES[0])
+    with st.expander("Filters", icon=":material/tune:", expanded=used), st.container(key="sxfilters"):
         if mode == "movie":
             cols = st.columns([1.15, 1.15, 1, 1, 1.15], gap="small")
             _multiselect(cols[0], "Area", "sx_area", opts["localities"], "All Hyderabad")
@@ -698,7 +698,32 @@ def _way(s: Q.ExplorerShow) -> str:
     return s.dimension or (s.formats[0] if s.formats else "")
 
 
-def group_markup(groups: list[Q.Group], mode: str) -> str:
+def _times(shows: list[Q.ExplorerShow], *, room_said: bool) -> str:
+    return "".join(
+        (f'<a class="tr-sx-time{" sold" if s.sold_out else ""}" href="{C.e(s.booking_url)}" target="_blank" '
+         f'rel="noopener noreferrer" title="{C.e(s.price.label)}">' if s.booking_url else
+         f'<span class="tr-sx-time{" sold" if s.sold_out else ""}" title="{C.e(s.price.label)}">')
+        + f'<b>{C.e(" ".join(s.display_time).strip())}</b>'
+        + (f'<span>{C.e(way)}</span>' if (way := (s.room.shown or s.dimension) if room_said and s.room is not None else _way(s)) else "")
+        + ("</a>" if s.booking_url else "</span>")
+        for s in shows)
+
+
+def _by_room(shows: tuple[Q.ExplorerShow, ...]) -> str:
+    """The times of one cinema, a line for each auditorium where it is known
+    which show is where: the room and what is installed in it on the left, and
+    under each time only how that show is presented."""
+    if any(s.room is None or s.screens or not s.room.label for s in shows):
+        return f'<div class="times">{_times(list(shows), room_said=False)}</div>'
+    rooms: dict[str, list[Q.ExplorerShow]] = {}
+    for s in shows:
+        rooms.setdefault(s.room.label, []).append(s)
+    return "".join(f'<div class="rm"><div class="rn">{room_badges(items[0])}</div><div class="times">{_times(items, room_said=True)}</div></div>'
+                   for items in rooms.values())
+
+
+def group_markup(groups: list[Q.Group], mode: str, updated: str = "") -> str:
+    """One card for each cinema (or film). ``updated``: when what it shows was read."""
     parts = ['<div class="tr-sx-groups">']
     for g in groups:
         n = len(g.shows)
@@ -710,20 +735,11 @@ def group_markup(groups: list[Q.Group], mode: str) -> str:
         thumb = C.thumb(g.poster_url, small=True) if mode == "theatre" else ""
         rng, _priced, _total = Q.price_summary(g.shows)
         price = (f'<span class="pr">{C.e(rng.label)}</span>' if rng.known else "")
-        times = "".join(
-            (f'<a class="tr-sx-time{" sold" if s.sold_out else ""}" href="{C.e(s.booking_url)}" target="_blank" '
-             f'rel="noopener noreferrer" title="{C.e(s.price.label)}">' if s.booking_url else
-             f'<span class="tr-sx-time{" sold" if s.sold_out else ""}" title="{C.e(s.price.label)}">')
-            + f'<b>{C.e(" ".join(s.display_time).strip())}</b>'
-            + (f'<span>{C.e(_way(s))}</span>' if _way(s) else "")
-            + ("</a>" if s.booking_url else "</span>")
-            for s in g.shows
-        )
         parts.append(
             f'<div class="tr-sx-group"><div class="h">{thumb}<div class="b"><div class="n">{C.e(g.title)}</div>'
             f'<div class="s">{C.e(meta)}{" · " if meta else ""}{n} show{"s" if n != 1 else ""}</div></div>'
             f'{price}</div>'
-            f'<div class="times">{times}</div></div>'
+            f'{_by_room(g.shows)}{f"""<div class="up">{C.e(updated)}</div>""" if updated else ""}</div>'
         )
     parts.append("</div>")
     return "".join(parts)
@@ -945,122 +961,59 @@ AMBIENCE_CSS = "<style>" + radar.CSS + crafts.CSS + """
 [class*="st-key-trsx_root"] > [data-testid="stElementContainer"]:has(> .stMarkdown .tr-sx-ambience) {
   position:absolute; inset:0; width:100%; height:100%; margin:0; z-index:0; pointer-events:none; }
 .tr-sx-ambience { position:absolute; left:-60px; right:-60px; top:-140px; bottom:-120px; pointer-events:none; overflow:hidden; }
-.tr-sx-ambience::before { content:""; position:absolute; right:-12%; top:-6%; width:80%; height:62%; opacity:.85;
-  background: conic-gradient(from 200deg at 92% 4%, transparent 0deg, rgba(255,107,133,.10) 14deg, rgba(255,51,85,.04) 30deg,
-  rgba(255,51,85,.01) 44deg, transparent 56deg);
-  /* Home softens this layer's box edges with a blur; a mask does it without one */
-  -webkit-mask-image: radial-gradient(ellipse 70% 80% at 92% 4%, #000 40%, transparent 100%);
-  mask-image: radial-gradient(ellipse 70% 80% at 92% 4%, #000 40%, transparent 100%); }
 .tr-sx-ambience::after { content:""; position:absolute; left:-8%; top:46%; width:52%; height:40%;
   background: radial-gradient(closest-side, rgba(255,51,85,.11), rgba(255,51,85,.03) 55%, transparent 75%);
   animation: tr-sx-breathe 9s ease-in-out infinite; }
-.tr-sx-ambience .tr-radar.sxbg { position:absolute; right:-18%; top:640px; opacity:.2; }
+.tr-sx-ambience .tr-radar.sxbg { position:absolute; right:-24%; top:560px; opacity:.07; }
 .tr-sx-ambience .tr-radar.sxbg .r1, .tr-sx-ambience .tr-radar.sxbg .core { opacity:.5; }
 [class*="st-key-trsx_hero"] { position:relative; }
-[class*="st-key-trsx_hero"] > [data-testid="stElementContainer"]:has(> .stMarkdown .tr-sx-hero-radar) {
-  position:absolute; inset:0 auto auto 0; width:100%; height:0; margin:0; z-index:2; }
-.tr-sx-hero-radar { position:absolute; left:0; right:0; top:0; height:200px; border-radius:22px; overflow:hidden; pointer-events:none; }
-.tr-sx-hero-radar .scan { position:absolute; right:-520px; top:-540px; width:1200px; height:1200px; border-radius:50%; opacity:.6;
-  background: conic-gradient(from 0deg, transparent 0deg 292deg, rgba(255,51,85,.022) 334deg, rgba(255,51,85,.06) 359deg, transparent 360deg);
-  animation: tr-radar-sweep 11s linear infinite; }
-.tr-sx-hero-radar .tr-radar.sxhero { position:absolute; right:46px; top:22px; filter: drop-shadow(0 0 14px rgba(255,51,85,.32)); }
-.tr-radar.sxhero .ring { stroke-width:1.6; } .tr-radar.sxhero .r4 { opacity:.34; } .tr-radar.sxhero .r3 { opacity:.42; }
-[class*="st-key-trsx_hero"] .tr-hero-inner { min-height:150px; }
-[class*="st-key-trsx_hero"] .tr-hero-inner > div:first-child { align-self:flex-start; }
-.tr-sx-empty.warn { border-color:rgba(232,178,92,.34); }
-.tr-sx-empty.warn .ring { color:var(--tr-warning); border-color:rgba(232,178,92,.4); }
-.tr-sx-empty.bad { border-color:rgba(255,92,92,.34); }
-.tr-sx-empty.bad .ring { color:var(--tr-danger); border-color:rgba(255,92,92,.4); }
-/* Home's craft marks, at Home's positions: the band above the hero, a ledge
-   below the results. Each explains one cinema format (``content.format_directory``)
-   in Home's own card, on hover, keyboard focus or a tap. */
-.tr-sx-crafts { position:relative; pointer-events:none; }
-.tr-sx-crafts .tr-craft { opacity:.42; pointer-events:auto; cursor:default; outline:none;
-  transition: opacity .18s var(--tr-ease), color .18s var(--tr-ease), transform .18s var(--tr-ease); }
-.tr-sx-crafts .tr-craft::before, .tr-sx-crafts .tr-craft::after { display:none; }
-.tr-sx-crafts .tr-craft .tr-ic, .tr-sx-fxstrip .tr-craft .tr-ic { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
-.tr-sx-crafts.band { position:absolute; left:0; right:250px; top:-108px; height:96px; }
-.tr-sx-crafts.foot { height:150px; margin-top:18px; }
-.tr-sx-crafts .tr-craft:hover, .tr-sx-crafts .tr-craft:focus, .tr-sx-crafts .tr-craft:focus-visible,
+.tr-sx-fxstrip .tr-craft .tr-ic { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
 .tr-sx-fxstrip .tr-craft:hover, .tr-sx-fxstrip .tr-craft:focus, .tr-sx-fxstrip .tr-craft:focus-visible { opacity:1; color:#FF8CA0; z-index:6; }
-.tr-sx-crafts .tr-craft:focus-visible, .tr-sx-fxstrip .tr-craft:focus-visible { box-shadow:0 0 0 2px rgba(255,51,85,.6); }
-.tr-sx-crafts .tr-sub, .tr-sx-fxstrip .tr-sub { position:absolute; bottom:calc(100% + 12px); left:50%; transform:translate(-50%, 4px); z-index:6;
+.tr-sx-fxstrip .tr-craft:focus-visible { box-shadow:0 0 0 2px rgba(255,51,85,.6); }
+.tr-sx-fxstrip .tr-sub { position:absolute; bottom:calc(100% + 12px); left:50%; transform:translate(-50%, 4px); z-index:6;
   display:flex; flex-direction:column; gap:4px; padding:10px 14px 9px; border-radius:11px; white-space:normal; width:max-content;
   max-width:min(320px, calc(100vw - 32px)); text-align:left; pointer-events:none; opacity:0; visibility:hidden;
   background: linear-gradient(168deg, #17131A, #0F0D12); border:1px solid rgba(255,255,255,.12);
   box-shadow: 0 18px 40px -16px rgba(0,0,0,1), 0 0 0 1px rgba(255,51,85,.10);
   transition: opacity .18s var(--tr-ease), transform .18s var(--tr-ease), visibility .18s; }
-.tr-sx-crafts .tr-craft:hover .tr-sub, .tr-sx-crafts .tr-craft:focus .tr-sub, .tr-sx-crafts .tr-craft:focus-visible .tr-sub {
-  opacity:1; visibility:visible; transform:translate(-50%, 0); }
-.tr-sx-crafts .tr-craft.tip-r .tr-sub { left:-4px; transform:translate(0, 4px); }
-.tr-sx-crafts .tr-craft.tip-l .tr-sub { left:auto; right:-4px; transform:translate(0, 4px); }
-.tr-sx-crafts .tr-craft.tip-r:hover .tr-sub, .tr-sx-crafts .tr-craft.tip-r:focus .tr-sub,
-.tr-sx-crafts .tr-craft.tip-l:hover .tr-sub, .tr-sx-crafts .tr-craft.tip-l:focus .tr-sub { transform:translate(0, 0); }
-.tr-sx-crafts .tr-craft.tip-b .tr-sub { bottom:auto; top:calc(100% + 12px); }
-.tr-sx-crafts .tr-sub .t, .tr-sx-fxstrip .tr-sub .t { font-size:13.5px; font-weight:700; line-height:1.3; color:#F2F2F4; }
-.tr-sx-crafts .tr-sub .g, .tr-sx-fxstrip .tr-sub .g { font-family:var(--tr-mono); font-size:9.5px; letter-spacing:.18em; text-transform:uppercase; color:#FF8CA0; }
-.tr-sx-crafts .tr-sub .d, .tr-sx-fxstrip .tr-sub .d { font-size:12.5px; line-height:1.45; color:#C8C8D0; }
-.tr-sx-crafts .tr-sub .h, .tr-sx-fxstrip .tr-sub .h { font-size:11px; line-height:1.4; color:var(--tr-text-3); border-top:1px solid rgba(255,255,255,.08); padding-top:5px; }
+.tr-sx-fxstrip .tr-sub .t { font-size:13.5px; font-weight:700; line-height:1.3; color:#F2F2F4; }
+.tr-sx-fxstrip .tr-sub .g { font-family:var(--tr-mono); font-size:9.5px; letter-spacing:.18em; text-transform:uppercase; color:#FF8CA0; }
+.tr-sx-fxstrip .tr-sub .d { font-size:12.5px; line-height:1.45; color:#C8C8D0; }
+.tr-sx-fxstrip .tr-sub .h { font-size:11px; line-height:1.4; color:var(--tr-text-3); border-top:1px solid rgba(255,255,255,.08); padding-top:5px; }
 @keyframes tr-sx-nod { 0% { transform:scale(1); } 45% { transform:scale(1.16) rotate(-6deg); } 100% { transform:scale(1); } }
-.tr-sx-crafts .tr-craft:hover .tr-ic, .tr-sx-crafts .tr-craft:focus .tr-ic,
 .tr-sx-fxstrip .tr-craft:hover .tr-ic, .tr-sx-fxstrip .tr-craft:focus .tr-ic { animation: tr-sx-nod .5s var(--tr-ease) 1; }
-/* the phone's strip of the same 24 marks: the strip scrolls, so each card is
-   anchored to the box around it, full width under the strip, never clipped */
-.tr-sx-fxstrip { display:none; }
-/* the tribute line: one fixed slot under the hero's copy, one line at a time */
-.tr-sx-lines { position:relative; height:50px; margin-top:12px; overflow:hidden; pointer-events:none; }
+/* the strip scrolls, so each card is anchored to the box around it, above the
+   strip and never clipped: the version line under it would paint over one below */
+.tr-sx-fxstrip { position:relative; margin-top:30px; border-top:1px solid rgba(255,255,255,.06); }
+[class*="st-key-trsx_root"] > [data-testid="stElementContainer"]:has(.tr-sx-fxstrip) { z-index:3; }
+.tr-sx-fxstrip .row { display:flex; justify-content:space-between; gap:8px; padding:16px 4px 8px; overflow-x:auto; scrollbar-width:none; }
+.tr-sx-fxstrip .row::-webkit-scrollbar { display:none; }
+.tr-sx-fxstrip .tr-craft { position:static; flex-shrink:0; margin:0; width:34px; height:34px; opacity:.5; outline:none; }
+.tr-sx-fxstrip .tr-craft::before, .tr-sx-fxstrip .tr-craft::after { display:none; }
+.tr-sx-fxstrip .tr-craft .tr-sub { left:50%; right:auto; top:auto; bottom:calc(100% + 6px); transform:translateX(-50%) !important; z-index:10; }
+.tr-sx-fxstrip .tr-craft:hover .tr-sub, .tr-sx-fxstrip .tr-craft:focus .tr-sub, .tr-sx-fxstrip .tr-craft:focus-visible .tr-sub { opacity:1; visibility:visible; }
+/* the tribute line: one fixed slot under the page's head, one line at a time */
+.tr-sx-lines { position:relative; height:38px; margin:0 0 4px; overflow:hidden; pointer-events:none; }
 .tr-sx-lines .ln { position:absolute; left:0; right:0; top:0; display:flex; flex-direction:column; gap:3px; opacity:0;
   animation: tr-sx-line """ + str(len(LINES) * LINE_SECONDS) + """s linear infinite; }
 .tr-sx-lines .q { font-size:12.5px; line-height:17px; font-style:italic; font-weight:500; color:var(--tr-text-3); }
-.tr-sx-lines .by { font-size:9.5px; line-height:13px; letter-spacing:.18em; text-transform:uppercase; color:var(--tr-accent-soft); opacity:.8; }
+.tr-sx-lines .by { font-size:12px; line-height:16px; font-weight:600; color:var(--tr-accent-soft); }
 """ + _line_keyframes() + """
-@media (max-width: 1200px) { .tr-sx-hero-radar .tr-radar.sxhero { width:88px !important; right:34px; } }
 @media (max-width: 768px) {
-  .tr-sx-hero-radar, .tr-sx-crafts { display:none; }
-  .tr-sx-lines { height:90px; margin-top:12px; }
-  .tr-sx-fxstrip { display:block; position:relative; margin-top:18px; }
-  /* the strip's block sits above the results' blocks, so an open card is never under them */
-  [class*="st-key-trsx_root"] > [data-testid="stElementContainer"]:has(.tr-sx-fxstrip) { z-index:3; }
-  .tr-sx-fxstrip .row { display:flex; gap:8px; padding:6px 4px 10px; overflow-x:auto; scrollbar-width:none;
-    border-bottom:1px solid rgba(255,255,255,.06); }
-  .tr-sx-fxstrip .row::-webkit-scrollbar { display:none; }
-  .tr-sx-fxstrip .tr-craft { position:static; flex-shrink:0; margin:0; width:34px; height:34px; opacity:.55; outline:none; }
-  .tr-sx-fxstrip .tr-craft::before, .tr-sx-fxstrip .tr-craft::after { display:none; }
-  /* upward: the version line that follows the page would paint over a card opening below */
-  .tr-sx-fxstrip .tr-craft .tr-sub { left:0; right:0; top:auto; bottom:calc(100% + 6px); width:auto; max-width:none; transform:none !important; z-index:10; }
-  .tr-sx-fxstrip .tr-craft:hover .tr-sub, .tr-sx-fxstrip .tr-craft:focus .tr-sub, .tr-sx-fxstrip .tr-craft:focus-visible .tr-sub { opacity:1; visibility:visible; }
-  [class*="st-key-trsx_hero"] .tr-hero-inner { min-height:0; }
-  .tr-sx-ambience .tr-radar.sxbg { right:-60%; top:1100px; opacity:.14; }
+  .tr-sx-lines { height:56px; }
+  .tr-sx-fxstrip .tr-craft .tr-sub { left:0; right:0; width:auto; max-width:none; transform:none !important; }
+  .tr-sx-ambience .tr-radar.sxbg { right:-60%; top:1100px; opacity:.06; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .tr-sx-ambience::after, .tr-sx-hero-radar .scan, .tr-sx-lines .ln { animation:none !important; }
+  .tr-sx-ambience::after, .tr-sx-lines .ln { animation:none !important; }
   .tr-sx-lines .ln:first-child { opacity:1; }
-  .tr-sx-crafts .tr-craft .tr-ic, .tr-sx-fxstrip .tr-craft .tr-ic { animation:none !important; }
-  .tr-sx-crafts .tr-craft, .tr-sx-crafts .tr-sub, .tr-sx-fxstrip .tr-sub { transition:none; }
+  .tr-sx-fxstrip .tr-craft .tr-ic { animation:none !important; }
+  .tr-sx-fxstrip .tr-sub { transition:none; }
 }
 </style>"""
 
 
-#: Home's twenty-four crafts, as Home places them: eight in the band above the
-#: hero (Home's ``band`` coordinates), sixteen in a two-row ledge under the
-#: results (Home's ``rail`` and ``foot`` coordinates, one row each).
-CRAFT_ROWS = {
-    "band": [(k, x, y) for k, (z, x, y) in home_ui.HOME_LAYOUT.items() if z == "band"],
-    "foot": ([(k, x, y * 0.5) for k, (z, x, y) in home_ui.HOME_LAYOUT.items() if z == "rail"]
-             + [(k, x, 50 + y * 0.5) for k, (z, x, y) in home_ui.HOME_LAYOUT.items() if z == "foot"]),
-}
-
-
-def _side(x: float, zone: str) -> str:
-    """Which way a card opens so it stays inside the window: a mark in the
-    outer third anchors its card to its own edge (a format card is wider
-    than Home's dialogue card), and the band, above the hero at the very top
-    of the page, always opens downward."""
-    side = "tip-l" if x > 66 else "tip-r" if x < 34 else ""
-    return f"{side} tip-b".strip() if zone == "band" else side
-
-
-def _format_mark(key: str, x: float | None = None, y: float | None = None, zone: str = "") -> str:
+def _format_mark(key: str) -> str:
     """One craft mark carrying its format's card: name, category and group,
     what it is, and whether TicketRadar's Hyderabad data names it. The card
     is a real child element (hover, focus and a tap reveal it, in CSS); its
@@ -1068,30 +1021,17 @@ def _format_mark(key: str, x: float | None = None, y: float | None = None, zone:
     f = fmtdir.BY_CRAFT[key]
     where = fmtdir.availability(f)
     label = f"{f.name} — {f.category}, {f.group}. {f.description} {where}."
-    positioned = x is not None
-    side = _side(x, zone) if positioned else ""
-    cls = f"tr-craft {side}".strip()
-    style = f' style="left:{x}%;top:{y:.0f}%"' if positioned else ""
-    return (f'<span class="{cls}"{style} tabindex="0" role="img" aria-label="{C.e(label)}">'
+    return (f'<span class="tr-craft" tabindex="0" role="img" aria-label="{C.e(label)}">'
             f'{home_ui._icon(crafts.BY_KEY[key])}'
             f'<span class="tr-sub" aria-hidden="true"><span class="t">{C.e(f.name)}</span>'
             f'<span class="g">{C.e(f.category)} · {C.e(f.group)}</span>'
             f'<span class="d">{C.e(f.description)}</span><span class="h">{C.e(where)}</span></span></span>')
 
 
-def craft_zone(zone: str) -> str:
-    """Home's craft marks at their places (``ui.crafts`` paths, ``ui.home``'s
-    markup for the icon), each explaining one cinema format."""
-    marks = "".join(_format_mark(k, x, y, zone) for k, x, y in CRAFT_ROWS[zone])
-    return (f'<div class="tr-sx-crafts {zone}" role="group" aria-label="Cinema formats, explained">'
-            f'{marks}</div>')
-
-
 def format_strip() -> str:
-    """The phone's strip of the same 24 marks, in the same order."""
-    keys = [k for zone in ("band", "foot") for k, _x, _y in CRAFT_ROWS[zone]]
+    """The twenty-four cinema formats, explained, in one row under the results."""
     return ('<div class="tr-sx-fxstrip" role="group" aria-label="Cinema formats, explained"><div class="row">'
-            + "".join(_format_mark(k) for k in keys) + '</div></div>')
+            + "".join(_format_mark(k) for k in home_ui.STRIP) + '</div></div>')
 
 
 def lines_markup() -> str:
@@ -1099,7 +1039,7 @@ def lines_markup() -> str:
     its own CSS delay — no script, no rerun, no layout shift."""
     spans = "".join(
         f'<span class="ln" style="animation-delay:{i * LINE_SECONDS}s"><span class="q">“{C.e(d.line)}”</span>'
-        f'<span class="by tr-mono">{C.e(d.credit)}</span></span>'
+        f'<span class="by">{C.e(d.credit)}</span></span>'
         for i, d in enumerate(LINES))
     return f'<div class="tr-sx-lines" aria-hidden="true">{spans}</div>'
 
@@ -1110,27 +1050,14 @@ def ambience() -> None:
            + radar.svg(size="min(78vw, 980px)", state="idle", cls="sxbg", label="") + "</div>")
 
 
-def hero() -> None:
-    with st.container(key="trsx_hero"):
-        C.html('<div class="tr-sx-hero-radar" aria-hidden="true"><div class="scan"></div>'
-               + radar.svg(size=104, state="idle", cls="sxhero", label="") + "</div>" + craft_zone("band"))
-        # ``C.hero``'s own markup, with the tribute line in the copy's empty space
-        C.html('<div class="tr-hero"><div class="tr-hero-inner"><div>'
-               '<h1>Showtime Explorer</h1>'
-               '<div class="tr-hero-lede">Find your movie. Find your theatre. Find your time.</div>'
-               '<div class="tr-hero-sub">Showtimes across Hyderabad, read from BookMyShow.</div>'
-               + lines_markup() + '</div>'
-               '<div class="tr-hero-mark"><span>Some stories</span><span>are worth</span><b>the wait</b></div>'
-               '</div></div>')
-
-
 def page() -> None:
     _boot()
     with st.container(key="trsx_root"):
         ambience()
-        hero()
+        design.page_head("Showtime Explorer", "What is on at the cinemas in Hyderabad: by movie or by theatre, for the day and time that suit you.")
+        C.html(lines_markup())
         _page_body()
-        C.html(craft_zone("foot") + format_strip())
+        C.html(format_strip())
 
 
 @st.cache_resource(show_spinner=False, max_entries=4)
@@ -1158,7 +1085,7 @@ def _current(mode: str, target, wanted: list, film: catalog.FilmAt | None, shows
     _film_tile(None if at_one else target, film, target.title if at_one else "")
     if at_one and target.code not in supported:
         _empty(f"{target.title} isn't read now", "Current showtimes come from " + ", ".join(supported.values()) + ". For this theatre there is only "
-               "the older list below. An administrator can add a theatre in Settings.", kind="warn")
+               "the older list below. The administrator can add a theatre.", kind="warn")
         return
     codes = [target.code] if at_one else list(supported)
     out = Q.apply(shows, _chosen(mode, window, date_code, fmt_available, target.code if at_one else "", film))
@@ -1196,7 +1123,8 @@ def _current(mode: str, target, wanted: list, film: catalog.FilmAt | None, shows
         return
     limit = st.session_state.get("sx_limit", PAGE_SIZE)
     if st.session_state.get("sx_view") == "group":
-        C.html(group_markup(Q.group_by_theatre(out.shows) if not at_one else Q.group_by_language(out.shows) if film is not None else Q.group_by_movie(out.shows), mode))
+        C.html(group_markup(Q.group_by_theatre(out.shows) if not at_one else Q.group_by_language(out.shows) if film is not None else Q.group_by_movie(out.shows), mode,
+                            f"Updated {_read_when(read[0], now_ist())}" if read else ""))
     else:
         C.html(time_rows_markup(out.shows[:limit], mode))
         if len(out.shows) > limit:

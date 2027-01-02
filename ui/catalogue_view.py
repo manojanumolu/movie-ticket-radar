@@ -635,7 +635,7 @@ def engine_unread(codes: list[str], dates: list[str]) -> bool:
 
 
 #: The picker's sections, in order, and how each is called.
-SHELF_NAMES = {"now": "Now showing", "new": "New", "soon": "Upcoming", "saved": "Saved"}
+SHELF_NAMES = {"now": "Now showing", "new": "Recently added", "soon": "Upcoming", "saved": "Saved"}
 
 
 def on_shelf(slug: str, shelf: str) -> list[MovieCard]:

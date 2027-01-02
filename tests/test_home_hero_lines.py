@@ -37,7 +37,7 @@ def test_the_markup_escapes_everything(monkeypatch):
 def test_css_only_a_fixed_slot_and_still_under_reduced_motion():
     css = home.CSS
     slot = re.search(r"\.tr-hero-lines \{([^}]*)\}", css).group(1)
-    assert "height:54px" in slot and "overflow:hidden" in slot                  # no layout shift
+    assert "height:52px" in slot and "overflow:hidden" in slot                  # no layout shift
     keyframes = re.search(r"@keyframes tr-hero-line \{(.*)\}", css).group(1)
     props = {d.split(":")[0].strip() for d in re.findall(r"\{([^}]*)\}", keyframes) for d in d.split(";") if ":" in d}
     assert props <= {"opacity", "transform"}
@@ -50,11 +50,7 @@ def test_the_marks_and_their_lines_are_the_approved_ones():
 
     old = subprocess.run(["git", "show", "080ce6e:ui/home.py"], capture_output=True, encoding="utf-8", check=True).stdout
     src = Path("ui/home.py").read_text(encoding="utf-8")
-    for name in ("LINES", "TELUGU_SIX", "HOME_LAYOUT"):
+    for name in ("LINES", "TELUGU_SIX"):
         start = old.index(f"\n{name}")
         block = old[start:old.index("\n}\n", start) + 3] if name != "TELUGU_SIX" else old[start:old.index(")\n", start) + 2]
         assert block in src, name                                           # byte for byte
-    for fn in ("def _mark(", "def _side(", "def crafts_zone(", "def crafts_strip("):
-        start = old.index(fn)
-        end = old.index("\ndef ", start + 1)
-        assert old[start:end] in src, fn

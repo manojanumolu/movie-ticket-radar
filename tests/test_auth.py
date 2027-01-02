@@ -286,7 +286,7 @@ def on_login_page(app) -> bool:
 
 
 def in_the_app(app) -> bool:
-    return '<div class="tr-hero">' in body(app)
+    return '<div class="tr-hello">' in body(app) or '<div class="tr-page-head">' in body(app)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -502,7 +502,7 @@ def test_a_fresh_browser_lands_on_the_login_page_not_home(monkeypatch):
     app = run(page="Home")
     assert not app.exception, [str(e) for e in app.exception]
     assert on_login_page(app) and not in_the_app(app)
-    assert "Movie Ticket Monitor" not in body(app) and "Where are you watching?" not in body(app)
+    assert "Never miss your favourite show" not in body(app) and "Choose a movie" not in body(app)
     assert not app.sidebar.radio and not any(b.key == "loc_hyderabad" for b in app.button)
     assert "auth_user" not in app.session_state
     # Missing configuration is shown, not treated as permission to pass.
@@ -574,7 +574,7 @@ def test_valid_login_reaches_the_existing_app(visitor, fake):
     assert in_the_app(app) and not on_login_page(app)
     # The existing product, not a second dashboard.
     text = body(app)
-    assert "Movie Ticket Monitor" in text and "Where are you watching?" in text
+    assert "Never miss your favourite show." in text and "Choose a movie" in text
     assert [r.key for r in app.sidebar.radio] == ["page"]
     # Firebase's UID is what the session carries — and it is shown as the account.
     user = app.session_state["auth_user"]
@@ -594,10 +594,10 @@ def test_the_session_survives_reruns(visitor, fake):
     app.text_input(key="auth_password").set_value("Popcorn2026")
     app.button(key="auth_signin").click().run()
     assert in_the_app(app)
-    app.button(key="loc_hyderabad").click().run()      # an ordinary interaction
+    app.button(key="hero_start").click().run()         # an ordinary interaction
     assert in_the_app(app)
     assert app.session_state["auth_user"].uid == "uid-ravi"
-    assert app.session_state["step"] == 2
+    assert app.session_state["step"] == 1
 
 
 def test_signup_creates_an_account_and_signs_in(visitor, fake):
@@ -956,8 +956,8 @@ def test_switching_accounts_starts_the_second_person_from_a_clean_session(visito
     app = sign_in_as(app, "ravi@example.com", "Popcorn2026")
     assert app.session_state["auth_user"].uid == "uid-ravi"
     # Ravi gets some way into the wizard and leaves a flash behind.
-    app.button(key="loc_hyderabad").click().run()
-    assert app.session_state["step"] == 2 and app.session_state["location"] == "hyderabad"
+    app.button(key="hero_start").click().run()
+    assert app.session_state["making"] is True
     app.session_state["flash"] = ("success", "Ravi's own message")
     app.session_state["furthest"] = 4
     app.session_state["_synced_once"] = True
@@ -974,7 +974,7 @@ def test_switching_accounts_starts_the_second_person_from_a_clean_session(visito
     assert in_the_app(app)
     user = app.session_state["auth_user"]
     assert user.uid == "uid-sita" and user.email == "sita@example.com"
-    assert app.session_state["step"] == 1 and app.session_state["location"] == ""
+    assert app.session_state["step"] == 1 and app.session_state["making"] is False
     assert app.session_state["page"] == "Home"
     assert "Ravi's own message" not in body(app)
     assert "Ravi Teja" not in body(app) and "Sita Devi" in body(app)
@@ -984,7 +984,8 @@ def test_signing_in_twice_replaces_the_identity_completely(visitor, fake):
     """No sign-out in between: a second sign-in still starts clean."""
     app = run()
     app = sign_in_as(app, "ravi@example.com", "Popcorn2026")
-    app.button(key="loc_hyderabad").click().run()
+    app.button(key="hero_start").click().run()
+    assert app.session_state["making"] is True
     app.session_state["auth_restore_tried"] = True
     # Force the login page without signing out (the way a forged or stale
     # session would look) and sign in as somebody else.
@@ -993,7 +994,7 @@ def test_signing_in_twice_replaces_the_identity_completely(visitor, fake):
     assert on_login_page(app)
     app = sign_in_as(app, "sita@example.com", "Interval99")
     assert app.session_state["auth_user"].uid == "uid-sita"
-    assert app.session_state["step"] == 1 and app.session_state["location"] == ""
+    assert app.session_state["step"] == 1 and app.session_state["making"] is False
 
 
 def test_a_cookie_survives_the_percent_encoding_round_trip(monkeypatch):
@@ -1178,26 +1179,20 @@ def test_json_store_isolates_monitors_and_history_per_account(visitor, fake, mak
 # ──────────────────────────────────────────────────────────────────────────
 # The sidebar and the pages behind the gate
 # ──────────────────────────────────────────────────────────────────────────
-def test_the_sidebar_is_navigation_only_and_the_account_control_is_top_right():
-    app = run()
-    side = " ".join(m.value for m in app.sidebar.markdown)
-    assert '<div class="tr-logo">' in side and "Ticket<em>Radar</em>" in side
-    [nav] = app.sidebar.radio
-    assert nav.key == "page" and list(nav.options) == ["Home", "Showtime Explorer", "My Monitors", "History", "Settings"]
-    assert nav.value == "Home"
-    assert "tr-quote" in side and "tr-version" in side
-    # Nothing about the account in the sidebar: no chip, no menu, no buttons.
-    assert "tr-acct" not in side and "tester@example.com" not in side and "Test Person" not in side
-    assert not app.sidebar.button
-    # The account control is in the main content: a chip with the initial and
-    # first name, and a menu holding Account settings and Sign out.
-    main = " ".join(m.value for m in app.main.markdown)
-    assert '<div class="tr-acct-chip">' in main
-    assert '<div class="av">T</div>' in main and '<div class="n">Test</div>' in main
-    assert "tester@example.com" in main                         # inside the menu
-    assert {b.key for b in app.main.button} >= {"acct_settings", "auth_signout"}
-    # …and it is drawn before the page, i.e. at the top.
-    assert main.index("tr-acct-chip") < main.index('<div class="tr-hero">')
+def test_the_sidebar_is_the_navigation_with_the_account_at_its_foot(signed_in):
+    from ui import nav
+
+    for admin in (True, False):
+        signed_in.admin = admin
+        app = run()
+        side = " ".join(m.value for m in app.sidebar.markdown)
+        assert '<div class="tr-logo">' in side and "Ticket<em>Radar</em>" in side
+        [pages] = app.sidebar.radio
+        assert pages.key == "page" and list(pages.options) == [*nav.MEMBER_PAGES, *([nav.CONTROL] if admin else [])]
+        assert pages.value == "Home" and "tr-version" in side
+        assert '<div class="av">T</div>' in side and ">Test Person</div>" in side and "tester@example.com" in side
+        assert ("Administrator" in side) is admin
+        assert '<div class="tr-acct-chip">' not in " ".join(m.value for m in app.main.markdown)
 
 
 def test_account_settings_opens_the_existing_settings_page():
@@ -1205,7 +1200,7 @@ def test_account_settings_opens_the_existing_settings_page():
     app.button(key="acct_settings").click().run()
     assert not app.exception
     assert app.session_state["page"] == "Settings"
-    assert "Where alerts go" in body(app)
+    assert "Your profile, your alerts" in body(app)
 
 
 def test_the_entrance_never_touches_the_sidebar():
@@ -1218,10 +1213,10 @@ def test_the_entrance_never_touches_the_sidebar():
 
 
 @pytest.mark.parametrize("page, marker", [
-    ("Home", "Where are you watching?"),
-    ("My Monitors", "Everything you've asked us to watch."),
-    ("History", "What the radar has picked up."),
-    ("Settings", "Where alerts go, and what's wired up."),
+    ("Home", "Never miss your favourite show."),
+    ("My Monitors", "Everything you asked us to watch."),
+    ("History", "What happened with your monitors, newest first."),
+    ("Settings", "Your profile, your alerts and how TicketRadar looks for you."),
 ])
 def test_every_page_is_reachable_once_signed_in(visitor, fake, page, marker):
     app = run()
@@ -1246,9 +1241,10 @@ def test_the_identity_is_never_read_from_a_form_url_or_monitor(visitor, fake, ma
     assert (user.uid, user.email) == ("uid-ravi", "ravi@example.com")
     assert session.current_uid.__module__ == "auth.session"
     # The account menu shows Firebase's account, not any of the addresses above.
-    main = " ".join(m.value for m in app.main.markdown)
-    assert "ravi@example.com" in main and '<div class="n">Ravi</div>' in main
-    assert "forged@example.com" not in main and "someone-else@example.com" not in main
+    side = " ".join(m.value for m in app.sidebar.markdown)
+    assert "ravi@example.com" in side and ">Ravi Teja</div>" in side
+    everywhere = body(app)
+    assert "forged@example.com" not in everywhere and "someone-else@example.com" not in everywhere
 
 
 def test_refresh_tokens_never_reach_the_page(visitor, fake):
@@ -1471,11 +1467,14 @@ def test_firebase_asking_for_a_recent_sign_in_is_shown_not_bypassed(visitor, fak
 
 
 def test_the_account_menu_holds_settings_delete_and_sign_out():
-    """Issue #10: the top-right menu — and nothing account-related in the sidebar."""
+    """The account is at the foot of the sidebar; on a phone, whose sidebar is
+    closed, Settings has the same."""
     app = run()
-    assert {b.key for b in app.main.button} >= {"acct_settings", "acct_delete", "auth_signout"}
+    assert {b.key for b in app.sidebar.button} == {"acct_avatar", "acct_settings", "acct_delete", "auth_signout"}
     side = " ".join(m.value for m in app.sidebar.markdown)
-    assert "tr-acct" not in side and not app.sidebar.button
+    assert "tr-acct-chip" in side and side.index("tr-acct-chip") > side.index("tr-logo")
+    assert not any((b.key or "").startswith(("acct_", "auth_")) for b in app.main.button)
+    assert {"set_avatar", "set_signout", "set_delete"} <= {b.key for b in run(page="Settings").main.button}
 
 
 def test_isolation_holds_in_both_directions_across_a_switch(visitor, fake, make_monitor):

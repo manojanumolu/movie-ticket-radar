@@ -86,17 +86,19 @@ def test_grids_pairs_and_the_step_rail_are_the_only_exceptions():
     assert "--tr-cols: 2" in rule(theme.CSS[theme.CSS.index("@media (max-width: 600px)"):], 'st-key-trgrid_movie')
 
 
-def test_phone_platform_cards_hero_and_step_rail_reflow():
+def test_phone_step_rail_gutter_and_navigation_bar():
+    from ui import design, home
+
     css = mobile_block()
-    assert "grid-template-columns: 1fr 1fr" in rule(css, ".tr-platforms")
-    assert "grid-column: span 2" in rule(css, ".tr-platform.live")
-    assert "white-space: nowrap" in rule(css, ".tr-platform .lockup .name")   # never C-i-n-e-m-a-s
-    assert "clamp(" in rule(css, ".tr-hero h1")
-    assert "display: flex" in rule(css, ".tr-hero-mark")                        # the mark stays, reflowed
-    assert "display: block" in rule(css, ".tr-step-mobile")                     # STEP n OF 5 · NAME
+    assert "display: block" in rule(css, ".tr-step-mobile")                     # Step n of 5 · name
     assert "display: none" in rule(css, ".tr-step-pip .l")
-    gutter = rule(css, ".block-container")
-    assert "1rem" in gutter                                                      # 16px side gutter
+    assert "1rem" in rule(css, ".block-container")                               # 16px side gutter
+    phone = design.CSS[design.CSS.index("@media (max-width:768px)"):]
+    bar = re.search(r'\[class\*="st-key-trbottom"\] \{([^}]*)\}', phone).group(1)
+    assert "position:fixed" in bar and "bottom:0" in bar and "env(safe-area-inset-bottom)" in bar
+    assert '[class*="st-key-trbottom"] { display:none !important; }' in design.CSS[:design.CSS.index("@media (max-width:768px)")]      # a desktop has the sidebar
+    assert "padding-bottom:calc(104px + env(safe-area-inset-bottom))" in phone      # nothing ends under the bar
+    assert ".tr-promise {" in home.CSS[home.CSS.index("@media (max-width: 768px)"):]
 
 
 def test_the_sidebar_can_be_reopened():
@@ -177,15 +179,13 @@ def test_my_monitors_shows_the_language_under_the_title():
     upsert_monitor(_monitor("Telugu"), mirror=False)
     body = _markup(_run("My Monitors"))
     assert '<div class="title">Avengers Endgame: Encore</div>' in body
-    assert re.search(r'<div class="lang">.*?<span>Telugu</span></div>', body, re.S)
-    # …and not smuggled into the "where" line any more
-    assert re.search(r'class="where">BookMyShow · Hyderabad\s*· created', body)
+    assert '<div class="where">Telugu · BookMyShow · Hyderabad</div>' in body
 
 
 def test_the_rail_card_shows_the_language_too():
     upsert_monitor(_monitor("English"), mirror=False)
     body = _markup(_run("Home"))
-    assert re.search(r'<div class="title">Avengers Endgame: Encore</div>\s*<div class="lang">.*?<span>English</span>', body, re.S)
+    assert re.search(r'<div class="title">Avengers Endgame: Encore</div>\s*<div class="where">English · ', body)
 
 
 def test_a_monitor_without_a_language_shows_none_rather_than_a_guess():

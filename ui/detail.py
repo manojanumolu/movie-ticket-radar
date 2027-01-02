@@ -40,7 +40,6 @@ from platforms import is_platform_url, platform_name
 from platforms.bookmyshow import is_bookmyshow_url
 from ui import radar
 from ui import components as C
-from ui import home
 from ui.theme import sheet
 
 OPEN_KEY = "monitor_detail"
@@ -53,6 +52,11 @@ def open_detail(monitor_id: str) -> None:
     fragment) appears on this run."""
     st.session_state[OPEN_KEY] = monitor_id
     st.rerun(scope="app")
+
+
+def show(monitor_id: str) -> None:
+    """The same from a page's own button, whose run is the whole app's."""
+    st.session_state[OPEN_KEY] = monitor_id
 
 
 def close() -> None:
@@ -143,7 +147,7 @@ def _engine_facts(monitor: Monitor, state: MonitorState) -> str:
     left_out = ", ".join(str(x) for x in state.engine.get("unsupported") or [])
     return "".join([
         _fact("Current interval", engine.minutes(p.now), p.tone, icon="radar") if monitor.is_running() else "",
-        _fact("Reason" if p.why else "Note", ". ".join(x for x in (p.why, p.more) if x), p.tone, icon="search") if monitor.is_running() and (p.why or p.more) else "",
+        _fact("Why", C.pace_note(monitor, state), p.tone, icon="search") if monitor.is_running() and C.pace_note(monitor, state) else "",
         _fact("Show times", times or monitor.show_time or "Any", icon="clock"),
         _fact("Reminders", f"Every {watch['repeat_minutes']} min while available", icon="mail") if watch.get("repeat_minutes") else "",
         _fact("Last email", f"{fmt_time(parse_iso(mail.get('at')))} — {said}", "" if mail.get("status") == "accepted" else "amber", icon="mail") if said else "",
@@ -200,7 +204,7 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool,
     # mono. Green only for a live target; amber for sold out; red only for
     # a real failure; everything still being watched is neutral.
     if live:
-        state_line = f'<span class="tr-det-state ok"><span class="tr-dot ok live"></span>{C.e(label)}</span>'
+        state_line = f'<span class="tr-det-state ok"><span class="tr-dot ok live"></span>{C.e(C.said(label))}</span>'
     elif availability is Availability.AVAILABLE and not finished:
         state_line = '<span class="tr-det-state warn"><span class="d"></span>Last seen available · not current</span>'
     elif finished:
@@ -210,9 +214,9 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool,
     elif availability is Availability.UNKNOWN and state.last_check_at is None:
         state_line = '<span class="tr-det-state"><span class="tr-spin grey"></span>Waiting for first check</span>'
     elif cls:
-        state_line = f'<span class="tr-det-state {cls}"><span class="d"></span>{C.e(label)}</span>'
+        state_line = f'<span class="tr-det-state {cls}"><span class="d"></span>{C.e(C.said(label))}</span>'
     else:
-        state_line = f'<span class="tr-det-state"><span class="tr-spin grey"></span>{C.e(label)}</span>'
+        state_line = f'<span class="tr-det-state"><span class="tr-spin grey"></span>{C.e(C.said(label))}</span>'
 
     where = " · ".join(x for x in (target.area, monitor.movie.city) if x)
     # Still being checked (not live, not finished): a small sweep beside the
@@ -230,7 +234,7 @@ def _target_block(monitor: Monitor, state: MonitorState, target, finished: bool,
         found = f"Found {fmt_time(ts.since)}" if ts.since else ""
         mailed, _ = C.email_status(monitor, state, ts)
         book = (f'<a class="tr-book tr-det-book" href="{escape(url, quote=True)}" target="_blank" '
-                f'rel="noopener">BOOK ON {C.e(platform_name(monitor.movie.platform).upper())} ↗</a>' if url else
+                f'rel="noopener">Book on {C.e(platform_name(monitor.movie.platform))} ↗</a>' if url else
                 f'<div class="tr-det-nobook">Booking link not available yet — open '
                 f'{C.e(platform_name(monitor.movie.platform))} to book.</div>')
         foot = f'<div class="tr-det-tgt-foot"><span>{C.e(found)}</span><span>{C.e(mailed)}</span></div>' if found else ""
@@ -305,33 +309,15 @@ def markup(monitor: Monitor, state: MonitorState, *, at=None) -> str:
     tgt_sub = (f"{live_count} live · {len(monitor.targets)} watched" if live_count
                else f"{len(monitor.targets)} theatre{'s' if len(monitor.targets) != 1 else ''} × format")
 
-    # The room's own marks, only from numbers already on the card: what it
-    # is doing, which check it is on, when the next sweep is due.
-    if running:
-        doing = {"available": "TICKETS FOUND", "sold_out": "WATCHING FOR A REOPEN", "waiting": "WAITING FOR FIRST CHECK",
-                 "problem": "NEEDS ATTENTION", "blocked": "CHECKS STOPPED", "held": "CHECKS ON HOLD", "partial": "PARTLY CHECKED", "error": "RETRYING",
-                 "stale": "CHECKS DELAYED", "offline": "ENGINE OFFLINE", "not_found": "SHOW NOT FOUND YET"}.get(phase.key, "SCANNING")
-        marks = [f"LIVE MONITOR · {doing}"]
-        if state.success_count:
-            marks.append(f"CHECK #{state.success_count}")
-        if next_class == "mono":
-            marks.append(f"NEXT SCAN {next_value}")
-    else:
-        marks = [phase.label.upper()]
-    tech = "".join(f"<span>{C.e(m)}</span>" for m in marks)
-
     return f"""{sheet(CSS)}<div class="tr-det{' live' if phase.key == 'available' else ''}" data-phase="{C.e(phase.key)}" data-running="{'1' if running else '0'}">
-      <div class="tr-det-bg" aria-hidden="true"><div class="sweep"></div><div class="line"></div>{home.reel_svg("det")}</div>
-      <div class="tr-det-eyebrow"><span>Monitor control room</span><em>Created {C.e(fmt_datetime(monitor.created_at))}</em></div>
-      <div class="tr-det-tech">{tech}</div>
       <div class="tr-det-head">
         {C.thumb(monitor.movie.poster_url)}
         <div class="who">
           <div class="title">{C.e(monitor.movie.title)}</div>
           {C.language_line(monitor.movie.language)}
-          <div class="where">{C.e(platform_name(monitor.movie.platform))} · {C.e(monitor.movie.city)}</div>
+          <div class="where">{C.e(platform_name(monitor.movie.platform))} · {C.e(monitor.movie.city)} · created {C.e(fmt_datetime(monitor.created_at))}</div>
         </div>
-        <span class="tr-pill {phase.css} lg">{'<span class="tr-dot ok live"></span>' if phase.key == 'available' else ''}{C.e(phase.label)}</span>
+        <span class="tr-pill {phase.css} lg">{'<span class="tr-dot ok live"></span>' if phase.key == 'available' else ''}{C.e(C.said(phase.label))}</span>
       </div>
       <div class="tr-det-grid">
         <section class="tr-det-sec">
@@ -401,34 +387,6 @@ CSS = "<style>" + radar.CSS + """
   background: linear-gradient(90deg, transparent, rgba(255,140,160,.7), transparent); }
 .tr-det { min-width:0; position:relative; isolation:isolate; }
 .tr-det > * { position:relative; z-index:1; }
-/* the backdrop: a faint sweep, a scan line every eight seconds, the reel in the dark — all pointer-transparent */
-.tr-det-bg { position:absolute; inset:0; z-index:0 !important; pointer-events:none; overflow:hidden; border-radius:18px; }
-.tr-det-bg .sweep { position:absolute; right:-260px; top:-260px; width:900px; height:900px; border-radius:50%; opacity:.55;
-  background: conic-gradient(from 0deg, transparent 0deg 300deg, rgba(255,51,85,.02) 340deg, rgba(255,51,85,.06) 359deg, transparent 360deg); animation: tr-radar-sweep 9s linear infinite; }
-.tr-det-bg .line { position:absolute; left:0; right:0; top:0; height:2px; opacity:.75;
-  background: linear-gradient(90deg, transparent 8%, rgba(255,140,160,.35) 50%, transparent 92%); box-shadow: 0 0 18px 4px rgba(255,51,85,.10); animation: tr-det-scan 8s ease-in-out infinite; }
-.tr-det-bg .tr-reel { position:absolute; right:-140px; bottom:-160px; width:520px; color:#FF8CA0; transform-origin:50% 50%; animation: tr-det-reel 110s linear infinite; }
-.tr-det-bg .tr-reel .rim { opacity:.07; } .tr-det-bg .tr-reel .sheen { stroke:#FFC9D4; opacity:.14; } .tr-det-bg .tr-reel .ring { opacity:.06; }
-.tr-det-bg .tr-reel .holes { opacity:.07; } .tr-det-bg .tr-reel .hub { opacity:.08; } .tr-det-bg .tr-reel .pin { opacity:.2; }
-@keyframes tr-det-scan { 0% { transform:translateY(-10px); opacity:0; } 6% { opacity:.75; } 60% { opacity:.75; } 70% { transform:translateY(760px); opacity:0; } 100% { transform:translateY(760px); opacity:0; } }
-@keyframes tr-det-reel { to { transform:rotate(360deg); } }
-@keyframes tr-det-breathe { 0%,100% { box-shadow: 0 0 0 0 rgba(62,213,152,.0), 0 0 0 1px rgba(62,213,152,.25); } 50% { box-shadow: 0 0 0 5px rgba(62,213,152,.10), 0 0 22px 2px rgba(62,213,152,.28); } }
-@keyframes tr-det-wave { from { transform:translateY(-140%); } to { transform:translateY(1400%); } }
-/* the living states: green only while the monitor is running and not in trouble; amber for a sold-out watch; success as it was */
-.tr-det[data-running="1"][data-phase="not_released"] .tr-det-head .tr-pill,
-.tr-det[data-running="1"][data-phase="available"] .tr-det-head .tr-pill { animation: tr-det-breathe 3.2s ease-in-out infinite; }
-.tr-det[data-running="1"][data-phase="not_released"] .tr-det-bg .line,
-.tr-det[data-running="1"][data-phase="available"] .tr-det-bg .line { background: linear-gradient(90deg, transparent 8%, rgba(62,213,152,.45) 50%, transparent 92%); box-shadow: 0 0 18px 4px rgba(62,213,152,.12); }
-.tr-det[data-running="1"][data-phase="available"] .tr-det-bg .sweep { background: conic-gradient(from 0deg, transparent 0deg 300deg, rgba(62,213,152,.02) 340deg, rgba(62,213,152,.06) 359deg, transparent 360deg); }
-.tr-det[data-phase="sold_out"] .tr-det-bg .line { background: linear-gradient(90deg, transparent 8%, rgba(232,178,92,.4) 50%, transparent 92%); box-shadow: 0 0 18px 4px rgba(232,178,92,.10); }
-.tr-det[data-running="0"] .tr-det-bg .line, .tr-det[data-running="0"] .tr-det-bg .sweep { display:none; }
-/* the room's marks */
-.tr-det-tech { display:flex; flex-wrap:wrap; gap:6px 10px; margin:-4px 0 12px; }
-.tr-det-tech span { font-family:var(--tr-mono); font-size:9.5px; letter-spacing:.2em; text-transform:uppercase; color:var(--tr-text-3); padding:4px 9px; border-radius:6px; border:1px solid rgba(255,255,255,.08); background:rgba(255,255,255,.03); }
-.tr-det[data-running="1"][data-phase="not_released"] .tr-det-tech span:first-child,
-.tr-det[data-running="1"][data-phase="available"] .tr-det-tech span:first-child { color:#9FEBC9; border-color:rgba(62,213,152,.3); background:rgba(62,213,152,.07); }
-.tr-det[data-phase="sold_out"] .tr-det-tech span:first-child { color:var(--tr-warning); border-color:rgba(232,178,92,.3); }
-.tr-det[data-phase="problem"] .tr-det-tech span:first-child, .tr-det[data-phase="blocked"] .tr-det-tech span:first-child, .tr-det[data-phase="error"] .tr-det-tech span:first-child { color:var(--tr-danger); border-color:rgba(255,92,92,.3); }
 /* icons that reinforce the words */
 .tr-det-sec .tr-eyebrow .tr-ic, .tr-det-sec-head .tr-eyebrow .tr-ic { color:#FF8CA0; margin-right:-2px; }
 .tr-det-fact .k { display:flex; align-items:center; gap:6px; }
@@ -440,20 +398,7 @@ CSS = "<style>" + radar.CSS + """
 .tr-det-tgt-head .tr-radar.watch .ring { stroke-width:8; } .tr-det-tgt-head .tr-radar.watch .r1 { display:none; }
 .tr-det-tgt-head .tr-radar.watch .edge { stroke-width:12; } .tr-det-tgt-head .tr-radar.watch .edge-glow { stroke-width:28; }
 .tr-det-tgt-head .tr-radar.watch .core { transform:scale(2.2); transform-box:fill-box; transform-origin:center; } .tr-det-tgt-head .tr-radar.watch .core .pulse { display:none; }
-.tr-det[data-running="1"] .tr-det-tgt.ok { position:relative; overflow:hidden; }
-.tr-det[data-running="1"] .tr-det-tgt.ok::before { content:""; position:absolute; left:0; right:0; top:0; height:10%; pointer-events:none; z-index:0;
-  background: linear-gradient(180deg, transparent, rgba(62,213,152,.10) 55%, rgba(62,213,152,.22) 80%, transparent); animation: tr-det-wave 7s linear infinite; }
-.tr-det-tgt.ok > * { position:relative; z-index:1; }
-.tr-det-eyebrow { display:flex; align-items:baseline; justify-content:space-between; gap:12px; flex-wrap:wrap; margin:-2px 0 12px;
-  font-family:var(--tr-mono); font-size:10px; letter-spacing:.3em; text-transform:uppercase; color:#FF8CA0; }
-.tr-det-eyebrow em { font-style:normal; letter-spacing:.1em; text-transform:none; color:var(--tr-text-4); }
-/* the dialog renders outside .stApp, where the theme's bare `span` rule would
-   set the eyebrow's label in Manrope; it is DM Mono like every eyebrow here.
-   The row keeps the 17px the two faces' baselines used to give it, so
-   nothing below moves. */
-.tr-det-eyebrow > span { font-family:var(--tr-mono); }
-.tr-det-eyebrow { min-height:17px; }
-/* header: poster as a small framed still, the film, the phase */
+/* the film, and how it stands */
 .tr-det-head { display:flex; align-items:center; gap:18px; padding:0 0 18px; border-bottom:1px solid rgba(255,255,255,.08); }
 .tr-det-head .tr-thumb { width:66px; height:94px; border-radius:10px; border:1px solid rgba(255,255,255,.14);
   box-shadow: 0 0 0 1px rgba(255,51,85,.10), 0 18px 40px -18px rgba(255,51,85,.5), 0 14px 30px -16px rgba(0,0,0,1); }
@@ -462,27 +407,27 @@ CSS = "<style>" + radar.CSS + """
 .tr-det-head .title { font-size:22px; font-weight:800; letter-spacing:-.025em; line-height:1.15; color:#fff; overflow-wrap:anywhere; }
 .tr-det-head .where { font-size:12.5px; color:var(--tr-text-3); margin-top:6px; }
 .tr-det-head .lang { display:flex; align-items:center; gap:6px; font-size:12.5px; color:var(--tr-text-2); margin-top:6px; }
-.tr-det-head .tr-pill { flex:none; align-self:flex-start; font-family:var(--tr-mono); letter-spacing:.18em; padding:7px 13px; }
+.tr-det-head .tr-pill { flex:none; align-self:flex-start; }
 /* panels: the rail card's surface, one restrained accent bar on each eyebrow */
 .tr-det-grid { display:grid; grid-template-columns:1fr 1.35fr; gap:16px; margin-top:16px; }
 .tr-det-sec { min-width:0; padding:16px 18px 18px; border-radius:18px; border:1px solid var(--tr-border);
   background: linear-gradient(180deg,rgba(255,255,255,.045),rgba(255,255,255,0) 42%), rgba(20,20,27,.72);
   box-shadow: var(--tr-hi), 0 18px 40px -30px rgba(0,0,0,1); }
 .tr-det-sec.wide { margin-top:16px; }
-.tr-det-sec > .tr-eyebrow, .tr-det-sec-head .tr-eyebrow { display:flex; align-items:center; gap:9px; font-size:10px; letter-spacing:.26em; color:var(--tr-text-2); }
+.tr-det-sec > .tr-eyebrow, .tr-det-sec-head .tr-eyebrow { display:flex; align-items:center; gap:9px; font-size:15px; font-weight:800; color:var(--tr-text); }
 .tr-det-sec > .tr-eyebrow::before, .tr-det-sec-head .tr-eyebrow::before { content:""; width:3px; height:11px; border-radius:2px; background:linear-gradient(180deg,#FF6B85,#D4123F); box-shadow:0 0 10px rgba(255,51,85,.6); }
 .tr-det-sec > .tr-eyebrow { margin-bottom:12px; }
 .tr-det-sec-head { display:flex; align-items:baseline; justify-content:space-between; gap:6px 12px; margin-bottom:12px; flex-wrap:wrap; }
 .tr-det-sec-head .tr-eyebrow { margin:0; white-space:nowrap; }
-.tr-det-sec-head em { font-style:normal; font-family:var(--tr-mono); font-size:10.5px; letter-spacing:.08em; color:var(--tr-text-4); white-space:nowrap; }
+.tr-det-sec-head em { font-style:normal; font-size:12.5px; color:var(--tr-text-3); white-space:nowrap; }
 /* facts: a mono label, the value in white */
 .tr-det-facts { display:grid; grid-template-columns:1fr 1fr; gap:14px 18px; }
 .tr-det-fact { min-width:0; padding:9px 0; border-bottom:1px solid rgba(255,255,255,.06); }
 .tr-det-fact:last-child { border-bottom:0; padding-bottom:0; }
 .tr-det-facts .tr-det-fact { border-bottom:0; padding:0; }
-.tr-det-fact .k { font-family:var(--tr-mono); font-size:9.5px; letter-spacing:.16em; text-transform:uppercase; color:var(--tr-text-4); }
+.tr-det-fact .k { font-size:12.5px; font-weight:600; color:var(--tr-text-3); }
 .tr-det-fact .v { font-size:14.5px; font-weight:700; margin-top:5px; line-height:1.3; color:var(--tr-text); overflow-wrap:anywhere; }
-.tr-det-fact .v.mono { font-family:var(--tr-mono); font-weight:500; color:var(--tr-success); }
+.tr-det-fact .v.mono { color:var(--tr-success); font-variant-numeric:tabular-nums; }
 .tr-det-fact .v.amber { color:var(--tr-warning); }
 .tr-det-fact .v.bad { color:var(--tr-danger); }
 .tr-det-fact .v.soft { color:var(--tr-text-2); }
@@ -498,7 +443,7 @@ CSS = "<style>" + radar.CSS + """
 .tr-det-tgt-head .s { font-size:12px; color:var(--tr-text-3); margin-top:3px; overflow-wrap:anywhere; }
 .tr-det-tgt-head .s b { font-weight:700; color:var(--tr-text-2); }
 .tr-det-state { display:inline-flex; align-items:center; gap:8px; flex:none; padding:6px 11px; border-radius:999px;
-  font-family:var(--tr-mono); font-size:10px; letter-spacing:.14em; text-transform:uppercase; white-space:nowrap;
+  font-size:12px; font-weight:700; white-space:nowrap;
   color:var(--tr-text-2); background:rgba(255,255,255,.05); border:1px solid var(--tr-border-strong); }
 .tr-det-state .d { width:6px; height:6px; border-radius:50%; background:var(--tr-text-4); flex:none; }
 .tr-det-state.ok { color:var(--tr-success); background:rgba(62,213,152,.12); border-color:rgba(62,213,152,.34); }
@@ -507,7 +452,7 @@ CSS = "<style>" + radar.CSS + """
 .tr-det-state.bad { color:var(--tr-danger); background:rgba(255,92,92,.10); border-color:rgba(255,92,92,.36); }
 .tr-det-state.bad .d { background:var(--tr-danger); }
 .tr-det-times { margin-top:14px; padding-top:12px; border-top:1px solid rgba(255,255,255,.07); }
-.tr-det-times .tr-eyebrow { margin-bottom:0; font-size:10px; letter-spacing:.22em; }
+.tr-det-times .tr-eyebrow { margin-bottom:0; font-size:13px; }
 .tr-det .tr-chips { margin-top:9px; }
 .tr-det .tr-chips .tr-chip { font-size:13px; padding:8px 13px; border-radius:10px; }
 .tr-det-book { margin-top:14px; padding:16px; font-size:15px; letter-spacing:.06em; border-radius:14px;
@@ -517,7 +462,7 @@ CSS = "<style>" + radar.CSS + """
 .tr-det-ver span { min-width:0; overflow-wrap:anywhere; }
 .tr-det-ver b { flex:none; font-weight:600; color:var(--tr-text-3); } .tr-det-ver b.amber { color:var(--tr-warning); }
 .tr-det-nobook { margin-top:11px; font-size:12.5px; color:var(--tr-text-3); line-height:1.5; }
-.tr-det-tgt-foot { display:flex; gap:18px; flex-wrap:wrap; margin-top:12px; font-family:var(--tr-mono); font-size:10px; letter-spacing:.1em; text-transform:uppercase; color:var(--tr-text-4); }
+.tr-det-tgt-foot { display:flex; gap:18px; flex-wrap:wrap; margin-top:12px; font-size:12.5px; color:var(--tr-text-3); }
 /* the way out: a finished secondary, quiet next to a green BOOK */
 /* the way out: one of the room's own controls — a compact charcoal pill at the right, the X's twin */
 [class*="st-key-close_detail"] { margin-top:16px; padding-top:14px; border-top:1px solid rgba(255,255,255,.08); }
@@ -544,8 +489,6 @@ CSS = "<style>" + radar.CSS + """
   .tr-det-head .tr-pill { order:3; }
   .tr-det-head .title { font-size:19px; }
   .tr-det-head .tr-thumb { width:58px; height:82px; }
-  .tr-det-bg .tr-reel { width:320px; right:-150px; bottom:-120px; }
-  .tr-det-bg .sweep { display:none; }
   .tr-det-grid { grid-template-columns:1fr; gap:12px; }
   .tr-det-facts { grid-template-columns:1fr 1fr; }
   .tr-det-sec { padding:14px; }
@@ -556,8 +499,7 @@ CSS = "<style>" + radar.CSS + """
   [class*="st-key-close_detail"] .stButton button { width:100% !important; min-height:46px; }   /* easy to reach on a phone */
 }
 @media (prefers-reduced-motion: reduce) {
-  .tr-det-bg .sweep, .tr-det-bg .line, .tr-det-bg .tr-reel, .tr-det-head .tr-pill, .tr-det-tgt.ok::before { animation:none !important; }
-  .tr-det-bg .line { display:none; }
+  .tr-det .tr-radar * { animation:none !important; }
 }
 @media (max-width: 480px) {
   .tr-det-facts { grid-template-columns:1fr; gap:10px; }

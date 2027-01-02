@@ -36,7 +36,7 @@ SHOWS = days(("PRHN", NEXT, [PRASADS, HINDI]), ("AMBH", NEXT, [AMB]), ("ALUC", N
 
 def opened(site, docs=SHOWS, mode="movie", pick="Dune Part", **state):
     site.engine(docs)
-    app = run("Showtime Explorer", sx_mode=mode, sx_date=state.pop("sx_date", NEXT), **state)
+    app = run("Showtime Explorer", sx_mode=mode, sx_date=state.pop("sx_date", NEXT), **{"sx_view": "time", **state})
     box = next(b for b in app.selectbox if any(pick in str(o) for o in b.options))
     box.set_value(next(o for o in box.options if pick in str(o))).run()
     assert not app.exception, [str(e) for e in app.exception]
@@ -95,7 +95,9 @@ def test_the_screens_number_and_name_are_shown_together(site):
     _, body = opened(site)
     assert "Screen 6" in body and ">PCX · large format<" in body and ">HDR by Barco<" in body and "Screen 7" in body
     _, body = opened(site, sx_view="group")
-    assert "Screen 6 · PCX · 3D" in body and "Screen 7 · 2D" in body
+    # a card for each cinema, a line for each room: what is installed there, and under each time how it is shown
+    assert ">Screen 6</span>" in body and ">PCX · large format</span>" in body and ">Screen 7</span>" in body
+    assert "<b>11:05 PM</b><span>3D</span>" in body and "<b>2:20 PM</b><span>2D</span>" in body and ">Updated " in body
 
 
 def test_the_old_list_is_history_in_words_and_place(site):

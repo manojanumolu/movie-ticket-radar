@@ -22,11 +22,10 @@ def _stored_monitors():
 
 
 def _rail_titles(app) -> list[str]:
-    """Movie titles in the Home rail's Recent history rows."""
+    """Movie titles of the monitors on Home, as they are drawn."""
     import re
 
-    rows = [m.value for m in app.markdown if 'class="tr-history' in m.value]
-    return [re.search(r'<div class="t">([^<]+)', r).group(1) for r in rows]
+    return [re.search(r'<div class="title">([^<]+)', m.value).group(1) for m in app.markdown if '<div class="tr-monitor' in m.value]
 
 
 def _seed(make_monitor, count: int):
@@ -40,11 +39,11 @@ def _seed(make_monitor, count: int):
     return monitors
 
 
-def test_home_recent_activity_follows_the_monitors_that_exist(make_monitor):
+def test_home_follows_the_monitors_that_exist(make_monitor):
     """Steps 1–7 of the manual scenario, end to end."""
     a, b, c = _seed(make_monitor, 3)
 
-    # 2. Home shows recent activity for the monitors that exist (latest first, three at most).
+    # 2. Home shows the monitors that exist (latest first, three at most).
     app = run("Home")
     assert _rail_titles(app) == ["Film 3", "Film 2", "Film 1"]
 
@@ -52,6 +51,7 @@ def test_home_recent_activity_follows_the_monitors_that_exist(make_monitor):
     app.session_state["page"] = "My Monitors"
     app.run()
     app.button(key=f"m_del_{b.id}").click().run()
+    app.button(key=f"m_delok_{b.id}").click().run()
     assert not app.exception
     assert [m.id for m in _stored_monitors()] == [c.id, a.id]
     assert "Film 2" not in text(app)
@@ -60,7 +60,7 @@ def test_home_recent_activity_follows_the_monitors_that_exist(make_monitor):
     assert _rail_titles(app) == ["Film 3", "Film 1"]
     assert b.id not in " ".join(str(k) for k in app.session_state.keys())
 
-    # 6–7. Delete All: Home has no stale activity at all.
+    # 6–7. Delete All: Home has nothing stale at all.
     app.session_state["page"] = "My Monitors"
     app.run()
     app.button(key="m_delete_all").click().run()
@@ -69,7 +69,7 @@ def test_home_recent_activity_follows_the_monitors_that_exist(make_monitor):
     app.session_state["page"] = "Home"
     app.run()
     assert _rail_titles(app) == []
-    assert "No active monitors" in text(app)
+    assert "Nothing is being watched yet" in text(app)
     for mid in (a.id, b.id, c.id):
         assert mid not in " ".join(str(k) for k in app.session_state.keys())
 
@@ -77,7 +77,7 @@ def test_home_recent_activity_follows_the_monitors_that_exist(make_monitor):
     app.session_state["page"] = "History"
     app.run()
     body = text(app)
-    assert body.count('class="tr-history') == 3
+    assert body.count('<div class="ev ') == 3
     assert "Film 1" in body and "Film 2" in body and "Film 3" in body
 
 
@@ -85,6 +85,7 @@ def test_a_single_delete_forgets_that_cards_session_keys(make_monitor):
     a, b = _seed(make_monitor, 2)
     app = run("My Monitors", **{f"show_problem_{a.id}": True, f"show_problem_{b.id}": True})
     app.button(key=f"m_del_{a.id}").click().run()
+    app.button(key=f"m_delok_{a.id}").click().run()
     assert f"show_problem_{a.id}" not in app.session_state
     assert app.session_state.get(f"show_problem_{b.id}") is True     # the other card is untouched
 
@@ -112,7 +113,7 @@ def test_another_persons_home_and_history_are_untouched_by_a_delete_all(make_mon
     survivors = state_mod._JSON.load_monitors()                 # every account's, unscoped
     assert [m.owner_uid for m in survivors] == ["uid-b"]        # A's gone, B's whole
 
-    # Sign in as B: the monitor, its history line on Home, and History are all still there.
+    # Sign in as B: the monitor on Home, and History are all still there.
     other = session.AuthUser(uid="uid-b", email="b@example.com", display_name="B",
                              id_token="t", refresh_token="r", expires_at=4102444800.0)
 

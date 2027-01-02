@@ -73,10 +73,10 @@ def test_every_page_renders(page):
     assert not app.exception, [str(e) for e in app.exception]
 
 
-def test_coming_soon_platforms_are_not_claimed_as_working():
-    body = text(run())
-    assert body.count("Coming soon") >= 3
-    assert "District" in body and "PVR Cinemas" in body
+def test_platforms_that_are_off_are_not_offered_or_named():
+    for page in ("Home", "Settings"):
+        body = text(run(page))
+        assert "District" not in body and "PVR Cinemas" not in body
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -99,39 +99,36 @@ def test_no_url_input_anywhere_in_the_flow(seeded):
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# Test 1 — location is the first step
+# Test 1 — the only city there is is not asked for
 # ──────────────────────────────────────────────────────────────────────────
-def test_location_is_the_first_step():
-    app = run()
+def test_with_one_city_the_movie_is_the_first_step(seeded):
+    app = run(making=True)
+    assert not app.exception and app.session_state["location"] == "hyderabad" and app.session_state["step"] == 1
     body = text(app)
-    assert "Where are you watching?" in body
-    assert "Hyderabad" in body
-    assert "Telangana" in body
+    assert "Choose a movie" in body and not any((b.key or "").startswith("loc_") for b in app.button)
     # The step strip names the flow in order.
-    for label in ("Location", "Movie", "Theatres", "Formats", "Monitoring"):
-        assert label in body
-    assert any(b.key == "loc_hyderabad" for b in app.button)
+    places = [body.index(f'<span class="l">{label}</span>') for label in ("Movie", "Cinemas", "Dates", "Format &amp; seats", "Review")]
+    assert places == sorted(places)
 
 
-def test_choosing_hyderabad_advances_to_the_movie_step(seeded):
-    app = run()
+def test_with_several_cities_one_is_chosen_above_the_films(seeded, monkeypatch):
+    from config import locations
+    from dataclasses import replace
+
+    two = [loc if loc.enabled else replace(loc, enabled=True) for loc in locations.LOCATIONS[:2]]
+    from ui import flow
+    monkeypatch.setattr(flow, "enabled_locations", lambda: two)
+    app = run(making=True)
+    assert app.session_state["location"] == "" and {f"loc_{loc.slug}" for loc in two} <= {b.key for b in app.button}
     app.button(key="loc_hyderabad").click().run()
-    assert not app.exception
-    assert app.session_state["location"] == "hyderabad"
-    assert app.session_state["step"] == 2
-    assert "Select movie" in text(app)
-
-
-def test_other_cities_are_shown_as_coming_soon():
-    body = text(run())
-    assert "Bengaluru" in body or "Chennai" in body
+    assert not app.exception and app.session_state["location"] == "hyderabad" and app.session_state["step"] == 1
 
 
 # ──────────────────────────────────────────────────────────────────────────
 # Test 2/3 — real catalogue, movie selection
 # ──────────────────────────────────────────────────────────────────────────
 def test_movie_step_lists_the_synced_catalogue(seeded):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     assert not app.exception
     body = text(app)
     assert "Mandaadi" in body
@@ -154,29 +151,29 @@ def test_catalogue_detail_failures_are_visible_to_browsers(make_monitor, monkeyp
 
     monkeypatch.setattr(catalogue, "get_provider", lambda platform: Provider())
     catalogue.sync_region("hyderabad")
-    body = text(run(step=2, location="hyderabad"))
+    body = text(run(step=1, location="hyderabad"))
     assert "Catalogue details incomplete" in body
     assert movie.title in body
 
-    app = run(step=3, location="hyderabad", movie_id=movie.id)
+    app = run(step=2, location="hyderabad", movie_id=movie.id)
     assert not app.exception
     assert "incomplete" in app.warning[0].value
     assert "hasn't published any theatres" not in text(app)
 
 
 def test_movie_search_filters(seeded):
-    app = run(step=2, location="hyderabad", movie_query="hanuman")
+    app = run(step=1, location="hyderabad", movie_query="hanuman")
     body = text(app)
     assert "Hanuman Ansh" in body
     assert "1 movie(s)" in body
 
 
 def test_selecting_a_movie_advances_to_theatres(seeded):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     app.button(key=f"movie_{seeded}").click().run()
     assert not app.exception
     assert app.session_state["movie_id"] == seeded
-    assert app.session_state["step"] == 3
+    assert app.session_state["step"] == 2
 
 
 def test_a_blocked_catalogue_never_reads_as_no_movies(provider_factory, monkeypatch):
@@ -186,7 +183,7 @@ def test_a_blocked_catalogue_never_reads_as_no_movies(provider_factory, monkeypa
     monkeypatch.setattr(catalogue, "get_provider", lambda slug: provider)
     catalogue.sync_region("hyderabad", mirror=False, detail=False)
 
-    body = text(run(step=2, location="hyderabad"))
+    body = text(run(step=1, location="hyderabad"))
     assert "Blocked: BookMyShow refuses our requests" in body
     assert "until the owner allows requests again" in body
     assert "No movies listed right now" not in body
@@ -198,7 +195,7 @@ def test_an_empty_list_of_films_is_said_to_be_a_fault(provider_factory, monkeypa
     monkeypatch.setattr(catalogue, "get_provider", lambda slug: provider_factory([build_quickbook([])]))
     catalogue.sync_region("hyderabad", mirror=False, detail=False)
 
-    body = text(run(step=2, location="hyderabad"))
+    body = text(run(step=1, location="hyderabad"))
     assert "Failed: the last catalogue sync did not work" in body and "came back empty" in body       # a fault, not "nothing on"
     assert "Blocked:" not in body and "Paused:" not in body
 
@@ -207,7 +204,7 @@ def test_an_empty_list_of_films_is_said_to_be_a_fault(provider_factory, monkeypa
 # Test 4/5 — theatres, multiple selection
 # ──────────────────────────────────────────────────────────────────────────
 def test_theatre_step_shows_real_theatres(seeded):
-    app = run(step=3, location="hyderabad", movie_id=seeded)
+    app = run(step=2, location="hyderabad", movie_id=seeded)
     assert not app.exception
     body = text(app)
     assert "Allu Cinemas" in body and "AMB Cinemas" in body
@@ -216,7 +213,7 @@ def test_theatre_step_shows_real_theatres(seeded):
 
 
 def test_multiple_theatres_can_be_selected(seeded):
-    app = run(step=3, location="hyderabad", movie_id=seeded)
+    app = run(step=2, location="hyderabad", movie_id=seeded)
     app.button(key="th_ALLU").click().run()
     app.button(key="th_AMB").click().run()
     assert not app.exception
@@ -225,7 +222,7 @@ def test_multiple_theatres_can_be_selected(seeded):
 
 
 def test_select_all_picks_every_theatre(seeded):
-    app = run(step=3, location="hyderabad", movie_id=seeded)
+    app = run(step=2, location="hyderabad", movie_id=seeded)
     app.button(key="select_all").click().run()
     assert set(app.session_state["theatres"]) == {"ALLU", "AMB"}
 
@@ -238,7 +235,7 @@ def test_a_movie_with_no_theatres_explains_itself(provider_factory, monkeypatch)
     catalogue.sync_region("hyderabad", mirror=False, detail=True)
     movie_id = catalogue.movie_from_entry(catalogue.list_entries("hyderabad")[0]).id
 
-    body = text(run(step=3, location="hyderabad", movie_id=movie_id))
+    body = text(run(step=2, location="hyderabad", movie_id=movie_id))
     assert "hasn't published any theatres" in body
 
 
@@ -284,7 +281,7 @@ def test_monitoring_step_offers_the_three_intervals(seeded, signed_in):
     assert not app.exception
     body = text(app)
     assert "How often should I check?" in body and "Monitor until" in body
-    assert "Notification email" in body
+    assert app.text_input(key="notify_email").label == "Email goes to" and "Your monitor" in body
     # The three interval tiles, each a real control.
     assert {b.key for b in app.button if b.key.startswith("interval_")} == {
         "interval_10", "interval_15", "interval_30"}
@@ -347,7 +344,7 @@ def test_start_is_blocked_without_a_usable_account_email(seeded, signed_in):
 def test_changing_the_movie_clears_theatres_and_formats(seeded):
     entries = catalogue.list_entries("hyderabad")
     other = catalogue.movie_from_entry(entries[1]).id
-    app = run(step=2, location="hyderabad", movie_id=seeded,
+    app = run(step=1, location="hyderabad", movie_id=seeded,
               theatres=["ALLU"], formats={"ALLU": ["Dolby Cinema"]})
     app.button(key=f"movie_{other}").click().run()
     assert app.session_state["theatres"] == []
@@ -366,11 +363,11 @@ def test_active_monitoring_state_is_displayed(make_monitor, at):
     save_state({monitor.id: state}, mirror=False)
 
     body = text(run())
-    assert "Active monitor" in body
-    assert "MONITORING ACTIVE" in body
+    assert "Active monitors" in body
+    assert "Monitoring active" in body
     assert "Avengers: Endgame Encore" in body
-    assert "10 minutes" in body
-    assert "26 Sep 2026, 11:59 PM" in body
+    assert "10 min" in body
+    assert "26 Sep 2026, 11:59 PM" in text(run("My Monitors"))
     assert "Allu Cinemas" in body and "AMB Cinemas" in body
 
 
@@ -383,7 +380,7 @@ def test_stop_button_writes_the_stopped_state(make_monitor):
     stored = get_monitor(monitor.id)
     assert stored.status is MonitorStatus.STOPPED
     assert stored.is_running() is False
-    assert "Monitoring stopped" in text(run("My Monitors"))
+    assert "Monitoring stopped" in text(run("My Monitors", monitors_tab="completed"))
 
 
 def test_a_past_end_time_expires_on_render(make_monitor):
@@ -392,7 +389,7 @@ def test_a_past_end_time_expires_on_render(make_monitor):
     app = run()
     assert not app.exception
     assert get_monitor(monitor.id).status is MonitorStatus.EXPIRED
-    body = text(run("My Monitors"))
+    body = text(run("My Monitors", monitors_tab="completed"))
     assert "Monitoring expired" in body and "Nothing went wrong" in body
 
 
@@ -400,7 +397,7 @@ def test_expired_monitor_can_be_extended(make_monitor):
     monitor = make_monitor(until=now_ist() - timedelta(minutes=5))
     upsert_monitor(monitor, mirror=False)
     run()
-    app = run("My Monitors")
+    app = run("My Monitors", monitors_tab="completed")
     app.button(key=f"m_ext_{monitor.id}").click().run()
     assert get_monitor(monitor.id).status is MonitorStatus.EXPIRED     # choosing is not confirming
     agree(app).button(key=f"m_extok_{monitor.id}").click().run()
@@ -450,13 +447,13 @@ def test_a_live_target_shows_the_booking_link(make_monitor, at):
     app = run()
     assert not app.exception
     body = text(app)
-    assert "TICKETS ARE LIVE" in body
-    assert "BOOK ON BOOKMYSHOW" in body
+    assert "Tickets available" in body
+    assert "Book tickets" in body
     assert live.booking_url in body
     assert "25 September 2026" in body
     assert "07:30 PM" in body and "09:45 PM" in body
     assert "AMB Cinemas" in body           # the other theatre is still watched
-    assert any("doesn't stop the others" in c.value for c in app.caption)
+    assert "Still checking AMB Cinemas" in body
 
 
 def test_settings_page_never_prints_a_credential(monkeypatch):
@@ -488,9 +485,9 @@ def test_step_rail_goes_back_without_losing_selections(seeded):
     keys = {b.key for b in app.button if b.key.startswith("step_")}
     assert keys == {"step_1", "step_2", "step_3"}
 
-    app.button(key="step_2").click().run()
+    app.button(key="step_1").click().run()
     assert not app.exception
-    assert app.session_state["step"] == 2
+    assert app.session_state["step"] == 1
     assert app.session_state["furthest"] == 4          # progress is remembered
     assert app.session_state["movie_id"] == seeded
     assert app.session_state["theatres"] == ["ALLU", "AMB"]
@@ -503,11 +500,11 @@ def test_step_rail_goes_back_without_losing_selections(seeded):
 
 
 def test_back_button_steps_back_one_and_keeps_selections(seeded):
-    app = run(step=3, furthest=3, location="hyderabad", movie_id=seeded, theatres=["ALLU"])
+    app = run(step=2, furthest=2, location="hyderabad", movie_id=seeded, theatres=["ALLU"])
     back = next(b for b in app.button if b.key == "back")
-    assert "Movie" in back.label
+    assert back.label == "Back to movie"
     back.click().run()
-    assert app.session_state["step"] == 2
+    assert app.session_state["step"] == 1
     assert app.session_state["movie_id"] == seeded
     assert app.session_state["theatres"] == ["ALLU"]
     assert not any(b.key == "back" for b in run(step=1).button)
@@ -517,7 +514,7 @@ def test_back_button_steps_back_one_and_keeps_selections(seeded):
 # Movie step: popular shelf + autocomplete
 # ──────────────────────────────────────────────────────────────────────────
 def test_popular_shelf_follows_catalogue_order_not_the_alphabet(seeded):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     shelf = [b.key for b in app.button if b.key.startswith("pop_")]
     # Catalogue order is BookMyShow's own: Mandaadi (Telugu) before Hanuman
     # Ansh — the alphabet would put Hanuman first. One tile per film.
@@ -529,7 +526,7 @@ def test_popular_shelf_follows_catalogue_order_not_the_alphabet(seeded):
 
 
 def test_movie_autocomplete_offers_every_catalogue_title(seeded):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     box = app.selectbox(key="movie_query")
     assert box.options == ["Mandaadi · Telugu · 2 theatres", "Mandaadi · Tamil · 2 theatres",
                            "Hanuman Ansh · Hindi · 2 theatres"]
@@ -538,18 +535,18 @@ def test_movie_autocomplete_offers_every_catalogue_title(seeded):
 
 
 def test_choosing_a_suggestion_selects_the_movie_immediately(seeded):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     app.selectbox(key="movie_query").select("Hanuman Ansh · Hindi · 2 theatres").run()
     assert not app.exception
     assert app.session_state["movie_id"] == "bookmyshow:ET00507738"
-    assert app.session_state["step"] == 3
+    assert app.session_state["step"] == 2
 
 
 def test_free_text_in_the_search_box_filters_the_grid(seeded):
     # Enter on free text (accept_new_options) leaves the typed text in the box.
-    app = run(step=2, location="hyderabad", movie_query="mand")
+    app = run(step=1, location="hyderabad", movie_query="mand")
     assert not app.exception
-    assert app.session_state["step"] == 2
+    assert app.session_state["step"] == 1
     body = text(app)
     assert "2 movie(s) matching" in body and "Hanuman Ansh" not in body
 
@@ -558,7 +555,7 @@ def test_free_text_in_the_search_box_filters_the_grid(seeded):
 # Theatre step: search + featured quick-picks, all from the movie's own list
 # ──────────────────────────────────────────────────────────────────────────
 def test_theatre_search_toggles_a_theatre(seeded):
-    app = run(step=3, location="hyderabad", movie_id=seeded)
+    app = run(step=2, location="hyderabad", movie_id=seeded)
     box = next(s for s in app.selectbox if s.key.startswith("theatre_query_"))
     # Only this movie's theatres, shown by name and area — never a code.
     assert box.options == ["Allu Cinemas · Attapur, Hyderabad · Dolby Cinema",
@@ -573,7 +570,7 @@ def test_theatre_search_toggles_a_theatre(seeded):
 
 
 def test_featured_picks_only_offer_theatres_the_catalogue_knows(seeded):
-    app = run(step=3, location="hyderabad", movie_id=seeded)
+    app = run(step=2, location="hyderabad", movie_id=seeded)
     body = text(app)
     # Allu and AMB screen it — quick-pickable, "Now listed". The other four
     # have never appeared in this catalogue, so there is no venue code to
@@ -599,19 +596,23 @@ def test_stopped_monitor_moves_to_finished_and_delete_removes_it(make_monitor):
     upsert_monitor(stopped, mirror=False)
 
     app = run("My Monitors")
-    body = text(app)
-    assert section(body, "Active") == "1" and section(body, "Finished") == "1"
-    assert "STOPPED" in body and "WAITING" in body      # no check has run yet
+    tabs = lambda: {b.key.removeprefix("monitors_tab_"): b.label for b in app.button if (b.key or "").startswith("monitors_tab_")}      # noqa: E731
+    assert tabs()["active"] == "Active (1)" and tabs()["completed"] == "Completed (1)"
+    assert ">Waiting</span>" in text(app)               # no check has run yet
+    app.button(key="monitors_tab_completed").click().run()
+    assert ">Stopped</span>" in text(app)
 
     app.button(key=f"m_del_{stopped.id}").click().run()
+    assert len(load_monitors()) == 2                     # asked first
+    app.button(key=f"m_delok_{stopped.id}").click().run()
     assert not app.exception
     assert [m.id for m in load_monitors()] == [active.id]
-    body = text(app)
-    assert "Monitor deleted" in body and section(body, "Finished") is None
+    assert "Monitor deleted" in text(app) and tabs()["completed"] == "Completed"
 
+    app.button(key="monitors_tab_active").click().run()
     app.button(key=f"m_stop_{active.id}").click().run()
     assert get_monitor(active.id).status is MonitorStatus.STOPPED
-    assert section(text(app), "Active") == "0" and section(text(app), "Finished") == "1"
+    assert tabs()["active"] == "Active" and tabs()["completed"] == "Completed (1)"
 
 
 def test_delete_all_means_every_monitor_after_confirming(make_monitor):
@@ -649,7 +650,7 @@ def test_no_card_renders_its_own_tags_as_text(make_monitor, at, page):
     state.target("ALLU::Dolby Cinema").availability = Availability.AVAILABLE
     save_state({monitor.id: state}, mirror=False)
 
-    app = run(page, step=3, location="hyderabad")
+    app = run(page, step=2, location="hyderabad")
     assert not app.exception
     for block in app.markdown:
         value = block.value
@@ -687,7 +688,7 @@ def release_watch(provider_factory, monkeypatch):
 
 
 def test_a_theatre_known_from_other_films_is_offered_as_coming_soon(release_watch):
-    app = run(step=3, location="hyderabad", movie_id=release_watch)
+    app = run(step=2, location="hyderabad", movie_id=release_watch)
     body = text(app)
     assert "feat_PRHN" in {b.key for b in app.button}
     assert "Coming soon" in body and "Premium screens: PCX · HDR By Barco" in body
@@ -705,7 +706,7 @@ def test_a_theatre_known_from_other_films_is_offered_as_coming_soon(release_watc
 
 
 def test_theatre_search_offers_the_whole_city_with_coming_soon_marked(release_watch):
-    app = run(step=3, location="hyderabad", movie_id=release_watch)
+    app = run(step=2, location="hyderabad", movie_id=release_watch)
     box = next(s for s in app.selectbox if s.key.startswith("theatre_query_"))
     assert box.options == ["Allu Cinemas · Attapur, Hyderabad · Dolby Cinema",
                            "AMB Cinemas · Gachibowli, Hyderabad · HDR By Barco",
@@ -814,7 +815,7 @@ def test_a_long_theatre_list_waits_behind_view_all(provider_factory, monkeypatch
     catalogue.sync_region("hyderabad", mirror=False, detail=True)
     movie_id = catalogue.movie_from_entry(catalogue.list_entries("hyderabad")[0]).id
 
-    app = run(step=3, location="hyderabad", movie_id=movie_id)
+    app = run(step=2, location="hyderabad", movie_id=movie_id)
     assert not app.exception
     # Featured first; the nine listed theatres are not drawn yet.
     assert not any(b.key.startswith("th_V") for b in app.button)
@@ -836,6 +837,6 @@ def test_a_long_theatre_list_waits_behind_view_all(provider_factory, monkeypatch
 
 def test_a_short_theatre_list_is_shown_outright(seeded):
     """Two theatres are not worth hiding behind a button."""
-    app = run(step=3, location="hyderabad", movie_id=seeded)
+    app = run(step=2, location="hyderabad", movie_id=seeded)
     assert not any(b.key == "view_all_theatres" for b in app.button)
     assert {b.key for b in app.button if b.key.startswith("th_")} == {"th_ALLU", "th_AMB"}

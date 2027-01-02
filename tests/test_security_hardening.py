@@ -669,14 +669,14 @@ def test_nobody_can_ask_for_someone_elses_monitor(github, make_monitor):
     assert github == []
 
 
-def test_the_settings_buttons_are_the_admins_alone(signed_in, github):
+def test_the_engine_control_buttons_are_the_admins_alone(signed_in, github):
     signed_in.admin = False
-    member = run("Settings")
-    keys = {b.key for b in member.button}
-    assert "sync_now" not in keys and "run_now" not in keys
+    for page in ("Settings", "Engine Control"):
+        keys = {b.key for b in run(page).button}
+        assert "sync_now" not in keys and "run_now" not in keys
 
     signed_in.admin = True
-    admin = run("Settings")
+    admin = run("Engine Control")
     assert {"sync_now", "run_now"} <= {b.key for b in admin.button}
     admin.button(key="run_now").click().run()
     assert github and github[-1][0] == "bookmyshow-monitor.yml" and github[-1][1]["monitor_id"] == ""

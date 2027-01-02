@@ -38,8 +38,8 @@ def test_a_stale_available_is_not_live_on_home(make_monitor, at):
     app = run()
     assert not app.exception
     body = text(app)
-    assert "TICKETS ARE LIVE" not in body and "BOOK ON BOOKMYSHOW" not in body
-    assert 'tr-hero-radar" data-state="success"' not in body
+    assert '<div class="tr-live">' not in body and "Book tickets" not in body
+    assert 'class="rd" data-state="success"' not in body
 
 
 def test_a_current_available_is_still_live_on_home(make_monitor, at):
@@ -47,8 +47,8 @@ def test_a_current_available_is_still_live_on_home(make_monitor, at):
     app = run()
     assert not app.exception
     body = text(app)
-    assert "TICKETS ARE LIVE" in body and "BOOK ON BOOKMYSHOW" in body and BOOK in body
-    assert 'tr-hero-radar" data-state="success"' in body
+    assert '<div class="tr-live">' in body and "Book tickets" in body and BOOK in body
+    assert 'class="rd" data-state="success"' in body
 
 
 def test_two_monitors_the_second_supplies_the_banner_then_sells_out(make_monitor, at, monkeypatch):
@@ -79,8 +79,8 @@ def test_two_monitors_the_second_supplies_the_banner_then_sells_out(make_monitor
     assert not app.exception
     assert state_mod.load_monitors()[0].id == rail.id                   # the rail is the first monitor
     body = text(app)
-    assert "TICKETS ARE LIVE" in body and BOOK in body                  # supplied by the second one
-    assert 'tr-hero-radar" data-state="success"' in body
+    assert '<div class="tr-live">' in body and BOOK in body                  # supplied by the second one
+    assert 'class="rd" data-state="success"' in body
     # The page's own load read both; the panel reads again only what comes
     # due (ui.live_poll) — or everything, on "Refresh status".
     app.button(key=f"live_refresh_{rail.id}").click().run()
@@ -96,8 +96,8 @@ def test_two_monitors_the_second_supplies_the_banner_then_sells_out(make_monitor
     app.button(key=f"live_refresh_{rail.id}").click().run()
     assert not app.exception
     body = text(app)
-    assert "TICKETS ARE LIVE" not in body and BOOK not in body
-    assert 'tr-hero-radar" data-state="success"' not in body
+    assert '<div class="tr-live">' not in body and BOOK not in body
+    assert 'class="rd" data-state="success"' not in body
 
 
 def test_one_required_rerun_then_none_on_unchanged_state(make_monitor, at, monkeypatch):
@@ -138,7 +138,7 @@ def test_one_required_rerun_then_none_on_unchanged_state(make_monitor, at, monke
     app.button(key=f"live_refresh_{rail.id}").click().run()
     assert not app.exception
     assert verdicts.count(True) == 1 and verdicts[-1] is False             # one rerun, then it agrees with itself
-    assert "TICKETS ARE LIVE" not in text(app)
+    assert '<div class="tr-live">' not in text(app)
     verdicts.clear()
     app.run()                                                              # nothing changed since
     assert not app.exception and verdicts and not any(verdicts)            # zero unnecessary reruns

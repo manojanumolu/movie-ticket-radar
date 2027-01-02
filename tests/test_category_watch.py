@@ -331,8 +331,8 @@ def test_email_names_the_category_and_reuses_the_stored_link(make_monitor):
 # ──────────────────────────────────────────────────────────────────────────
 # 4 · The page: admin only, owner only, invisible to everyone else
 # ──────────────────────────────────────────────────────────────────────────
-def _wizard(movie_id):
-    return dict(step=5, location="hyderabad", movie_id=movie_id, theatres=["ALLU"],
+def _wizard(movie_id, step=4):
+    return dict(step=step, furthest=5, location="hyderabad", movie_id=movie_id, theatres=["ALLU"],
                 formats={"ALLU": ["Dolby Cinema"]})
 
 
@@ -371,7 +371,7 @@ def test_an_ordinary_account_sees_nothing_and_cannot_create_one(seeded_with_cate
     # even with the picks smuggled into the session, the saved monitor is ordinary
     # even with the picks smuggled into the session, an ordinary account
     # cannot start a monitor at all (admin-only creation): nothing is saved
-    app = run(**_wizard(seeded_with_categories), **{CATEGORY_WATCH_KEY: ["GOLD"], "catwatch_show_time": "07:30 PM"})
+    app = run(**_wizard(seeded_with_categories, 5), chosen_categories=["0000000002|GOLD"], **{CATEGORY_WATCH_KEY: ["GOLD"], "catwatch_show_time": "07:30 PM"})
     app.run()
     assert next(b for b in app.button if b.key == "start").disabled is True
     assert load_monitors() == []
@@ -390,7 +390,8 @@ def test_the_admin_sees_the_block_and_creates_a_category_watch(seeded_with_categ
     assert not any(w for w in app.checkbox if "row" in (w.label or "").lower() or "seat" in (w.label or "").lower())
     app = picker.select("GOLD · ₹295 · area 2").select("PLATINUM · ₹350 · area 1").run()
     app.text_input(key="catwatch_show_time").set_value("07:30 PM").run()
-    app.run()
+    app.button(key="fmt_continue").click().run()
+    assert "PLATINUM" in text(app)                     # said once more before it is saved
     app.button(key="start").click().run()
     assert not app.exception, [str(e) for e in app.exception]
     monitors = load_monitors()
@@ -401,7 +402,7 @@ def test_the_admin_sees_the_block_and_creates_a_category_watch(seeded_with_categ
     assert [t.key for t in watch.targets] == ["ALLU::Dolby Cinema"]
     # it is listed as any monitor is, with its categories on the card
     page = run("My Monitors")
-    assert "GOLD · AREA 2, PLATINUM · AREA 1 · 07:30 PM" in text(page).upper() and "EVERY 10 MIN" in text(page)
+    assert "GOLD · AREA 2, PLATINUM · AREA 1 · 07:30 PM" in text(page).upper() and "Every 10 min" in text(page)
 
 
 def test_a_category_watch_is_its_owners_only(make_monitor, monkeypatch):
@@ -562,7 +563,7 @@ def test_a_watch_found_open_on_its_first_read_shows_the_email_as_sent(seeded_wit
     page = run()                                                   # Home's live card
     body = text(page)
     assert "Email sent" in body and "Email pending" not in body
-    assert "GOLD · AREA 2 AVAILABLE" in body and "TICKETS ARE LIVE" not in body
+    assert "gold · area 2 available</span>" in body.lower() and ">Tickets available</span>\n              <h2>" not in body
     page = run(**{detail.OPEN_KEY: watch.id})                      # the Details dialog
     assert "Email sent" in text(page) and "Email pending" not in text(page)
 

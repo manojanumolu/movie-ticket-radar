@@ -100,7 +100,7 @@ def test_the_home_banner_and_radar_use_the_same_freshness(at):
     stale = {m.id: available(at, success_ago=timedelta(hours=3), attempt_ago=timedelta(minutes=1), errors=2)}
     fresh = {m.id: available(at, success_ago=timedelta(minutes=2))}
     assert home.live_status([m], stale, at=at) == ("scanning", None)
-    assert home.live_status([m], fresh, at=at) == ("success", (m.id, KEY))
+    assert home.live_status([m], fresh, at=at) == ("success", ((m.id, KEY),))
     assert home.radar_state([m], stale, at=at) != "success"
 
 

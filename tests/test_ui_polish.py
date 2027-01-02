@@ -31,8 +31,8 @@ from ui.theme import CSS, NAV_ICONS, _nav_css
 # ──────────────────────────────────────────────────────────────────────────
 def test_each_navigation_item_gets_its_own_icon_by_wrapper_position():
     css = _nav_css()
-    names = list(NAV_ICONS)                         # home, explorer, monitors, history, settings
-    assert len(names) == 5
+    names = list(NAV_ICONS)                         # home, explorer, monitors, history, settings, control
+    assert len(names) == 6
     uris = []
     for index, name in enumerate(names, start=1):
         # the wrapper's position is what tells the items apart
@@ -42,20 +42,21 @@ def test_each_navigation_item_gets_its_own_icon_by_wrapper_position():
         uris.append(rule.group(1))
         # …and the active colour for the same position
         assert f':nth-child({index}) label:has(input:checked)::before' in css
-    assert len(set(uris)) == 5, "two navigation items share an icon"
+    assert len(set(uris)) == 6, "two navigation items share an icon"
     # the whole theme carries these rules, so the page gets them on every run
-    for index in range(1, 6):
+    for index in range(1, 7):
         assert f":nth-child({index}) label::before" in CSS
 
 
-def test_the_five_icons_are_the_intended_glyphs():
-    assert list(NAV_ICONS) == ["home", "explorer", "monitors", "history", "settings"]
-    home, explorer, monitors, history, settings = NAV_ICONS.values()
+def test_the_icons_are_the_intended_glyphs():
+    assert list(NAV_ICONS) == ["home", "explorer", "monitors", "history", "settings", "control"]
+    home, explorer, monitors, history, settings, control = NAV_ICONS.values()
     assert "M7.5 4.5v15M16.5 4.5v15" in explorer[0]            # the film frame the movie step uses
     assert "M4 10.5 12 4l8 6.5" in home[0]                     # a house
     assert "<rect" in monitors[0] and "<circle" in monitors[0]  # a screen with a lens
     assert "3.5 12a8.5 8.5" in history[0] and "12 8v4.4" in history[0]   # a clock with an arrow
     assert "cx='12' cy='12' r='2.9'" in settings[0]           # a gear
+    assert "a9 9 0 1 1" in control[0]                          # a gauge
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -162,13 +163,12 @@ def test_button_rules_reach_a_button_behind_a_help_tooltip():
     # The rules that give the card actions their look are still there, in descendant form.
     for selector in ('[class*="st-key-m_stop_"] .stButton button',
                      '[class*="st-key-m_del_"] .stButton button',
-                     '[class*="st-key-m_ext_"] .stButton button',
                      '[class~="st-key-m_delete_all"] .stButton button',
                      '.stButton button[kind="primary"]'):
         assert selector in CSS, selector
-    # …and the base gloss (gradient + inset highlight + shadow) is intact.
+    # One flat face for every button: the same height, corner and border.
     base = re.search(r"\.stButton button, \.stDownloadButton > button[^{]*\{([^}]*)\}", CSS).group(1)
-    assert "linear-gradient" in base and "inset 0 1px 0" in base and "box-shadow" in base
+    assert "min-height:var(--tr-tap)" in base and "border-radius:var(--tr-r-s)" in base and "gradient" not in base
 
 
 def test_the_card_actions_carry_tooltips_and_are_styled(make_monitor):
@@ -178,6 +178,5 @@ def test_the_card_actions_carry_tooltips_and_are_styled(make_monitor):
     monitor = make_monitor()
     upsert_monitor(monitor, mirror=False)
     app = run("My Monitors")
-    stop = app.button(key=f"m_stop_{monitor.id}")
-    assert stop.proto.help                                   # the tooltip is there…
-    assert '[class*="st-key-m_stop_"] .stButton button' in CSS   # …and so is the rule that reaches past it
+    assert app.button(key=f"detail_{monitor.id}") and app.button(key=f"m_stop_{monitor.id}").label == "Stop monitoring"      # it says itself what it does
+    assert '[class*="st-key-m_stop_"] .stButton button' in CSS   # …and is told apart

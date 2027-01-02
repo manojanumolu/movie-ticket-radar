@@ -41,7 +41,7 @@ def test_tickets_the_last_check_could_not_confirm_are_not_shown_as_on_sale(make_
     assert not any(answer(monitor, state, t.key, now).on_sale_now for t in monitor.targets)
     assert C.phase_for(monitor, state, at=now).key == phase and C.live_target_keys(monitor, state, now) == []
     page = detail.markup(monitor, state, at=now)
-    assert "Last seen available" in page and "BOOK ON" not in page
+    assert "Last seen available" in page and 'class="tr-book' not in page
     # The next good look, and it is on sale again. Nobody is mailed twice for it.
     apply_outcome(outcome(monitor, now + timedelta(minutes=5), Availability.AVAILABLE), state)
     assert C.phase_for(monitor, state, at=now + timedelta(minutes=5)).key == "available"

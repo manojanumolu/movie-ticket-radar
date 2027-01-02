@@ -119,7 +119,7 @@ def test_delete_all_asks_first_and_then_deletes_active_and_finished(make_monitor
         upsert_monitor(m, mirror=False)
 
     app = run("My Monitors", **{f"show_problem_{active[0].id}": True})
-    assert section(text(app), "Active") == "2" and section(text(app), "Finished") == "1"
+    assert (app.button(key="monitors_tab_active").label, app.button(key="monitors_tab_completed").label) == ("Active (2)", "Completed (1)")
 
     app.button(key="m_delete_all").click().run()
     assert not app.exception

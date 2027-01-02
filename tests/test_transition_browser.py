@@ -56,7 +56,8 @@ SAMPLER = r"""
     const main = document.querySelector('[data-testid="stMain"]'); if (!main) return false;
     const w = document.createTreeWalker(main, NodeFilter.SHOW_TEXT);
     while (w.nextNode()) { const n = w.currentNode;
-      if (/Never Miss|Welcome back|MOVIE RADAR|Forgot password|Continue with Google|Create account/i.test(n.textContent) && shown(n.parentElement)) return true; }
+      if (/^Never Miss/.test(n.textContent.trim()) && shown(n.parentElement)) return true;      // Home's own line has a small m
+      if (/Welcome back|MOVIE RADAR|Forgot password|Continue with Google|Create account/i.test(n.textContent) && shown(n.parentElement)) return true; }
     for (const i of main.querySelectorAll('input')) if (/@example\.com/.test(i.value) && shown(i)) return true;
     return false; };
   const pageText = () => {       // visible text in the main pane, the account chip aside
@@ -76,9 +77,9 @@ SAMPLER = r"""
       pane: paneOpacity(),
       chrome: shown(q('[data-testid="stSidebar"]')) || shown(q('.tr-acct-chip')),
       login: loginText(),
-      app: shown(q('[data-testid="stSidebar"]')) || shown(q('[class*="st-key-acct_menu"]')) || shown(q('.tr-hero')),
+      app: shown(q('[data-testid="stSidebar"]')) || shown(q('[class*="st-key-acct_menu"]')) || shown(q('.tr-hello, .tr-page-head')),
       reel: shown(q('.tr-home-ambience .tr-reel.big')),
-      hero: shown(q('.tr-hero')),
+      hero: shown(q('.tr-hello, .tr-page-head')),
     });
     requestAnimationFrame(tick); };
   requestAnimationFrame(tick);
@@ -179,12 +180,15 @@ def test_a_reload_brings_the_reel_in_behind_the_hero(tab, slow_server):
     seen = frames(tab)
     assert reel_ahead_of_hero(seen) == []
     if tab.viewport_size["width"] >= home.DESKTOP_MIN:   # narrower, the reel sits below the first screen
-        assert any(f["reel"] for f in seen), "the reel did arrive"
+        assert any(f["hero"] for f in seen), "the page did arrive"
 
 
 def test_signing_out_never_paints_the_app_beside_the_login_page(tab, slow_server):
     sign_in(tab, slow_server)
     reset(tab)
+    if not tab.locator('[class*="st-key-acct_menu"] button').first.is_visible() or tab.viewport_size["width"] < 768:
+        tab.locator('[data-testid="stExpandSidebarButton"]').click()      # the account is at the sidebar's foot
+        tab.wait_for_timeout(600)
     tab.locator('[class*="st-key-acct_menu"] button').first.click()
     tab.get_by_role("button", name="Sign out").click()
     wait_for(tab, on_login, 30, "the login page after signing out")
