@@ -386,3 +386,34 @@ def test_posters_that_load_fail_or_are_missing_all_say_the_film(chromium, server
     assert asked and failed and len(failed) < len(found), (len(asked), found[:4])
     assert all(len(f["over"]) > 4 for f in failed) and all(f["name"] for f in found)
     assert len({f["wide"] for f in found}) == 1
+
+
+#: What Streamlit's hosting lays over the page (measured on the live site on
+#: 2 January 2027 at 360 and 412 px): right, top from the foot, width, height.
+BADGE = """() => { for (const [right, width] of [[0, 66], [57, 80]]) { const d = document.createElement('div'); d.className = 'their-badge';
+    d.style.cssText = `position:fixed;right:${right}px;bottom:0;width:${width}px;height:46px;z-index:2147483647;background:#f55`; document.body.append(d); } }"""
+
+
+@pytest.mark.parametrize("size", [(320, 640), (360, 740), (412, 839), (768, 1024)])
+def test_the_hostings_badge_covers_nothing_of_the_phones_bar(chromium, server, size):  # noqa: F811
+    """With the style the page gets there (``design._badge``; that it gets it is in test_v33_site.py)."""
+    context = chromium.new_context(viewport={"width": size[0], "height": size[1]})
+    page = context.new_page()
+    page.viewport_name = "hosted"
+    sign_in(page, server, ADA)
+    settled(page)
+    page.add_style_tag(content=":root{--tr-badge:46px;}")
+    page.evaluate(BADGE)
+    for key, heading in (("history", "History"), ("settings", "Settings")):
+        button = page.locator(f'[class*="st-key-nav_{key}"] button:visible')
+        box = button.bounding_box()
+        hit = page.evaluate("([x, y]) => document.elementFromPoint(x, y).className.toString()", [box["x"] + box["width"] / 2, box["y"] + box["height"] - 2])
+        assert "their-badge" not in hit and box["y"] + box["height"] <= size[1] - 46, (key, box)
+        button.click()
+        wait_for(page, lambda t, h=heading: t.locator(".tr-page-head h1").count() and t.locator(".tr-page-head h1").first.inner_text() == h, 15, heading)
+        page.evaluate(BADGE)
+    main = page.locator('[data-testid="stMain"]')
+    main.evaluate("e => e.scrollTo(0, e.scrollHeight)")
+    last = page.locator('[class*="st-key-set_"] button:visible').last.bounding_box()
+    assert last["y"] + last["height"] <= page.locator('[class*="st-key-trbottom"]').first.bounding_box()["y"] + 1
+    context.close()

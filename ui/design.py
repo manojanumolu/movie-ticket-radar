@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 import streamlit as st
 
@@ -95,7 +96,7 @@ CSS = """<style>
   .stApp .tr-page-head h1 { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
   .tr-page-head p { font-size:14.5px; margin-top:0 !important; }
   [class*="st-key-trbottom"] { display:flex !important; position:fixed !important; left:0; right:0; bottom:0; z-index:900; gap:0 !important; flex-wrap:nowrap !important; width:100% !important; box-sizing:border-box;
-    padding:6px max(6px, env(safe-area-inset-left)) calc(6px + env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-right)); background:#101015; border-top:1px solid rgba(255,255,255,.10); }
+    padding:6px max(6px, env(safe-area-inset-left)) calc(6px + env(safe-area-inset-bottom) + var(--tr-badge, 0px)) max(6px, env(safe-area-inset-right)); background:#101015; border-top:1px solid rgba(255,255,255,.10); }
   [class*="st-key-trbottom"] > * { flex:1 1 0 !important; min-width:0 !important; width:auto !important; }
   [class*="st-key-trbottom"] .stButton button { min-height:52px; padding:4px 2px; border:0; border-radius:12px; background:transparent; box-shadow:none; color:var(--tr-text-3); }
   [class*="st-key-trbottom"] .stButton button > div, [class*="st-key-trbottom"] .stButton button > div > span { flex-direction:column; gap:2px; align-items:center; justify-content:center; }
@@ -104,7 +105,7 @@ CSS = """<style>
   [class*="st-key-trbottom"] .stButton button[kind="primary"] { color:#FF8CA0; background:rgba(255,51,85,.11); }
   [class*="st-key-nav_monitors"] { position:relative; }
   [class*="st-key-nav_monitors"]::after { content:var(--tr-nav-count, none); position:absolute; top:3px; left:calc(50% + 9px); min-width:17px; height:17px; padding:0 4px; box-sizing:border-box; border-radius:9px; background:#D91E45; color:#fff; font-size:11px; font-weight:800; line-height:17px; text-align:center; pointer-events:none; }
-  .block-container { padding-bottom:calc(104px + env(safe-area-inset-bottom)) !important; }
+  .block-container { padding-bottom:calc(104px + env(safe-area-inset-bottom) + var(--tr-badge, 0px)) !important; }
 }
 /* a window whose sidebar is folded away: the button to open it has a column of its own */
 @media (min-width:769px) { .stApp:has(button[data-testid="stExpandSidebarButton"]) .block-container { padding-left:76px !important; } }
@@ -126,7 +127,24 @@ COMPACT = """.stApp [class*="st-key-trcard"] { padding:14px !important; } .stApp
 .stApp .tr-tl .ev { padding:7px 12px; } .stApp .tr-tl .tr-thumb { width:28px; height:40px; } .stApp .tr-mcard .grid { gap:8px 14px; margin-top:10px; padding-top:10px; } .stApp .tr-mcard .targets { margin-top:10px; }"""
 
 
+def hosted(url: str | None) -> bool:
+    """Whether Streamlit's own hosting serves the page, whatever the address says after the host."""
+    return (urlsplit(url or "").hostname or "").endswith(".streamlit.app")
+
+
+def _badge() -> str:
+    """Streamlit's free hosting lays its badge over the lowest 46 px at the
+    right, outside this page and over its links: "Settings" in the phone's bar
+    opened streamlit.io. There the bar stands above it."""
+    try:
+        there = hosted(st.context.url)
+    except Exception:  # noqa: BLE001 - not known: the bar stays at the foot
+        there = False
+    return ":root{--tr-badge:46px;}" if there else ""
+
+
 def inject(extra: str = "") -> None:
+    extra = _badge() + extra
     C.html(sheet(CSS) + (f"<style>{extra}</style>" if extra else ""))
 
 

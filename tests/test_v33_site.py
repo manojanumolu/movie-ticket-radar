@@ -589,3 +589,17 @@ def test_stopped_is_completed_and_said(engine_on, isolated_data):
     app = run("My Monitors")
     app.button(key=f"m_stop_{m.id}").click().run()
     assert load_monitors()[0].status is MonitorStatus.STOPPED and "under Completed" in text(app)
+
+
+@pytest.mark.parametrize("url, there", [("https://movie-ticket-radar.streamlit.app/~/+/?x=1", True), ("http://localhost:8501/", False), (None, False),
+                                        ("https://example.com/?u=.streamlit.app", False), ("https://streamlit.app.example.com/", False)])
+def test_the_bar_makes_room_for_the_hostings_badge_only_there(monkeypatch, url, there):
+    assert design.hosted(url) is there
+    monkeypatch.setattr(design.st, "context", type("Context", (), {"url": url})())
+    assert ("--tr-badge:46px" in design._badge()) is there
+
+
+def test_on_the_hosting_the_page_gets_that_room(engine_on, isolated_data, monkeypatch):
+    assert "--tr-badge:46px" not in text(run("Home"))
+    monkeypatch.setattr(design, "hosted", lambda url: True)
+    assert "--tr-badge:46px" in text(run("Home"))
