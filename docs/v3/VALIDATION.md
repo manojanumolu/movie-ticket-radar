@@ -25,7 +25,7 @@ Everything below is offline: made-up answers, no request to BookMyShow.
 
 | Check | How | Result |
 | --- | --- | --- |
-| Engine: matching, changes, scheduling, mails, faults | `engine/run_tests.sh` | @@ENGINE@@ |
+| Engine: matching, changes, scheduling, mails, faults | `engine/run_tests.sh` | 188 of 188 |
 | Engine against real Firestore behaviour | emulator, `engine/test/emulator.js` | 6 of 6 |
 | Firestore rules | emulator, `tests/firestore_rules` | 34 of 34 |
 | Same fixtures in Python and JavaScript | `tests/test_engine_shared.py` | passes |
@@ -34,7 +34,7 @@ Everything below is offline: made-up answers, no request to BookMyShow.
 | This version pasted over 3.0.0 and over 3.1.0, and back | `engine/test/upgrade.test.js` | no mail again, no trigger or property changed |
 | The engine's catalogue on the website | `tests/test_engine_catalogue_page.py` | passes |
 | The pages with the engine on, at six widths, clicked through in a browser | `tests/test_engine_browser.py`, by hand | passes |
-| The whole Python suite | `pytest`, four processes, on a clean clone; the workflow runs it for every commit | @@PY@@ |
+| The whole Python suite | `pytest`, four processes, on a clean clone; the workflow runs it for every commit | see the pull request: counted there for the final commit |
 
 ## Simulated days
 

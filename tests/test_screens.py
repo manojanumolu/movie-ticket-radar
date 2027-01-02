@@ -45,6 +45,13 @@ def test_every_screen_of_the_three_cinemas_is_known():
     assert screens.room_of("AMBH", "SCREEN 7", ["2D", "BARCO FLAGSHIP DOLBY ATMOS"], "2D").line == "Screen 7 · 2D"
 
 
+def test_the_format_picker_names_the_screen_too():
+    from ui.flow import format_option
+
+    assert format_option("PRHN", "PCX", "Dune") == "PCX · Screen 6" and format_option("PRHN", "2D", "Dune") == "2D"
+    assert format_option("ALUC", "Dolby Cinema", "Avengers: Doomsday") == "Dolby Cinema (Infinity Vision Certified) · Screen 1"
+
+
 def test_a_cinema_added_later_needs_no_entry():
     room = screens.room_of("ZZZZ", "SCREEN 8", ["2D"], "2D")
     assert (room.line, room.name, room.gear) == ("Screen 8 · 2D", "", ())

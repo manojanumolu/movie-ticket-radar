@@ -853,8 +853,14 @@ def format_display_name(venue_code: str, fmt: str, title: str) -> str:
     a Marvel film at a certified screen. The value stays the format."""
     if INFINITY_VISION_CERTIFIED.get(venue_code) == fmt and is_marvel_title(title):
         return f"{fmt} (Infinity Vision Certified)"
+    return fmt
+
+
+def format_option(venue_code: str, fmt: str, title: str) -> str:
+    """As the picker shows it: with the number of the auditorium, where the
+    format is one auditorium's name."""
     number = auditoriums.number_of(venue_code, fmt)
-    return f"{fmt} · Screen {number}" if number else fmt
+    return format_display_name(venue_code, fmt, title) + (f" · Screen {number}" if number else "")
 
 
 def infinity_vision_note(venues: list[Venue]) -> None:
@@ -1022,7 +1028,7 @@ def step_formats(venues: list[Venue], coming: set[str] | None = None,
                         # in it in this city, this theatre has not listed it.
                         hint = (f"{_platform_label()} sells this movie in {fmt} in this city but hasn't listed it at "
                                 f"{venue.name} — watching until it appears here in this format.")
-                    if st.checkbox(format_display_name(venue.code, fmt, movie.title if movie else ""),
+                    if st.checkbox(format_option(venue.code, fmt, movie.title if movie else ""),
                                    key=f"fmt_{venue.code}_{fmt}",
                                    value=fmt in formats.get(venue.code, []), help=hint):
                         chosen.append(fmt)
