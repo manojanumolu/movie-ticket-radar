@@ -1562,7 +1562,7 @@ def page_history(history, monitors) -> None:
     if not history:
         design.nothing("history", "Nothing here yet", "Tickets found, emails sent and monitors started or stopped are listed here.")
         return
-    timeline.draw(history, languages_of(monitors))
+    timeline.draw(history, languages_of(monitors), {m.id: m.movie.poster_url for m in monitors if m.movie.poster_url})
 
 
 def page_settings(settings) -> None:

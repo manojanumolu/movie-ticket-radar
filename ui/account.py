@@ -9,7 +9,7 @@ Google profile, and TicketRadar has no business writing to Google. So the
 TicketRadar name is one more field, ``display_name``, on the same
 ``users/{uid}`` document the app already reads as its settings — beside
 ``notify_email`` and ``avatar_key``, so showing it costs no extra read and
-saving it is the one write ``monitor.state.save_settings`` already makes.
+saving it is the one write ``ui.prefs.keep`` makes.
 That field is authoritative for everything on screen; Firebase's own
 ``displayName`` is kept in step as a courtesy (it is what an email
 sign-up wrote at the start, and what other Firebase tooling shows) and a
@@ -37,8 +37,8 @@ import streamlit as st
 from auth import firebase
 from auth import session as auth_session
 from auth.firebase import AuthError
-from monitor.state import save_settings
 from ui import components as C
+from ui import prefs
 
 #: The TicketRadar name, on ``users/{uid}``. Absent means "whatever Firebase
 #: knows" — no migration, and an account that never opens Account settings
@@ -121,7 +121,7 @@ def save_display_name(user, settings: dict, raw: object, *, mirror: bool) -> str
     name = clean_name(raw)
     if name == display_name(user, settings):
         return ""
-    save_settings({**settings, NAME_FIELD: name}, mirror=mirror)
+    prefs.keep(NAME_FIELD, name, mirror=mirror)
     try:
         firebase.FirebaseAuth().set_display_name(auth_session.id_token(), name)
     except AuthError as exc:                       # the profile value stands

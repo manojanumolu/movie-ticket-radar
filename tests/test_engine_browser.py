@@ -117,6 +117,25 @@ BROKEN = r"""() => {
 }"""
 
 
+#: What lies over the page's own words and controls once it is scrolled: the
+#: button that opens the sidebar, unless the phone's top bar is under it.
+COVERED = r"""() => {
+  const main = document.querySelector('[data-testid="stMain"]'), b = document.querySelector('button[data-testid="stExpandSidebarButton"]');
+  if (!b || !b.getBoundingClientRect().width) return [];
+  const head = getComputedStyle(document.querySelector('[data-testid="stHeader"]')), out = [], r = b.getBoundingClientRect();
+  if (!/rgba\(.*, 0\)|transparent/.test(head.backgroundColor)) return [];
+  for (let y = 0; y < main.scrollHeight - main.clientHeight; y += 37) {
+    main.scrollTop = y;
+    document.querySelectorAll('[data-testid="stMainBlockContainer"] :is(p,h1,h2,h3,button,input,.t,.s,.h,label)').forEach(e => {
+      const q = e.getBoundingClientRect();
+      if (q.width > 1 && q.height > 1 && q.left < r.right && q.right > r.left && q.top < r.bottom && q.bottom > r.top) out.push('under the menu button: ' + e.textContent.trim().slice(0, 30)); });
+    if (out.length) break;
+  }
+  main.scrollTop = 0;
+  return out;
+}"""
+
+
 #: A control that a finger cannot hit: under 40 px high or wide, or under the
 #: phone's navigation bar when the page is scrolled to its end.
 SMALL = r"""() => {
@@ -142,7 +161,7 @@ def check(tab, where: str) -> list[str]:
         tab.set_viewport_size({"width": width, "height": high})
         tab.wait_for_timeout(350)
         name = f"{where} at {width}x{high}"
-        problems += audit(tab, name) + [f"{name}: {b}" for b in tab.evaluate(BROKEN) + tab.evaluate(SMALL)]
+        problems += audit(tab, name) + [f"{name}: {b}" for b in tab.evaluate(BROKEN) + tab.evaluate(SMALL) + tab.evaluate(COVERED)]
         bar = tab.locator('[class*="st-key-trbottom"]').first.is_visible()
         if bar != (width <= 768):
             problems.append(f"{name}: the phone's bar is {'there' if bar else 'missing'}")
@@ -170,7 +189,7 @@ def test_engine_control_is_whole_at_any_width(tab, part):
 
 
 def press(tab, key: str, n: int = 0) -> None:
-    tab.locator(f'[class*="st-key-{key}"] button').nth(n).click()
+    tab.locator(f'[class*="st-key-{key}"] button:visible').nth(n).click()      # on a phone Streamlit keeps a hidden twin of a button with a hint
     settled(tab)
 
 
@@ -269,3 +288,101 @@ def test_a_member_sees_the_same_site_without_engine_control(chromium, server):  
     context.close()
     assert [t.strip() for t in labels] == ["Home", "Showtime Explorer", "My Monitors", "History", "Settings"]
     assert "Engine Control" not in inside and "Never miss your favourite show." in inside
+
+
+def test_another_person_on_the_same_screen_finds_nothing_of_the_administrators(chromium, server):  # noqa: F811
+    """Out of Engine Control, somebody else in, in the same tab: no page, no tab
+    and no way to it is left over, by going back or by reloading either."""
+    context = chromium.new_context(viewport={"width": 1280, "height": 900})
+    page = context.new_page()
+    page.viewport_name = "shared"
+    sign_in(page, server, ADA)
+    go(page, "Engine Control")
+    press(page, "control_tab_watchdog")
+    go(page, "Settings")
+    press(page, "set_signout")
+    wait_for(page, lambda t: t.locator("input[type=password]").count(), 30, "the login page")
+    for box, text in (("input:not([type=password])", MEMBER[0]), ("input[type=password]", MEMBER[1])):
+        page.locator(box).first.fill(text)
+    page.locator("input[type=password]").first.press("Enter")
+    wait_for(page, lambda t: "Never miss your favourite show." in t.inner_text("body"), 30, "Home, for the other person")
+    page.wait_for_function("document.cookie.includes('tr_session=')", timeout=30000)
+    for step in ("as it is", "reloaded", "back"):
+        if step == "reloaded":
+            page.reload()
+        elif step == "back":
+            page.evaluate("() => history.back()")
+            page.wait_for_timeout(1500)
+            if page.url == "about:blank":
+                break
+        wait_for(page, lambda t: t.locator('[data-testid="stSidebar"] [role="radiogroup"] label').count() == 5, 30, f"a member's five pages, {step}")
+        body = page.inner_text("body")
+        assert "Engine Control" not in body and "Administrator" not in body and "admin@" not in body, step
+    context.close()
+
+
+def test_a_monitor_on_a_phone_from_the_film_to_its_deletion(chromium, server):  # noqa: F811
+    """Made, paused, resumed and deleted by touch-sized clicks, and the others stay."""
+    context = chromium.new_context(viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True)
+    page = context.new_page()
+    page.viewport_name = "phone"
+    sign_in(page, server, ADA)
+    settled(page)
+    for key in ("hero_start", "shelf_new", "new_bookmyshow-ET00900001", "feat_ALUC", "feat_AMBH", "th_continue", "datemode_single", "dates_continue"):
+        press(page, key)
+    for code in ("ALUC", "AMBH"):
+        page.locator(f'[class*="st-key-fmt_{code}"] label').first.click()
+        settled(page)
+    press(page, "fmt_continue")
+    press(page, "interval_2")
+    assert page.get_by_text("Every 2 minutes", exact=True).count()
+    page.locator(".st-key-start button:visible").click()
+    settled(page)
+    press(page, "nav_monitors")
+    card = lambda: page.locator('[class*="st-key-trcard_mon_"]').filter(has_text="A New Film With Quite A Long Title Indeed")  # noqa: E731
+    wait_for(page, lambda t: card().count() == 1, 20, "the new monitor")
+    inside = card().inner_text()
+    assert "ALLU Cinemas" in inside and "AMB Cinemas" in inside
+    card().locator("[class*=st-key-m_pause_] button:visible").click()
+    settled(page)
+    wait_for(page, lambda t: card().count() == 0, 20, "it gone from Active")
+    press(page, "monitors_tab_paused")
+    card().locator("[class*=st-key-m_resume_] button:visible").click()
+    settled(page)
+    press(page, "monitors_tab_active")
+    wait_for(page, lambda t: card().count() == 1, 20, "it back under Active")
+    assert page.locator('[class*="st-key-trcard_mon_"]').count() == 3
+    card().locator("[class*=st-key-m_more_] button:visible").click()
+    page.wait_for_timeout(500)
+    page.locator("[class*=st-key-m_del_] button:visible").click()
+    settled(page)
+    card().locator("[class*=st-key-m_delok_] button:visible").click()
+    settled(page)
+    wait_for(page, lambda t: card().count() == 0, 20, "it deleted")
+    assert page.locator('[class*="st-key-trcard_mon_"]').count() == 2
+    context.close()
+
+
+def test_posters_that_load_fail_or_are_missing_all_say_the_film(chromium, server):  # noqa: F811
+    """No request leaves: the pictures are answered here, and every second one fails."""
+    context = chromium.new_context(viewport={"width": 390, "height": 844})
+    dot, asked = bytes.fromhex("47494638396101000100800000ff0000ffffff21f90400000000002c00000000010001000002024401003b"), []
+
+    def picture(route):
+        asked.append(route.request.url)
+        route.abort() if len(asked) % 2 else route.fulfill(status=200, content_type="image/gif", body=dot)
+    context.route("**/*bmscdn.com/**", picture)
+    page = context.new_page()
+    page.viewport_name = "posters"
+    sign_in(page, server, ADA)
+    press(page, "hero_start")
+    press(page, "shelf_saved")
+    page.wait_for_timeout(1000)
+    found = page.evaluate("""() => [...document.querySelectorAll('.tr-poster')].filter(p => p.getBoundingClientRect().width).map(p => {
+        const i = p.querySelector('img'), r = p.getBoundingClientRect();
+        return {wide: Math.round(r.width), drawn: !i, failed: !!i && i.complete && !i.naturalWidth, over: i ? getComputedStyle(i, '::after').content : '', name: p.innerText.trim()}; })""")
+    context.close()
+    failed = [f for f in found if f["failed"]]
+    assert asked and failed and len(failed) < len(found), (len(asked), found[:4])
+    assert all(len(f["over"]) > 4 for f in failed) and all(f["name"] for f in found)
+    assert len({f["wide"] for f in found}) == 1

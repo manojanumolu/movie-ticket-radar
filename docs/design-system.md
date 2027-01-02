@@ -23,7 +23,8 @@ where it does not disagree:
   Coral: a problem. Crimson: what is chosen, and the one thing to do.
 - *Everyday words.* No heartbeat, budget, runtime or watchdog outside Engine
   Control (`ui/control.py`). What doesn't work is said all the same (`ui/notices.py`).
-- *A phone first.* A bar with five places at the foot (`ui/nav.py`), nothing
+- *A phone first.* A bar at the top with the page's name and the way to the
+  sidebar, one with five places at the foot (`ui/nav.py`), nothing
   that scrolls sideways but rows of tabs, questions open where the thumb is.
 - *Still when asked*: by the device, or under Settings, Preferences.
 

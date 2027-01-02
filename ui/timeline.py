@@ -65,7 +65,7 @@ def _text(item: dict[str, Any]) -> str:
     return " · ".join(targets[:3]) + (f" and {len(targets) - 3} more" if len(targets) > 3 else "")
 
 
-def events(history: list[dict[str, Any]], languages: dict[str, str] | None = None) -> list[Event]:
+def events(history: list[dict[str, Any]], languages: dict[str, str] | None = None, posters: dict[str, str] | None = None) -> list[Event]:
     """Newest first. The same event of one monitor on one day is one event."""
     out: list[Event] = []
     known: dict[tuple, Event] = {}
@@ -79,10 +79,10 @@ def events(history: list[dict[str, Any]], languages: dict[str, str] | None = Non
             known[same].times.append(at)
             continue
         event = Event(at, about, str(item.get("movie") or "Monitor"), str(item.get("language") or (languages or {}).get(str(item.get("monitor_id") or ""), "")),
-                      str(item.get("poster_url") or ""), text, [at] if at else [])
+                      str(item.get("poster_url") or (posters or {}).get(str(item.get("monitor_id") or "")) or ""), text, [at] if at else [])
         known[same] = event
         out.append(event)
-    return out
+    return sorted(out, key=lambda ev: ev.at.timestamp() if ev.at else 0.0, reverse=True)
 
 
 def day_name(at: datetime | None, now: datetime) -> tuple[str, str]:
@@ -116,8 +116,8 @@ def _more() -> None:
     st.session_state[SHOWN_KEY] = int(st.session_state.get(SHOWN_KEY) or PAGE) + PAGE
 
 
-def draw(history: list[dict[str, Any]], languages: dict[str, str]) -> None:
-    found = events(history, languages)
+def draw(history: list[dict[str, Any]], languages: dict[str, str], posters: dict[str, str] | None = None) -> None:
+    found = events(history, languages, posters)
     counts = {name: sum(1 for ev in found if name in ev.kind[0]) for name in FILTERS if name != "all"}
     chosen = design.tabs(FILTER_KEY, FILTERS, "all", counts=counts)
     some = [ev for ev in found if chosen == "all" or chosen in ev.kind[0]]

@@ -735,7 +735,7 @@ def step_engine_theatres(movie, slug: str) -> list[Venue]:
         st.caption(f"{others} other Hyderabad theatres are known from the historical catalogue only. They cannot be checked yet.")
     picked = cv.selected_venues(movie.id, slug, chosen)
     if picked:
-        st.caption(f"{len(picked)} theatre(s) selected: " + ", ".join(v.name for v in picked))
+        st.caption(f"{len(picked)} {'cinema' if len(picked) == 1 else 'cinemas'} selected: " + ", ".join(v.name for v in picked))
         engine_support_note(picked)
         st.button("Continue to dates", type="primary", use_container_width=True,
                   key="th_continue", icon=":material/arrow_forward:", on_click=_go, args=(DATES,))
@@ -874,7 +874,7 @@ def step_theatres() -> list[Venue]:
 
     picked = cv.selected_venues(movie.id, slug, chosen)
     if picked:
-        st.caption(f"{len(picked)} theatre(s) selected: " + ", ".join(v.name for v in picked))
+        st.caption(f"{len(picked)} {'cinema' if len(picked) == 1 else 'cinemas'} selected: " + ", ".join(v.name for v in picked))
         engine_support_note(picked)
         st.button("Continue to dates", type="primary", use_container_width=True,
                   key="th_continue", icon=":material/arrow_forward:", on_click=_go, args=(DATES,))

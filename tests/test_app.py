@@ -218,7 +218,7 @@ def test_multiple_theatres_can_be_selected(seeded):
     app.button(key="th_AMB").click().run()
     assert not app.exception
     assert set(app.session_state["theatres"]) == {"ALLU", "AMB"}
-    assert "2 theatre(s) selected" in text(app)
+    assert "2 cinemas selected" in text(app)
 
 
 def test_select_all_picks_every_theatre(seeded):
@@ -566,7 +566,7 @@ def test_theatre_search_toggles_a_theatre(seeded):
     # The box is cleared for the next search, and the pick shows in the list.
     box = next(s for s in app.selectbox if s.key.startswith("theatre_query_"))
     assert box.value is None
-    assert "1 theatre(s) selected: AMB Cinemas" in text(app)
+    assert "1 cinema selected: AMB Cinemas" in text(app)
 
 
 def test_featured_picks_only_offer_theatres_the_catalogue_knows(seeded):
@@ -702,7 +702,7 @@ def test_a_theatre_known_from_other_films_is_offered_as_coming_soon(release_watc
     assert app.session_state["theatres"] == ["PRHN"]
     body = text(app)
     assert section(body, "Watching for release") == "1"
-    assert "1 theatre(s) selected: Prasads Multiplex" in body
+    assert "1 cinema selected: Prasads Multiplex" in body
 
 
 def test_theatre_search_offers_the_whole_city_with_coming_soon_marked(release_watch):

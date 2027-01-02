@@ -18,6 +18,7 @@ from monitor import state as state_store
 from monitor.models import ANY_FORMAT, Availability, MonitorStatus, TheatreTarget
 from monitor.state import MonitorState, TargetState, load_monitors
 from tests.test_app import run, seeded, text  # noqa: F401 - a fixture
+from tests.test_isolation import cloud  # noqa: F401 - a fixture
 from tests.test_engine_site import UID, at_theatres, engine_on, nobody_stays_signed_in, record, status, watch  # noqa: F401 - fixtures
 from ui import components as C
 from ui import control, design, engine_panel, nav, notices, prefs, timeline
@@ -429,6 +430,12 @@ def test_the_intervals_are_those_the_account_may_choose(engine_on, three_cinemas
     assert [b.key for b in app.button if (b.key or "").startswith("interval_")] == [f"interval_{n}" for n in offered]
 
 
+def stored_settings(data, **fields):
+    """What another device, or anything else, has put on this account's document."""
+    (data / "settings.json").write_text(json.dumps({"users": {UID: fields}}))
+    state_store.invalidate_cache()
+
+
 # ── Preferences ───────────────────────────────────────────────────────────
 def test_preferences_are_kept_and_used_by_the_next_monitor(engine_on, three_cinemas, isolated_data):  # noqa: F811
     app = run("Settings")
@@ -443,7 +450,8 @@ def test_preferences_are_kept_and_used_by_the_next_monitor(engine_on, three_cine
     assert fresh.session_state["engine_interval"] == 15 and design.COMPACT in text(fresh) and design.STILL in text(fresh)
 
 
-@pytest.mark.parametrize("raw", [None, "x", {"interval": 1}, {"interval": "5"}, {"interval": 7, "spacing": "huge", "motion": 3}, {"interval": True}])
+@pytest.mark.parametrize("raw", [None, "x", {"interval": 1}, {"interval": "5"}, {"interval": 7, "spacing": "huge", "motion": 3}, {"interval": True},
+                                 {"interval": [5], "spacing": ["compact"], "motion": {"off": 1}}, {"interval": -2, "spacing": None, "motion": ""}, {"interval": 5.0}, [], 3])
 def test_a_preference_nobody_may_have_is_the_default(engine_on, raw):
     assert prefs.read({prefs.FIELD: raw}, admin=False) == {"interval": policy.ENGINE_DEFAULT_INTERVAL if policy.ENGINE_DEFAULT_INTERVAL in policy.MEMBER_INTERVALS else policy.MEMBER_INTERVALS[0],
                                                            "spacing": "comfortable", "motion": "on"}
@@ -457,6 +465,61 @@ def test_other_settings_survive_a_preference(engine_on, isolated_data):
     state_store.invalidate_cache()
     mine = json.loads((isolated_data / "settings.json").read_text())["users"][UID]
     assert mine["display_name"] == "Ravi" and mine[prefs.FIELD]["motion"] == "on"
+
+
+def test_a_page_left_open_does_not_undo_what_another_device_changed(engine_on, isolated_data):
+    here = run("Settings")
+    stored_settings(isolated_data, display_name="Newer", avatar_key="batman", notify_email="me@example.com", added_films=[{"code": "ET1"}])
+    here.radio(key="pref_spacing").set_value("compact").run()
+    here.button(key="pref_save").click().run()
+    mine = json.loads((isolated_data / "settings.json").read_text())["users"][UID]
+    assert (mine["display_name"], mine["avatar_key"], mine["notify_email"], mine["added_films"]) == ("Newer", "batman", "me@example.com", [{"code": "ET1"}])
+    assert mine[prefs.FIELD]["spacing"] == "compact"
+
+
+def test_a_preference_is_one_read_and_one_write_of_ones_own_document(cloud):  # noqa: F811
+    cloud.as_user("uid-a")
+    state_store.save_settings({"notify_email": "a@example.com", "avatar_key": "thor"}, mirror=False)
+    before = len(cloud.calls)
+    prefs.keep(prefs.FIELD, {"interval": 5, "spacing": "compact", "motion": "on"}, mirror=False)
+    assert [c[0] for c in cloud.calls[before:]] == ["GET", "POST"]
+    doc = cloud.docs["users"]["uid-a"]
+    assert doc["notify_email"] == "a@example.com" and doc["avatar_key"] == "thor" and doc["owner_uid"] == "uid-a"
+    assert doc[prefs.FIELD] == {"interval": 5, "spacing": "compact", "motion": "on"}
+
+
+def test_a_read_that_fails_writes_nothing_and_says_so(engine_on, isolated_data, monkeypatch):
+    stored_settings(isolated_data, display_name="Kept")
+    app = run("Settings")
+    monkeypatch.setattr(prefs, "load_settings", lambda: (_ for _ in ()).throw(OSError("offline")))
+    app.button(key="pref_save").click().run()
+    assert "could not be saved" in " ".join(e.value for e in app.error) and "Your preferences are saved." not in text(app)
+    assert prefs.FIELD not in json.loads((isolated_data / "settings.json").read_text())["users"][UID]
+
+
+def test_a_preference_is_no_way_to_an_interval_kept_for_the_administrator(engine_on, three_cinemas, isolated_data, signed_in, monkeypatch):  # noqa: F811
+    """Written past the page into the document: neither offered nor used; and made up in the session, never stored."""
+    signed_in.admin = False
+    stored_settings(isolated_data, **{prefs.FIELD: {"interval": 1}})
+    app = run("Settings")
+    assert 1 not in policy.MEMBER_INTERVALS and app.session_state["engine_interval"] in policy.MEMBER_INTERVALS
+    assert app.selectbox(key="pref_interval_pick").value in policy.MEMBER_INTERVALS
+    kept = []
+    monkeypatch.setattr(prefs, "save_settings", lambda s, **k: kept.append(s[prefs.FIELD]))
+    monkeypatch.setattr(prefs.st, "session_state", {"pref_interval_pick": 1, "pref_spacing": ["x"], "pref_motion": "off"})
+    prefs._save(False, False, lambda *a: None)
+    assert kept == [{"interval": policy.MEMBER_INTERVALS[0], "spacing": "comfortable", "motion": "off"}]
+
+
+def test_preferences_leave_every_monitor_as_it_is(engine_on, isolated_data):
+    monitors, states = four(now_ist())
+    site(isolated_data, monitors=monitors, states=states)
+    before = {name: (isolated_data / name).read_text() for name in ("monitors.json", "state.json")}
+    app = run("Settings")
+    app.selectbox(key="pref_interval_pick").set_value(15).run()
+    app.button(key="pref_save").click().run()
+    assert "Your preferences are saved." in text(app)
+    assert before == {name: (isolated_data / name).read_text() for name in before}
 
 
 # ── History ───────────────────────────────────────────────────────────────
@@ -492,6 +555,16 @@ def test_the_filters_show_their_own_and_say_when_there_is_none(engine_on, isolat
     assert "Nothing of this kind yet" in text(app) and not app.exception
     site(isolated_data)
     assert "Nothing here yet" in text(run("History"))
+
+
+def test_the_timeline_is_newest_first_however_it_is_stored_and_shows_the_films_poster():
+    found = timeline.events([happened("CREATED", AT - timedelta(hours=5)), happened("MAILED", AT, "b"), {"kind": "STOPPED", "monitor_id": "gone"}], posters={"m1": "https://in.bmscdn.com/x.jpg"})
+    assert [ev.at for ev in found] == [AT, AT - timedelta(hours=5), None] and [bool(ev.poster_url) for ev in found] == [True, True, False]
+
+
+def test_the_phones_bar_says_the_page_and_nothing_can_be_smuggled_into_it():
+    assert '--tr-page:"My Monitors"' in design.bar_title("My Monitors")
+    assert design.bar_title('x";}</style><script>').count("<") == 2 and "script>" not in design.bar_title('x";}</style><script>')
 
 
 def test_what_a_film_is_called_cannot_change_the_page():

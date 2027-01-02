@@ -20,7 +20,7 @@ from monitor.engine import EngineStatus
 from monitor.models import Monitor, describe_date_codes
 from ui import catalogue_health
 from ui import components as C
-from ui import watchdog_runs
+from ui import prefs, watchdog_runs
 
 CSS = """<style>
 .tr-eng{margin:2px 0 10px;} .tr-eng.scroll{border-top:1px solid rgba(255,255,255,.08);}
@@ -152,8 +152,8 @@ def health(status: EngineStatus | None):
 
 
 def _table(head: list[str], rows: list[list[str]]) -> None:
-    C.html(f'{CSS}<div class="tr-eng scroll"><table><tr>{"".join(f"<th>{C.e(h)}</th>" for h in head)}</tr>'
-           + "".join("<tr>" + "".join(f"<td>{C.e(c)}</td>" for c in row) + "</tr>" for row in rows) + "</table></div>")
+    C.html(f'{CSS}<div class="tr-eng scroll tr-stack"><table><tr>{"".join(f"<th>{C.e(h)}</th>" for h in head)}</tr>'
+           + "".join("<tr>" + "".join(f'<td data-l="{C.e(h)}">{C.e(c)}</td>' for h, c in zip(head, row)) + "</tr>" for row in rows) + "</table></div>")
 
 
 GROUP_STATE = {"ok": "Answering", "waiting": "Waiting for the first check", "unavailable": "Not answering", "unreadable": "Answer cannot be read",
@@ -366,7 +366,7 @@ def add_film(settings: dict[str, Any], *, is_admin: bool, notify, mirror: bool) 
                     film = engine_catalogue.link_film(link, title, spoken)
                     if not film["title"]:
                         raise PlatformError("This link has no title in it. Type the film's title too.")
-                    state_store.save_settings({**settings, ADDED_FILMS: [film, *(f for f in added if f.get("code") != film["code"])][:20]}, mirror=mirror)
+                    prefs.keep(ADDED_FILMS, [film, *(f for f in added if f.get("code") != film["code"])][:20], mirror=mirror)
                     notify("success", f"{film['title']} is added. It is under Saved among the movies.")
                 except PlatformError as exc:
                     notify("error", str(exc))
@@ -378,7 +378,7 @@ def add_film(settings: dict[str, Any], *, is_admin: bool, notify, mirror: bool) 
             left, right = st.columns([4, 1], vertical_alignment="center")
             left.caption(" · ".join(p for p in (str(film.get("title")), str(film.get("language") or "")) if p))
             if right.button("Remove", key=f"film_off_{film.get('code')}", use_container_width=True):
-                state_store.save_settings({**settings, ADDED_FILMS: [f for f in added if f is not film]}, mirror=mirror)
+                prefs.keep(ADDED_FILMS, [f for f in added if f is not film], mirror=mirror)
                 st.rerun()
 
 

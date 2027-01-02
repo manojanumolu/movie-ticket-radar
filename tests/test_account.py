@@ -159,7 +159,7 @@ def test_a_name_is_trimmed_collapsed_and_capped():
 
 def test_a_blank_name_is_refused_and_nothing_is_written(signed_in, monkeypatch):
     writes: list[dict] = []
-    monkeypatch.setattr(account, "save_settings", lambda s, **k: writes.append(s))
+    monkeypatch.setattr("ui.prefs.save_settings", lambda s, **k: writes.append(s))
     for raw in ("", "   ", "\t\n"):
         assert account.save_display_name(signed_in, {}, raw, mirror=False)
     assert writes == [], "a blank name reached the store"

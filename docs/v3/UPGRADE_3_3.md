@@ -52,4 +52,6 @@ reached the inbox.
 
 Home and Settings each ask Firestore one question less: Home no longer reads the history, and
 Settings no longer the waiting emails. Engine Control reads the history while its theatres are open.
+Saving a name, an avatar, a preference or an added film reads the person's own document once
+more, so that a page left open on another device cannot undo the other settings.
 Nothing is asked of a cinema by any of it, and no package was added.

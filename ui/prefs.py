@@ -13,7 +13,7 @@ from typing import Any, Callable
 import streamlit as st
 
 from monitor import engine, policy
-from monitor.state import save_settings
+from monitor.state import invalidate_cache, load_settings, save_settings
 from ui import components as C
 from ui import design
 
@@ -22,6 +22,17 @@ FIELD = "ui_preferences"
 INTERVAL_KEY = "pref_interval"
 SPACING = {"comfortable": "Comfortable", "compact": "Compact"}
 MOTION = {"on": "On", "off": "Off"}
+
+
+def keep(field: str, value: Any, *, mirror: bool) -> None:
+    """Change one field of the person's settings document and leave the rest.
+
+    The store writes the document whole, and the page's copy may be as old as
+    the page: a phone left open would undo what was changed on a laptop since.
+    So the document is read again first. A read that fails raises, and nothing
+    is written."""
+    invalidate_cache("settings")
+    save_settings({**load_settings(), field: value}, mirror=mirror)
 
 
 def intervals(admin: bool) -> list[int]:
@@ -40,8 +51,11 @@ def read(settings: Any, admin: bool) -> dict[str, Any]:
     allowed = intervals(admin)
     wanted = raw.get("interval")
     return {"interval": wanted if type(wanted) is int and wanted in allowed else usual if usual in allowed else allowed[0],
-            "spacing": raw.get("spacing") if raw.get("spacing") in SPACING else "comfortable",
-            "motion": raw.get("motion") if raw.get("motion") in MOTION else "on"}
+            "spacing": _one_of(raw.get("spacing"), SPACING, "comfortable"), "motion": _one_of(raw.get("motion"), MOTION, "on")}
+
+
+def _one_of(value: Any, known: dict[str, str], usual: str) -> str:
+    return value if isinstance(value, str) and value in known else usual
 
 
 def apply(settings: Any, admin: bool) -> str:
@@ -56,10 +70,11 @@ def apply(settings: Any, admin: bool) -> str:
     return (design.COMPACT if mine["spacing"] == "compact" else "") + (design.STILL if mine["motion"] == "off" else "")
 
 
-def _save(settings: dict[str, Any], mirror: bool, notify: Callable[[str, str], None]) -> None:
+def _save(admin: bool, mirror: bool, notify: Callable[[str, str], None]) -> None:
     mine = {"interval": st.session_state.get("pref_interval_pick"), "spacing": st.session_state.get("pref_spacing"), "motion": st.session_state.get("pref_motion")}
+    mine = read({FIELD: mine}, admin)                     # only what this account may choose is ever stored
     try:
-        save_settings({**settings, FIELD: mine}, mirror=mirror)
+        keep(FIELD, mine, mirror=mirror)
     except Exception as exc:  # noqa: BLE001 - never claimed as saved
         print(f"[prefs] not saved ({type(exc).__name__})", flush=True)
         notify("error", "Your preferences could not be saved just now. Try again in a moment.")
@@ -76,7 +91,7 @@ def card(settings: dict[str, Any], *, admin: bool, mirror: bool, notify: Callabl
         st.radio("Spacing", list(SPACING), index=list(SPACING).index(mine["spacing"]), key="pref_spacing", horizontal=True, format_func=SPACING.get)
         st.radio("Background animation", list(MOTION), index=list(MOTION).index(mine["motion"]), key="pref_motion", horizontal=True, format_func=MOTION.get,
                  help="Also off by itself when your device asks for less motion.")
-        st.button("Save preferences", key="pref_save", use_container_width=True, icon=":material/save:", on_click=_save, args=(settings, mirror, notify))
+        st.button("Save preferences", key="pref_save", use_container_width=True, icon=":material/save:", on_click=_save, args=(admin, mirror, notify))
 
 
-__all__ = ["FIELD", "INTERVAL_KEY", "apply", "card", "intervals", "read"]
+__all__ = ["FIELD", "INTERVAL_KEY", "apply", "card", "intervals", "keep", "read"]

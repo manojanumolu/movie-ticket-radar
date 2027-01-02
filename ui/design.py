@@ -88,10 +88,12 @@ CSS = """<style>
 /* ── the phone's navigation bar ───────────────────────────────────── */
 [class*="st-key-trbottom"] { display:none !important; }
 @media (max-width:768px) {
-  /* the head stands beside the button that opens the sidebar */
-  .stApp [data-testid="stMainBlockContainer"] { padding-top:0 !important; margin-top:-46px; }
-  .stApp .tr-page-head h1, .stApp .tr-hello h1 { padding-left:52px; min-height:40px; display:flex; align-items:center; } .stApp .tr-hello .p { padding-left:52px; margin-top:-4px; }
-  .tr-page-head h1 { font-size:25px; } .tr-page-head p { font-size:14.5px; }
+  /* a bar at the top with the button that opens the sidebar and the page's name; the page scrolls under it */
+  .stApp [data-testid="stHeader"] { background:#101015 !important; border-bottom:1px solid rgba(255,255,255,.10); height:56px !important; min-height:0 !important; box-sizing:border-box; }
+  .stApp [data-testid="stHeader"]::after { content:var(--tr-page, "TicketRadar"); position:absolute; left:68px; right:16px; top:0; height:55px; line-height:55px; font-size:19px; font-weight:800; letter-spacing:-.025em; color:var(--tr-text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; }
+  .stApp [data-testid="stMainBlockContainer"] { padding-top:8px !important; }
+  .stApp .tr-page-head h1 { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+  .tr-page-head p { font-size:14.5px; margin-top:0 !important; }
   [class*="st-key-trbottom"] { display:flex !important; position:fixed !important; left:0; right:0; bottom:0; z-index:900; gap:0 !important; flex-wrap:nowrap !important; width:100% !important; box-sizing:border-box;
     padding:6px max(6px, env(safe-area-inset-left)) calc(6px + env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-right)); background:#101015; border-top:1px solid rgba(255,255,255,.10); }
   [class*="st-key-trbottom"] > * { flex:1 1 0 !important; min-width:0 !important; width:auto !important; }
@@ -103,6 +105,14 @@ CSS = """<style>
   [class*="st-key-nav_monitors"] { position:relative; }
   [class*="st-key-nav_monitors"]::after { content:var(--tr-nav-count, none); position:absolute; top:3px; left:calc(50% + 9px); min-width:17px; height:17px; padding:0 4px; box-sizing:border-box; border-radius:9px; background:#D91E45; color:#fff; font-size:11px; font-weight:800; line-height:17px; text-align:center; pointer-events:none; }
   .block-container { padding-bottom:calc(104px + env(safe-area-inset-bottom)) !important; }
+}
+/* a window whose sidebar is folded away: the button to open it has a column of its own */
+@media (min-width:769px) { .stApp:has(button[data-testid="stExpandSidebarButton"]) .block-container { padding-left:76px !important; } }
+/* a table too wide for a phone is a list there */
+@media (max-width:640px) {
+  .stApp .tr-stack { overflow:visible; max-height:none; } .stApp .tr-stack table, .stApp .tr-stack tbody, .stApp .tr-stack tr { display:block; width:100%; min-width:0; } .stApp .tr-stack tr:first-child { display:none; }
+  .stApp .tr-stack tr { padding:10px 0; border-bottom:1px solid var(--tr-border); } .stApp .tr-stack td { display:flex; justify-content:space-between; gap:14px; padding:4px 0; border:0; text-align:right; white-space:normal; overflow-wrap:anywhere; } .stApp .tr-stack td:empty { display:none; }
+  .stApp .tr-stack td::before { content:attr(data-l); color:var(--tr-text-3); text-align:left; flex:none; } .stApp .tr-stack td:first-child { font-weight:700; } .stApp .tr-stack td:first-child::before { content:none; }
 }
 /* a phone on its side has no height to give away */
 @media (max-width:950px) and (max-height:480px) and (orientation:landscape) { [class*="st-key-trbottom"] .stButton button { min-height:44px; } [class*="st-key-trbottom"] .stButton button > div, [class*="st-key-trbottom"] .stButton button > div > span { flex-direction:row; gap:6px; } }
@@ -120,8 +130,15 @@ def inject(extra: str = "") -> None:
     C.html(sheet(CSS) + (f"<style>{extra}</style>" if extra else ""))
 
 
+def bar_title(title: str) -> str:
+    """The words of the phone's top bar, which CSS writes: the page's name
+    stays in sight there, and what scrolls passes under it."""
+    said = "".join(c for c in title if c.isalnum() or c in " -&")
+    return f'<style>:root{{--tr-page:"{said}";}}</style>'
+
+
 def page_head(title: str, text: str = "") -> None:
-    C.html(f'<div class="tr-page-head"><h1>{C.e(title)}</h1>{f"<p>{C.e(text)}</p>" if text else ""}</div>')
+    C.html(f'{bar_title(title)}<div class="tr-page-head"><h1>{C.e(title)}</h1>{f"<p>{C.e(text)}</p>" if text else ""}</div>')
 
 
 def notice(tone: str, title: str, text: str) -> None:

@@ -4,8 +4,7 @@ A preference, not an identity. Firebase still says who somebody is; this
 only decides what the account chip shows. The choice is one small field,
 ``avatar_key``, on the same ``users/{uid}`` document the app already reads
 as its settings — so showing it costs no extra Firestore read, and it is
-written through the same :func:`monitor.state.save_settings` the
-notification email uses, once, and only when the key actually changed.
+written through :func:`ui.prefs.keep`, which changes that field alone, once, and only when the key actually changed.
 
 The value is never trusted on its own. :func:`chosen` hands it to
 ``assets_registry.resolve_avatar``, which answers with one of our own
@@ -26,11 +25,10 @@ from typing import Callable
 
 import streamlit as st
 
-from monitor.state import save_settings
 from ui import account
 from ui import assets_registry as art
 from ui import components as C
-from ui import flow
+from ui import flow, prefs
 from ui.theme import sheet
 
 #: The field on ``users/{uid}``. Empty or absent means "the initial".
@@ -116,7 +114,7 @@ def save(settings: dict, key: str, *, mirror: bool) -> bool:
         return False
     if key == current_key(settings):
         return False
-    save_settings({**settings, SETTING: key}, mirror=mirror)
+    prefs.keep(SETTING, key, mirror=mirror)
     return True
 
 
