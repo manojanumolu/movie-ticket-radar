@@ -271,12 +271,13 @@ function sendOwed(E) {
       const open = E.db.query(C.outbox, [['open', 'EQUAL', true]], 50);
       E.meta.sweepAt = E.now;
       E.meta.mailAt = 0;
+      const spent = Object.keys(open).some(e => open[e].error === MAIL_QUOTA_OUT) && mailLeft() <= E.cfg.reserveMails;
       Object.keys(open).sort((a, b) => (open[a].created_at < open[b].created_at ? -1 : 1)).forEach(e => {
         if (queue.indexOf(e) >= 0) return;
         // Put off until a time that has not come, or for a quota that is still
         // used up: looked at again then, without three requests for each now.
         const o = open[e], later = parseTime(o.next_at), old = E.now - parseTime(o.created_at) > E.cfg.mailMaxAgeMin * MIN;
-        const again = o.status === 'sending' || old ? 0 : later > E.now + 1000 ? later : o.error === MAIL_QUOTA_OUT && mailLeft() <= E.cfg.reserveMails ? E.now + 30 * MIN : 0;
+        const again = o.status === 'sending' || old ? 0 : later > E.now + 1000 ? later : spent && o.error === MAIL_QUOTA_OUT ? E.now + 30 * MIN : 0;
         if (again) E.meta.mailAt = Math.min(E.meta.mailAt || Infinity, again); else queue.push(e);
       });
     } catch (e) { log('owed emails could not be looked up (' + e.message + ')'); }

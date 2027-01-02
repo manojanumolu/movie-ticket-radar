@@ -236,6 +236,10 @@ test('mail that fails is tried again after 1, 5 and 15 minutes, then given up op
   const w = made(); let down = true; const tries = []; w.mailFails = m => { if (m.subject.startsWith('TicketRadar: ')) return false; tries.push(w.now); return down; }; w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A).start().run(4); assert.equal(w.db.list('engine_outbox')[0].status, 'retry'); assert.match(w.state(A).last_email_error, /Mail/); down = false; w.run(10); assert.equal(alerts(w).length, 1); assert.equal(w.state(A).last_email_error, '');
   const v = made(); v.mailFails = m => !m.subject.startsWith('TicketRadar: '); v.source = w.source; v.save(A).start().run(90); assert.equal(v.db.list('engine_outbox')[0].status, 'failed'); assert.equal(v.db.list('engine_outbox')[0].attempts, 4); assert.equal(v.mails.filter(m => /alert email failed/.test(m.subject)).length, 1);
 });
+test('mails that wait for the next day\'s quota are not looked up one by one, and still go out then', () => {
+  const w = made(); w.mailDay = Math.floor(w.now / 864e5); w.quota = 10; w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); for (let i = 0; i < 8; i++) w.save('aaaaaaaaaaa' + i, { interval_minutes: 15 }); w.start().run(5); assert.equal(w.mails.length, 0); w.run(30);
+  const n = w.db.reads; w.run(30); assert.ok(w.db.reads - n < 8 * 12, 'reads ' + (w.db.reads - n)); assert.equal(w.db.list('engine_outbox').length, 8); w.quota = 60; w.run(40); assert.equal(w.mails.length, 8); w.run(60); assert.equal(w.mails.length, 8);
+});
 test('the last ten mails of the day are kept for warnings; the alert waits for the next day\'s quota', () => {
   const w = made(); w.mailDay = Math.floor(w.now / 864e5); w.quota = 10; w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A).start().run(10); assert.equal(w.mails.length, 0); assert.match(w.db.list('engine_outbox')[0].error, /quota/); w.quota = 50; w.run(40); assert.equal(w.mails.length, 1);
 });
