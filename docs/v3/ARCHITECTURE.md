@@ -76,6 +76,6 @@ a journal for when Firestore is away. CacheService holds only copies.
 ## Growing
 
 The limit is Google's 90 minutes a day. In simulation with assumed latencies,
-about nine theatre-dates fit at their chosen intervals; more are slowed down
-openly. The Cloud Run candidate (`worker_candidate/`) stays for more capacity.
+about five theatre-dates fit at two minutes and ten at five minutes; more are slowed
+down openly (UPGRADE_3_2.md, "How the pace is chosen now"). The Cloud Run candidate (`worker_candidate/`) stays for more capacity.
 It needs a billing account, and it is no way round a refusal.
