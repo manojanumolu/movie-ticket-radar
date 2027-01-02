@@ -77,9 +77,9 @@ def test_the_target_row_never_shows_a_stale_available_as_live(at, case):
     st = (available(at, success_ago=timedelta(hours=3)) if case == "worker-quiet"
           else available(at, success_ago=timedelta(hours=3), attempt_ago=timedelta(minutes=1), errors=2))
     row = C.target_row_markup(m, st, m.targets[0])
-    assert "Not current" in row and "✓" not in row
+    assert "Not current" in row and "✓" not in row and "tr-rowbook" not in row
     fresh_row = C.target_row_markup(m, available(at, success_ago=timedelta(minutes=2)), m.targets[0])
-    assert "✓" in fresh_row and "Not current" not in fresh_row
+    assert "tr-rowbook" in fresh_row and "tr-row ok" in fresh_row and "Not current" not in fresh_row
 
 
 @pytest.mark.parametrize("case", ["worker-quiet", "failed-since"])
