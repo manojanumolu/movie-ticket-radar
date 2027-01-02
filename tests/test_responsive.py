@@ -97,7 +97,7 @@ def test_phone_step_rail_gutter_and_navigation_bar():
     bar = re.search(r'\[class\*="st-key-trbottom"\] \{([^}]*)\}', phone).group(1)
     assert "position:fixed" in bar and "bottom:0" in bar and "env(safe-area-inset-bottom)" in bar
     assert '[class*="st-key-trbottom"] { display:none !important; }' in design.CSS[:design.CSS.index("@media (max-width:768px)")]      # a desktop has the sidebar
-    assert "padding-bottom:calc(104px + env(safe-area-inset-bottom))" in phone      # nothing ends under the bar
+    assert "padding-bottom:calc(104px + env(safe-area-inset-bottom) + var(--tr-badge, 0px))" in phone      # nothing ends under the bar
     assert ".tr-promise {" in home.CSS[home.CSS.index("@media (max-width: 768px)"):]
 
 

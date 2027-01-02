@@ -438,7 +438,7 @@ def test_the_version_is_said_in_one_place():
     from config.version import VERSION
 
     app = run("Home")
-    assert VERSION == "3.3.0" and f"v{VERSION}" in text(app) and f"TicketRadar {VERSION}" in text(app)
+    assert VERSION == "3.3.1" and f"v{VERSION}" in text(app) and f"TicketRadar {VERSION}" in text(app)
     assert "2.6.0" not in (ROOT / "app.py").read_text(encoding="utf-8")
 
 

@@ -55,3 +55,9 @@ Settings no longer the waiting emails. Engine Control reads the history while it
 Saving a name, an avatar, a preference or an added film reads the person's own document once
 more, so that a page left open on another device cannot undo the other settings.
 Nothing is asked of a cinema by any of it, and no package was added.
+
+## 3.3.1
+
+On streamlit.app the phone's bar stands 46 px higher. Streamlit's free hosting lays its
+own badge over the lowest right corner, outside the page, and it covered "Settings" and
+most of "History". Locally there is no badge, so the tests lay one over the page now.
