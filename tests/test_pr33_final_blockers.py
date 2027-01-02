@@ -66,7 +66,7 @@ def everything_live(m, st, at) -> dict:
     return {
         "phase": C.phase_for(m, st, at=at).key == "available",
         "keys": bool(C.live_target_keys(m, st, at)),
-        "row_green": "✓" in row,
+        "row_green": '<div class="tr-row ok">' in row,
         "detail_link": BOOK in page,
         "detail_count": " live · " in page,
         "banner": home.live_status([m], {m.id: st}, at=at)[1] is not None,
@@ -108,10 +108,10 @@ def test_finished_monitors_never_advertise_tickets(at, how):
     real = comp.html
     comp.html = lambda markup, **k: rows.append(markup)
     try:
-        C.target_rows(m, st)                                         # the real call path
+        C.monitor_card(m, st)                                         # the real call path
     finally:
         comp.html = real
-    assert "✓" not in "".join(rows) and ("Stopped" in "".join(rows) or "Expired" in "".join(rows))
+    assert 'tr-row ok' not in "".join(rows) and "tr-rowbook" not in "".join(rows) and ("Stopped" in "".join(rows) or "Expired" in "".join(rows))
 
 
 @pytest.mark.parametrize("case", ["failed-latest", "worker-quiet"])
@@ -131,7 +131,7 @@ def test_the_second_monitor_supplying_the_banner_going_sold_out_is_detected(at):
     states = {rail.id: state(at, availability=Availability.SHOW_NOT_AVAILABLE),
               banner.id: state(at)}
     shown = home.live_status([rail, banner], states, at=at)
-    assert shown == ("success", (banner.id, "VEN1::Dolby Cinema"))   # the 2nd monitor supplies it
+    assert shown == ("success", ((banner.id, "VEN1::Dolby Cinema"),))   # the 2nd monitor supplies it
     snapshot = ("uid", ([rail, banner], states, None, {}))
     assert home.banner_sources(snapshot) == [rail.id, banner.id]      # both are watched
     unchanged = {rail.id: states[rail.id], banner.id: states[banner.id]}

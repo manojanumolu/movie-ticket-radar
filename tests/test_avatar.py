@@ -127,7 +127,7 @@ def test_google_photo_url_is_neither_shown_nor_touched(bare_state):
 @pytest.fixture
 def writes(monkeypatch):
     calls = []
-    monkeypatch.setattr(avatar, "save_settings", lambda settings, *, mirror: calls.append((settings, mirror)))
+    monkeypatch.setattr("ui.prefs.save_settings", lambda settings, *, mirror: calls.append((settings, mirror)))
     return calls
 
 
@@ -137,8 +137,9 @@ def test_saving_the_same_key_writes_nothing(writes, bare_state):
     assert writes == []
 
 
-def test_a_change_is_one_write_of_the_whole_settings_with_the_new_key(writes, bare_state):
-    settings = {"notify_email": "a@b", "default_interval": 15, "avatar_key": "doraemon"}
+def test_a_change_is_one_write_of_what_is_stored_now_with_the_new_key(writes, bare_state, monkeypatch):
+    settings = {"notify_email": "old@b", "avatar_key": "doraemon"}            # the page's copy, older than the store
+    monkeypatch.setattr("ui.prefs.load_settings", lambda: {"notify_email": "a@b", "default_interval": 15, "avatar_key": "doraemon"})
     assert avatar.save(settings, "iron_man", mirror=True) is True
     assert writes == [({"notify_email": "a@b", "default_interval": 15, "avatar_key": "iron_man"}, True)]
     assert settings["avatar_key"] == "doraemon"                          # the caller's dict is not mutated
@@ -215,7 +216,7 @@ def all_markdown(app) -> str:
 
 
 def main_markdown(app) -> str:
-    return re.sub(r"<style>.*?</style>", "", " ".join(m.value for m in app.main.markdown), flags=re.S)
+    return re.sub(r"<style>.*?</style>", "", " ".join(m.value for m in [*app.sidebar.markdown, *app.main.markdown]), flags=re.S)
 
 
 def test_an_existing_account_without_a_key_shows_the_initial_and_writes_nothing(isolated_data):
@@ -272,11 +273,11 @@ def test_the_choice_is_there_after_a_fresh_run_and_the_same_choice_is_not_rewrit
     seed(isolated_data, notify_email="me@example.com", avatar_key="doraemon")
     app = run("Home")
     main = main_markdown(app)
-    assert main.count("doraemon.webp") == 2                               # the chip and the menu header
+    assert main.count("doraemon.webp") == 3                               # the account, its menu, and Home's first line
     calls = []
     real = state_mod.save_settings
     monkeypatch.setattr(state_mod, "save_settings", lambda s, *, mirror=True: (calls.append(s), real(s, mirror=mirror)))
-    monkeypatch.setattr(avatar, "save_settings", state_mod.save_settings)
+    monkeypatch.setattr("ui.prefs.save_settings", state_mod.save_settings)
     app.button(key="acct_avatar").click().run()
     assert app.session_state[avatar.DRAFT_KEY] == "doraemon"
     app.button(key="av_doraemon").click().run()

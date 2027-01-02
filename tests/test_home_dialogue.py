@@ -60,23 +60,9 @@ def _rule(css: str, selector: str) -> str:
 # ──────────────────────────────────────────────────────────────────────────
 def test_the_first_six_marks_drawn_on_home_are_the_six_heroes_in_order():
     """Not the dictionary's order — the order the page actually renders."""
-    band = [k for k, (zone, _x, _y) in home.HOME_LAYOUT.items() if zone == "band"]
-    assert band[:6] == [key for key, _q, _by in SIX]
-    # …and the band is laid out left to right, so reading order is visual order
-    xs = [home.HOME_LAYOUT[k][1] for k in band]
-    assert xs == sorted(xs), xs
-    # the band is the first zone drawn on the page
-    import app
-
-    page = __import__("inspect").getsource(app.page_home)
-    assert page.index("home.band()") < page.index("home.rail_foot()") < page.index("home.foot()")
-    # the phone's strip opens with the six too, so 390px reads what 1600px reads
     assert home.STRIP[:6] == tuple(key for key, _q, _by in SIX)
-    assert len(home.STRIP) == 24
-
-    assert len(_marks(home.crafts_zone("band"))) == 8
     drawn = _marks(home.crafts_strip())
-    assert len(drawn) == 24
+    assert len(drawn) == 24 == len(home.STRIP)
     for got, (key, quote, by) in zip(drawn, SIX):
         craft = crafts.BY_KEY[key]
         assert got == f"{craft.label} — “{quote}” — {by}", got
@@ -85,7 +71,7 @@ def test_the_first_six_marks_drawn_on_home_are_the_six_heroes_in_order():
 def test_the_six_strings_are_carried_through_exactly_as_written():
     for key, quote, by in SIX:
         assert home.LINES[key] == (quote, by, "Tollywood"), key
-    body = home.crafts_zone("band") + home.crafts_strip()
+    body = home.crafts_strip()
     for _key, quote, by in SIX:
         assert f'<span class="q">“{quote}”</span><span class="by">— {by}</span>' in body, quote
     # transliterated, never Telugu script, and each names a hero and a film
@@ -132,77 +118,12 @@ def test_the_two_batman_lines_survived_the_swap():
 # ──────────────────────────────────────────────────────────────────────────
 # Placement: the card cannot be cut off
 # ──────────────────────────────────────────────────────────────────────────
-def test_every_band_card_opens_downward_because_the_band_is_above_the_hero():
-    """The bug in the screenshot: a card opening upward from the band ran
-    off the top of the browser window. The band sits at ``top:-108px``,
-    above the hero — there is nothing above it to open into."""
-    css = home.CSS
-    assert ".tr-home-zone.band { position:absolute; left:0; right:30px; top:-108px;" in css
-    band = home.crafts_zone("band")
-    marks = re.findall(r'<span class="(tr-craft[^"]*)"', band)
-    assert len(marks) == 8
-    assert all("tip-b" in cls for cls in marks), marks
-    # tip-b is what moves the card below the mark
-    assert ".tr-craft.tip-b .tr-sub { bottom:auto; top:calc(100% + 12px); }" in css
-    # the rail is in normal flow: only a mark near its own top edge drops below
-    rail = re.findall(r'<span class="(tr-craft[^"]*)"', home.crafts_zone("rail"))
-    below = [c for c in rail if "tip-b" in c]
-    assert 0 < len(below) < 8, rail                               # some, not all
-    for key, (z, x, y) in home.HOME_LAYOUT.items():
-        if z == "rail":
-            assert ("tip-b" in home._side(x, y, z, positioned=True)) == (y < 40), key
-
-
-def test_no_foot_card_opens_downward_because_the_version_line_is_under_it():
-    """The foot is the last thing on the page. A card opening downward there
-    ran under ``.tr-version.tr-page-foot``, which comes later in the document
-    and paints over it — so every foot card opens upward, where the page has
-    room."""
-    classes = re.findall(r'<span class="(tr-craft[^"]*)"', home.crafts_zone("foot"))
-    assert len(classes) == 8
-    assert not any("tip-b" in cls for cls in classes), classes
-    for key, (zone, x, y) in home.HOME_LAYOUT.items():
-        if zone == "foot":
-            assert "tip-b" not in home._side(x, y, zone, positioned=True), key
-    # …including the marks near the zone's top edge, which the rail would drop
-    assert any(y < 40 for z, _x, y in home.HOME_LAYOUT.values() if z == "foot")
 
 
 def test_a_mark_near_either_end_anchors_its_card_to_its_own_edge():
-    assert home._side(4, 60, "band", positioned=True) == "tip-r tip-b"
-    assert home._side(90, 60, "band", positioned=True) == "tip-l tip-b"
-    assert home._side(50, 60, "foot", positioned=True) == ""
-    for zone in ("band", "foot"):
-        for key, (z, x, y) in home.HOME_LAYOUT.items():
-            if z != zone:
-                continue
-            side = home._side(x, y, z, positioned=True)
-            assert ("tip-r" in side) == (x < 22), key
-            assert ("tip-l" in side) == (x > 78), key
-            assert not ("tip-r" in side and "tip-l" in side), key
-    css = home.CSS
-    assert ".tr-craft.tip-r .tr-sub { left:-4px;" in css           # opens rightward from the mark
-    assert ".tr-craft.tip-l .tr-sub { left:auto; right:-4px;" in css
-
-
-def test_every_rail_card_opens_leftward_because_the_rail_hugs_the_window():
-    """The rail is a narrow column against the right edge of the window
-    (``minmax(320px, 1.1fr)``). A card centred on a mark there reached past
-    the page — at 1600px the widest ran 46px past it — so they all open
-    leftward, into the room the page already has."""
-    assert f"minmax({home.RAIL_MIN}px, 1.1fr)" in home.CSS and home.RAIL_MIN >= 320
-    classes = re.findall(r'<span class="(tr-craft[^"]*)"', home.crafts_zone("rail"))
-    assert len(classes) == 8
-    assert all("tip-l" in cls for cls in classes), classes
-    assert not any("tip-r" in cls for cls in classes), classes
-    for key, (zone, x, y) in home.HOME_LAYOUT.items():
-        if zone == "rail":
-            assert home._side(x, y, zone, positioned=True).startswith("tip-l"), key
-    # the band and the foot run the width of their column and keep centring
-    for zone in ("band", "foot"):
-        classes = re.findall(r'<span class="(tr-craft[^"]*)"', home.crafts_zone(zone))
-        centred = [c for c in classes if "tip-l" not in c and "tip-r" not in c]
-        assert centred, zone
+    assert [home._side(x) for x in (0, 21, 22, 50, 78, 79, 100)] == ["tip-r", "tip-r", "", "", "", "tip-l", "tip-l"]
+    strip = home.crafts_strip()
+    assert strip.count("tr-craft tip-r") == strip.count("tr-craft tip-l") == 6
 
 
 def test_a_card_can_never_be_wider_than_the_window():
@@ -215,28 +136,12 @@ def test_a_card_can_never_be_wider_than_the_window():
     assert "position:absolute" in sub and "pointer-events:none" in sub
 
 
-def test_the_tablet_band_anchors_its_cards_and_caps_them_to_the_room_it_has():
-    """Between 769 and 1149px the band is squeezed to ``right:240px`` to clear
-    the account chip, leaving it about 340px wide — narrower than a card. A
-    centred card there reached left of the page's content, under the sidebar,
-    and a wide one reached the chip."""
-    css = home.CSS
-    tablet = css[css.index("@media (min-width: 769px) and (max-width: 1149px)"):css.index("@media (min-width: 1150px)")]
-    assert ".tr-home-zone.band { right:240px; }" in tablet
-    assert ".tr-home-zone.band .tr-sub { max-width:200px; }" in tablet
-    assert ".tr-home-zone.band .tr-craft:not(.tip-l) .tr-sub { left:0; right:auto;" in tablet
-    for state in (":hover", ":focus", ":focus-visible"):
-        assert f".tr-home-zone.band .tr-craft:not(.tip-l){state} .tr-sub" in tablet
-    assert tablet.count("{") == tablet.count("}")                 # the block still closes
-
-
 def test_the_phone_card_drops_below_the_strip_and_stays_in_the_window():
     phone = home.CSS[home.CSS.index("@media (max-width: 768px)"):]
     strip = _rule(phone, ".tr-home-strip .tr-craft .tr-sub")
     assert "bottom:auto" in strip and "top:calc(100% + 8px)" in strip   # …and never off the top
     assert "max-width:min(300px, calc(100vw - 28px))" in _rule(phone, ".tr-craft .tr-sub")
-    assert ".tr-home-zone.band, .tr-home-zone.rail, .tr-home-zone.foot { display:none; }" in phone
-    assert ".tr-home-strip { display:flex;" in phone               # the crafts are a strip
+    assert ".tr-home-strip { flex-wrap:nowrap;" in phone and "overflow-x:auto" in _rule(phone, ".tr-home-strip")      # one row that scrolls
     assert len(re.findall(r'<span class="tr-craft', home.crafts_strip())) == 24
 
 
@@ -246,7 +151,7 @@ def test_the_phone_card_drops_below_the_strip_and_stays_in_the_window():
 def test_the_card_is_revealed_by_hover_and_focus_alone():
     css = home.CSS
     assert ".tr-craft:hover .tr-sub, .tr-craft:focus-visible .tr-sub, .tr-craft:focus .tr-sub { opacity:1;" in css
-    mark = home._mark(crafts.BY_KEY["acting"], 50, 50, zone="band")
+    mark = home._mark(crafts.BY_KEY["acting"], 50)
     assert 'tabindex="0"' in mark and 'role="img"' in mark         # reachable by keyboard
     assert "onmouseover" not in mark and "onclick" not in mark and "<script" not in mark
     src = Path("ui/home.py").read_text(encoding="utf-8")
@@ -259,11 +164,8 @@ def test_the_line_is_carried_once_not_three_times():
     """Home turns the constellation's ``data-tip`` pseudo-element off, so a
     ``data-tip`` copy of the sentence would be markup nobody ever reads."""
     css = home.CSS
-    assert (".tr-home-zone .tr-craft::after, .tr-home-zone .tr-craft::before, "
-            ".tr-home-strip .tr-craft::after, .tr-home-strip .tr-craft::before { display:none; }") in css
-    for markup in (home.crafts_zone("band"), home.crafts_zone("rail"),
-                   home.crafts_zone("foot"), home.crafts_strip()):
-        assert "data-tip" not in markup
+    assert ".tr-home-strip .tr-craft::after, .tr-home-strip .tr-craft::before { display:none; }" in css
+    assert "data-tip" not in home.crafts_strip()
     # the icon's shared attributes moved to the stylesheet too
     assert ".tr-craft .tr-ic { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.7;" in css
     icon = home._icon(crafts.BY_KEY["acting"])
@@ -273,11 +175,3 @@ def test_the_line_is_carried_once_not_three_times():
     assert crafts.BY_KEY["acting"].paths in icon                   # the drawing itself is untouched
     # Login still writes them out: it has no stylesheet of Home's
     assert 'stroke-width="1.7"' in crafts.icon(crafts.BY_KEY["acting"])
-
-
-def test_the_whole_layer_is_smaller_than_it_was_and_draws_the_same_marks():
-    zones = home.crafts_zone("band") + home.crafts_zone("rail") + home.crafts_zone("foot")
-    assert len(_marks(zones)) == 24 and len(_marks(home.crafts_strip())) == 24
-    assert len(zones) + len(home.crafts_strip()) < 26000
-    labels = {line.split(" — ")[0] for line in _marks(zones)}
-    assert labels == {c.label for c in crafts.CRAFTS}              # every craft still there, by its own name

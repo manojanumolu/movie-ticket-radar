@@ -35,19 +35,22 @@ from datetime import datetime, time as dtime, timedelta
 import streamlit as st
 
 from config import screens as auditoriums, seat_sections
-from config.locations import LOCATIONS, enabled_locations, get_location
+from config.locations import enabled_locations, get_location
 from config.theatre_capabilities import format_aliases, premium_formats
 from platforms import DEFAULT_PLATFORM, enabled_platforms, platform_name
-from config.timezone import IST, now_ist, parse_iso
+from config.timezone import IST, fmt_datetime, now_ist, parse_iso
 from explorer.snapshot import MAX_AGE
 from monitor import engine, policy
 from monitor.models import (ANY_FORMAT, Venue, date_codes_between, dedupe, describe_date_codes, is_infinity_vision,
-                            is_marvel_title, normalise_format, short_date)
+                            category_display, is_marvel_title, normalise_format, short_date)
 from ui import catalogue_health
 from ui import catalogue_view as cv
 from ui import components as C
 
-STEPS = ["Location", "Movie", "Theatres", "Formats", "Monitoring"]
+#: The way to a monitor. The city is not a step: there is one, and with more
+#: of them it is chosen above the films (:func:`place_choice`).
+STEPS = ["Movie", "Cinemas", "Dates", "Format & seats", "Review"]
+MOVIE, CINEMAS, DATES, FORMATS, REVIEW = 1, 2, 3, 4, 5
 INTERVALS = [10, 15, 30]
 ADMIN_INTERVALS = [2, 5, 10, 15, 30]
 
@@ -70,6 +73,7 @@ BROWSE_ALL_THRESHOLD = 12
 DEFAULTS = {
     "step": 1,
     "furthest": 1,
+    "making": False,        # Home makes room for the monitor being set up
     "location": "",
     "movie_id": "",
     "theatres": [],
@@ -82,14 +86,15 @@ DEFAULTS = {
     "show_all_movies": False,     # the city's full poster grid, behind "Browse all"
     "start_now": True,
     "date_mode": "any",     # any · single · range — which show dates count
+    "chosen_categories": [],   # the seat categories of step 4, as they are stored
     "show_dates": [],       # YYYYMMDD codes; [] = every date BookMyShow offers
 }
 
 
-#: Widget-backed keys the monitoring step owns. They are not in DEFAULTS
-#: because Streamlit initialises them from the widget's ``value`` argument
-#: when the widget is drawn — but they persist in the session exactly like
-#: the keys above, so a reset has to drop them too.
+#: Widget-backed keys of the later steps. They are not in DEFAULTS because the
+#: step gives them their first value when it is drawn. Streamlit forgets a
+#: widget's value on any run that does not draw it, so ``boot`` holds them
+#: while another step, or another page, is open. A reset drops them too.
 WIDGET_KEYS = ("notify_email", "notify_email_draft", "until_date", "until_time",
                "start_now_toggle", "show_date_single", "show_date_range",
                "catwatch_categories", "catwatch_show_time",
@@ -97,6 +102,10 @@ WIDGET_KEYS = ("notify_email", "notify_email_draft", "until_date", "until_time",
 #: Prefixes of the per-venue / per-nonce widget keys (format checkboxes,
 #: theatre search boxes) — the exact keys depend on what was picked.
 WIDGET_PREFIXES = ("fmt_", "theatre_query_", "catwatch_dim_", "eng_screen_")
+#: Of those, the ones whose step sets them through the session (``_first``).
+HELD = ("until_date", "until_time", "show_date_single", "show_date_range", "catwatch_categories", "catwatch_show_time",
+        "eng_times_mode", "eng_from", "eng_to", "eng_high", "eng_high_hours", "eng_repeat")
+HELD_PREFIXES = ("catwatch_dim_", "eng_screen_")
 RESET_FLAG = "wizard_reset_pending"
 #: Set by a wizard callback whose entire effect is a change to *this
 #: session's own* picks — the city, the film, a theatre, a format, an
@@ -123,6 +132,43 @@ def boot() -> None:
         reset_wizard()
     for key, value in DEFAULTS.items():
         st.session_state.setdefault(key, value.copy() if isinstance(value, (list, dict)) else value)
+    places = enabled_locations()
+    if not st.session_state["location"] and len(places) == 1:
+        st.session_state["location"] = places[0].slug          # nothing to ask
+    for key in HELD:
+        if key in st.session_state:
+            st.session_state[key] = st.session_state[key]
+    for key in [k for k in st.session_state.keys() if isinstance(k, str) and k.startswith(HELD_PREFIXES)]:
+        st.session_state[key] = st.session_state[key]
+
+
+def _first(key: str, value) -> None:
+    """A widget's first value. Given here and not as the widget's own, because
+    a value that ``boot`` held would then be set twice."""
+    if st.session_state.get(key) is None:
+        st.session_state[key] = value
+
+
+def _usual_interval(key: str, value: int) -> int:
+    """The person's own default, when they chose one (``ui.prefs``)."""
+    return st.session_state.get("pref_interval", value) if key == ("engine_interval" if engine.enabled() else "interval") else value
+
+
+def making() -> bool:
+    """Is a monitor being set up? Then Home is about that."""
+    return bool(st.session_state.get("making")) or int(st.session_state.get("step") or 1) > MOVIE
+
+
+def begin() -> None:
+    """"Start monitoring": the first step, with the page to itself."""
+    mark_ui_only()
+    st.session_state["making"] = True
+
+
+def leave() -> None:
+    """Back to Home with nothing saved and nothing kept."""
+    mark_ui_only()
+    request_reset()
 
 
 def wizard_keys() -> list[str]:
@@ -146,7 +192,7 @@ def reset_wizard() -> None:
         st.session_state.pop(key, None)
     for key, value in DEFAULTS.items():
         if key != "location":
-            st.session_state[key] = value.copy() if isinstance(value, (list, dict)) else value
+            st.session_state[key] = value.copy() if isinstance(value, (list, dict)) else _usual_interval(key, value) if "interval" in key else value
 
 
 def request_reset() -> None:
@@ -173,6 +219,7 @@ def goto(step: int, *, rerun: bool = True) -> None:
     step — asking for another would be a second full run for nothing.
     """
     st.session_state["step"] = step
+    st.session_state["making"] = True
     st.session_state["furthest"] = max(st.session_state.get("furthest", 1), step)
     mark_ui_only()
     if rerun:
@@ -186,7 +233,7 @@ def watch_listed(movie_id: str, theatres: list[str], date_code: str) -> None:
     reset_wizard()
     st.session_state.update(location="hyderabad", movie_id=movie_id, theatres=list(theatres), date_mode="single",
                             show_date_single=datetime.strptime(date_code, "%Y%m%d").date(), page="Home")
-    goto(4, rerun=False)
+    goto(FORMATS, rerun=False)
 
 
 def _go(step: int) -> None:
@@ -197,19 +244,21 @@ def _go(step: int) -> None:
 def reset_from(step: int) -> None:
     """Clear everything downstream of a step the user just changed.
 
-    Changing the city has to drop the movie, and changing the movie has to
+    0 is the city. Changing the city has to drop the movie, and changing the movie has to
     drop theatres and formats — carrying them forward would silently attach a
     monitor to theatres that do not screen the newly chosen film. Merely
     *revisiting* a step (the Back button, the step rail) resets nothing.
     """
-    if step <= 1:
+    if step <= 0:
         st.session_state["movie_id"] = ""
         st.session_state["show_all_movies"] = False
-    if step <= 2:
+    if step <= MOVIE:
         st.session_state["theatres"] = []
         st.session_state["formats"] = {}
         st.session_state["show_all_theatres"] = False
-    if step <= 3:
+        for key in ("catwatch_categories", "catwatch_show_time"):      # the last film's seats
+            st.session_state.pop(key, None)
+    if step <= CINEMAS:
         st.session_state["formats"] = {
             k: v for k, v in st.session_state.get("formats", {}).items()
             if k in st.session_state.get("theatres", [])
@@ -279,23 +328,22 @@ def step_rail(step: int, furthest: int) -> None:
 
 
 def back_button(step: int) -> None:
-    """The explicit way back, at the top of every step after the first."""
-    if step <= 1:
-        return
-    with st.container(key="trback"):
-        st.button(f"Back to {STEPS[step - 2]}", key="back", icon=":material/arrow_back:",
-                  on_click=_go, args=(step - 1,))
+    """The way back and the way out, at the top of every step."""
+    with st.container(key="trback", horizontal=True):
+        if step > 1:
+            st.button(f"Back to {STEPS[step - 2].lower()}", key="back", icon=":material/arrow_back:",
+                      on_click=_go, args=(step - 1,))
+        st.button("Cancel", key="wizard_leave", icon=":material/close:", on_click=leave, help="Go back to Home. Nothing is saved.")
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# 1 · Location
+# The place: asked only while there is more than one
 # ──────────────────────────────────────────────────────────────────────────
 def _choose_location(slug: str) -> None:
     mark_ui_only()
     if slug != st.session_state.get("location", ""):
         st.session_state["location"] = slug
-        reset_from(1)
-    goto(2, rerun=False)
+        reset_from(0)
 
 
 def _platform_label() -> str:
@@ -310,7 +358,7 @@ def _choose_platform(slug: str) -> None:
     mark_ui_only()
     if slug != st.session_state.get("platform", DEFAULT_PLATFORM):
         st.session_state["platform"] = slug
-        reset_from(1)
+        reset_from(0)
 
 
 def platform_choice() -> None:
@@ -329,32 +377,24 @@ def platform_choice() -> None:
                  on_click=_choose_platform, args=(p.slug,))
 
 
-def step_location() -> None:
-    C.step_header(1, "Where are you watching?", "Pick your city and we'll load what's on.")
+def place_choice() -> None:
+    """The platform and the city, above the films: drawn only when there is a
+    choice to make."""
     platform_choice()
-
     locations = enabled_locations()
-    coming = [loc for loc in LOCATIONS if not loc.enabled][:2]
+    if len(locations) < 2:
+        return
     current = st.session_state.get("location", "")
-
-    tiles = [(loc, True) for loc in locations] + [(loc, False) for loc in coming]
-    for column, (loc, enabled) in grid(tiles, max(3, len(tiles)), "loc"):
+    for column, loc in grid(locations, max(3, len(locations)), "loc"):
         with column:
-            if not enabled:
-                C.location_tile(loc.name, loc.state, selected=False, enabled=False)
-                continue
             selected = loc.slug == current
             pick(f"loc_{loc.slug}", "Selected" if selected else f"Choose {loc.name}",
                  lambda loc=loc, selected=selected: C.location_tile(loc.name, loc.state, selected),
                  on_click=_choose_location, args=(loc.slug,))
 
-    if current:
-        st.button("Continue to movies", type="primary", use_container_width=True,
-                  key="loc_continue", icon=":material/arrow_forward:", on_click=_go, args=(2,))
-
 
 # ──────────────────────────────────────────────────────────────────────────
-# 2 · Movie
+# 1 · Movie
 # ──────────────────────────────────────────────────────────────────────────
 def _select_movie(movie_id: str) -> None:
     """A tile's ``on_click`` / the search box's ``on_change``: pick the movie
@@ -365,8 +405,9 @@ def _select_movie(movie_id: str) -> None:
     mark_ui_only()
     if movie_id != st.session_state.get("movie_id", ""):
         st.session_state["movie_id"] = movie_id
-        reset_from(2)
-    goto(3, rerun=False)
+        reset_from(MOVIE)
+        _back_to(MOVIE)
+    goto(CINEMAS, rerun=False)
 
 
 def _pick_from_movie_search() -> None:
@@ -392,7 +433,9 @@ def _poster_grid(cards: list[cv.MovieCard], selected: str, *, compact: bool = Fa
                  prefix: str = "movie_") -> None:
     """``prefix`` keeps the shelf's buttons distinct from the full grid's —
     the same movie can legitimately appear in both."""
-    for column, card in grid(cards, GRID_COLUMNS, prefix.rstrip("_")):
+    # Beside the monitors on Home there is room for four; a monitor being set
+    # up has the page to itself.
+    for column, card in grid(cards, GRID_COLUMNS if making() else 4, prefix.rstrip("_")):
         with column:
             is_sel = card.id == selected
             pick(f"{prefix}{card.id}", "Selected" if is_sel else f"Select {card.title}",
@@ -415,13 +458,32 @@ def engine_health():
     return catalogue_health.engine_catalogue(st.session_state.get(cv.STATUS_KEY), len(cv.engine_readings().venues))
 
 
+def listed_line(health) -> str:
+    """How old the list of films is, for somebody choosing one."""
+    if health.complete_at is None:
+        return "The cinemas' listings haven't been read yet. Films known from before are under Saved."
+    when = catalogue_health.said(health.complete_at, now_ist())
+    late = health.tone in ("warn", "bad")
+    return f"Listings from {health.cinemas} cinema{'s' if health.cinemas != 1 else ''}, updated {when}." + (" A newer list is late, so very new films may be missing." if late else "")
+
+
+def reload_films() -> None:
+    """Everybody may: it reads what is stored, and asks no cinema."""
+    cv.refresh_engine()
+    found = cv.engine_readings()
+    st.session_state["flash"] = (("warning", "The film list couldn't be read just now. What was read before is shown.") if found is None or found.problem else
+                                 ("success", "The film list is up to date with what the cinemas listed last."))
+
+
 def step_engine_movie(location) -> bool:
     """The movie step while the engine is on: what its theatres list comes
     first, and a film known only from before is never called current."""
-    C.step_header(2, "Select movie", "What's on at the cinemas TicketRadar checks, and every film it knows from before.")
+    C.step_header("movie", "Choose a movie", "Pick the film you don't want to miss. You choose the cinemas next.")
     found = cv.view(location.slug)
     health = engine_health()
-    C.notice(health.tone, health.title, " · ".join(health.lines))
+    with st.container(key="trfound", horizontal=True, vertical_alignment="center"):
+        st.caption(listed_line(health))
+        st.button("Refresh list", key="cat_reload", icon=":material/refresh:", on_click=reload_films, help="Reads the film list again. No cinema is asked anything.")
     if not found.movies:
         st.caption("No film is known yet. They appear here by themselves after the next round.")
         return False
@@ -436,12 +498,12 @@ def step_engine_movie(location) -> bool:
     query = "" if cv.movie_for_label(choice or "", location.slug) else (choice or "")
     if selected and (current := cv.card(selected, location.slug)) is not None:
         C.selected_movie_card(current.title, current.meta, current.poster_url)
-        st.button("Continue to theatres", type="primary", use_container_width=True,
-                  key="movie_continue", icon=":material/arrow_forward:", on_click=_go, args=(3,))
+        st.button("Continue to cinemas", type="primary", use_container_width=True,
+                  key="movie_continue", icon=":material/arrow_forward:", on_click=_go, args=(CINEMAS,))
     if query:
         matches = cv.search_movies(query, location.slug)
         if not matches:
-            st.caption(f"No film matches “{query}”. An admin can add one by its link in Settings.")
+            st.caption(f"No film matches “{query}”. The administrator can add one by its link.")
             return bool(selected)
         st.caption(f"{len(matches)} film(s) matching “{query}” · tap a poster to select it")
         _poster_grid(matches[:GRID_COLUMNS * 4], selected)
@@ -451,11 +513,11 @@ def step_engine_movie(location) -> bool:
     open_ = st.session_state.get("movie_shelf")
     if open_ not in shelves or not shelves[open_]:
         open_ = next((name for name, cards in shelves.items() if cards), "saved")
-    with st.container(key="trshelves"):
-        for column, name in zip(st.columns(len(shelves), gap="small"), shelves):
-            column.button(f"{cv.SHELF_NAMES[name]} · {len(shelves[name])}", key=f"shelf_{name}", use_container_width=True,
-                          type="primary" if name == open_ else "secondary", disabled=not shelves[name],
-                          on_click=_set_shelf, args=(name,))
+    with st.container(key="trtabs_shelves", horizontal=True):
+        for name in shelves:
+            st.button(f"{cv.SHELF_NAMES[name]} ({len(shelves[name])})", key=f"shelf_{name}",
+                      type="primary" if name == open_ else "secondary", disabled=not shelves[name],
+                      on_click=_set_shelf, args=(name,))
     st.caption({
         "now": "Listed today at a supported cinema, as it was last read.",
         "new": "Seen at a supported cinema for the first time lately.",
@@ -476,7 +538,7 @@ def step_movie() -> bool:
     location = get_location(st.session_state["location"])
     if engine.enabled() and cv.current_platform() == "bookmyshow":
         return step_engine_movie(location)
-    C.step_header(2, "Select movie", f"What's on in {location.name} right now.")
+    C.step_header("movie", "Choose a movie", f"What's on in {location.name} right now.")
 
     catalogue = cv.view(location.slug)
     state = catalogue.sync
@@ -488,10 +550,10 @@ def step_movie() -> bool:
         if state["status"].is_failure or catalogue_health.held(state):
             st.caption(
                 "The background sync tries again once BookMyShow may be asked. An admin can also start it "
-                "from **Settings → Refresh catalogue**."
+                "from **Engine Control**."
             )
         else:
-            st.caption("Nothing cached for this city yet — run a sync from **Settings**.")
+            st.caption("Nothing cached for this city yet — the administrator can read it again from **Engine Control**.")
         return False
 
     selected = st.session_state.get("movie_id", "")
@@ -514,8 +576,8 @@ def step_movie() -> bool:
         current = cv.card(selected, location.slug)
         if current is not None:
             C.selected_movie_card(current.title, current.meta, current.poster_url)
-            st.button("Continue to theatres", type="primary", use_container_width=True,
-                      key="movie_continue", icon=":material/arrow_forward:", on_click=_go, args=(3,))
+            st.button("Continue to cinemas", type="primary", use_container_width=True,
+                      key="movie_continue", icon=":material/arrow_forward:", on_click=_go, args=(CINEMAS,))
 
     if query:
         matches = cv.search_movies(query, location.slug)
@@ -553,8 +615,14 @@ def step_movie() -> bool:
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# 3 · Theatres
+# 2 · Cinemas
 # ──────────────────────────────────────────────────────────────────────────
+def _back_to(step: int) -> None:
+    """Something answered in ``step`` changed: the steps after it are gone
+    through again, with their answers still there, before anything is saved."""
+    st.session_state["furthest"] = min(int(st.session_state.get("furthest") or 1), step)
+
+
 def _toggle_theatre(code: str, listed: list[Venue]) -> None:
     """Select or deselect one theatre.
 
@@ -574,6 +642,7 @@ def _toggle_theatre(code: str, listed: list[Venue]) -> None:
     st.session_state["theatres"] = (
         [c for c in listed_codes if c in chosen] + [c for c in chosen if c not in listed_codes]
     )
+    _back_to(CINEMAS)
 
 
 def _select_all(venues: list[Venue]) -> None:
@@ -585,6 +654,7 @@ def _select_all(venues: list[Venue]) -> None:
     extra = [c for c in chosen if c not in every]
     listed_now = [] if set(every) <= set(chosen) and every else every
     st.session_state["theatres"] = listed_now + extra
+    _back_to(CINEMAS)
 
 
 def _pick_from_search(nonce: int, venues: list[Venue]) -> None:
@@ -646,7 +716,7 @@ def step_engine_theatres(movie, slug: str) -> list[Venue]:
     listed = [v for v in shown if v.code not in missing]
     head, action = st.columns([3.2, 1], vertical_alignment="center")
     with head:
-        C.step_header(3, "Where do you want to watch?",
+        C.step_header(CINEMAS, "Where do you want to watch?",
                       f"The cinemas TicketRadar can check. One that doesn't list {movie.title} yet is watched until it does.")
     with action:
         st.button("Select all", key="select_all", use_container_width=True, icon=":material/done_all:",
@@ -662,14 +732,13 @@ def step_engine_theatres(movie, slug: str) -> list[Venue]:
                  on_click=_toggle_theatre, args=(venue.code, listed))
     others = len(set(cv.view(slug).directory) - set(codes))
     if others:
-        st.caption(f"{others} other Hyderabad theatres are known from the historical catalogue only. They cannot be checked yet: "
-                   "see Settings, Theatres.")
+        st.caption(f"{others} other Hyderabad theatres are known from the historical catalogue only. They cannot be checked yet.")
     picked = cv.selected_venues(movie.id, slug, chosen)
     if picked:
-        st.caption(f"{len(picked)} theatre(s) selected: " + ", ".join(v.name for v in picked))
+        st.caption(f"{len(picked)} {'cinema' if len(picked) == 1 else 'cinemas'} selected: " + ", ".join(v.name for v in picked))
         engine_support_note(picked)
-        st.button("Continue to formats", type="primary", use_container_width=True,
-                  key="th_continue", icon=":material/arrow_forward:", on_click=_go, args=(4,))
+        st.button("Continue to dates", type="primary", use_container_width=True,
+                  key="th_continue", icon=":material/arrow_forward:", on_click=_go, args=(DATES,))
     else:
         st.caption("Select at least one theatre to continue.")
     return picked
@@ -699,7 +768,7 @@ def step_theatres() -> list[Venue]:
 
     head, action = st.columns([3.2, 1], vertical_alignment="center")
     with head:
-        C.step_header(3, "Where do you want to watch?",
+        C.step_header(CINEMAS, "Where do you want to watch?",
                       f"Theatres showing {movie.title} in {movie.city} — or ones you want watched "
                       "until they release it.")
     with action:
@@ -805,10 +874,10 @@ def step_theatres() -> list[Venue]:
 
     picked = cv.selected_venues(movie.id, slug, chosen)
     if picked:
-        st.caption(f"{len(picked)} theatre(s) selected: " + ", ".join(v.name for v in picked))
+        st.caption(f"{len(picked)} {'cinema' if len(picked) == 1 else 'cinemas'} selected: " + ", ".join(v.name for v in picked))
         engine_support_note(picked)
-        st.button("Continue to formats", type="primary", use_container_width=True,
-                  key="th_continue", icon=":material/arrow_forward:", on_click=_go, args=(4,))
+        st.button("Continue to dates", type="primary", use_container_width=True,
+                  key="th_continue", icon=":material/arrow_forward:", on_click=_go, args=(DATES,))
     else:
         st.caption("Select at least one theatre to continue.")
     return picked
@@ -906,7 +975,7 @@ def step_formats(venues: list[Venue], coming: set[str] | None = None,
                  capable: dict[str, tuple[str, ...]] | None = None,
                  dates_by_venue: dict[str, dict[str, tuple[str, ...]]] | None = None,
                  dates: list[str] | None = None,
-                 release: tuple[str, ...] = (), unsure: bool = False) -> dict[str, list[str]]:
+                 release: tuple[str, ...] = (), unsure: bool = False, after=None) -> dict[str, list[str]]:
     """``venues`` carry exactly the formats BookMyShow lists *this movie* in
     at each theatre — on the chosen show dates when there are any, else on
     the dates the catalogue read (see ``catalogue_view.selected_venues``);
@@ -918,12 +987,13 @@ def step_formats(venues: list[Venue], coming: set[str] | None = None,
     events (``catalogue_view.release_watch_formats``), offered at every
     chosen theatre that has not listed them yet — the format-release
     watch. ``unsure``: part of the movie's listing is unread
-    (:func:`part_unread`)."""
+    (:func:`part_unread`). ``after`` draws what else belongs to this step,
+    before the way on."""
     coming = coming or set()
     capable = capable or {}
     dates_by_venue = dates_by_venue or {}
     dates = [d for d in (dates or []) if d]
-    C.step_header(4, "Formats, per theatre",
+    C.step_header(FORMATS, "Which screen and format?",
                   f"The formats {_platform_label()} lists this movie in at that theatre"
                   + (f" on {describe_date_codes(dates)}" if dates else "") + ". A theatre that hasn't "
                   "listed the movie yet offers its premium screens to wait for, or every format.")
@@ -988,7 +1058,7 @@ def step_formats(venues: list[Venue], coming: set[str] | None = None,
                     if others:
                         st.caption(f"Watching the {movie.language} listing. {movie.title} is also listed here in "
                                    f"{', '.join(others)} — a separate {_platform_label()} listing; choose it in "
-                                   "step 2 to watch those shows.")
+                                   "step 1 to watch those shows.")
             with right:
                 if not options:
                     st.caption("The formats here aren't known yet — watching every format." if unknown or unsure else
@@ -1043,15 +1113,17 @@ def step_formats(venues: list[Venue], coming: set[str] | None = None,
         return formats
 
     total = sum(len(formats[v.code]) for v in venues)
-    st.caption(f"Watching {total} theatre/format combination(s) independently.")
-    st.button("Continue to monitoring", type="primary", use_container_width=True,
-              key="fmt_continue", icon=":material/arrow_forward:", on_click=_go, args=(5,),
+    st.caption(f"{total} format{'s' if total != 1 else ''} watched, each on its own." if total else "")
+    if after is not None:
+        after()
+    st.button("Continue to review", type="primary", use_container_width=True,
+              key="fmt_continue", icon=":material/arrow_forward:", on_click=_go, args=(REVIEW,),
               help="Next: how often to check, until when, and where to email you")
     return formats
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# 5 · Monitoring
+# 3 · Dates and show times
 # ──────────────────────────────────────────────────────────────────────────
 DATE_MODES = [("any", "Any date", "Next date on sale"),
               ("single", "Single date", "One show date"),
@@ -1077,8 +1149,8 @@ def unsupported(venues: list[Venue]) -> list[Venue]:
 def engine_support_note(venues: list[Venue]) -> None:
     """Said where the theatre is chosen, not after the monitor is saved."""
     if missing := unsupported(venues):
-        st.warning(f"Not supported by the monitoring engine yet: {', '.join(v.name for v in missing)}. Its company code on "
-                   "BookMyShow is not known, so it cannot be checked. Take it out to go on; see Settings, Monitoring engine.")
+        st.warning(f"TicketRadar can't check {', '.join(v.name for v in missing)} yet. Take {'it' if len(missing) == 1 else 'them'} out to go on, "
+                   "or ask the administrator to add it.")
 
 
 #: Reminders while tickets stay available: minutes, and how it is said.
@@ -1089,52 +1161,67 @@ def _hm(value) -> str:
     return value.strftime("%H%M") if value is not None else ""
 
 
-def step_engine_options(venues: list[Venue], dates: list[str], interval: int) -> tuple[dict, dict[str, str]]:
-    """What the engine's monitors have beyond the others: show times, one
-    auditorium, the high-priority hours and reminders. Returns
-    ``(Monitor.watch, {venue code: screen})``."""
-    C.rule("Show times and priority")
-    C.step_header("clock", "Which show times?", "Shows outside these times are left out. You don't need to know a show yet.")
-    watch: dict = {}
-    mode = st.radio("Show times", ["Any time", "Between two times"], horizontal=True, key="eng_times_mode", label_visibility="collapsed")
-    if mode == "Between two times":
-        a, b = st.columns(2, gap="small")
-        first = a.time_input("From", value=dtime(9, 0), step=timedelta(minutes=15), key="eng_from")
-        last = b.time_input("To", value=dtime(23, 45), step=timedelta(minutes=15), key="eng_to")
-        if first and last and first > last:
-            st.warning("The first time is after the last one.")
-        watch.update(time_from=_hm(first), time_to=_hm(last))
-    screens: dict[str, str] = {}
+def chosen_times() -> dict[str, str]:
+    """The show times this monitor is about; {} for any."""
+    if not engine.enabled() or st.session_state.get("eng_times_mode") != "Between two times":
+        return {}
+    return {"time_from": _hm(st.session_state.get("eng_from")), "time_to": _hm(st.session_state.get("eng_to"))}
+
+
+def chosen_watch() -> dict:
+    """What a monitor of the engine has beyond the others (``Monitor.watch``):
+    show times, the hours before a show, reminders."""
+    watch: dict = dict(chosen_times())
+    watch["high_priority"] = bool(st.session_state.get("eng_high", True))
+    if watch["high_priority"]:
+        watch["high_window_min"] = int(st.session_state.get("eng_high_hours") or engine.HIGH_WINDOW_HOURS) * 60
+    if repeat := st.session_state.get("eng_repeat"):
+        watch["repeat_minutes"] = int(repeat)
+    return watch
+
+
+def chosen_screens(venues: list[Venue]) -> dict[str, str]:
+    """{venue code: auditorium} for the cinemas where one was chosen."""
     known = engine_screens()
-    choices = [(v, known.get(v.code, [])) for v in venues if known.get(v.code)]
+    return {v.code: picked for v in venues
+            if (picked := st.session_state.get(f"eng_screen_{v.code}")) and picked != ANY_SCREEN and picked in known.get(v.code, [])}
+
+
+ANY_SCREEN = "Any screen"
+
+
+def step_screens(venues: list[Venue]) -> None:
+    """One auditorium, where the cinema's own listings name them."""
+    known = engine_screens()
+    choices = [(v, [ANY_SCREEN, *known[v.code]]) for v in venues if known.get(v.code)]
+    if not choices:
+        return
+    C.rule("Screens")
     for column, (venue, names) in grid(choices, 2, "engscreens"):
+        key = f"eng_screen_{venue.code}"
+        if st.session_state.get(key) not in names:
+            st.session_state[key] = ANY_SCREEN
         with column:
-            picked = st.selectbox(f"Screen at {venue.name}", ["Any screen", *names], key=f"eng_screen_{venue.code}",
-                                  format_func=lambda n, code=venue.code: auditoriums.room_of(code, n).line or n,
-                                  help="The screens seen in this theatre's own listings")
-            if picked != "Any screen":
-                screens[venue.code] = picked
+            st.selectbox(f"Screen at {venue.name}", names, key=key,
+                         format_func=lambda n, code=venue.code: auditoriums.room_of(code, n).line or n,
+                         help="The screens seen in this theatre's own listings")
+
+
+def step_priority() -> None:
+    """The hours before a show, and reminders."""
     left, right = st.columns(2, gap="large")
     with left:
-        high = st.toggle("High priority before the show", value=True, key="eng_high",
+        _first("eng_high", True)
+        high = st.toggle("Check more often just before the show", key="eng_high",
                          help="Theatres sometimes release blocked seats a few hours before a show. In those hours it is checked "
-                              "every minute as far as the day's quota allows. The interval you chose comes first.")
-        watch["high_priority"] = bool(high)
+                              "every minute, as far as the day allows. The interval you chose comes first.")
         if high:
-            hours = st.slider("Hours before the show", 1, 12, engine.HIGH_WINDOW_HOURS, key="eng_high_hours")
-            watch["high_window_min"] = int(hours) * 60
+            _first("eng_high_hours", engine.HIGH_WINDOW_HOURS)
+            st.slider("Hours before the show", 1, 12, key="eng_high_hours")
     with right:
-        repeat = st.selectbox("Remind me while tickets stay available", list(REMINDERS), format_func=REMINDERS.get, key="eng_repeat",
-                              help="Off by default. Reminders stop by themselves when few emails are left for the day.")
-        if repeat:
-            watch["repeat_minutes"] = int(repeat)
-    asks = len({v.code for v in venues}) * (len(dates) or engine.ANY_DATE_SPAN)
-    st.caption(f"This monitor covers {asks} theatre-and-date pair{'s' if asks != 1 else ''}: {asks} request{'s' if asks != 1 else ''} every "
-               f"{interval} minute{'s' if interval != 1 else ''}, shared with your other monitors of the same theatre and date.")
-    if asks * (60 / interval) > 300:
-        st.warning("That is a lot for one day's quota, so the engine would check less often than you chose, and say so. "
-                   "Fewer dates or a longer interval keep your choice.")
-    return watch, screens
+        _first("eng_repeat", 0)
+        st.selectbox("Remind me while tickets stay available", list(REMINDERS), format_func=REMINDERS.get, key="eng_repeat",
+                     help="Off by default. Reminders stop by themselves when few emails are left for the day.")
 
 
 def engine_screens() -> dict[str, list[str]]:
@@ -1148,81 +1235,43 @@ def engine_screens() -> dict[str, list[str]]:
     return {code: sorted(names) for code, names in out.items()}
 
 
-def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int, datetime, str, bool, list[str]]:
-    on_engine = engine.enabled()
-    C.rule("Schedule")
-    left, right = st.columns(2, gap="large")
+def _within(key: str, low, high=None) -> None:
+    """A held date that has passed meanwhile would stop the page."""
+    value = st.session_state.get(key)
+    if isinstance(value, (tuple, list)):
+        st.session_state[key] = tuple(max(low, d) for d in value)
+    elif value is not None:
+        st.session_state[key] = max(low, value) if high is None else min(max(low, value), high)
 
-    with left:
-        C.step_header(5, "How often should I check?", "Checks run automatically in the background.")
-        intervals = ADMIN_INTERVALS if is_admin else INTERVALS
-        chosen_key, current = "interval", st.session_state.get("interval", 10)
-        if on_engine:
-            intervals = [n for n in policy.ENGINE_INTERVALS if is_admin or n in policy.MEMBER_INTERVALS]
-            chosen_key, current = "engine_interval", st.session_state.get("engine_interval", policy.ENGINE_DEFAULT_INTERVAL)
-        if current not in intervals:
-            current = policy.ENGINE_DEFAULT_INTERVAL if policy.ENGINE_DEFAULT_INTERVAL in intervals and on_engine else 10
-        for column, minutes in grid(intervals, min(len(intervals), 3), "interval"):
-            with column:
-                pick(f"interval_{minutes}", f"Every {minutes} minute{'s' if minutes != 1 else ''}",
-                     lambda m=minutes, sel=(minutes == current): C.interval_tile(m, sel),
-                     on_click=_set, args=(chosen_key, minutes))
-        interval = current
-        st.caption("The first check runs as soon as you start; after that, about every "
-                   + (f"{interval} minutes." if interval != 1 else "minute."))
 
-    with right:
-        C.step_header("clock", "Monitor until", "The monitor stops itself after this time.")
-        with st.container(key="trpair_until"):
-            date_col, time_col = st.columns([1.5, 1], gap="small")
-        latest = policy.max_until()
-        end_date = date_col.date_input("End date", value=(now_ist() + timedelta(days=1)).date(),
-                                       min_value=now_ist().date(), max_value=latest.date(),
-                                       format="DD/MM/YYYY",
-                                       key="until_date", label_visibility="collapsed",
-                                       help="The last day this monitor keeps checking")
-        end_time = time_col.time_input("End time", value=dtime(23, 59), step=timedelta(minutes=15),
-                                       key="until_time", label_visibility="collapsed",
-                                       help="The time on that day it stops")
-        until = datetime.combine(end_date, end_time, tzinfo=IST)
-        if until > latest:
-            # The last allowed day, later in the day than the cap: stop at
-            # the cap itself. The store refuses anything beyond it anyway.
-            until = latest
-            st.caption(f"Monitors run for at most {policy.MAX_MONITOR_DAYS} days — this one stops "
-                       f"{latest.strftime('%d %b, %I:%M %p').lstrip('0')}.")
-        start_now = st.toggle("Start checking immediately", key="start_now_toggle",
-                              value=bool(st.session_state.get("start_now", True)),
-                              help="Runs the first check the moment you press Start, "
-                                   "instead of waiting for the next scheduled run.")
-        st.session_state["start_now"] = bool(start_now)
-
-    # Which *show* dates to watch — a different thing from how long to monitor.
-    C.rule("Show dates")
-    C.step_header("calendar", "Which show dates?",
-                  f"Only shows on these dates count. Any date watches today and the next {engine.ANY_DATE_SPAN - 1} days, moving on "
-                  "every day; to be told about a later day, pick it here." if on_engine else
-                  "Only shows on these dates count. Any date reads the first date on sale at each check; "
-                  "to be told about a later day, pick it here.")
+def step_dates() -> list[str]:
+    """Which *show* dates and times count: another thing than how long to
+    look for them, which is asked in the last step."""
+    on_engine, today = engine.enabled(), now_ist().date()
+    C.step_header(DATES, "Which days do you want to go?",
+                  f"Any date watches today and the next {engine.ANY_DATE_SPAN - 1} days, moving on every day. For a later day, pick it here." if on_engine else
+                  "Any date looks at the first date on sale at each check. For a later day, pick it here.")
     mode = st.session_state.get("date_mode", "any")
     if mode not in {m for m, _, _ in DATE_MODES}:
         mode = "any"
     for column, (value, label, sub) in grid(DATE_MODES, 3, "datemode"):
+        if on_engine and value == "any":
+            sub = "The next few days"
         with column:
             pick(f"datemode_{value}", label,
                  lambda label=label, sub=sub, sel=(value == mode): C.choice_tile(label, sub, sel),
                  on_click=_set, args=("date_mode", value))
-    tomorrow = (now_ist() + timedelta(days=1)).date()
+    tomorrow = today + timedelta(days=1)
     show_dates: list[str] = []
     if mode == "single":
-        st.session_state.setdefault("show_date_single", tomorrow)      # or the day the Explorer came with
-        day = st.date_input("Show date", min_value=now_ist().date(),
-                            format="DD/MM/YYYY", key="show_date_single", label_visibility="collapsed")
+        _first("show_date_single", tomorrow)      # or the day the Explorer came with
+        _within("show_date_single", today)
+        day = st.date_input("Show date", min_value=today, format="DD/MM/YYYY", key="show_date_single")
         show_dates = date_codes_between(day, day)
     elif mode == "range":
-        picked = st.date_input("Show dates", value=(tomorrow, tomorrow + timedelta(days=3)),
-                               min_value=now_ist().date(), format="DD/MM/YYYY",
-                               key="show_date_range", label_visibility="collapsed")
+        _first("show_date_range", (tomorrow, tomorrow + timedelta(days=3)))
+        _within("show_date_range", today)
+        picked = st.date_input("First and last day", min_value=today, format="DD/MM/YYYY", key="show_date_range")
         if isinstance(picked, (tuple, list)) and len(picked) == 2:
             show_dates = date_codes_between(picked[0], picked[1])
         elif isinstance(picked, (tuple, list)) and len(picked) == 1:
@@ -1237,18 +1286,104 @@ def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int,
         st.caption(f"Watching today and the next {engine.ANY_DATE_SPAN - 1} days. Pick dates to watch later ones.")
     else:
         st.caption(f"Watching the first date {_platform_label()} has on sale at each check. Pick dates to watch later ones.")
+    ready = True
+    if on_engine:
+        C.rule("Show times")
+        _first("eng_times_mode", "Any time")
+        if st.radio("Show times", ["Any time", "Between two times"], horizontal=True, key="eng_times_mode", label_visibility="collapsed") == "Between two times":
+            _first("eng_from", dtime(9, 0))
+            _first("eng_to", dtime(23, 45))
+            with st.container(key="trpair_times"):
+                a, b = st.columns(2, gap="small")
+            first = a.time_input("From", step=timedelta(minutes=15), key="eng_from")
+            last = b.time_input("To", step=timedelta(minutes=15), key="eng_to")
+            if first and last and first > last:
+                ready = False
+                st.warning("The first time is after the last one.")
+            st.caption("Shows outside these times are left out. The show doesn't have to be listed yet.")
+    st.button("Continue to format and seats", type="primary", use_container_width=True, key="dates_continue", icon=":material/arrow_forward:",
+              disabled=not ready, on_click=_go, args=(FORMATS,))
+    return show_dates
 
-    C.rule("Alerts")
-    C.step_header("mail", "Where should we email you?", "One message the moment tickets open — nothing else.")
-    C.html('<div class="tr-field-label">Notification email</div>')
+
+def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int, datetime, str, bool]:
+    """How often, until when, and where the email goes."""
+    on_engine = engine.enabled()
+    C.step_header(REVIEW, "How often should I check?", "Checks run by themselves, with this page closed too.")
+    intervals = ADMIN_INTERVALS if is_admin else INTERVALS
+    chosen_key, current = "interval", st.session_state.get("interval", 10)
+    if on_engine:
+        intervals = [n for n in policy.ENGINE_INTERVALS if is_admin or n in policy.MEMBER_INTERVALS]
+        chosen_key, current = "engine_interval", st.session_state.get("engine_interval", policy.ENGINE_DEFAULT_INTERVAL)
+    if current not in intervals:
+        current = policy.ENGINE_DEFAULT_INTERVAL if policy.ENGINE_DEFAULT_INTERVAL in intervals and on_engine else 10
+    for column, minutes in grid(intervals, len(intervals), "interval"):
+        with column:
+            pick(f"interval_{minutes}", f"Every {minutes} minute{'s' if minutes != 1 else ''}",
+                 lambda m=minutes, sel=(minutes == current): C.interval_tile(m, sel),
+                 on_click=_set, args=(chosen_key, minutes))
+    interval = current
+    st.caption("The first check runs as soon as you start; after that, about every "
+               + (f"{interval} minutes." if interval != 1 else "minute."))
+    if on_engine:
+        asks = len(st.session_state.get("theatres") or []) * (len(st.session_state.get("show_dates") or []) or engine.ANY_DATE_SPAN)
+        if asks * (60 / interval) > 300:
+            st.warning(f"That is a lot to check every {f'{interval} minutes' if interval != 1 else 'minute'}. On busy days it may be checked less often than you "
+                       "chose, and the monitor says so. Fewer days or a longer interval keep your choice.")
+        step_priority()
+
+    C.rule("Monitor until")
+    latest, now = policy.max_until(), now_ist()
+    _first("until_date", (now + timedelta(days=1)).date())
+    _first("until_time", dtime(23, 59))
+    _within("until_date", now.date(), latest.date())
+    with st.container(key="trpair_until"):
+        date_col, time_col = st.columns([1.5, 1], gap="small")
+    end_date = date_col.date_input("End date", min_value=now.date(), max_value=latest.date(), format="DD/MM/YYYY",
+                                   key="until_date", help="The last day this monitor keeps checking")
+    end_time = time_col.time_input("End time", step=timedelta(minutes=15), key="until_time", help="The time on that day it stops")
+    until = datetime.combine(end_date, end_time or dtime(23, 59), tzinfo=IST)
+    if until > latest:
+        # The last allowed day, later in the day than the cap: stop at
+        # the cap itself. The store refuses anything beyond it anyway.
+        until = latest
+        st.caption(f"Monitors run for at most {policy.MAX_MONITOR_DAYS} days — this one stops "
+                   f"{latest.strftime('%d %b, %I:%M %p').lstrip('0')}.")
+    start_now = st.toggle("Start checking immediately", key="start_now_toggle",
+                          value=bool(st.session_state.get("start_now", True)),
+                          help="Runs the first check the moment you press Start, "
+                               "instead of waiting for the next scheduled run.")
+    st.session_state["start_now"] = bool(start_now)
     # Alerts go to the verified address the person signed in with, and only
     # there: shown, not editable. (Saving ignores this box regardless — the
     # store binds every monitor to the account's own address.)
     st.session_state["notify_email"] = default_email
-    email = st.text_input("Notification email", key="notify_email", disabled=True,
-                          label_visibility="collapsed",
+    email = st.text_input("Email goes to", key="notify_email", disabled=True,
                           help="Alerts go to the verified email address you sign in with.")
-    return interval, until, (email or "").strip(), bool(start_now), show_dates
+    return interval, until, (email or "").strip(), bool(start_now)
+
+
+def review(venues: list[Venue], interval: int, until: datetime, email: str, categories: list[str], show_time: str) -> None:
+    """Everything about to be saved, read once more before it is."""
+    movie = cv.movie(st.session_state.get("movie_id", ""), st.session_state.get("location", ""))
+    if movie is None:
+        return
+    formats, screens = st.session_state.get("formats") or {}, chosen_screens(venues) if engine.enabled() else {}
+    times = chosen_times()
+    def where(v: Venue) -> str:
+        room = auditoriums.room_of(v.code, screens[v.code]).line or screens[v.code] if v.code in screens else ""
+        return f"{v.name}: " + ", ".join(formats.get(v.code) or [ANY_FORMAT]) + (f", {room}" if room else "")
+    rows = [("Movie", f"{movie.title}{f' · {movie.language}' if movie.language else ''}"),
+            ("Cinemas", "; ".join(where(v) for v in venues)),
+            ("Show dates", describe_date_codes(st.session_state.get("show_dates") or []) or ("Any date" if not engine.enabled() else f"Today and the next {engine.ANY_DATE_SPAN - 1} days")),
+            ("Show times", f"{C._hm(times.get('time_from'))} to {C._hm(times.get('time_to'))}" if times else show_time or "Any time"),
+            ("Seats", ", ".join(category_display(c) for c in categories) or "Any category"),
+            ("Checked", f"Every {interval} minutes" if interval != 1 else "Every minute"),
+            ("Until", fmt_datetime(until)), ("Email to", email)]
+    C.rule("Your monitor")
+    C.html('<div class="tr-review">' + "".join(f'<div class="r"><span>{C.e(k)}</span><b>{C.e(v)}</b></div>' for k, v in rows if v) + "</div>")
+    if dates := st.session_state.get("show_dates"):
+        date_listing_note(dates)
 
 
 def date_listing_note(show_dates: list[str]) -> None:
@@ -1289,7 +1424,7 @@ def date_listing_note(show_dates: list[str]) -> None:
 #: are dropped with the rest of the wizard on reset.
 CATEGORY_WATCH_KEY = "catwatch_categories"
 SHOW_TIME_KEY = "catwatch_show_time"
-CATEGORY_WATCH_TITLE = "Category watch"
+CATEGORY_WATCH_TITLE = "Seat categories"
 
 
 def _price_text(categories) -> str:
@@ -1323,7 +1458,7 @@ def section_choices(venue: Venue, formats: list[str], dimension: str = "") -> tu
     if len(screens) != 1 or "" in screens:
         return {}, (), (f"{venue.name}: seat sections differ between its auditoriums, and only "
                         + ", ".join(screen for code, screen in seat_sections.SECTIONS if code == venue.code)
-                        + " is verified. Choose that format alone in step 4 to watch its sections; "
+                        + " is verified. Choose that format alone above to watch its sections; "
                         "the other auditorium's sections are not verified, so they are not offered.")
     screen = screens.pop()
     dims = tuple(d for d in DIMENSIONS if venue.categories_on(screen, d))
@@ -1375,8 +1510,8 @@ def step_category_watch(venues: list[Venue], *, is_admin: bool = False) -> tuple
     """
     if not is_admin:
         return [], ""
-    C.rule(f"{CATEGORY_WATCH_TITLE} · admin")
-    C.step_header("ticket", "Watch specific seat categories?",
+    C.rule(CATEGORY_WATCH_TITLE)
+    C.step_header("ticket", "Only certain seat categories?",
                   "Leave empty for every category. With categories chosen, you're emailed only about those: at once if one "
                   "is already available, then when one opens or comes back." if engine.enabled() else
                   "Leave empty for a normal monitor. With categories chosen, you're emailed only when one "
@@ -1411,7 +1546,10 @@ def step_category_watch(venues: list[Venue], *, is_admin: bool = False) -> tuple
             st.caption("The catalogue hasn't seen seat categories at these theatres yet — the next sync "
                        "will list them. A normal monitor is still available.")
         st.session_state[CATEGORY_WATCH_KEY] = []
-        return [], st.session_state.get(SHOW_TIME_KEY, "").strip()
+        st.session_state["chosen_categories"] = []
+        return [], (st.session_state.get(SHOW_TIME_KEY) or "").strip()
+    _first(CATEGORY_WATCH_KEY, [])
+    st.session_state[CATEGORY_WATCH_KEY] = [c for c in st.session_state[CATEGORY_WATCH_KEY] if c in seen]
     with st.container(key="trpair_catwatch"):
         left, right = st.columns([1.6, 1], gap="small")
     chosen = left.multiselect("Seat categories", list(seen), key=CATEGORY_WATCH_KEY,
@@ -1438,7 +1576,8 @@ def step_category_watch(venues: list[Venue], *, is_admin: bool = False) -> tuple
                       if any(seen[label].startswith("@") for label in chosen if label in seen) else
                       " A category is everything BookMyShow sells under it: where a theatre sells two "
                       "blocks as one category, a seat in either block counts."))
-    return [seen[label] for label in chosen if label in seen], show_time.strip()
+    st.session_state["chosen_categories"] = [seen[label] for label in chosen if label in seen]
+    return list(st.session_state["chosen_categories"]), (show_time or "").strip()
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -1446,22 +1585,15 @@ def summary(step: int) -> None:
     """Everything already answered, as one compact strip above the step card."""
     slug = st.session_state.get("location", "")
     items: list[tuple[int, str, str]] = []
-    if step > 1 and slug:
-        items.append((1, "Location", get_location(slug).label))
-    movie = cv.movie(st.session_state.get("movie_id", ""), slug) if step > 2 else None
+    movie = cv.movie(st.session_state.get("movie_id", ""), slug) if step > MOVIE else None
     if movie is not None:
-        items.append((2, "Movie", f"{movie.title}{f' · {movie.language}' if movie.language else ''}"))
+        items.append((MOVIE, "Movie", f"{movie.title}{f' · {movie.language}' if movie.language else ''}"))
     codes = list(st.session_state.get("theatres", []))
     names = {v.code: v.name for v in cv.selected_venues(st.session_state.get("movie_id", ""), slug, codes)}
-    if step > 3 and codes:
-        items.append((3, "Theatres", ", ".join(names.get(c, c) for c in codes)))
-    if step > 4 and st.session_state.get("formats"):
-        parts = [
-            f"{names.get(code, code)} → {', '.join(fmts)}"
-            for code, fmts in st.session_state["formats"].items()
-            if fmts
-        ]
-        items.append((4, "Formats", " · ".join(parts)))
+    if step > CINEMAS and codes:
+        items.append((CINEMAS, "Cinemas", ", ".join(names.get(c, c) for c in codes)))
+    if DATES < step < REVIEW:
+        items.append((DATES, "Dates", describe_date_codes(st.session_state.get("show_dates") or []) or "Any date"))
     C.summary_strip(items)
 
 
@@ -1496,10 +1628,14 @@ __all__ = [
     "pick",
     "request_reset",
     "reset_from",
+    "review",
     "reset_wizard",
-    "step_engine_options",
+    "chosen_screens",
+    "chosen_watch",
+    "step_dates",
+    "step_screens",
     "step_formats",
-    "step_location",
+    "place_choice",
     "step_monitoring",
     "step_movie",
     "step_category_watch",

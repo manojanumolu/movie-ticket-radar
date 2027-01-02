@@ -317,8 +317,8 @@ def test_the_words_on_the_card():
     assert shown(status())[0].label == "TICKETS UNAVAILABLE"
     assert shown(status(), record(Availability.SHOW_NOT_AVAILABLE))[0].label == "SHOW NOT FOUND"
     assert shown(status(), record(Availability.AVAILABLE))[0].label == "TICKETS AVAILABLE"
-    assert shown(status(heartbeat_at=old), record(Availability.AVAILABLE))[0].label == "ENGINE OFFLINE"
-    assert shown(None)[0].label == "ENGINE OFFLINE" and shown(status(mode="stopped"))[0].label == "ENGINE OFFLINE"
+    assert shown(status(heartbeat_at=old), record(Availability.AVAILABLE))[0].label == "NOT CHECKING NOW"
+    assert shown(None)[0].label == "NOT CHECKING NOW" and shown(status(mode="stopped"))[0].label == "NOT CHECKING NOW"
     assert shown(status(source={"state": "refused", "refused_at": old}))[0].label == "BLOCKED"
     assert shown(status(source={"state": "rate_limited", "until": to_iso(now_ist() + timedelta(minutes=30))}))[0].label == "PAUSED"
     assert shown(status(source={"state": "not_authorised"}))[0].label == "ON HOLD"
@@ -370,11 +370,10 @@ def test_a_slower_pace_is_shown_with_its_reason_and_high_priority_as_such():
     state = record()
     state.engine["reason"] = "daily runtime budget"
     _, state, m = shown(raw, state)
-    assert engine.every(m, state) == 12 and "5 MIN CHOSEN · 12 MIN NOW" in C.engine_pace_pill(m, state, False)
-    assert "daily runtime budget" in C.engine_pace_pill(m, state, False)
+    assert engine.every(m, state) == 12 and C.pace_note(m, state).startswith("Checked a little less often for now")
     group.update(effective_minutes=1, wanted_minutes=1, high_priority=True)
     _, state, m = shown(raw)
-    assert "5 MIN CHOSEN · 1 MIN BEFORE THE SHOW" in C.engine_pace_pill(m, state, False)
+    assert C.pace_note(m, state) == "Checked more often: a show you chose begins soon."
 
 
 def paced(chosen, now, *, reason="", at=None, **group):
@@ -398,10 +397,10 @@ def test_what_was_asked_for_and_what_is_done_are_said_apart(capsys, monkeypatch)
             card(m, state)
             words = re.sub(r"<[^>]+>|\s+", " ", drawn[0])
             words = re.sub(r"\s+", " ", words)
-            assert "Requested interval 2 minutes" in words and "Current interval 12 minutes" in words and "Daily runtime budget protection" in words
-            assert "About every" not in words and "Checks run" not in words
+            assert ("Requested interval 2 minutes" in words and "Current interval 12 minutes" in words) if card is C.monitor_card else "Every 12 min" in words and "You chose every 2 minutes" in drawn[0]
+            assert "Checked a little less often for now" in words and "udget" not in words and "About every" not in words and "Checks run" not in words
         facts = detail._engine_facts(m, state)
-        assert "12 minutes" in facts and "Daily runtime budget protection" in facts
+        assert "12 minutes" in facts and "Checked a little less often for now" in facts and "udget" not in facts
         whole = engine_panel.markup(engine.read_status(raw), [m], now_ist())
         assert "Requested interval" in whole and "2 min" in whole and "12 min" in whole
         assert engine_panel.why_pace(engine.read_status(raw))[0] == "wait"
@@ -473,7 +472,7 @@ def test_accepted_is_never_called_delivered():
 def test_unreadable_status_never_breaks_a_page():
     for raw in ({"groups": 5, "quota": "x", "venues": [1], "source": None, "heartbeat_at": 3}, {"a": 1}, [], "x", None):
         markup = engine_panel.markup(engine.read_status(raw), [watch()], now_ist())
-        assert ">OFFLINE<" in markup
+        assert ">Offline<" in markup
         shown(raw)
 
 
@@ -533,7 +532,7 @@ def test_a_theatre_the_engine_cannot_ask_for_is_said_and_not_saved(engine_on, at
     movie, codes = at_theatres
     unknown = [c for c in codes if c not in engine.builtin_venues()][:1]
     app = wizard(movie, unknown)
-    assert not app.exception and "Not supported by the monitoring engine yet" in text(app)
+    assert not app.exception and "TicketRadar can't check" in text(app)
     app.button(key="start").click().run()
     assert not app.exception and load_monitors() == []
 
@@ -546,8 +545,10 @@ def test_the_whole_way_from_the_wizard_to_a_saved_and_woken_monitor(engine_on, a
     assert [b.key for b in app.button if (b.key or "").startswith("interval_")] == [f"interval_{n}" for n in (1, 2, 5, 10, 15)]
     assert app.session_state["engine_interval"] == 5
     app.button(key="interval_1").click().run()
-    app.radio(key="eng_times_mode").set_value("Between two times").run()
     app.selectbox(key="eng_repeat").set_value(60).run()
+    app.button(key="step_3").click().run()
+    app.radio(key="eng_times_mode").set_value("Between two times").run()
+    app.button(key="step_5").click().run()
     app.button(key="start").click().run()
     assert not app.exception, [str(e) for e in app.exception]
     (saved,) = load_monitors()
@@ -580,19 +581,22 @@ def test_the_card_can_pause_resume_edit_and_check(engine_on, at_theatres):
     assert not app.exception, [str(e) for e in app.exception]
     assert get_monitor(m.id).date_codes == ["20260926", "20260927"]
     app.button(key=f"m_pause_{m.id}").click().run()
-    assert get_monitor(m.id).is_paused and "Paused" in text(app)
+    assert get_monitor(m.id).is_paused
+    app.button(key="monitors_tab_paused").click().run()
+    assert "Nothing is checked" in text(app)
     app.button(key=f"m_resume_{m.id}").click().run()
     assert get_monitor(m.id).is_running() and not app.exception
 
 
-def test_home_and_settings_show_the_engine(engine_on, at_theatres):
+def test_engine_control_shows_the_engine(engine_on, at_theatres):
     upsert_monitor(watch(), mirror=False)
-    for page, words in (("Home", ("Engine online", "Last valid answer", "3,200 of 16,000", "25 of 72 min", "97 of 100 left")),
-                        ("Settings", ("ALLU Cinemas · 26 Sep 2026", "No answer with shows seen yet", "Supported cinemas updated at", "15 of 15 cinema-date combinations refreshed", "3 cinemas currently configured"))):
-        app = run(page)
+    for tab, words in (("overview", ("Engine online", "Last valid answer", "3,200 of 16,000", "25 of 72 min", "97 of 100 left")),
+                       ("performance", ("ALLU Cinemas · 26 Sep 2026",)), ("theatres", ("No answer with shows seen yet",)),
+                       ("catalogue", ("Supported cinemas updated at", "15 of 15 cinema-date combinations refreshed", "3 cinemas currently configured"))):
+        app = run("Engine Control", control_tab=tab)
         assert not app.exception, [str(e) for e in app.exception]
         for word in words:
-            assert word in text(app), (page, word)
+            assert word in text(app), (tab, word)
 
 
 def test_the_older_workers_monitor_can_be_moved(engine_on, at_theatres):

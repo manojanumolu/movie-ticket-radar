@@ -1,9 +1,8 @@
-"""How the monitoring engine is, on the page (``monitor.engine``).
+"""The parts of Engine Control (``ui.control``): how the monitoring engine is
+(``monitor.engine``), its catalogue and its theatres.
 
-Two sizes of one truth: a strip on Home, and the whole of it in Settings.
 "Alive" and "getting answers" are two lines, because they are two things: an
 engine that runs every minute and checks nothing is not monitoring.
-Nothing is drawn while the engine is not switched on.
 """
 
 from __future__ import annotations
@@ -21,25 +20,25 @@ from monitor.engine import EngineStatus
 from monitor.models import Monitor, describe_date_codes
 from ui import catalogue_health
 from ui import components as C
-from ui import watchdog_runs
+from ui import prefs, watchdog_runs
 
 CSS = """<style>
-.tr-eng{border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:16px 18px;background:rgba(255,255,255,.02);margin:2px 0 14px;}
+.tr-eng{margin:2px 0 10px;} .tr-eng.scroll{border-top:1px solid rgba(255,255,255,.08);}
 .tr-eng .top{display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;}
 .tr-eng .top .txt{flex:1;min-width:200px;}
 .tr-eng .h{font-weight:700;color:#F2F2F4;font-size:15px;}
 .tr-eng .s{color:#B0B0BA;font-size:13px;line-height:1.5;margin-top:3px;}
 .tr-eng .facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px 18px;margin-top:14px;}
-.tr-eng .k{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#8E8E98;}
+.tr-eng .k{font-size:12.5px;color:#969BA8;}
 .tr-eng .v{font-size:14px;color:#F2F2F4;margin-top:3px;}
 .tr-eng .v.amber{color:#FFB020;}
 .tr-eng .bar{height:5px;border-radius:5px;background:rgba(255,255,255,.08);margin-top:7px;overflow:hidden;}
 .tr-eng .bar i{display:block;height:100%;border-radius:5px;background:#3ED598;}
 .tr-eng .bar i.amber{background:#FFB020;} .tr-eng .bar i.bad{background:#FF6B85;}
 .tr-eng table{width:100%;border-collapse:collapse;font-size:13px;}
-.tr-eng th{text-align:left;color:#8E8E98;font-weight:500;padding:6px 10px 6px 0;}
+.tr-eng table,.tr-eng th,.tr-eng td{border:0;} .tr-eng th{white-space:nowrap;text-align:left;color:#8E8E98;font-weight:500;padding:6px 10px 6px 0;}
 .tr-eng td{padding:7px 10px 7px 0;color:#D8D8DE;border-top:1px solid rgba(255,255,255,.06);vertical-align:top;}
-.tr-diag-h{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#8E8E98;margin:18px 0 2px;} .tr-diag-h:first-of-type{margin-top:4px;}
+.tr-diag-h{font-size:13.5px;font-weight:800;color:#F2F2F4;margin:20px 0 2px;} .tr-diag-h:first-of-type{margin-top:4px;}
 .tr-eng.scroll{overflow-x:auto;max-height:340px;overflow-y:auto;}
 .tr-ths{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin:2px 0 10px;}
 .tr-ths .th{border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:14px 16px;background:rgba(255,255,255,.02);min-width:0;}
@@ -144,13 +143,7 @@ def markup(status: EngineStatus | None, monitors: list[Monitor], at: datetime, c
             for k, v, warn in rows) + meters(status) + "</div>"
     pill = engine.activity(status, len(mine), at)
     return (f'{CSS}<div class="tr-eng" data-tone="{tone}"><div class="top"><div class="txt"><div class="h">{C.e(title)}</div>'
-            f'<div class="s">{C.e(text)}</div></div><span class="tr-pill {PILLS[pill]}">{pill}</span></div>{facts}</div>')
-
-
-def strip(status: EngineStatus | None, monitors: list[Monitor]) -> None:
-    if engine.enabled():
-        C.rule("Monitoring engine")
-        C.html(markup(status, monitors, now_ist(), health(status)))
+            f'<div class="s">{C.e(text)}</div></div><span class="tr-pill {PILLS[pill]}">{C.said(pill)}</span></div>{facts}</div>')
 
 
 def health(status: EngineStatus | None):
@@ -158,18 +151,9 @@ def health(status: EngineStatus | None):
     return catalogue_health.engine_catalogue(status, len(engine.venues(added_venues())))
 
 
-def updated_pill(known) -> tuple[str, str]:
-    """(css, text) for the platform card: when the supported cinemas were read."""
-    if known.complete_at is None:
-        return "neutral", "Not read yet"
-    at = now_ist()
-    fresh = (at - known.complete_at).total_seconds() < 8 * 3600 and known.state in ("complete", "running")
-    return "ok" if fresh else "neutral", f"Updated {catalogue_health.said(known.complete_at, at)}"
-
-
 def _table(head: list[str], rows: list[list[str]]) -> None:
-    C.html(f'{CSS}<div class="tr-eng scroll"><table><tr>{"".join(f"<th>{C.e(h)}</th>" for h in head)}</tr>'
-           + "".join("<tr>" + "".join(f"<td>{C.e(c)}</td>" for c in row) + "</tr>" for row in rows) + "</table></div>")
+    C.html(f'{CSS}<div class="tr-eng scroll tr-stack"><table><tr>{"".join(f"<th>{C.e(h)}</th>" for h in head)}</tr>'
+           + "".join("<tr>" + "".join(f'<td data-l="{C.e(h)}">{C.e(c)}</td>' for h, c in zip(head, row)) + "</tr>" for row in rows) + "</table></div>")
 
 
 GROUP_STATE = {"ok": "Answering", "waiting": "Waiting for the first check", "unavailable": "Not answering", "unreadable": "Answer cannot be read",
@@ -184,38 +168,13 @@ MEANINGS = (
 )
 
 
-def details(status: EngineStatus | None, monitors: list[Monitor], *, is_admin: bool, notify) -> None:
-    """The Settings card."""
-    if not engine.enabled():
-        return
-    at = now_ist()
-    with st.container(border=True, key="trcard_engine"):
-        C.step_header("radar", "Monitoring engine", "What checks your monitors, and how it is doing.")
-        C.html(markup(status, monitors, at, health(status)))
-        if status is not None:
-            kind, sentence = why_pace(status)
-            if sentence:
-                C.status_line(kind, sentence)
-            if status.groups:
-                _table(["Theatre and date", "Last answer", "Next, about", "Requested", "Now", "State"], [
-                    [f"{(status.venues.get(str(g.get('venue'))) or {}).get('name') or g.get('venue')} · {describe_date_codes([str(g.get('date') or '')])}",
-                     _when(g.get("last_ok")),
-                     _when(engine.due_at(g)), f"{_chosen(g)} min" if _chosen(g) else "", f"{g.get('effective_minutes')} min" + (" (pre-show)" if g.get("high_priority") else ""),
-                     GROUP_STATE.get(str(g.get("state")), str(g.get("state"))) + (f": {g.get('why')}" if g.get("why") else "")]
-                    for g in sorted(status.groups.values(), key=lambda g: (str(g.get("date")), str(g.get("venue"))))])
-                st.caption("One request answers every monitor of the same theatre and date.")
-        try:
-            waiting = state_store.load_open_mail()
-        except Exception as exc:  # noqa: BLE001 - an extra line, never a broken page
-            print(f"[engine] open emails not read ({type(exc).__name__})", flush=True)
-            waiting = []
-        for mail in waiting:
-            C.status_line("wait", f"Email {'being sent' if mail.get('status') == 'sending' else 'not sent yet'}: {mail.get('line') or 'an alert'}"
-                          + (f" ({mail.get('error')})" if mail.get("error") else ""))
-        with st.expander("What these words mean", icon=":material/info:"):
-            C.html('<div class="tr-diag">' + "".join(f"<div><span>{C.e(k)}</span><b>{C.e(v)}</b></div>" for k, v in MEANINGS) + "</div>")
-        if is_admin:
-            diagnostics(status)
+def pace_table(status: EngineStatus) -> None:
+    _table(["Theatre and date", "Last answer", "Next, about", "Requested", "Now", "State"], [
+        [f"{(status.venues.get(str(g.get('venue'))) or {}).get('name') or g.get('venue')} · {describe_date_codes([str(g.get('date') or '')])}",
+         _when(g.get("last_ok")),
+         _when(engine.due_at(g)), f"{_chosen(g)} min" if _chosen(g) else "", f"{g.get('effective_minutes')} min" + (" (pre-show)" if g.get("high_priority") else ""),
+         GROUP_STATE.get(str(g.get("state")), str(g.get("state"))) + (f": {g.get('why')}" if g.get("why") else "")]
+        for g in sorted(status.groups.values(), key=lambda g: (str(g.get("date")), str(g.get("venue"))))])
 
 
 # ── For the administrator: what is behind it ──────────────────────────────
@@ -304,31 +263,41 @@ def diagnostic_rows(status: EngineStatus | None) -> list[tuple[str, list[tuple[s
 
 
 def diagnostics(status: EngineStatus | None) -> None:
+    """The engine's own state and what this website read of its catalogue."""
     from ui import catalogue_view as cv
 
-    with st.expander("Engine diagnostics", icon=":material/monitoring:"):
-        found, c = cv.engine_readings(), status.catalogue if status else {}
-        rows = [("Last round", f"{c.get('state')}, {c.get('read')} of {c.get('wanted')}" if c.get("state") else "never"), ("Complete", _when(c.get("complete_at"))),
-                ("Cinema days stored, from today on", str(len(found.days)) if found else "0"),
-                ("Films in them", str(len({(f.get("code"), f.get("title")) for d in found.days for f in d["films"] if isinstance(f, dict)})) if found else "0"),
-                ("This page read them", (_when(found.read_at) + (f", now failing: {found.problem}" if found.problem else "")) if found and found.read_at
-                 else f"not yet ({found.problem})" if found and found.problem else "not yet")]
-        C.html(CSS + "".join(_diag(title, r) for title, r in [*diagnostic_rows(status), ("Catalogue", rows)]))
-        try:
-            runs = watchdog_runs.recent()
-        except Exception as exc:  # noqa: BLE001 - an extra line, never a broken page
-            print(f"[engine] watchdog runs not read ({type(exc).__name__})", flush=True)
-            runs = None
-        C.status_line(*watchdog_line(runs, now_ist()))
-        if status is not None and status.raw.get("active_monitors") and runs is not None and not any(r.get("status") in ("in_progress", "queued", "pending") for r in runs):
-            # A run that GitHub broke off leaves nobody watching until the schedule.
-            if st.button("Start the watchdog now", key="eng_watchdog", icon=":material/visibility:", help="Starts the GitHub check of the engine's health. It asks no cinema anything."):
-                from monitor import dispatch as ask
+    found, c = cv.engine_readings(), status.catalogue if status else {}
+    rows = [("Last round", f"{c.get('state')}, {c.get('read')} of {c.get('wanted')}" if c.get("state") else "never"), ("Complete", _when(c.get("complete_at"))),
+            ("Cinema days stored, from today on", str(len(found.days)) if found else "0"),
+            ("Films in them", str(len({(f.get("code"), f.get("title")) for d in found.days for f in d["films"] if isinstance(f, dict)})) if found else "0"),
+            ("This page read them", (_when(found.read_at) + (f", now failing: {found.problem}" if found.problem else "")) if found and found.read_at
+             else f"not yet ({found.problem})" if found and found.problem else "not yet")]
+    C.html(CSS + "".join(_diag(title, r) for title, r in [diagnostic_rows(status)[0], ("Catalogue", rows)]))
 
-                started = ask.watch_engine()
-                watchdog_runs.recent.clear()
-                C.status_line("ok" if started else "wait", "Asked. It shows here within some minutes." if started else
-                              "Not started: it was asked for a moment ago, or this website has no GitHub token.")
+
+def watchdog_card(status: EngineStatus | None) -> None:
+    try:
+        runs = watchdog_runs.recent()
+    except Exception as exc:  # noqa: BLE001 - an extra line, never a broken page
+        print(f"[engine] watchdog runs not read ({type(exc).__name__})", flush=True)
+        runs = None
+    at = now_ist()
+    C.status_line(*watchdog_line(runs, at))
+    bad = next((r for r in runs or [] if r.get("status") == "completed" and r.get("conclusion") not in ("success", "skipped", "cancelled")), None)
+    if bad is not None:
+        good = next((r for r in runs or [] if r.get("conclusion") == "success" and str(r.get("updated_at")) > str(bad.get("updated_at"))), None)
+        C.status_line("info" if good else "warn", f"Last run that failed: {_when(bad.get('updated_at'))}, “{bad.get('conclusion')}”."
+                      + (f" It has run well again since, last at {_when(good.get('updated_at'))}." if good else " None has ended well since."))
+    elif runs:
+        C.status_line("ok", "None of the recent runs failed.")
+    st.caption("It reads the engine's health in Firestore, mails you once when the engine falls silent and once when it is back. It runs while a monitor is active.")
+    if status is not None and status.raw.get("active_monitors") and runs is not None and not any(r.get("status") in ("in_progress", "queued", "pending") for r in runs):
+        # A run that GitHub broke off leaves nobody watching until the schedule.
+        if st.button("Start the watchdog now", key="eng_watchdog", icon=":material/visibility:", help="Starts the GitHub check of the engine's health. It asks no cinema anything."):
+            started = dispatch.watch_engine()
+            watchdog_runs.recent.clear()
+            C.status_line("ok" if started else "wait", "Asked. It shows here within some minutes." if started else
+                          "Not started: it was asked for a moment ago, or this website has no GitHub token.")
 
 
 # ── The catalogue the pickers show ────────────────────────────────────────
@@ -397,8 +366,8 @@ def add_film(settings: dict[str, Any], *, is_admin: bool, notify, mirror: bool) 
                     film = engine_catalogue.link_film(link, title, spoken)
                     if not film["title"]:
                         raise PlatformError("This link has no title in it. Type the film's title too.")
-                    state_store.save_settings({**settings, ADDED_FILMS: [film, *(f for f in added if f.get("code") != film["code"])][:20]}, mirror=mirror)
-                    notify("success", f"{film['title']} is added. It is under Saved in Select movie.")
+                    prefs.keep(ADDED_FILMS, [film, *(f for f in added if f.get("code") != film["code"])][:20], mirror=mirror)
+                    notify("success", f"{film['title']} is added. It is under Saved among the movies.")
                 except PlatformError as exc:
                     notify("error", str(exc))
                 except Exception as exc:  # noqa: BLE001 - never claimed as saved
@@ -409,26 +378,53 @@ def add_film(settings: dict[str, Any], *, is_admin: bool, notify, mirror: bool) 
             left, right = st.columns([4, 1], vertical_alignment="center")
             left.caption(" · ".join(p for p in (str(film.get("title")), str(film.get("language") or "")) if p))
             if right.button("Remove", key=f"film_off_{film.get('code')}", use_container_width=True):
-                state_store.save_settings({**settings, ADDED_FILMS: [f for f in added if f is not film]}, mirror=mirror)
+                prefs.keep(ADDED_FILMS, [f for f in added if f is not film], mirror=mirror)
                 st.rerun()
 
 
 # ── Theatres ──────────────────────────────────────────────────────────────
 #: The four steps a theatre goes through. Each says only what was seen.
-LEVELS = ("Configured", "Answers", "Lists films", "Alert sent")
+LEVELS = ("Configured", "Answers", "Lists films", "Email accepted")
 
 
-def alerted(monitors: list[Monitor], states: dict[str, Any]) -> dict[str, str]:
+ACCEPTED = "Email accepted for delivery — "
+
+
+def _cinema_of(line: str, names: dict[str, str]) -> str:
+    """The venue code an alert's own line names: it begins with the cinema,
+    "AMB Cinemas — Tickets are live: …" (the engine's ``alertLine``)."""
+    said = line.removeprefix(ACCEPTED).strip()
+    return next((names[n] for n in sorted(names, key=len, reverse=True) if said == n or said.startswith(f"{n} — ")), "")
+
+
+def alerted(monitors: list[Monitor], states: dict[str, Any], history: list[dict[str, Any]] = (), known: dict[str, dict[str, Any]] | None = None) -> dict[str, str]:
     """{venue code: when}: theatres for which an alert of this account's was
-    accepted for delivery. Of a monitor with several, nobody can say which."""
+    accepted for delivery.
+
+    Two records say so. The history has one line for every email that was
+    accepted, and the line names its cinema: that is the record for a monitor
+    of several cinemas, and it outlives the monitor. A monitor's own state
+    keeps only its last email, whichever cinema that was about; its line names
+    the cinema too. Where no line names one, a monitor of one cinema can only
+    mean that one, and of a monitor of several nothing is claimed."""
+    names = {str(v.get("name")): c for c, v in (known or {}).items() if v.get("name")}
+    names.update({t.venue_name: t.venue_code for m in monitors for t in m.targets if t.venue_name})
     out: dict[str, str] = {}
+
+    def note(code: str, at: Any) -> None:
+        if code and (moment := parse_iso(at) if isinstance(at, str) else None) is not None:
+            if code not in out or parse_iso(out[code]) < moment:
+                out[code] = at
+
+    for item in history or ():
+        if item.get("kind") == "MAILED":
+            note(_cinema_of(str(item.get("message") or ""), names), item.get("at"))
     for m in monitors:
         codes = {t.venue_code for t in m.targets}
         state = states.get(m.id)
         mail = (state.engine.get("mail") if state is not None else None) or {}
-        if m.on_engine and len(codes) == 1 and mail.get("status") == "accepted":
-            code = codes.pop()
-            out[code] = max(out.get(code, ""), str(mail.get("at") or ""))
+        if m.on_engine and mail.get("status") == "accepted":
+            note(_cinema_of(str(mail.get("line") or ""), names) or (next(iter(codes)) if len(codes) == 1 else ""), mail.get("at"))
     return out
 
 
@@ -444,7 +440,7 @@ def theatre_rows(status: EngineStatus | None, known: dict[str, dict[str, Any]], 
     return rows
 
 
-def theatres(status: EngineStatus | None, monitors: list[Monitor], states: dict[str, Any], *, slug: str, is_admin: bool, notify) -> None:
+def theatres(status: EngineStatus | None, monitors: list[Monitor], states: dict[str, Any], history: list[dict[str, Any]], *, slug: str, is_admin: bool, notify) -> None:
     from ui import catalogue_view as cv
 
     if not engine.enabled():
@@ -452,7 +448,7 @@ def theatres(status: EngineStatus | None, monitors: list[Monitor], states: dict[
     added = added_venues()
     known = engine.venues(added)
     found = cv.engine_readings()
-    rows = theatre_rows(status, known, found.days if found else [], alerted(monitors, states), added)
+    rows = theatre_rows(status, known, found.days if found else [], alerted(monitors, states, history, known), added)
     older = [v for c, v in cv.view(slug).directory.items() if c not in known]
     with st.container(border=True, key="trcard_theatres"):
         C.step_header("theatre", "Theatres", "Which cinemas can be checked, and what has been seen of each.")
@@ -461,12 +457,12 @@ def theatres(status: EngineStatus | None, monitors: list[Monitor], states: dict[
             steps = "".join(f'<span class="{"on" if on else ""}">{"✓" if on else "○"} {C.e(name)}</span>' for name, on in zip(LEVELS, row["levels"]))
             facts = [f"Last answer with shows {_when(row['seen'])}" if row["seen"] else "No answer with shows seen yet",
                      f"{row['films']} film{'s' if row['films'] != 1 else ''} listed from today on",
-                     f"Alert email accepted {_when(row['told'])}" if row["told"] else "No alert email from your own monitors yet"]
+                     f"Alert email accepted by Google {_when(row['told'])}" if row["told"] else "No alert email of your monitors in the last 14 days"]
             problem = {"unavailable": "Not answering at the moment", "refused": "BookMyShow refuses requests"}.get(row["state"], "")
             cards += (f'<div class="th"><div class="n">{C.e(row["name"])}<i>{C.e(row["code"])} / {C.e(row["company"])}{" · added here" if row["added"] else ""}</i></div>'
                       f'<div class="lv">{steps}</div><div class="f">{C.e(" · ".join(facts))}</div>{f"""<div class="p">{C.e(problem)}</div>""" if problem else ""}</div>')
         C.html(f'{CSS}<div class="tr-ths">{cards}</div>')
-        st.caption("These are separate steps. That a cinema was read does not prove that an alert for it works; only an alert does.")
+        st.caption("These are separate steps. That a cinema was read does not prove that an alert for it works; only an alert does. Accepted means that Google took the email; whether it reached the inbox is not something Google says.")
         with st.expander(f"Known from the historical catalogue only ({len(older)})", icon=":material/theaters:"):
             st.caption("They cannot be checked: BookMyShow's company code for them is not known here, and it is never guessed. "
                        "A wrong one gives empty answers that look like “no shows”.")
@@ -539,4 +535,4 @@ def added_venues() -> dict[str, dict[str, Any]]:
         return {}
 
 
-__all__ = ["add_theatre", "added_venues", "details", "markup", "strip"]
+__all__ = ["add_theatre", "added_venues", "alerted", "catalogue_card", "diagnostics", "markup", "pace_table", "theatres", "watchdog_card"]

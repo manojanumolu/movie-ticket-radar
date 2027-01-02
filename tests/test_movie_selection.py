@@ -5,7 +5,7 @@ suggestion, and nothing changes — no "Selected" state, no way to continue,
 until the next click on anything. Session state was right (``movie_id`` set,
 ``step`` = 3) but the *page* was not: ``step_movie`` called ``_select_movie``
 from the script body, and ``_select_movie`` had been changed to
-``goto(3, rerun=False)`` for the poster tiles' ``on_click`` (one run per
+``goto(2, rerun=False)`` for the poster tiles' ``on_click`` (one run per
 click). From a callback that is correct — the run that follows draws the new
 step. From the script body it set ``step`` *after* ``app.wizard`` had
 already read it and chosen to draw step 2, so the run finished drawing the
@@ -72,7 +72,7 @@ def on_theatre_step(app) -> bool:
 # 1 · The search result appears
 # ──────────────────────────────────────────────────────────────────────────
 def test_search_offers_the_movie(seeded):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     box = app.selectbox(key="movie_query")
     assert HANUMAN in box.options
     assert box.value is None
@@ -84,33 +84,33 @@ def test_search_offers_the_movie(seeded):
 def test_choosing_a_suggestion_draws_the_next_step_in_the_same_run(seeded):
     """The regression: one run after the choice, the theatre step is on
     screen — not the movie step with nothing selected."""
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     app.selectbox(key="movie_query").select(HANUMAN).run()
     assert not app.exception, [str(e) for e in app.exception]
     assert app.session_state["movie_id"] == HANUMAN_ID
-    assert app.session_state["step"] == 3
+    assert app.session_state["step"] == 2
     # What was actually drawn — this is what the old code got wrong.
     assert on_theatre_step(app)
-    assert "Select movie" not in text(app)
+    assert "Choose a movie" not in text(app)
 
 
 def test_choosing_a_suggestion_needs_no_second_interaction(seeded):
     """A no-op rerun changes nothing: the first run was already complete."""
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     app.selectbox(key="movie_query").select(HANUMAN).run()
     first = (app.session_state["step"], app.session_state["movie_id"], on_theatre_step(app))
     app.run()
     assert (app.session_state["step"], app.session_state["movie_id"], on_theatre_step(app)) == first
-    assert first == (3, HANUMAN_ID, True)
+    assert first == (2, HANUMAN_ID, True)
 
 
 def test_selection_is_visible_and_continue_is_offered_on_the_movie_step(seeded):
     """Back on the movie step the choice is visibly selected, the Continue
     control is there, and it advances on one click."""
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     app.selectbox(key="movie_query").select(HANUMAN).run()
     app.button(key="back").click().run()
-    assert app.session_state["step"] == 2
+    assert app.session_state["step"] == 1
     assert app.session_state["movie_id"] == HANUMAN_ID
     body = text(app)
     assert "Selected:" in body and "Hanuman Ansh" in body
@@ -120,15 +120,15 @@ def test_selection_is_visible_and_continue_is_offered_on_the_movie_step(seeded):
     assert tiles and all(label == "Selected" for label in tiles.values())
     assert any(b.label.startswith("Select ") for b in app.button if b.key.startswith("movie_bookmyshow:"))
     app.button(key="movie_continue").click().run()
-    assert app.session_state["step"] == 3
+    assert app.session_state["step"] == 2
     assert on_theatre_step(app)
 
 
 def test_poster_tile_still_selects_in_one_run(seeded):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     app.button(key=f"movie_{seeded}").click().run()
     assert app.session_state["movie_id"] == seeded
-    assert app.session_state["step"] == 3
+    assert app.session_state["step"] == 2
     assert on_theatre_step(app)
 
 
@@ -136,22 +136,22 @@ def test_poster_tile_still_selects_in_one_run(seeded):
 # 6 · Search + selection with a filtered result
 # ──────────────────────────────────────────────────────────────────────────
 def test_free_text_filters_and_the_filtered_poster_selects(seeded, free_text):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     app.selectbox(key="movie_query").set_value("hanu").run()
     assert not app.exception, [str(e) for e in app.exception]
-    assert app.session_state["step"] == 2
+    assert app.session_state["step"] == 1
     assert app.session_state["movie_id"] == ""
     body = text(app)
     assert "1 movie(s) matching" in body and "Mandaadi" not in body
     assert "movie_continue" not in keys(app)
     app.button(key=f"movie_{HANUMAN_ID}").click().run()
     assert app.session_state["movie_id"] == HANUMAN_ID
-    assert app.session_state["step"] == 3
+    assert app.session_state["step"] == 2
     assert on_theatre_step(app)
 
 
 def test_free_text_with_a_selection_keeps_the_continue_control(seeded):
-    app = run(step=2, location="hyderabad", movie_id=HANUMAN_ID, movie_query="mand")
+    app = run(step=1, location="hyderabad", movie_id=HANUMAN_ID, movie_query="mand")
     body = text(app)
     assert "2 movie(s) matching" in body
     assert "Selected:" in body and "movie_continue" in keys(app)
@@ -163,22 +163,22 @@ def test_free_text_with_a_selection_keeps_the_continue_control(seeded):
 def test_replacing_the_search_choice_replaces_the_selection(seeded):
     """A different film from the box drops the previous film's theatres and
     formats — nothing of the old pick may ride along into the new monitor."""
-    app = run(step=2, location="hyderabad", movie_id=HANUMAN_ID,
+    app = run(step=1, location="hyderabad", movie_id=HANUMAN_ID,
               theatres=["AMB"], formats={"AMB": ["HDR By Barco"]})
     app.selectbox(key="movie_query").select(MANDAADI_TE).run()
     assert app.session_state["movie_id"] == seeded
     assert app.session_state["theatres"] == []
     assert app.session_state["formats"] == {}
-    assert app.session_state["step"] == 3
+    assert app.session_state["step"] == 2
     assert on_theatre_step(app)
 
 
 def test_clearing_the_search_keeps_the_pick_without_navigating(seeded):
     """An empty box is not a choice: the person's poster pick stays, the
     Continue control stays, and the wizard does not jump anywhere."""
-    app = run(step=2, location="hyderabad", movie_id=HANUMAN_ID, movie_query=HANUMAN)
+    app = run(step=1, location="hyderabad", movie_id=HANUMAN_ID, movie_query=HANUMAN)
     app.selectbox(key="movie_query").set_value(None).run()
-    assert app.session_state["step"] == 2
+    assert app.session_state["step"] == 1
     assert app.session_state["movie_id"] == HANUMAN_ID
     assert "movie_continue" in keys(app)
 
@@ -187,11 +187,11 @@ def test_choosing_the_same_film_again_still_advances(seeded):
     """The old code remembered the last choice to avoid re-selecting on every
     rerun; with a callback there is nothing to remember, and re-choosing a
     film after coming back must work like the first time."""
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     app.selectbox(key="movie_query").select(HANUMAN).run()
     app.button(key="back").click().run()
     app.selectbox(key="movie_query").select(HANUMAN).run()
-    assert app.session_state["step"] == 3
+    assert app.session_state["step"] == 2
     assert on_theatre_step(app)
 
 
@@ -222,28 +222,9 @@ def test_movie_grid_rows_are_keyed_for_the_phone_layout(seeded):
     src = Path(flow.__file__).read_text(encoding="utf-8")
     assert 'st.container(key=f"trgrid_{key}_{row // per_row}")' in src
     # Selecting through the folded grid is the same button as on a desktop.
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     app.button(key=f"movie_{seeded}").click().run()
-    assert app.session_state["step"] == 3 and on_theatre_step(app)
-
-
-# ──────────────────────────────────────────────────────────────────────────
-# 9 · The sidebar ambience cannot touch the wizard
-# ──────────────────────────────────────────────────────────────────────────
-def test_sidebar_ambience_is_inert_to_movie_selection(seeded):
-    """CSS-only, pointer-transparent, fixed inside the rail: it handles no
-    event and takes no layout, so a selection behaves identically with it
-    on the page."""
-    ambience = theme.CSS[theme.CSS.index("Sidebar ambience"):]
-    ambience = ambience[:ambience.index("the rail's own content stays above the room")]
-    assert "pointer-events: none" in ambience and "<script" not in theme.CSS.lower()
-    stripped = re.sub(r"/\*.*?\*/", "", ambience, flags=re.S)
-    rules = [m.group(1).strip() for m in re.finditer(r"([^{}@]+)\{[^{}]*\}", stripped)]
-    rules = [r for r in rules if r and not r.startswith(("0%", "50%", "100%", "from", "to"))]
-    assert all(".tr-side-" in r for r in rules), rules
-    app = run(step=2, location="hyderabad")
-    app.selectbox(key="movie_query").select(HANUMAN).run()
-    assert app.session_state["step"] == 3 and on_theatre_step(app)
+    assert app.session_state["step"] == 2 and on_theatre_step(app)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -254,7 +235,7 @@ def test_selection_touches_no_store_and_parses_no_catalogue(seeded, monkeypatch)
     the page's one batched read, and no worker-side sharing logic."""
     from monitor import catalogue, state as state_mod
 
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     reads: list[str] = []
     builds: list[str] = []
     real_load_many = state_mod.load_many
@@ -310,7 +291,7 @@ def big_catalogue(monkeypatch):
 
 
 def test_a_large_catalogue_draws_the_full_grid_only_when_asked(seeded, big_catalogue):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     ks = keys(app)
     assert "browse_all_movies" in ks and "hide_all_movies" not in ks
     assert not any(k.startswith("movie_bookmyshow:") for k in ks), "no hidden poster grid"
@@ -325,11 +306,11 @@ def test_a_large_catalogue_draws_the_full_grid_only_when_asked(seeded, big_catal
 
 
 def test_a_poster_from_the_opened_grid_selects_in_one_run(seeded, big_catalogue):
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     app.button(key="browse_all_movies").click().run()
     app.button(key=f"movie_{HANUMAN_ID}").click().run()
     assert app.session_state["movie_id"] == HANUMAN_ID
-    assert app.session_state["step"] == 3 and on_theatre_step(app)
+    assert app.session_state["step"] == 2 and on_theatre_step(app)
     # coming back, the grid stays open — the person opened it
     app.button(key="back").click().run()
     assert "hide_all_movies" in keys(app)
@@ -339,11 +320,11 @@ def test_a_poster_from_the_opened_grid_selects_in_one_run(seeded, big_catalogue)
 def test_search_and_the_shelf_never_need_the_grid(seeded, big_catalogue):
     """The primary paths — the search box and the shelf — work with the grid
     collapsed, and the free-text filter shows its matches regardless."""
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     assert "browse_all_movies" in keys(app)
     app.selectbox(key="movie_query").select(HANUMAN).run()
-    assert app.session_state["step"] == 3 and on_theatre_step(app)
-    app = run(step=2, location="hyderabad", movie_query="mand")
+    assert app.session_state["step"] == 2 and on_theatre_step(app)
+    app = run(step=1, location="hyderabad", movie_query="mand")
     assert "2 movie(s) matching" in text(app)
     assert "browse_all_movies" not in keys(app), "the filter replaces the grid, as before"
 
@@ -351,28 +332,19 @@ def test_search_and_the_shelf_never_need_the_grid(seeded, big_catalogue):
 def test_changing_the_city_collapses_the_grid_again(seeded, big_catalogue):
     import streamlit as st
 
-    app = run(step=2, location="hyderabad", show_all_movies=True)
+    app = run(step=1, location="hyderabad", show_all_movies=True)
     assert "hide_all_movies" in keys(app)
-    # ``reset_from(1)`` is what a city change calls; in bare mode it acts on
+    # ``reset_from(0)`` is what a city change calls; in bare mode it acts on
     # the process-wide session state, which is what is asserted here.
     st.session_state["show_all_movies"] = True
-    flow.reset_from(1)
+    flow.reset_from(0)
     assert st.session_state["show_all_movies"] is False
     assert "show_all_movies" in flow.DEFAULTS and flow.DEFAULTS["show_all_movies"] is False
 
 
 def test_a_small_catalogue_still_shows_every_poster_at_once(seeded):
     """Twelve films or fewer: nothing to hide, nothing to click."""
-    app = run(step=2, location="hyderabad")
+    app = run(step=1, location="hyderabad")
     ks = keys(app)
     assert "browse_all_movies" not in ks and "hide_all_movies" not in ks
     assert any(k.startswith("movie_bookmyshow:") for k in ks)
-
-
-def test_the_browse_row_is_styled_like_the_expander_it_replaces():
-    css = theme.CSS
-    assert "st-key-trbrowseall" in css
-    row = css[css.index('[class*="st-key-trbrowseall"] .stButton button {'):]
-    row = row[:row.index("/* Alerts")]
-    assert "content:'BROWSE ALL'" in row and "content:'COLLAPSE'" in row
-    assert "min-height:54px" in row and "border-radius:14px" in row

@@ -9,6 +9,7 @@ the parser under test is the production one. The suite's clock is pinned at
 
 from __future__ import annotations
 
+import re
 import json
 import threading
 from datetime import datetime, time as dtime
@@ -622,6 +623,7 @@ def page_env(monkeypatch):
 def run(**session):
     app = AppTest.from_file(APP_SCRIPT, default_timeout=60)
     app.session_state["page"] = "Showtime Explorer"
+    session = {"sx_view": "time", **session}              # the rows; the page opens with the cards
     for k, v in session.items():
         app.session_state[k] = v
     return app.run()
@@ -629,7 +631,7 @@ def run(**session):
 
 def body(app) -> str:
     """The page's markup without the theme's stylesheet."""
-    return " ".join(m.value for m in app.markdown if "<style>" not in m.value[:400])
+    return " ".join(re.sub(r"<style>.*?</style>", "", m.value, flags=re.S) for m in app.markdown)
 
 
 def ok(app):
@@ -644,9 +646,9 @@ def pick_movie(app, title="Ramayana"):
 
 def test_the_page_opens_inside_the_shell_with_both_modes(page_env):
     app = ok(run())
-    assert list(app.radio(key="page").options) == ["Home", "Showtime Explorer", "My Monitors", "History", "Settings"]
+    assert list(app.radio(key="page").options) == ["Home", "Showtime Explorer", "My Monitors", "History", "Settings", "Engine Control"]
     html = body(app)
-    assert "Showtime Explorer" in html and "Find your movie. Find your theatre. Find your time." in html
+    assert "Showtime Explorer" in html and "What is on at the cinemas in Hyderabad" in html
     assert "By movie" in html and "By theatre" in html and "tr-sx-mode selected" in html
     assert "Choose a movie to begin" in html
     assert page_env[0].calls == []                       # nothing read until something is chosen

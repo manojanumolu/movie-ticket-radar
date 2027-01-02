@@ -9,7 +9,7 @@ Google profile, and TicketRadar has no business writing to Google. So the
 TicketRadar name is one more field, ``display_name``, on the same
 ``users/{uid}`` document the app already reads as its settings — beside
 ``notify_email`` and ``avatar_key``, so showing it costs no extra read and
-saving it is the one write ``monitor.state.save_settings`` already makes.
+saving it is the one write ``ui.prefs.keep`` makes.
 That field is authoritative for everything on screen; Firebase's own
 ``displayName`` is kept in step as a courtesy (it is what an email
 sign-up wrote at the start, and what other Firebase tooling shows) and a
@@ -37,8 +37,8 @@ import streamlit as st
 from auth import firebase
 from auth import session as auth_session
 from auth.firebase import AuthError
-from monitor.state import save_settings
 from ui import components as C
+from ui import prefs
 
 #: The TicketRadar name, on ``users/{uid}``. Absent means "whatever Firebase
 #: knows" — no migration, and an account that never opens Account settings
@@ -121,7 +121,7 @@ def save_display_name(user, settings: dict, raw: object, *, mirror: bool) -> str
     name = clean_name(raw)
     if name == display_name(user, settings):
         return ""
-    save_settings({**settings, NAME_FIELD: name}, mirror=mirror)
+    prefs.keep(NAME_FIELD, name, mirror=mirror)
     try:
         firebase.FirebaseAuth().set_display_name(auth_session.id_token(), name)
     except AuthError as exc:                       # the profile value stands
@@ -140,21 +140,19 @@ def settings_card(user, settings: dict, *, mirror: bool,
     or the monitor list is disturbed.
     """
     with st.container(border=True, key="trcard_profile"):
-        C.step_header("user", "Profile", "The name TicketRadar calls you by.")
-        C.html('<div class="tr-field-label">Display name</div>')
+        from ui import avatar
+
+        C.step_header("user", "Profile", "Your name and face on TicketRadar.")
+        C.html(f'<div class="tr-me">{avatar.mark(user, settings)}<div style="min-width:0;"><div class="n">{C.e(display_name(user, settings))}</div>'
+               f'<div class="m">{C.e(getattr(user, "email", ""))}</div></div></div>')
+        st.button("Change avatar", key="set_avatar", use_container_width=True, icon=":material/face:", on_click=avatar.open_picker, args=(settings,))
         st.text_input("Display name", value=display_name(user, settings),
-                      key=NAME_INPUT, max_chars=MAX_NAME, placeholder="Your name",
-                      label_visibility="collapsed")
-        st.caption("This name appears across TicketRadar — the account menu, "
-                   "your avatar and your alerts. It is only your TicketRadar "
-                   "name; the account you sign in with doesn't change.")
+                      key=NAME_INPUT, max_chars=MAX_NAME, placeholder="Your name")
+        st.caption("Only your TicketRadar name. The account you sign in with doesn't change.")
         st.button("Save changes", key="save_display_name", type="primary",
                   use_container_width=True, icon=":material/save:",
                   help="Use this name across TicketRadar",
                   on_click=_save_name, args=(user, settings, mirror, notify))
-        if is_admin(user):
-            C.status_line("info", "This is the admin account. The menu says so "
-                                  "whatever name you choose.")
 
 
 def _save_name(user, settings: dict, mirror: bool, notify) -> None:

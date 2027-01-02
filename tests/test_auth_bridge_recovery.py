@@ -387,7 +387,7 @@ def test_the_recovery_screen_offers_a_retry_and_says_how_to_reload(world):
 def test_the_recovery_screen_has_nothing_of_the_app_or_of_anybody_in_it(world):
     app = to_recovery(world, run())
     page = text(app)
-    assert not in_the_app(app) and "Movie Ticket Monitor" not in page
+    assert not in_the_app(app) and "Never miss your favourite show" not in page
     assert "SIGN IN" not in page and "Welcome back" not in page
     assert 'class="tr-logo"' in page
     assert "ravi@example.com" not in page

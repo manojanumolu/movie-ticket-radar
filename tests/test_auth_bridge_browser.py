@@ -134,7 +134,7 @@ def shot(tab, name: str) -> None:
 
 
 def in_app(tab) -> bool:
-    return tab.locator(".tr-hero").count() > 0
+    return tab.locator(".tr-hello, .tr-page-head").count() > 0
 
 
 def on_recovery(tab) -> bool:

@@ -25,8 +25,8 @@ def _declarations(css: str) -> list[tuple[str, str]]:
 
 def _allow_list() -> set[str]:
     css = re.sub(r"/\*.*?\*/", "", theme.CSS, flags=re.S)
-    block = css.split(".stApp :is(.tr-eyebrow")[1].split(") {")[0]
-    return {s.strip() for s in (".tr-eyebrow" + block).split(",")}
+    block = css.split(".stApp :is(.tr-version")[1].split(") {")[0]
+    return {s.strip() for s in (".tr-version" + block).split(",")}
 
 
 def _bare(selector: str) -> str:
@@ -85,16 +85,18 @@ def test_no_dm_mono_text_asks_for_a_weight_the_face_does_not_have():
     assert "font-weight:500" in theme.CSS.split(".tr-count {")[1].split("}")[0]
 
 
-def test_the_detail_dialog_eyebrow_is_mono_outside_stapp():
-    """st.dialog renders outside .stApp, where the theme's bare `span` rule
-    sets Manrope; the eyebrow's own rule must claim its label."""
-    assert ".tr-det-eyebrow > span { font-family:var(--tr-mono); }" in detail.CSS
-    assert ".tr-det-eyebrow { min-height:17px; }" in detail.CSS      # the row keeps its height
-
-
 def test_the_login_page_typography_is_left_as_approved():
     """The restored login page renders its labels in Manrope (the theme's
     rule outranks login.py's mono declarations); that look is the approved
     one, so no login class joins the mono list."""
     assert {s for s in _allow_list() if s.startswith(".tr-auth")} == {".tr-auth-count", ".tr-auth-diag"}
     assert "font-family:var(--tr-mono)" in login.CSS            # login.py itself is untouched
+
+
+def test_what_a_person_reads_is_not_set_in_tiny_capitals():
+    """Labels, pills and badges are sentences in Manrope, 12px or more: DM Mono
+    is left to versions, step numbers, counts and code."""
+    for selector in (".tr-eyebrow {", ".tr-pill {", ".tr-badge {", ".tr-metric .k {", ".tr-field-label {", ".tr-summary-strip .k {"):
+        body = theme.CSS.split("\n" + selector)[1].split("}")[0]
+        assert "uppercase" not in body and "--tr-mono" not in body, selector
+        assert float(re.search(r"font-size:([\d.]+)px", body).group(1)) >= 12, selector

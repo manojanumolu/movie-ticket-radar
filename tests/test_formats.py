@@ -271,7 +271,7 @@ def test_C_same_theatre_no_listing_on_the_25th_infinity_vision_on_the_26th(provi
     assert boxes["fmt_PRHN_PCX"].proto.help.startswith("Prasads Multiplex's PCX screen")   # a watch target, not a listing
     assert "Prasads Multiplex (2D, 3D)" in markup(on_26)
     # the theatre step is date-aware the same way
-    theatres_25 = run(step=3, furthest=5, location="hyderabad", movie_id=MARVEL.id, show_dates=["20260925"])
+    theatres_25 = run(step=2, furthest=5, location="hyderabad", movie_id=MARVEL.id, show_dates=["20260925"])
     assert "th_PRHN" not in {b.key for b in theatres_25.button if not (b.key or "").startswith("feat_")}
 
 
@@ -326,12 +326,14 @@ def test_the_monitoring_step_says_what_is_not_listed_on_the_chosen_date(provider
     twenty_sixth = build_payload([dated(PRASADS, "MS - Infinity Vision", "20260926"), dated(ALLU, "DOLBY CINEMA", "20260926")],
                                  bookable_dates=("20260925", "20260926"), closed_dates=())
     store(provider_factory, MARVEL, default, twenty_sixth)
-    app = run(step=5, furthest=5, location="hyderabad", movie_id=MARVEL.id, theatres=["PRHN", "ALUC"],
+    app = run(step=3, furthest=5, location="hyderabad", movie_id=MARVEL.id, theatres=["PRHN", "ALUC"],
               formats={"PRHN": ["Infinity Vision 2D"], "ALUC": ["Dolby Cinema"]}, date_mode="single")
     from datetime import date
     app.date_input(key="show_date_single").set_value(date(2026, 9, 25)).run()
+    app.button(key="step_5").click().run()                  # and in the review, when the formats are chosen too
     body = " ".join(c.value for c in app.caption)
     assert "Not listed on 25 Sep 2026 yet: Prasads Multiplex · Infinity Vision 2D" in body and "ALLU" not in body.split("Not listed")[1]
+    app.button(key="step_3").click().run()
     app.date_input(key="show_date_single").set_value(date(2026, 9, 26)).run()
     assert "Not listed on" not in " ".join(c.value for c in app.caption)
 

@@ -240,6 +240,11 @@ test("one account cannot read, change or delete another's monitor", async () => 
 
 test("users/{uid} is the owner's alone", async () => {
   await assertSucceeds(setDoc(doc(db(ALICE), "users/uid-alice"), { owner_uid: ALICE.uid, avatar_key: "x" }));
+  // What a person's page remembers (3.3): allowed by the rules as they are, and theirs alone.
+  const remembered = { interval: 5, spacing: "compact", motion: "off" };
+  await assertSucceeds(setDoc(doc(db(ALICE), "users/uid-alice"), { owner_uid: ALICE.uid, avatar_key: "x", ui_preferences: remembered }));
+  await assertSucceeds(setDoc(doc(db(BOB), "users/uid-bob"), { owner_uid: BOB.uid, ui_preferences: remembered }));
+  await assertFails(setDoc(doc(db(ALICE), "users/uid-bob"), { owner_uid: BOB.uid, ui_preferences: remembered }));
   await assertFails(setDoc(doc(db(ALICE), "users/uid-bob"), { owner_uid: ALICE.uid }));
   await assertFails(getDoc(doc(db(ALICE), "users/uid-bob")));
   await assertFails(setDoc(doc(db(ALICE), "users/uid-alice"), { owner_uid: BOB.uid }));

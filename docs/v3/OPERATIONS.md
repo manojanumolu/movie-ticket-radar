@@ -88,7 +88,7 @@ days without a commit, and mails you about it: switch it on again under Actions.
 | Paused for today's quota | 97 % of a Google limit used | it goes on by itself; stop other scripts of the account |
 | EVERY n MIN · DAILY … BUDGET | slowed down to stay within the day | fewer dates, or longer intervals elsewhere |
 | Answer cannot be read | BookMyShow changed its layout | nothing is reported as sold out; the parser needs a change |
-| Not supported | the theatre's company code is not known | Settings, Monitoring engine, add it from the theatre's own booking page |
+| Not supported | the theatre's company code is not known | Engine Control, Theatres, add it from the theatre's own booking page |
 | Email not confirmed | a run ended while sending | look in the inbox; one marked repeat has been sent |
 
 ## Tuning

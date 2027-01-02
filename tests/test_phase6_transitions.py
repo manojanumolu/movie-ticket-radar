@@ -29,7 +29,7 @@ import types
 import pytest
 
 from auth import session
-from ui import home, login, theme
+from ui import login, theme
 
 # ──────────────────────────────────────────────────────────────────────────
 # The bridge: a batch keeps its nonce; nothing to send changes nothing
@@ -298,39 +298,6 @@ def run_login(visitor):  # noqa: F811 - the imported fixture
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# The reel waits for the hero
-# ──────────────────────────────────────────────────────────────────────────
-def test_the_reel_is_invisible_until_the_hero_is_on_the_page():
-    assert "opacity:0" in _rule(home.CSS, ".tr-home-ambience")
-    # …only where :has() exists; elsewhere the reel shows as it always did.
-    guarded = home.CSS.split("@supports selector(:has(*)) {", 1)[1].split("\n}", 1)[0]
-    assert ".tr-home-ambience { opacity:0; }" in guarded
-    shown = _rule(home.CSS, '[class*="st-key-trhome"]:has(.tr-hero) .tr-home-ambience')
-    assert "opacity:1" in shown and "tr-home-ambience-in" in shown
-    assert "@keyframes tr-home-ambience-in" in home.CSS
-
-
-def test_the_reel_fades_in_behind_the_hero_not_ahead_of_it():
-    shown = _rule(home.CSS, '[class*="st-key-trhome"]:has(.tr-hero) .tr-home-ambience')
-    delay = float(re.search(r"tr-home-ambience-in [\d.]+s \S+ ([\d.]+)s", shown).group(1))
-    assert delay > 0                                     # starts after the hero has begun to rise
-
-
-def test_reduced_motion_shows_the_reel_without_the_fade():
-    reduced = home.CSS.split("@media (prefers-reduced-motion: reduce)")[-1]
-    assert '[class*="st-key-trhome"]:has(.tr-hero) .tr-home-ambience {{ animation:none; }}'.replace("{{", "{").replace("}}", "}") in reduced
-
-
-def test_the_reel_and_its_animation_are_unchanged():
-    """The visual identity stays: the same reels, the same turn, the same
-    formats in the track — only when the layer appears has moved."""
-    markup = home.reel_svg("big", formats=True)
-    assert 'class="tr-reel big"' in markup
-    assert "tr-home-reel 84s linear infinite" in home.CSS
-    assert "tr-home-reel-back 120s linear infinite" in home.CSS
-
-
-# ──────────────────────────────────────────────────────────────────────────
 # One swap: the app waits in its own slot behind the page it replaces
 # ──────────────────────────────────────────────────────────────────────────
 def test_the_gate_reserves_three_slots_in_a_fixed_order():
@@ -399,12 +366,6 @@ def test_the_entrance_is_the_app_slot_only_and_never_a_transform():
     assert "st-key-tr_app" in theme.APP_ENTRANCE and theme.APP_ENTRANCE in theme.CSS
     assert "stSidebar" not in theme.APP_ENTRANCE and "transform" not in theme.APP_ENTRANCE
     assert "stMainBlockContainer" not in login.ENTRANCE_CSS
-
-
-def test_homes_rise_starts_half_lit_not_from_nothing():
-    rise = re.search(r"@keyframes tr-home-rise \{ from \{([^}]*)\}", home.CSS).group(1)
-    assert "opacity:.5" in rise and "translateY(10px)" in rise
-    assert "tr-home-rise .8s var(--tr-ease) backwards" in home.CSS      # same rise, same timing
 
 
 from tests.test_auth import run, visitor  # noqa: E402,F401 - the fixture and the runner

@@ -33,6 +33,8 @@ WIDTHS = (320, 360, 390, 412, 768, 1024, 1280, 1440, 1920)
 PAGES = ("Home", "Showtime Explorer", "My Monitors", "History", "Settings")
 FINISHED = 35
 POSTER = "https://in.bmscdn.com/events/moviecard/synthetic.jpg"
+#: The films' public pictures: the one kind of thing a page may show from there.
+PUBLIC = re.compile(r"https://in\.bmscdn\.com/(events|iedb)/[\w./-]+\.(jpg|jpeg|png|webp)$")
 
 
 def seed(folder) -> None:
@@ -131,15 +133,15 @@ def test_no_page_asks_bookmyshow_for_anything_but_a_poster(chromium, seeded):  #
         go(tab, name)
         tab.mouse.wheel(0, 20000)                            # lazy pictures too
         tab.wait_for_timeout(500)
-        assert set(asked) <= {("image", "GET", POSTER)}, name
+        assert all(kind == "image" and method == "GET" and PUBLIC.match(url) for kind, method, url in asked), name
     go(tab, "My Monitors")
     assert tab.locator(f'.tr-thumb img[src="{POSTER}"]').count() >= 1
     go(tab, "Home")
-    tab.get_by_role("button", name="View details").first.click()
+    tab.locator('[class*="st-key-detail_"] button:visible').first.click()
     wait_for(tab, lambda t: t.get_by_role("dialog").count() == 1, 15, "the details")
     settled(tab)
     context.close()
-    assert set(asked) == {("image", "GET", POSTER)}
+    assert ("image", "GET", POSTER) in asked and all(kind == "image" and method == "GET" and PUBLIC.match(url) for kind, method, url in asked)
 
 
 @pytest.mark.parametrize("width", [390, 1280])
@@ -154,7 +156,7 @@ def test_closing_the_details_stays_signed_in_however_it_is_closed(chromium, seed
     settled(tab)
     mark = seeded.mark()
     for how in ("button", "escape", "cross") * 2:
-        tab.get_by_role("button", name="View details").first.click()
+        tab.locator('[class*="st-key-detail_"] button:visible').first.click()
         wait_for(tab, lambda t: t.get_by_role("dialog").count() == 1, 15, "the details")
         settled(tab)
         if how == "button":
@@ -177,11 +179,14 @@ def test_finished_monitors_come_ten_at_a_time(chromium, seeded):  # noqa: F811
     tab.viewport_name = "desktop"
     sign_in(tab, seeded)
     go(tab, "My Monitors")
+    tab.locator(".st-key-monitors_tab_completed button").click()
+    settled(tab)
     titles = tab.locator("text=/^Synthetic Film With A Long Title \\d+$/")
     first = titles.count()
-    tab.get_by_role("button", name="Show").last.click()
+    tab.locator(".st-key-m_more_finished button").click()
     settled(tab)
-    assert 0 < first < FINISHED and titles.count() == first + 10
+    assert 0 < first < FINISHED
+    wait_for(tab, lambda t: titles.count() == first + 10, 15, "ten more")
     context.close()
 
 
@@ -196,7 +201,8 @@ def test_another_interval_is_chosen_then_confirmed(chromium, seeded, width):  # 
     tab.set_viewport_size({"width": width, "height": 900})
     tab.wait_for_timeout(500)
     running = f"syn{FINISHED:09d}"
-    tab.locator(f".st-key-m_int_{running}").get_by_role("button", name="Interval").first.click()
+    tab.locator(f'[class*="st-key-m_more_{running}"] button').first.click()
+    tab.locator(f".st-key-m_int_{running} button").click()
     settled(tab)
     confirm = tab.locator(f".st-key-m_intok_{running} button")
     assert confirm.is_disabled()

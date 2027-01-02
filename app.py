@@ -61,7 +61,7 @@ from config.store import (  # noqa: E402
     sync_from_github,
 )
 from datetime import datetime, timedelta  # noqa: E402
-from config.timezone import fmt_datetime, fmt_time, now_ist, parse_iso  # noqa: E402
+from config.timezone import fmt_datetime, fmt_time, now_ist  # noqa: E402
 from monitor import catalogue  # noqa: E402
 from monitor import dispatch as dispatcher  # noqa: E402
 from monitor import engine  # noqa: E402
@@ -70,7 +70,6 @@ from monitor.models import (  # noqa: E402
     ANY_FORMAT,
     ENGINE_V3,
     Monitor,
-    MonitorStatus,
     TheatreTarget,
     Venue,
     category_display,
@@ -84,16 +83,21 @@ from monitor.state import (  # noqa: E402
     EXTENSION_DAYS,
     expire_due_monitors,
     extend_monitor_by,
-    load_monitors,
-    load_settings,
     record_history,
     stop_monitor,
 )
 from notifications.email import NotificationError, is_configured, send_account_test_email  # noqa: E402
-from platforms import PLATFORMS, access, is_enabled  # noqa: E402
+from platforms import access, is_enabled  # noqa: E402
+from config import screens  # noqa: E402
 from ui import account  # noqa: E402
 from ui import avatar  # noqa: E402
+from ui import control  # noqa: E402
+from ui import design  # noqa: E402
 from ui import live_poll  # noqa: E402
+from ui import nav  # noqa: E402
+from ui import notices  # noqa: E402
+from ui import prefs  # noqa: E402
+from ui import timeline  # noqa: E402
 from ui import save_errors  # noqa: E402
 from ui import detail  # noqa: E402
 from ui import engine_panel  # noqa: E402
@@ -235,10 +239,14 @@ VIEW_KEY = "_tr_view_snapshot"
 #: with the page; None while it is switched off or has never run.
 ENGINE_KEY = cv.STATUS_KEY
 
-#: The only pages that show history: Home (the rail's "Recent history") and
-#: History. Everywhere else the read is skipped — on Firestore it is a query
-#: over every one of the account's history records, sorted to keep 50.
-HISTORY_PAGES = frozenset({"Home", "History"})
+#: The only page that shows history, and Engine Control while its theatres are
+#: open (which cinema an email was about). Everywhere else the read is skipped:
+#: on Firestore it is a query over the account's history records.
+HISTORY_PAGES = frozenset({"History"})
+
+
+def reads_history(page: str) -> bool:
+    return page in HISTORY_PAGES or (page == nav.CONTROL and control.wants_history())
 
 
 def load_view(page: str = "Home"):
@@ -265,7 +273,7 @@ def load_view(page: str = "Home"):
     card is unaffected either way: it re-reads the states that can have changed
     on its own one-minute fragment (``ui.live_poll``).
     """
-    needs_history = page in HISTORY_PAGES
+    needs_history = reads_history(page)
     if st.session_state.pop(HOME_REFRESH_KEY, False):
         # The rail fragment saw Home's status change: draw the same fresh state.
         flow.take_ui_only()
@@ -301,51 +309,38 @@ def cached_github_status() -> tuple[bool, str]:
 # ──────────────────────────────────────────────────────────────────────────
 # Sidebar
 # ──────────────────────────────────────────────────────────────────────────
-PAGES = ["Home", "Showtime Explorer", "My Monitors", "History", "Settings"]
+PAGES = nav.MEMBER_PAGES
 
 
-def sidebar(active_count: int) -> str:
-    """The navigation. Its five option labels never change.
+def sidebar(active_count: int, settings: dict | None = None) -> str:
+    """The navigation, and at its foot the account.
 
-    The active-monitor count next to *My Monitors* used to be part of the
-    option's label (``format_func`` → "My Monitors `3`"). Streamlit 1.64
-    keeps a radio's state in the browser as the *formatted label*, so the
-    moment the count changed — stopping a monitor, one expiring, starting
-    one — the browser's stored selection no longer matched any option, and
-    the next click's rerun reset the radio to its default: Home. That is the
-    "stop a few monitors and land on Home" bug, reproduced in a real browser.
-    The count is now drawn by the theme from a CSS variable instead, so the
-    badge looks the same and the option's identity is just "My Monitors".
+    The option labels never change: Streamlit keeps a radio's state in the
+    browser as the *formatted label*, so a count in "My Monitors" reset the
+    radio to Home whenever the count moved. The count is drawn by the theme
+    from a CSS variable instead; the groups' names are drawn there too.
     """
     with st.sidebar:
         badge = f'"{active_count}"' if active_count else "none"
         C.logo(css=f":root{{--tr-nav-count:{badge};}}")
-        choice = st.radio("Navigation", PAGES, key="page", label_visibility="collapsed")
-        C.html(
-            '<div class="tr-side-foot">'
-            '<div class="tr-quote">“Good movies find their audience. '
-            "You just have to be faster.”</div>"
-            f'<div class="tr-version"><span>V{APP_VERSION}</span>'
-            f"<span>{C.e(get_location(st.session_state.get('location') or 'hyderabad').name.upper())}</span></div>"
-            "</div>"
-            # The rail's film mechanism: Home's own reel drawing, twice —
-            # behind the navigation and below the footer — joined by a strip
-            # of film down the rail's empty right-hand gutter (``home.rail_rig``).
-            # Carried in this block so it adds no element (and no gap) to
-            # the rail; the theme fixes it behind everything and clips it to
-            # the rail (``.tr-side-ambience``).
-            '<div class="tr-side-ambience" aria-hidden="true">'
-            + home.rail_rig()
-            + "</div>"
-        )
+        choice = st.radio("Navigation", nav.pages(), key="page", label_visibility="collapsed")
+        with st.container(key="trside_foot"):
+            account_bar(settings)
+            C.html(f'<div class="tr-version"><span>v{APP_VERSION}</span>'
+                   f"<span>{C.e(get_location(st.session_state.get('location') or 'hyderabad').name)}</span></div>")
         return choice
+
+
+def open_avatars(settings: dict) -> None:
+    nav.close_menus()
+    avatar.open_picker(settings)
 
 
 def open_account_settings() -> None:
     """The account menu's "Account settings": the existing Settings page,
     until a dedicated account page exists. Runs as an ``on_click``, before
     the nav radio is drawn, so the radio can be moved."""
-    st.session_state["page"] = "Settings"
+    nav.go("Settings")
 
 
 DELETE_KEY = "acct_delete_open"
@@ -356,6 +351,7 @@ DELETE_WORD = "DELETE"
 def ask_delete_account() -> None:
     """An ``on_click``: open the confirmation panel. Nothing is deleted here."""
     st.session_state[DELETE_KEY] = True
+    nav.close_menus()
 
 
 def cancel_delete_account() -> None:
@@ -406,21 +402,12 @@ def delete_account_panel() -> None:
 
 
 def account_bar(settings: dict | None = None) -> None:
-    """The account control, top-right of the main content: who Firebase
-    says you are — never a name the browser supplied — as a compact chip
-    that opens a small menu with Change avatar, Account settings, Delete
-    account and Sign out. It is part of the TicketRadar page, not the
-    sidebar and not Streamlit's toolbar. The face on the chip is the
-    avatar chosen in ``settings`` (``ui.avatar``), else the initial.
+    """The account, at the foot of the sidebar: who Firebase says you are,
+    never a name the browser supplied. The block opens a small menu with Change
+    avatar, Account settings, Sign out and Delete account.
 
-    Two things vary, and both from the same fact — Firebase's ``admin``
-    claim on this session's account record (``ui.account.is_admin``), which
-    lives in server-side session state and which no page can set. The admin
-    keeps the same display-name hierarchy as every other account, with a
-    small green admin badge beside it.
-    An ordinary member sees Change avatar, Account settings, Sign out and
-    Delete account — the menu it has always had. The label changes nothing
-    about authorization: every gate still asks the claim itself.
+    The administrator's badge is a label: every gate asks Firebase's own
+    claim (``ui.account.is_admin``, server-side session state).
     """
     user = auth_session.current_user()
     if user is None:
@@ -428,16 +415,15 @@ def account_bar(settings: dict | None = None) -> None:
     settings = settings or {}
     admin = account.is_admin(user)
     name = account.display_name(user, settings)
-    with st.container(key="tracct_top"):
+    with st.container(key="tracct_side"):
         C.html(
             '<div class="tr-acct-chip">'
             f'{avatar.mark(user, settings)}'
-            f'<div class="n">{C.e(account.chip_label(user, settings))}</div>'
-            + ('<span class="tr-admin-tag" title="This is the admin account">ADMIN</span>'
-               if admin else '')
-            + f'<div class="chev">{C.icon("chevron", 14, "currentColor", "2")}</div></div>'
+            f'<div class="w"><div class="n" title="{C.e(name)}">{C.e(name)}</div>'
+            f'<div class="e">{"Administrator" if admin else C.e(user.email)}</div></div>'
+            f'<div class="chev">{C.icon("chevron", 14, "currentColor", "2")}</div></div>'
         )
-        with st.popover("Account", key="acct_menu"):
+        with st.popover("Account", key=nav.menu("acct_menu")):
             C.html(
                 '<div class="tr-acct-menu">'
                 f'{avatar.mark(user, settings, cls="av big")}'
@@ -447,7 +433,7 @@ def account_bar(settings: dict | None = None) -> None:
                 f'<div class="m">{C.e(user.email)}</div></div></div>'
             )
             st.button("Change avatar", key="acct_avatar", use_container_width=True,
-                      icon=":material/face:", on_click=avatar.open_picker, args=(settings,),
+                      icon=":material/face:", on_click=open_avatars, args=(settings,),
                       help="Pick the character that stands for you")
             st.button("Account settings", key="acct_settings", use_container_width=True,
                       icon=":material/manage_accounts:", on_click=open_account_settings,
@@ -532,7 +518,7 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
     # a theatre it cannot ask for would never be checked, so it is not saved.
     on_engine = engine.enabled()
     for venue in flow.unsupported([v for c, v in venues.items() if c in codes_chosen]):
-        problems.append(f"{venue.name} isn't supported by the monitoring engine yet")
+        problems.append(f"{venue.name} can't be checked yet")
     if problems:
         flash("warning", "Almost — " + ", ".join(problems) + ".")
         st.rerun()
@@ -809,32 +795,43 @@ def live_monitor_panel(monitor: Monitor, state: MonitorState) -> None:
         # with this check inline in it, agrees with itself: never a loop.
         st.session_state[HOME_REFRESH_KEY] = True
         st.rerun(scope="app")
-    C.active_monitor_card(monitor, fresh, pace=achieved_pace(monitor, snapshot[1][0] if isinstance(snapshot, tuple) else []))
-    problem_panel(monitor, fresh)
+    everybody = snapshot[1][0] if isinstance(snapshot, tuple) else [monitor]
+    now_states = {**(snapshot[1][1] if isinstance(snapshot, tuple) else {}), **known, monitor.id: fresh}
+    running = [m for m in everybody if m.is_running()] or [monitor]
+    for m in sorted(running, key=lambda m: (m.id != monitor.id, -m.created_at.timestamp()))[:HOME_MONITORS]:
+        mini_monitor(m, now_states.get(m.id, MonitorState()))
+    with st.container(key="trrow_rail", horizontal=True):
+        if len(running) > HOME_MONITORS:
+            st.button(f"All {len(running)} monitors", key="home_all_monitors", use_container_width=True, on_click=open_page_from_rail, args=("My Monitors",))
+        # Reads every running monitor's state now, not when it next comes due.
+        st.button("Refresh status", key=f"live_refresh_{monitor.id}", use_container_width=True,
+                  icon=":material/refresh:", on_click=st.session_state.__setitem__, args=(live_poll.FORCE_KEY, True),
+                  help="Read the latest check results now. This also updates by itself when a check is due.")
 
-    # The rest of what this monitor knows — the film row, the whole
-    # schedule, every target's answer and a live target's booking link —
-    # sits behind one quiet action, so the card stays a card. The dialog
-    # is the page's (``detail.dialog`` in ``page_home``), drawn from the
-    # data the page already holds; from inside this fragment the callback
-    # asks for the whole app so it appears on this run.
-    # Reads every running monitor's state now, not when it next comes due.
-    st.button("Refresh status", key=f"live_refresh_{monitor.id}", use_container_width=True,
-              icon=":material/refresh:", on_click=st.session_state.__setitem__, args=(live_poll.FORCE_KEY, True),
-              help="Read the latest check results now. The panel also updates by itself when a check is due.")
-    st.button("View details", key=f"detail_{monitor.id}", use_container_width=True,
-              icon=":material/open_in_full:", on_click=detail.open_detail, args=(monitor.id,),
-              help="Everything this monitor knows: show dates, schedule, every theatre and format, and the booking link once tickets are live.")
 
-    # The callback asks for a whole-app rerun (the rail's header, the live
-    # card and My Monitors' count all change), exactly as the inline
-    # ``st.rerun()`` it replaces did — but from a callback, before the script
-    # starts, so no run is ever interrupted part-way through.
-    st.button("Stop monitoring", key=f"stop_{monitor.id}", use_container_width=True, icon=":material/stop:",
-              on_click=do_stop_monitor_from_rail, args=(monitor.id,),
-              help="Stop checking this monitor. Nothing is asked for it from now on.")
+#: Monitors on Home; the others are on My Monitors.
+HOME_MONITORS = 3
 
-    C.target_rows(monitor, fresh)
+
+def open_page_from_rail(page: str) -> None:
+    nav.go(page)
+    st.rerun(scope="app")
+
+
+def mini_monitor(monitor: Monitor, state: MonitorState) -> None:
+    """One monitor, small. Its buttons live in a fragment whose own rerun
+    would redraw only the rail, so their callbacks ask for the whole app."""
+    with st.container(key=f"trmini_{monitor.id}"):
+        C.active_monitor_card(monitor, state, pace=achieved_pace(monitor, state))
+        problem_panel(monitor, state)
+        with st.container(key=f"trrow_{monitor.id}", horizontal=True):
+            st.button("Details", key=f"detail_{monitor.id}", use_container_width=True, on_click=detail.open_detail, args=(monitor.id,),
+                      help="Everything about this monitor: dates, every cinema and format, and the booking link once tickets are on sale")
+            if monitor.on_engine:
+                st.button("Pause", key=f"pause_{monitor.id}", use_container_width=True, on_click=do_pause_from_rail, args=(monitor.id,),
+                          help="Check nothing until you resume it under My Monitors")
+            st.button("Stop", key=f"stop_{monitor.id}", use_container_width=True, on_click=do_stop_monitor_from_rail, args=(monitor.id,),
+                      help="Stop checking this monitor. It stays under My Monitors, Completed")
 
 
 def languages_of(monitors: list[Monitor]) -> dict[str, str]:
@@ -843,181 +840,192 @@ def languages_of(monitors: list[Monitor]) -> dict[str, str]:
     return {m.id: m.movie.language for m in monitors if m.movie.language}
 
 
-def recent_activity(monitors: list[Monitor], history: list[dict]) -> list[dict]:
-    """The rail's "Recent history": the history of the monitors that exist.
-
-    History is the permanent record and the History page shows all of it —
-    a deleted monitor's lines included, exactly as before. The rail is not
-    a record; it is the current state of *this person's monitors*, and a
-    monitor that has been deleted is not one of them. Its lines therefore
-    stop here, at the data, before anything is drawn. Attribution is the
-    ``monitor_id`` every history record carries; a record that has none
-    cannot be tied to a current monitor and is left to the History page.
-    """
-    current = {m.id for m in monitors}
-    return [item for item in history if item.get("monitor_id") in current]
-
-
-def rail(monitors: list[Monitor], states: dict[str, MonitorState], history: list[dict]) -> None:
-    history = recent_activity(monitors, history)
-    active = [m for m in monitors if m.is_running()]
+def rail(monitors: list[Monitor], states: dict[str, MonitorState]) -> None:
+    """What is being watched, newest first; or the way to the first one."""
+    active = sorted((m for m in monitors if m.is_running()), key=lambda m: m.created_at, reverse=True)
+    C.rule(f"Active monitors · {len(active)}" if active else "Active monitors")
     if not active:
-        C.html('<div class="tr-rail-title"><span class="tr-dot grey"></span><span>Active monitor</span></div>')
-        C.empty_card()
-        if history:
-            with st.container(key="tr_home_history"):
-                C.html('<div class="tr-rail-head" style="margin-top:18px;"><span class="tr-eyebrow">Recent history</span></div>')
-                C.history_rows(history, languages=languages_of(monitors))
+        design.nothing("radar", "Nothing is being watched yet", "Choose a movie and your cinemas. You get an email as soon as tickets are on sale.")
         return
-
-    monitor = active[0]
-    state = states.get(monitor.id, MonitorState())
-    C.html(
-        '<div class="tr-rail-title">'
-        '<span class="tr-dot ok live big"></span>'
-        '<span>Active monitor</span>'
-        f'<span class="tr-count">{len(active)}</span></div>'
-    )
-    live_monitor_panel(monitor, state)
-
-    if len(active) > 1:
-        st.caption(f"+{len(active) - 1} more active — see **My Monitors**.")
-    if history:
-        with st.container(key="tr_home_history"):
-            C.html('<div class="tr-rail-head" style="margin-top:14px;"><span class="tr-eyebrow">Recent history</span></div>')
-            C.history_rows(history, languages=languages_of(monitors))
+    live_monitor_panel(active[0], states.get(active[0].id, MonitorState()))
 
 
 # ──────────────────────────────────────────────────────────────────────────
 # Pages
 # ──────────────────────────────────────────────────────────────────────────
-def page_home(monitors, states, history, settings) -> None:
-    """Home: the original page — hero, Platform shelf, live card, the
-    wizard, the rail — with ``ui.home``'s cinematic layer around it.
+#: Films with tickets on Home at once; every one is under My Monitors.
+HOME_LIVE = 2
 
-    The pieces are drawn in reading order inside keyed containers; that
-    order *is* the page on a phone and a tablet, and from 1150px
-    ``ui.home.CSS`` lays the same containers out as a grid with the rail
-    at least 320px wide. Nothing about what each piece shows has changed.
+
+def user_notice(monitors, states) -> None:
+    """What everybody is told when checks don't run as they should (ui/notices.py)."""
+    if not engine.enabled():
+        return
+    found = notices.for_person(st.session_state.get(ENGINE_KEY), monitors, states, now_ist())
+    if found is None:
+        return
+    design.notice(*found)
+    if auth_session.is_admin():
+        st.button("Open Engine Control", key="notice_control", icon=":material/speed:", on_click=nav.go, args=(nav.CONTROL,))
+
+
+def page_home(monitors, states, settings) -> None:
+    """Home: who, what was found, what is watched, and the next film to watch.
+    While a monitor is being set up, the page is about that.
+
+    The pieces are drawn in reading order inside keyed containers; that order
+    *is* the page on a phone, and ``ui.home.CSS`` lays the same containers out
+    as a grid on a desktop.
     """
     detail.dialog(monitors, states)
     city = get_location(st.session_state.get("location") or "hyderabad")
+    making = flow.making()
+    user = auth_session.current_user()
 
-    # A live target is the loudest thing on screen when it happens — a
-    # current one only: an AVAILABLE from a check too old to stand is not.
+    # Tickets come first — current ones only: an AVAILABLE from a check too
+    # old to stand is not.
     status = home.live_status(monitors, states)
     st.session_state[HOME_STATUS_KEY] = status
-    live = status[1]
-    live_monitor = next((m for m in monitors if live and m.id == live[0]), None)
+    live = [(m, keys) for m in monitors if (keys := C.live_target_keys(m, states.get(m.id, MonitorState())))]
 
     with st.container(key="trhome"):
-        home.ambience()                       # the room's light and reel, behind everything below
+        home.ambience()
         with st.container(key="trstatus"):
-            C.hero("Movie Ticket Monitor", "Know the moment your tickets go live.",
-                   "We watch the booking page for you, so you don't have to.", after=home.hero_lines())
-            home.hero_radar(monitors, states, mood=status[0])
-            home.band()
-            drain_flash()
-
-            C.rule("Platform")
-            if engine.enabled():
-                known = flow.engine_health()
-                C.platform_selector(PLATFORMS, "bookmyshow", 0, city.name, listings=engine_panel.updated_pill(known),
-                                    coverage=f"{city.name} · {known.cinemas} supported cinema{'s' if known.cinemas != 1 else ''}")
+            if making:
+                design.page_head("New monitor", "You get an email as soon as tickets like these are on sale.")
             else:
-                C.platform_selector(PLATFORMS, "bookmyshow", cv.view(city.slug).theatre_count, city.name,
-                                    listings=catalogue_health.listings_age(cv.view(city.slug)))
-            engine_panel.strip(st.session_state.get(ENGINE_KEY), monitors)
+                home.header(account.first_name(user, settings), city.name, avatar.mark(user, settings), now_ist())
+            drain_flash()
+            user_notice(monitors, states)
+            if not making:
+                with st.container(key="trhero"):
+                    home.hero(monitors, states, mood=status[0])
+                    with st.container(key="trrow_hero", horizontal=True):
+                        st.button("Start monitoring", key="hero_start", type="primary", icon=":material/notifications_active:", use_container_width=True, on_click=flow.begin)
+                        st.button("Explore showtimes", key="hero_explore", use_container_width=True, on_click=nav.go, args=("Showtime Explorer",))
 
-        if live_monitor is not None:
+        if live and not making:
             with st.container(key="trlive"):
-                C.live_card(live_monitor, states[live_monitor.id], live[1])
-                st.caption("One theatre going live doesn't stop the others — the rest keep "
-                           f"being checked until {fmt_datetime(live_monitor.monitor_until)}.")
+                for monitor, keys in live[:HOME_LIVE]:
+                    C.live_card(monitor, states[monitor.id], *keys, seen={k: seen_there(monitor, states[monitor.id], k) for k in keys})
+                if len(live) > HOME_LIVE:
+                    st.button(f"Tickets for {len(live) - HOME_LIVE} more", key="home_more_live", use_container_width=True, icon=":material/arrow_forward:", on_click=open_available)
 
-        with st.container(key="trrail"):
-            rail(monitors, states, history)
-            home.rail_foot()
+        if not making:
+            with st.container(key="trrail"):
+                rail(monitors, states)
 
         with st.container(key="trwizard"):
-            wizard(monitors, settings=settings)
+            wizard(monitors, settings=settings, making=making)
 
-        with st.container(key="trfoot"):
-            home.foot()
+        if not making:
+            with st.container(key="trfoot"):
+                home.foot()
 
 
-def achieved_pace(monitor: Monitor, monitors) -> int | None:
-    """Minutes between checks as they really were, once there have been a
-    dozen, when that is more than the chosen interval; else None."""
-    if monitor.on_engine:
-        # Said by the engine itself, with its reason (C.engine_pace_pill).
-        state = next((s for i, s in (st.session_state.get(VIEW_KEY) or (0, (0, {})))[1][1].items() if i == monitor.id), None)
-        return engine.every(monitor, state) if state is not None and engine.slower_because(monitor, state) else None
+def open_available() -> None:
+    st.session_state[MONITOR_TAB] = "available"
+    nav.go("My Monitors")
+
+
+def seen_there(monitor: Monitor, state: MonitorState, key: str) -> tuple[str, str]:
+    """(room, seat types) the cinema's own listing gives for the shows that
+    were found; "" where nothing was read. Not which of them are left."""
+    target, ts = monitor.target(key), state.targets.get(key)
+    if target is None or ts is None or not monitor.on_engine:
+        return "", ""
+    dates = set(ts.date_codes or [ts.date_code])
+    code = monitor.movie.id.rpartition(":")[2]
+    rooms, seats = [], []
+    for day in cv.engine_days():
+        if day.get("venue") != target.venue_code or str(day.get("date")) not in dates:
+            continue
+        for film in day.get("films") or []:
+            if not isinstance(film, dict) or film.get("code") != code:
+                continue
+            for show in film.get("shows") or []:
+                if _label_of(show.get("time")) in ts.time_labels:
+                    rooms.append(screens.room_of(target.venue_code, str(show.get("screen") or "")).line)
+            seats += [f"{c.get('name')}{' ₹' + str(c.get('price')) if c.get('price') else ''}" for c in film.get("categories") or [] if c.get("name")]
+    rooms = list(dict.fromkeys(r for r in rooms if r))
+    return rooms[0] if len(rooms) == 1 else "", ", ".join(list(dict.fromkeys(seats))[:6])
+
+
+def _label_of(clock) -> str:
+    """"0930" as the stored show times have it: "09:30 AM"."""
     try:
-        state = state_store.get_monitor_state(monitor.id)
-        if state.pace and state.check_count >= 12:
-            return round(state.pace) if state.pace > monitor.interval_minutes * C.PACE_SLACK else None
-        return None
-    except Exception as exc:  # noqa: BLE001 - an estimate; a card without it is still right
-        print(f"[app] no pace estimate: {type(exc).__name__}", flush=True)
-        return None
+        return datetime.strptime(str(clock), "%H%M").strftime("%I:%M %p")
+    except ValueError:
+        return ""
 
 
-def wizard(monitors, *, settings: dict) -> None:
-    """The Create Monitor wizard, exactly as before — its steps, rail and
-    summary are ``ui.flow``'s."""
-    step = st.session_state.get("step", 1)
-    flow.step_rail(step, st.session_state.get("furthest", 1))
-    flow.summary(step)
+def achieved_pace(monitor: Monitor, state: MonitorState) -> int | None:
+    """Minutes between checks as they really are, when that is more than the
+    chosen interval; else None. From the state the card is drawn of, so it asks
+    the store for nothing."""
+    if monitor.on_engine:
+        return engine.every(monitor, state) if engine.slower_because(monitor, state) else None      # said by the engine itself
+    if state.pace and state.check_count >= 12 and state.pace > monitor.interval_minutes * C.PACE_SLACK:
+        return round(state.pace)
+    return None
+
+
+def wizard(monitors, *, settings: dict, making: bool = True) -> None:
+    """Setting a monitor up, step by step (``ui.flow``). On Home the first
+    step, the films, is there to browse; choosing one begins the monitor."""
+    step = min(max(int(st.session_state.get("step") or 1), 1), len(flow.STEPS))
+    slug, movie_id = st.session_state.get("location", ""), st.session_state.get("movie_id", "")
+    codes, dates = st.session_state.get("theatres", []), list(st.session_state.get("show_dates", []))
+    admin = auth_session.is_admin()
+    if making:
+        flow.step_rail(step, st.session_state.get("furthest", 1))
+        flow.summary(step)
 
     with st.container(border=True, key="trcard_step"):
-        home.step_icon_css(step)
-        flow.back_button(step)
-        if step == 1:
-            flow.step_location()
-        elif step == 2:
+        if making:
+            flow.back_button(step)
+        if step == flow.MOVIE:
+            flow.place_choice()
             flow.step_movie()
-        elif step == 3:
+        elif step == flow.CINEMAS:
             flow.step_theatres()
-        elif step == 4:
-            slug = st.session_state.get("location", "")
-            movie_id = st.session_state.get("movie_id", "")
-            codes = st.session_state.get("theatres", [])
-            dates = list(st.session_state.get("show_dates", []))
-            flow.step_formats(cv.selected_venues(movie_id, slug, codes, dates),
+        elif step == flow.DATES:
+            flow.step_dates()
+        elif step == flow.FORMATS:
+            venues = cv.selected_venues(movie_id, slug, codes, dates)
+
+            def seats() -> None:
+                if engine.enabled():
+                    flow.step_screens(cv.selected_venues(movie_id, slug, codes))
+                # A category watch is the administrator's. Gated here and again
+                # inside, and once more where the monitor is saved.
+                if admin and cv.current_platform() == "bookmyshow":
+                    flow.step_category_watch(cv.selected_venues(movie_id, slug, codes), is_admin=True)
+
+            flow.step_formats(venues,
                               coming=cv.coming_soon_codes(movie_id, slug, codes, dates),
                               capable=cv.capabilities(slug, codes),  # BookMyShow's table; empty elsewhere
                               dates_by_venue={c: cv.listed_dates(movie_id, slug, c) for c in codes},
                               dates=dates,
                               release=cv.release_watch_formats(movie_id, slug),
-                              unsure=flow.unsure(movie_id, slug, codes, dates))
+                              unsure=flow.unsure(movie_id, slug, codes, dates), after=seats)
         else:
             # Alerts go to the address the person signed in with — from
-            # Firebase's record, never from anything typed here. The box
-            # shows it; ``start_monitor`` uses it regardless.
+            # Firebase's record, never from anything typed here.
             user = auth_session.current_user()
-            account_email = user.email if user else ""
-            interval, until, email, start_now, dates = flow.step_monitoring(
-                account_email, is_admin=auth_session.is_admin())
-            # Admin only: a category watch. Gated here and again inside, and
-            # once more where the monitor is saved — an ordinary account
-            # never sees it and can never create one.
-            categories, show_time = [], ""
-            if auth_session.is_admin() and cv.current_platform() == "bookmyshow":
-                categories, show_time = flow.step_category_watch(
-                    cv.selected_venues(st.session_state.get("movie_id", ""), st.session_state.get("location", ""),
-                                       st.session_state.get("theatres", [])),
-                    is_admin=True)
-            watch, screens = {}, {}
+            interval, until, email, start_now = flow.step_monitoring(user.email if user else "", is_admin=admin)
+            chosen_venues = cv.selected_venues(movie_id, slug, codes)
+            watching_seats = admin and cv.current_platform() == "bookmyshow"
+            categories = list(st.session_state.get("chosen_categories") or []) if watching_seats else []
+            show_time = (st.session_state.get(flow.SHOW_TIME_KEY) or "").strip() if watching_seats else ""
+            watch, rooms = {}, {}
             if engine.enabled():
-                chosen_venues = cv.selected_venues(st.session_state.get("movie_id", ""), st.session_state.get("location", ""),
-                                                   st.session_state.get("theatres", []))
-                watch, screens = flow.step_engine_options(chosen_venues, dates, interval)
+                watch, rooms = flow.chosen_watch(), flow.chosen_screens(chosen_venues)
                 flow.engine_support_note(chosen_venues)
+            flow.review(chosen_venues, interval, until, email, categories, show_time)
             # Ordinary accounts have a ceiling on running monitors; the
             # store refuses past it whatever this page shows, so this is
-            # the explanation, not the enforcement. An admin account has
-            # no ceiling and never sees this.
+            # the explanation, not the enforcement.
             at_limit = state_store.monitor_limit_reached(monitors)
             # New monitors are the admin's to create; the store and the
             # Firestore rules refuse anyone else whatever this page shows.
@@ -1026,20 +1034,14 @@ def wizard(monitors, *, settings: dict) -> None:
                 st.info(state_store.CREATE_MESSAGE)
             elif at_limit:
                 st.warning(state_store.LIMIT_MESSAGE.format(limit=state_store.ACTIVE_MONITOR_LIMIT))
-            cta, helper = st.columns([2.2, 1], gap="medium")
-            with cta:
-                if st.button("Start monitoring", type="primary", disabled=at_limit or not may_create,
-                             use_container_width=True, key="start", icon=":material/play_arrow:",
-                             help="Save this monitor. The first check runs right away, then on the "
-                                  "schedule you chose, until the end time."):
-                    start_monitor(interval, until, email, start_now, dates,
-                                  settings=settings, categories=categories, show_time=show_time,
-                                  watch=watch, screens=screens)
-            with helper:
-                C.html(
-                    f'<div class="tr-cta-help">{C.icon("bolt", 15, "#E8B25C")}<span>You\'ll get an email the second '
-                    "tickets appear — and the monitor keeps running for the other theatres.</span></div>"
-                )
+            if st.button("Start monitoring", type="primary", disabled=at_limit or not may_create,
+                         use_container_width=True, key="start", icon=":material/play_arrow:",
+                         help="Save this monitor. The first check runs right away, then on the "
+                              "schedule you chose, until the end time."):
+                start_monitor(interval, until, email, start_now, dates,
+                              settings=settings, categories=categories, show_time=show_time,
+                              watch=watch, screens=rooms)
+            st.caption("You get an email as soon as tickets appear. The monitor goes on for the other cinemas.")
 
 
 # Card actions run as ``on_click`` callbacks: the store is written *before*
@@ -1051,6 +1053,7 @@ def wizard(monitors, *, settings: dict) -> None:
 # Home. A callback never interrupts anything, so the page the person is on
 # is the page they stay on.
 def do_stop_monitor(monitor_id: str) -> None:
+    nav.close_menus()
     try:
         stopped = stop_monitor(monitor_id, mirror=mirrored())
     except (FirestoreError, state_store.StoreWriteError) as exc:
@@ -1062,7 +1065,7 @@ def do_stop_monitor(monitor_id: str) -> None:
     if stopped is None:
         flash("warning", "That monitor is no longer here.")
         return
-    flash("success", "Monitoring stopped.")
+    flash("success", "Monitoring stopped. The monitor is under Completed on My Monitors.")
 
 
 def do_stop_monitor_from_rail(monitor_id: str) -> None:
@@ -1070,6 +1073,11 @@ def do_stop_monitor_from_rail(monitor_id: str) -> None:
     only the rail. Everything else on the page reads this monitor too, so
     ask for the whole app — the last thing the callback does."""
     do_stop_monitor(monitor_id)
+    st.rerun(scope="app")
+
+
+def do_pause_from_rail(monitor_id: str) -> None:
+    do_pause_monitor(monitor_id)
     st.rerun(scope="app")
 
 
@@ -1085,6 +1093,7 @@ def forget_monitor_keys(monitor_ids: list[str] | None = None) -> None:
 
 def do_delete_monitor(monitor_id: str) -> None:
     delete_monitor(monitor_id, mirror=mirrored())
+    close_panels()
     forget_monitor_keys([monitor_id])
     flash("success", "Monitor deleted.")
 
@@ -1099,6 +1108,7 @@ def _days(n: int) -> str:
 
 def open_extend(monitor_id: str) -> None:
     """An ``on_click``: show the extension choices. Nothing is changed here."""
+    close_panels()
     st.session_state[EXTEND_KEY] = monitor_id
 
 
@@ -1148,7 +1158,8 @@ def do_extend_monitor(monitor_id: str, days: int = 1, seen_until: datetime | Non
         # supervisor's schedule and the watchdog restart a stale monitor, but
         # GitHub runs those rarely — a check started by hand is faster.
         flash("warning", f"Extended by {_days(days)} — active again until {until} IST, but a check "
-              "could not be started right away. Use \"Run a ticket check now\" in Settings to start one.")
+              "could not be started right away. " + ("Press \"Check now\" on the monitor to start one." if engine.enabled() else
+                                                     "The next scheduled run checks it; the administrator can start one on Engine Control."))
 
 
 def do_pause_monitor(monitor_id: str) -> None:
@@ -1197,7 +1208,9 @@ EDIT_KEY = "m_edit_open"
 
 
 def open_edit(monitor_id: str) -> None:
-    st.session_state[EDIT_KEY] = None if st.session_state.get(EDIT_KEY) == monitor_id else monitor_id
+    was = st.session_state.get(EDIT_KEY)
+    close_panels()
+    st.session_state[EDIT_KEY] = None if was == monitor_id else monitor_id
 
 
 def edit_panel(monitor: Monitor) -> None:
@@ -1291,6 +1304,7 @@ INTERVAL_KEY = "m_interval_open"
 
 def open_interval(monitor_id: str) -> None:
     """An ``on_click``: show the choice. Nothing is changed here."""
+    close_panels()
     st.session_state[INTERVAL_KEY] = monitor_id
 
 
@@ -1351,70 +1365,76 @@ def do_check_now(monitor_id: str) -> None:
         flash("warning", said)
 
 
-def engine_actions(monitor: Monitor) -> None:
-    """The second row of a running card: what only the engine's monitors can
-    do, or, for the older worker's, the way to it."""
-    if monitor.on_engine:
-        p, q, r = st.columns(3, gap="small")
-        p.button("Pause", key=f"m_pause_{monitor.id}", use_container_width=True, icon=":material/pause:",
-                 on_click=do_pause_monitor, args=(monitor.id,), help="Check nothing until you resume it. It remembers what it has seen.")
-        if auth_session.is_admin():
-            q.button("Edit", key=f"m_edit_{monitor.id}", use_container_width=True, icon=":material/edit:",
-                     on_click=open_edit, args=(monitor.id,), help="Dates, show times, seat categories, priority and reminders")
-        r.button("Check now", key=f"m_check_{monitor.id}", use_container_width=True, icon=":material/bolt:",
-                 on_click=do_check_now, args=(monitor.id,), help="Ask the engine to look at this monitor now")
-        edit_panel(monitor)
-    elif engine.enabled() and auth_session.is_admin() and not flow.unsupported(
-            [Venue(t.venue_code, t.venue_name) for t in monitor.targets]):
-        # It stays the older worker's until it is moved.
-        st.button("Move to the new engine", key=f"m_move_{monitor.id}", use_container_width=True, icon=":material/swap_horiz:",
-                  on_click=do_move_to_engine, args=(monitor.id,), help="The Apps Script engine checks it from then on")
+DELETE_KEY_ONE = "m_delete_open"
 
 
-def paused_actions(monitor: Monitor) -> None:
-    if not monitor.is_paused:
+def ask_delete(monitor_id: str) -> None:
+    close_panels()
+    st.session_state[DELETE_KEY_ONE] = monitor_id
+
+
+def delete_panel(monitor: Monitor) -> None:
+    """Deleting cannot be undone, so it is asked once, on the card itself."""
+    if st.session_state.get(DELETE_KEY_ONE) != monitor.id:
         return
-    a, b = st.columns(2, gap="small")
-    a.button("Resume", key=f"m_resume_{monitor.id}", type="primary", use_container_width=True, icon=":material/play_arrow:",
-             on_click=do_resume_monitor, args=(monitor.id,), help="Go on checking, with what it already knows")
-    if auth_session.is_admin():
-        b.button("Edit", key=f"m_edit_{monitor.id}", use_container_width=True, icon=":material/edit:", on_click=open_edit,
-                 args=(monitor.id,), help="Dates, show times, seat categories, priority and reminders")
-    edit_panel(monitor)
+    with st.container(border=True, key=f"trcard_del_{monitor.id}"):
+        st.markdown(f"**Delete this monitor for good?** {'It is running: no more checks and no more emails. ' if monitor.is_running() else ''}"
+                    "Its history is kept.")
+        with st.container(key=f"tracts_del_{monitor.id}", horizontal=True):
+            st.button("Delete monitor", key=f"m_delok_{monitor.id}", type="primary", use_container_width=True, on_click=do_delete_monitor, args=(monitor.id,))
+            st.button("Keep it", key=f"m_delno_{monitor.id}", use_container_width=True, on_click=st.session_state.__setitem__, args=(DELETE_KEY_ONE, None))
+
+
+def close_panels() -> None:
+    """One panel on a card at a time, and no menu left open over it."""
+    nav.close_menus()
+    for key in (EXTEND_KEY, INTERVAL_KEY, EDIT_KEY, DELETE_KEY_ONE):
+        st.session_state[key] = None
 
 
 def monitor_actions(monitor: Monitor, state: MonitorState, monitors) -> None:
-    """Stop / Extend / Delete / Interval for one card. Every action rewrites the store
-    the worker reads before the page is drawn — so the card is gone (or
-    changed) on the very next paint, never left on screen as a stale copy."""
-    with st.container(key=f"tractions_{monitor.id}"):
-        if monitor.is_running():
+    """What can be done with one monitor: the everyday actions as buttons, the
+    others under "More". Every action rewrites the store the worker reads
+    before the page is drawn, so the card never stays on screen as a stale copy."""
+    mid, admin, running = monitor.id, auth_session.is_admin(), monitor.is_running()
+    with st.container(key=f"tractions_{mid}"):
+        if running:
             problem_panel(monitor, state)
-            a, c, b, d = st.columns([1, 1, 1, 1.2], gap="small")
-            a.button("Stop", key=f"m_stop_{monitor.id}", use_container_width=True, icon=":material/stop:",
-                     on_click=do_stop_monitor, args=(monitor.id,),
-                     help="Stop checking this monitor. It stays listed under Finished and can be extended later.")
-            c.button("Extend", key=f"m_ext_{monitor.id}", use_container_width=True,
-                     icon=":material/more_time:", on_click=open_extend, args=(monitor.id,),
-                     help="Add 1–5 days to the end time. The monitor keeps running; nothing is restarted.")
-            b.button("Delete", key=f"m_del_{monitor.id}", use_container_width=True, icon=":material/delete:",
-                     on_click=do_delete_monitor, args=(monitor.id,),
-                     help="Remove this monitor for good. Its history entries are kept.")
-            d.button("Interval", key=f"m_int_{monitor.id}", use_container_width=True, icon=":material/timer:",
-                     on_click=open_interval, args=(monitor.id,),
-                     help="Check this monitor more or less often. You see what it means before anything changes.")
             interval_panel(monitor, monitors)
-            engine_actions(monitor)
-        else:
-            paused_actions(monitor)
-            a, b, _ = st.columns([1.3, 1, 1.9], gap="small")
-            a.button("Extend", key=f"m_ext_{monitor.id}", use_container_width=True,
-                     icon=":material/more_time:", on_click=open_extend, args=(monitor.id,),
-                     help="Start this monitor again for 1–5 more days.")
-            b.button("Delete", key=f"m_del_{monitor.id}", use_container_width=True, icon=":material/delete:",
-                     on_click=do_delete_monitor, args=(monitor.id,),
-                     help="Remove this monitor for good. Its history entries are kept.")
+        # A question opens over the buttons, where the eye is: under them it
+        # was below a phone's screen.
+        if admin and monitor.on_engine and (running or monitor.is_paused):
+            edit_panel(monitor)
         extend_panel(monitor, monitors)
+        delete_panel(monitor)
+        with st.container(key=f"tracts_{mid}", horizontal=True):
+            st.button("View details", key=f"detail_{mid}", use_container_width=True, icon=":material/open_in_full:", on_click=detail.show, args=(mid,))
+            if running and monitor.on_engine:
+                st.button("Pause", key=f"m_pause_{mid}", use_container_width=True, icon=":material/pause:",
+                          on_click=do_pause_monitor, args=(mid,), help="Check nothing until you resume it. It remembers what it has seen.")
+                st.button("Check now", key=f"m_check_{mid}", use_container_width=True, icon=":material/bolt:",
+                          on_click=do_check_now, args=(mid,), help="Look at this monitor now")
+            if monitor.is_paused:
+                st.button("Resume", key=f"m_resume_{mid}", type="primary", use_container_width=True, icon=":material/play_arrow:",
+                          on_click=do_resume_monitor, args=(mid,), help="Go on checking, with what it already knows")
+            if admin and monitor.on_engine and (running or monitor.is_paused):
+                st.button("Edit", key=f"m_edit_{mid}", use_container_width=True, icon=":material/edit:",
+                          on_click=open_edit, args=(mid,), help="Dates, show times, seat categories and reminders")
+            if not running and not monitor.is_paused:
+                st.button("Start again", key=f"m_ext_{mid}", use_container_width=True, icon=":material/more_time:",
+                          on_click=open_extend, args=(mid,), help="Start this monitor again for 1–5 more days")
+            with st.popover("More", key=nav.menu(f"m_more_{mid}"), icon=":material/more_horiz:", use_container_width=True):
+                if running:
+                    st.button("Change interval", key=f"m_int_{mid}", use_container_width=True, icon=":material/timer:", on_click=open_interval, args=(mid,))
+                    st.button("Extend the end time", key=f"m_ext_{mid}", use_container_width=True, icon=":material/more_time:", on_click=open_extend, args=(mid,))
+                    st.button("Stop monitoring", key=f"m_stop_{mid}", use_container_width=True, icon=":material/stop:", on_click=do_stop_monitor, args=(mid,))
+                elif monitor.is_paused:
+                    st.button("Extend the end time", key=f"m_ext_{mid}", use_container_width=True, icon=":material/more_time:", on_click=open_extend, args=(mid,))
+                if running and not monitor.on_engine and engine.enabled() and admin and not flow.unsupported([Venue(t.venue_code, t.venue_name) for t in monitor.targets]):
+                    # It stays the older worker's until it is moved.
+                    st.button("Move to the new engine", key=f"m_move_{mid}", use_container_width=True, icon=":material/swap_horiz:",
+                              on_click=do_move_to_engine, args=(mid,))
+                st.button("Delete", key=f"m_del_{mid}", use_container_width=True, icon=":material/delete:", on_click=ask_delete, args=(mid,))
 
 
 DELETE_ALL_KEY = "m_delete_all_open"
@@ -1473,130 +1493,150 @@ def delete_all_panel(monitors: list[Monitor]) -> None:
 FINISHED_PAGE, FINISHED_KEY = 10, "m_finished_shown"
 
 
+MONITOR_TAB = "monitors_tab"
+MONITOR_TABS = {"active": "Active", "available": "Tickets available", "paused": "Paused", "completed": "Completed"}
+
+
+def by_tab(monitors: list[Monitor], states: dict[str, MonitorState]) -> dict[str, list[Monitor]]:
+    """Which monitors each tab shows. One whose tickets were found goes on
+    watching, so it is under Active as well as under Tickets available."""
+    running = sorted((m for m in monitors if m.is_running()), key=lambda m: m.created_at, reverse=True)
+    rest = sorted((m for m in monitors if not m.is_running()), key=lambda m: (m.stopped_at or m.created_at), reverse=True)
+    return {"active": running, "available": [m for m in running if C.live_target_keys(m, states.get(m.id, MonitorState()))],
+            "paused": [m for m in rest if m.is_paused], "completed": [m for m in rest if not m.is_paused]}
+
+
+NOTHING_THERE = {
+    "active": ("radar", "Nothing is being watched right now", "Choose a movie and your cinemas, and you get an email as soon as tickets are on sale."),
+    "available": ("ticket", "No tickets on sale yet", "As soon as a check finds some, they are here with the way to book, and in your inbox."),
+    "paused": ("clock", "No monitor is paused", "A paused monitor remembers what it has seen and waits here until you resume it."),
+    "completed": ("check", "No monitor has ended yet", "Monitors you stop, and those that reach their end time, are kept here."),
+}
+
+
 def page_monitors(monitors, states) -> None:
-    C.hero("My Monitors", "Everything you've asked us to watch.",
-           "Active alerts first, then the ones that finished.")
+    detail.dialog(monitors, states)
+    design.page_head("My Monitors", "Everything you asked us to watch.")
     drain_flash()
-    if not monitors:
-        st.session_state[DELETE_ALL_KEY] = False
-        C.empty_card()
-        return
-
-    active = sorted((m for m in monitors if m.is_running()), key=lambda m: m.created_at, reverse=True)
-    finished = sorted((m for m in monitors if not m.is_running()),
-                      key=lambda m: (m.stopped_at or m.created_at), reverse=True)
-
-    head, clear = st.columns([3, 1], gap="small", vertical_alignment="center")
-    with head:
-        C.rule(f"Active · {len(active)}")
-    with clear:
-        # "All" means all of this account's monitors, active and finished:
-        # the confirmation below says how many, and does the deleting.
-        st.button("Delete all", key="m_delete_all", use_container_width=True,
-                  icon=":material/delete_sweep:", on_click=ask_delete_all,
-                  help="Delete every monitor on this account — active and finished. Asks first.")
-    delete_all_panel(monitors)
-    if not active:
-        C.empty_card("Nothing is being watched right now. Set one up from Home.")
-    for monitor in active:
+    user_notice(monitors, states)
+    found = by_tab(monitors, states)
+    tab = design.tabs(MONITOR_TAB, MONITOR_TABS, "active", counts={k: len(v) for k, v in found.items()}, then=close_panels)
+    shown = found[tab]
+    if not shown:
+        design.nothing(*NOTHING_THERE[tab])
+        if tab in ("active", "available"):
+            st.button("Start monitoring", key="monitors_start", type="primary", icon=":material/add:", use_container_width=True, on_click=start_from_monitors)
+    limit = max(FINISHED_PAGE, int(st.session_state.get(FINISHED_KEY) or 0)) if tab == "completed" else len(shown)
+    for monitor in shown[:limit]:
         state = states.get(monitor.id, MonitorState())
         with st.container(key=f"trcard_mon_{monitor.id}"):
-            C.monitor_card(monitor, state, pace=achieved_pace(monitor, active))
+            if tab == "available":
+                keys = C.live_target_keys(monitor, state)
+                C.live_card(monitor, state, *keys, seen={k: seen_there(monitor, state, k) for k in keys})
+            else:
+                C.monitor_card(monitor, state, pace=achieved_pace(monitor, state) if monitor.is_running() else None)
             monitor_actions(monitor, state, monitors)
-
-    paused = [m for m in finished if m.is_paused]
-    finished = [m for m in finished if not m.is_paused]
-    if paused:
-        C.rule(f"Paused · {len(paused)}")
-    for monitor in paused:
-        with st.container(key=f"trcard_mon_{monitor.id}"):
-            C.monitor_card(monitor, states.get(monitor.id, MonitorState()))
-            monitor_actions(monitor, states.get(monitor.id, MonitorState()), monitors)
-
-    if finished:
-        C.rule(f"Finished · {len(finished)}")
-        shown = min(len(finished), max(FINISHED_PAGE, int(st.session_state.get(FINISHED_KEY) or 0)))
-        for monitor in finished[:shown]:
-            state = states.get(monitor.id, MonitorState())
-            with st.container(key=f"trcard_mon_{monitor.id}"):
-                C.monitor_card(monitor, state)
-                monitor_actions(monitor, state, monitors)
+    if limit < len(shown):
+        st.button(f"Show {min(FINISHED_PAGE, len(shown) - limit)} more", key="m_more_finished",
+                  use_container_width=True, icon=":material/expand_more:",
+                  on_click=st.session_state.__setitem__, args=(FINISHED_KEY, limit + FINISHED_PAGE))
+    if monitors:
+        # "All" means all of this account's monitors, in every tab: the
+        # confirmation says how many, and does the deleting.
+        with st.container(key="trdanger"):
+            st.button("Delete all monitors", key="m_delete_all", icon=":material/delete_sweep:", on_click=ask_delete_all,
+                      help="Delete every monitor on this account, active and finished. Asks first.")
+        delete_all_panel(monitors)
+    else:
+        st.session_state[DELETE_ALL_KEY] = False
 
 
-        if shown < len(finished):
-            st.button(f"Show {min(FINISHED_PAGE, len(finished) - shown)} more finished", key="m_more_finished",
-                      use_container_width=True, icon=":material/expand_more:",
-                      on_click=st.session_state.__setitem__, args=(FINISHED_KEY, shown + FINISHED_PAGE))
+def start_from_monitors() -> None:
+    nav.go("Home")
+    flow.begin()
 
 
 def page_history(history, monitors) -> None:
-    C.hero("History", "What the radar has picked up.",
-           "Every release, stop and expiry, newest first.")
+    design.page_head("History", "What happened with your monitors, newest first.")
     drain_flash()
     if not history:
-        C.empty_card("History fills up once a monitor is set or finds something.", title="Nothing here yet")
+        design.nothing("history", "Nothing here yet", "Tickets found, emails sent and monitors started or stopped are listed here.")
         return
-    C.history_rows(history, limit=50, languages=languages_of(monitors))
+    timeline.draw(history, languages_of(monitors), {m.id: m.movie.poster_url for m in monitors if m.movie.poster_url})
 
 
-def page_settings(settings, monitors=(), states=None) -> None:
-    C.hero("Settings", "Where alerts go, and what's wired up.",
-           "Credentials live in secrets — never in this repository.")
+def page_settings(settings) -> None:
+    """The person's own: name and face, where alerts go, how the page is, the
+    account. What the engine does is on Engine Control."""
+    design.page_head("Settings", "Your profile, your alerts and how TicketRadar looks for you.")
     drain_flash()
-
-    engine_panel.details(st.session_state.get(ENGINE_KEY), list(monitors), is_admin=auth_session.is_admin(), notify=flash)
-    left, right = st.columns(2, gap="large")
-
     user = auth_session.current_user()
-    if user is not None:
-        with left:
-            account.settings_card(user, settings, mirror=mirrored(), notify=flash)
+    if user is None:
+        return
+    admin = auth_session.is_admin()
+    left, right = st.columns(2, gap="medium")
+    with left:
+        account.settings_card(user, settings, mirror=mirrored(), notify=flash)
+        prefs.card(settings, admin=admin, mirror=mirrored(), notify=flash)
+    with right:
+        notification_card(user)
+        account_card(user, admin)
 
-    with left, st.container(border=True, key="trcard_notify"):
-        C.step_header("mail", "Notifications", "The address every alert is sent to.")
-        C.html('<div class="tr-field-label">Notification email</div>')
+
+def notification_card(user) -> None:
+    with st.container(border=True, key="trcard_notify"):
+        C.step_header("mail", "Notifications", "You get an email as soon as tickets like yours are on sale.")
         # Alerts — and the test message — go to the account's own verified
         # address and nowhere else, so it is shown, not edited.
-        account_email = user.email if user is not None else ""
-        st.session_state["settings_email"] = account_email
-        st.text_input("Notification email", key="settings_email", disabled=True,
-                      label_visibility="collapsed",
-                      help="Alerts go to the verified email address you sign in with.")
-        with st.container(key="trpair_settings"):
-            a, _ = st.columns(2, gap="small")
-        if a.button("Send test email", use_container_width=True, key="test_email", icon=":material/send:",
-                    help="Send one test message to your account's email address"):
+        st.session_state["settings_email"] = user.email
+        st.text_input("Notification email", key="settings_email", disabled=True, help="Alerts go to the verified email address you sign in with.")
+        if st.button("Send test email", use_container_width=True, key="test_email", icon=":material/send:",
+                     help="Send one test message to your account's email address"):
             try:
                 # The recipient is the signed-in account's own address, from
                 # the server-side session; the send is rate-limited per
                 # account and per server, not per browser.
-                sent_to = send_account_test_email(user.uid if user is not None else "", account_email)
+                sent_to = send_account_test_email(user.uid, user.email)
             except NotificationError as exc:
                 flash("error", str(exc))
             else:
                 flash("success", f"Test email sent to {sent_to}.")
             st.rerun()
-        if engine.enabled():
-            C.status_line("info", "Ticket alerts are sent by the engine from its own Google account. This button tests the website's "
-                          "own sender, which the watchdog uses too." if is_configured() else
-                          "Ticket alerts are sent by the engine from its own Google account. The website has no sender of its own, "
-                          "so this button cannot send.")
-        else:
-            C.status_line("ok" if is_configured() else "wait",
-                      "Gmail credentials are present here." if is_configured() else
-                      "No Gmail credentials here. The UI only needs them for the test button; "
-                      "the worker reads them from GitHub Actions secrets.")
+        if not is_configured():
+            C.status_line("wait", "Test messages aren't set up on this website. Ticket alerts don't depend on them." if engine.enabled() else
+                          "Test messages aren't set up on this website.")
+        elif engine.enabled():
+            C.status_line("info", "A test that arrives shows that your address works. Ticket alerts come from another sender, so look in Spam once if one seems missing.")
 
-    if engine.enabled():
-        # The engine's catalogue and theatres. The older job's card, below, is
-        # about a catalogue nothing refreshes any more.
-        slug, status = st.session_state.get("location") or "hyderabad", st.session_state.get(ENGINE_KEY)
-        with right:
-            engine_panel.catalogue_card(status, settings, slug=slug, is_admin=auth_session.is_admin(), notify=flash, mirror=mirrored())
-        engine_panel.theatres(status, list(monitors), states or {}, slug=slug, is_admin=auth_session.is_admin(), notify=flash)
+
+def account_card(user, admin: bool) -> None:
+    with st.container(border=True, key="trcard_account"):
+        C.step_header("user", "Account", "The account you are signed in with.")
+        C.html(f'<div class="tr-diag"><div><span>Signed in as</span><b>{C.e(user.email)}</b></div>'
+               f'<div><span>Kind of account</span><b>{"Administrator" if admin else "Member"}</b></div>'
+               f'<div><span>TicketRadar</span><b>Version {C.e(APP_VERSION)}</b></div></div>')
+        if admin:
+            st.button("Open Engine Control", key="set_control", use_container_width=True, icon=":material/speed:", on_click=nav.go, args=(nav.CONTROL,))
+        if st.button("Sign out", key="set_signout", use_container_width=True, icon=":material/logout:"):
+            auth_session.sign_out()
+            st.rerun()
+        with st.container(key="trdanger_account"):
+            st.button("Delete account", key="set_delete", use_container_width=True, icon=":material/delete_forever:", on_click=ask_delete_account,
+                      help="Permanently delete your TicketRadar account and its data. Asks first.")
+
+
+def page_control(monitors, states, history, settings) -> None:
+    """Engine Control, for the administrator alone. Asked here too, and not
+    only where the page is chosen: nothing below may be drawn for anybody else."""
+    if not auth_session.is_admin():
         return
+    drain_flash()
+    control.page(list(monitors), states or {}, history, settings, admin=auth_session.is_admin(), mirror=mirrored(), notify=flash, older=storage_card)
 
-    with right, st.container(border=True, key="trcard_storage"):
+
+def storage_card() -> None:
+    """The catalogue of the older GitHub job: for a website without the engine."""
+    with st.container(border=True, key="trcard_storage"):
         C.step_header("catalogue", "Movie catalogue", "What the movie and theatre pickers read.")
         slug = st.session_state.get("location") or "hyderabad"
         view = cv.view(slug)
@@ -1667,7 +1707,7 @@ def page_settings(settings, monitors=(), states=None) -> None:
                         except dispatcher.DispatchNotAllowed as exc:
                             ok, msg = False, str(exc)
                         flash("success" if ok else "error",
-                              "The film is being read — look for it in Select movie in a minute or two." if ok else msg)
+                              "The film is being read — look for it among the movies in a minute or two." if ok else msg)
                         st.rerun()
         connected, message = cached_github_status()
         C.status_line("ok" if connected else "bad", message)
@@ -1692,7 +1732,9 @@ def main() -> None:
         # forgot the radio after a run that ended early (the gate's st.stop(),
         # storage unavailable) is told the page again instead of falling back
         # to Home on the next click (ui/widget_state.py).
-        current = widget_state.hold("page", "Home", valid=lambda p: p in PAGES)
+        # An address, an old session or a widget message that names a page this
+        # account does not have ends at Home (ui/nav.py).
+        current = widget_state.hold("page", "Home", valid=lambda p: nav.page_for(p) == p)
         st.session_state.setdefault("flash", None)
 
         try:
@@ -1720,38 +1762,43 @@ def main() -> None:
             st.error("TicketRadar's storage isn't available right now, so monitors can't be "
                      "shown or saved. Please try again later.")
             st.stop()
-        page = sidebar(sum(1 for m in monitors if m.is_running()))
-        account_bar(settings)
+        design.inject(prefs.apply(settings, auth_session.is_admin()))
+        page = nav.page_for(sidebar(sum(1 for m in monitors if m.is_running()), settings))
         avatar.picker(user, settings, mirror=mirrored(), notify=flash)
         delete_account_panel()
 
-        # Navigation lands at the top of the new page — the hero, on Home.
-        if st.session_state.get("_page_seen") != page:
-            st.session_state["_page_seen"] = page
+        # A new page, and a new step of a monitor being set up, begin at the top.
+        place = f"{page}/{st.session_state.get('step')}" if page == "Home" and flow.making() else page
+        if st.session_state.get("_page_seen") != place:
+            st.session_state["_page_seen"] = place
             st.session_state["_nav_count"] = st.session_state.get("_nav_count", 0) + 1
         C.scroll_to_top(f"{page}#{st.session_state.get('_nav_count', 0)}")
 
-        if page in HISTORY_PAGES and history is None:
+        if reads_history(page) and history is None:
             # The radio moved within this run (it cannot, today); read it now.
             history = state_store.load_history()
         if page == "Home":
-            page_home(monitors, states, history, settings)
+            page_home(monitors, states, settings)
         elif page == "Showtime Explorer":
             # Browsing only: reads the catalogue and BookMyShow's listings,
             # writes nothing a monitor owns (ui/explorer.py).
+            drain_flash()
             explorer.page()
         elif page == "My Monitors":
             page_monitors(monitors, states)
         elif page == "History":
             page_history(history, monitors)
+        elif page == nav.CONTROL:
+            page_control(monitors, states, history, settings)
         else:
-            page_settings(settings, monitors, states)
+            page_settings(settings)
 
         C.html(
             '<div class="tr-version tr-page-foot">'
-            f"<span>MOVIE TICKET RADAR V{APP_VERSION}</span>"
+            f"<span>TicketRadar {APP_VERSION}</span>"
             f"<span>{C.e(fmt_time(now_ist()))} IST</span></div>"
         )
+        nav.bottom_bar(page)
 
 
 main()

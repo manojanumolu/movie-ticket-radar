@@ -276,6 +276,7 @@ def amb_page(monkeypatch):
 def run(**session):
     app = AppTest.from_file(APP_SCRIPT, default_timeout=60)
     app.session_state["page"] = "Showtime Explorer"
+    session = {"sx_view": "time", **session}              # the rows; the page opens with the cards
     for k, v in session.items():
         app.session_state[k] = v
     return app.run()
@@ -418,8 +419,8 @@ def test_the_explorer_reuses_homes_radar_and_draws_no_reel_or_strip(amb_page):
 
     app = ok(run())
     raw = " ".join(m.value for m in app.markdown)
-    assert 'class="tr-sx-ambience"' in raw and 'class="tr-sx-hero-radar"' in raw
-    assert raw.count('class="tr-radar ') >= 2                    # the same ui.radar mark, twice
+    assert 'class="tr-sx-ambience"' in raw
+    assert raw.count('class="tr-radar ') == 1                    # the same ui.radar mark, far behind the page
     import re
 
     # the page itself (the sidebar's existing art is not the Explorer's), stylesheets aside
@@ -438,7 +439,7 @@ def test_the_atmosphere_is_cheap_quiet_and_out_of_the_way():
     assert "pointer-events:none" in css                            # never takes a click, a scroll or a focus
     assert "@media (prefers-reduced-motion: reduce)" in css
     reduced = css[css.index("@media (prefers-reduced-motion: reduce)"):]
-    assert ".tr-sx-hero-radar .scan" in reduced and "animation:none" in reduced
+    assert ".tr-sx-lines .ln" in reduced and "animation:none" in reduced
     new = css.replace(__import__("ui.radar", fromlist=["CSS"]).CSS, "")
     animated = __import__("re").findall(r"@keyframes [^{]+\{(.*?)\}\s*\}", new, __import__("re").S)
     for block in animated:

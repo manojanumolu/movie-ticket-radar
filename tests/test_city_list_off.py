@@ -234,25 +234,26 @@ def test_only_the_administrator_adds_a_film(monkeypatch):
     assert sent == [("catalogue-sync.yml", {"link": LINK})]
 
 
-def test_the_field_for_a_link_is_in_settings_and_nowhere_else(monkeypatch):
+def test_the_field_for_a_link_is_in_engine_control_and_nowhere_else(monkeypatch):
     """The wizard never asks for a link (``test_app``). While films are not
-    listed, the administrator's Settings do."""
+    listed, the administrator's Engine Control does."""
     from tests.test_app import run, text
 
-    assert "not found by themselves" in text(run("Settings"))
-    for page in ("Home", "My Monitors", "History"):
+    assert "not found by themselves" in text(run("Engine Control"))
+    for page in ("Home", "My Monitors", "History", "Settings"):
         assert not [w for w in run(page).text_input if w.key == "add_film_link"]
-    app, sent = run("Settings"), []
+    app, sent = run("Engine Control"), []
     monkeypatch.setattr("monitor.dispatch.store.dispatch_workflow", lambda *a: sent.append(a) or (True, ""))
     app.text_input(key="add_film_link").set_value(LINK)
     next(b for b in app.button if b.label == "Add film").click().run()
     assert not app.exception and sent == [("catalogue-sync.yml", {"link": LINK})]
     monkeypatch.setattr(access, "CITY_LIST_VERIFIED", True)
-    assert not [w for w in run("Settings").text_input if w.key == "add_film_link"]
+    assert not [w for w in run("Engine Control").text_input if w.key == "add_film_link"]
 
 
 def test_an_ordinary_account_is_not_offered_it(signed_in):
     from tests.test_app import run
 
     signed_in.admin = False
-    assert not [w for w in run("Settings").text_input if w.key == "add_film_link"]
+    for page in ("Settings", "Engine Control"):
+        assert not [w for w in run(page).text_input if w.key == "add_film_link"]

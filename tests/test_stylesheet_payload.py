@@ -21,11 +21,11 @@ import re
 
 import pytest
 
-from ui import avatar, detail, explorer, home, login, restoring, theme
+from ui import avatar, design, detail, explorer, home, login, restoring, theme
 
 SHEETS = {
     "theme": theme.CSS, "login": login.CSS, "home": home.CSS, "explorer": explorer.AMBIENCE_CSS,
-    "restoring": restoring.CSS, "detail": detail.CSS, "avatar": avatar.CSS,
+    "restoring": restoring.CSS, "detail": detail.CSS, "avatar": avatar.CSS, "design": design.CSS,
 }
 
 #: Strings are kept whole; a comment is anything else between /* and */.
@@ -80,7 +80,7 @@ def test_the_rules_the_suite_relies_on_survive():
                  '.stApp:has([class*="st-key-tr_page"] [data-stale="true"]) [class*="st-key-tr_app"] { display:none !important; }',
                  theme.APP_ENTRANCE.strip()):
         assert rule in out
-    assert "tr-home-ambience-in" in theme.sheet(home.CSS)
+    assert "@keyframes tr-home-reel" in theme.sheet(home.CSS)
     assert 'display: flex !important' in theme.sheet(login.CSS)
 
 

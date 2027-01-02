@@ -27,7 +27,7 @@ import pytest
 from monitor import state as state_mod
 from monitor.models import ANY_FORMAT
 from monitor.state import upsert_monitor
-from tests.test_app import run, section, seeded, text  # noqa: F401 - fixture
+from tests.test_app import run, seeded, text  # noqa: F401 - fixture
 
 
 def load_monitors():
@@ -54,10 +54,10 @@ def _code_only(chunk: str) -> str:
 def test_starting_a_monitor_leaves_a_clean_wizard_for_the_next_one(seeded):
     from ui import flow
 
-    app = run(step=5, location="hyderabad", movie_id=seeded, theatres=["ALLU", "AMB"],
+    app = run(step=3, location="hyderabad", movie_id=seeded, theatres=["ALLU", "AMB"],
               formats={"ALLU": ["Dolby Cinema"], "AMB": [ANY_FORMAT]}, interval=30,
               date_mode="single", furthest=5)
-    app.run()
+    app.button(key="step_5").click().run()
     app.button(key="start").click().run()
     assert not app.exception, [str(e) for e in app.exception]
     monitor_a = load_monitors()[0]
@@ -76,7 +76,7 @@ def test_starting_a_monitor_leaves_a_clean_wizard_for_the_next_one(seeded):
     # Step 1, no summary strip, nothing selected: the rail still shows the
     # monitor that was just made — that is the monitor, not the wizard.
     keys = [b.key for b in app.button]
-    assert "loc_continue" in keys and "movie_continue" not in keys and "start" not in keys
+    assert "hero_start" in keys and "movie_continue" not in keys and "start" not in keys
     assert "a@example.com" not in text(app)
 
     # Stop A, come back to Home, and walk to the monitoring step: still nothing of A.
@@ -123,9 +123,10 @@ def test_stopping_five_monitors_in_a_row_stays_on_my_monitors(make_monitor):
         assert not app.exception, [str(e) for e in app.exception]
         assert app.session_state["page"] == "My Monitors"
         assert app.radio(key="page").value == "My Monitors"
-        assert "asked us to watch" in text(app)             # the My Monitors hero
-        assert section(text(app), "Active") == str(4 - index)
-        assert section(text(app), "Finished") == str(index + 1)
+        assert "asked us to watch" in text(app)             # the page's own head
+        labels = {b.key: b.label for b in app.button}
+        assert labels["monitors_tab_active"] == (f"Active ({4 - index})" if index < 4 else "Active")
+        assert labels["monitors_tab_completed"] == f"Completed ({index + 1})"
         assert get_monitor(monitor.id).status.value == "STOPPED"
         assert app.session_state["page"] == "My Monitors"
     # Each monitor was stopped exactly once: one STOPPED line per monitor.
@@ -136,9 +137,9 @@ def test_stopping_five_monitors_in_a_row_stays_on_my_monitors(make_monitor):
 
 
 def test_the_navigation_options_never_change_so_the_browser_selection_stays_valid(make_monitor):
-    """The root cause, pinned: the radio's options are the same five strings
+    """The root cause, pinned: the radio's options are the same strings
     whatever the active count — the count lives in a CSS variable."""
-    pages = ["Home", "Showtime Explorer", "My Monitors", "History", "Settings"]
+    pages = ["Home", "Showtime Explorer", "My Monitors", "History", "Settings", "Engine Control"]
     app = run("My Monitors")
     assert list(app.radio(key="page").options) == pages
     for _ in range(3):
@@ -150,7 +151,7 @@ def test_the_navigation_options_never_change_so_the_browser_selection_stays_vali
 
     sidebar_src = Path("app.py").read_text(encoding="utf-8").split("def sidebar(")[1].split("\ndef ")[0]
     code = _code_only(sidebar_src)
-    assert "format_func" not in code and 'st.radio("Navigation", PAGES' in code
+    assert "format_func" not in code and 'st.radio("Navigation", nav.pages()' in code
 
 
 def test_card_actions_run_as_callbacks_not_mid_script_reruns():
@@ -167,13 +168,14 @@ def test_card_actions_run_as_callbacks_not_mid_script_reruns():
         return _code_only(chunk)
 
     actions = body_of("monitor_actions")
-    # Running: Stop, Extend, Delete, Interval. Finished: Extend, Delete.
-    assert "st.rerun()" not in actions and actions.count("on_click=") == 6
+    assert "st.rerun()" not in actions and actions.count("on_click=") == actions.count("st.button(")
+    panel = body_of("delete_panel")                       # Delete and Keep it
+    assert "st.rerun()" not in panel and panel.count("on_click=") == 2
     panel = body_of("extend_panel")                       # Confirm and Cancel
     assert "st.rerun()" not in panel and panel.count("on_click=") == 2
     panel = body_of("interval_panel")
     assert "st.rerun()" not in panel and panel.count("on_click=") == 2
-    rail = body_of("live_monitor_panel")
+    rail = body_of("live_monitor_panel") + body_of("mini_monitor")
     assert "st.rerun()" not in rail and "on_click=do_stop_monitor_from_rail" in rail
     assert 'st.rerun(scope="app")' in body_of("do_stop_monitor_from_rail")
 

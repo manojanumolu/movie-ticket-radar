@@ -100,17 +100,15 @@ def test_the_admin_account_is_named_admin_in_the_chip_and_the_menu(admin):
     assert not app.exception, [str(e) for e in app.exception]
     page = body(app)
     assert 'class="tr-acct-chip"' in page
-    assert ">Test<" in page, "the account menu does not show the display name"
+    assert ">Test Person</div>" in page, "the account does not show the display name"
     assert 'class="tr-admin-tag"' in page, "no ADMIN mark on the account"
     assert admin.email in page, "the address is still shown"
 
 
-def test_admin_chip_keeps_the_display_name_out_of_the_closed_chip(admin):
+def test_the_account_says_administrator_beside_the_name(admin):
     app = run()
     chip = next(m.value for m in app.markdown if 'class="tr-acct-chip"' in m.value)
-    assert ">Test<" in chip
-    assert "Admin" not in chip
-    assert 'class="tr-admin-tag"' in chip
+    assert ">Test Person</div>" in chip and ">Administrator</div>" in chip
 
 
 def test_an_ordinary_member_is_their_own_name_and_carries_no_admin_mark(signed_in):
@@ -161,7 +159,7 @@ def test_a_name_is_trimmed_collapsed_and_capped():
 
 def test_a_blank_name_is_refused_and_nothing_is_written(signed_in, monkeypatch):
     writes: list[dict] = []
-    monkeypatch.setattr(account, "save_settings", lambda s, **k: writes.append(s))
+    monkeypatch.setattr("ui.prefs.save_settings", lambda s, **k: writes.append(s))
     for raw in ("", "   ", "\t\n"):
         assert account.save_display_name(signed_in, {}, raw, mirror=False)
     assert writes == [], "a blank name reached the store"
@@ -232,10 +230,10 @@ def test_account_settings_offers_the_name_box_and_saving_shows_it_everywhere(sig
 def test_saving_a_name_never_resets_the_wizard(signed_in):
     """The save is a callback, so one run draws the result — and the picks the
     person had made are still there afterwards."""
-    app = run("Settings", step=3, location="hyderabad", movie_id="bookmyshow:ET1")
+    app = run("Settings", step=2, location="hyderabad", movie_id="bookmyshow:ET1")
     app.text_input(key=account.NAME_INPUT).set_value("Renamed").run()
     app.button(key="save_display_name").click().run()
-    assert app.session_state["step"] == 3
+    assert app.session_state["step"] == 2
     assert app.session_state["movie_id"] == "bookmyshow:ET1"
     assert app.session_state["location"] == "hyderabad"
 

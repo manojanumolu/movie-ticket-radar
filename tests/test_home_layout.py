@@ -1,11 +1,7 @@
-"""Phase 3 — the original Home, made alive (``ui/home.py`` + ``app.page_home``).
-
-Home is the page built before Phase 3 — hero, Platform logo cards, live
-card, the wizard, the rail — drawn by the same components as before, in
-reading order inside keyed containers (no ``st.columns``, so the rail is
-never a squeezed column). ``ui.home`` adds only what the Login room has:
-ambience behind the cards, the radar in the hero, and all twenty-four
-crafts with a line of cinema each.
+"""Home as 3.3 draws it (``ui/home.py`` + ``app.page_home``): who and where,
+what TicketRadar is for, the tickets that were found, what is being watched, and
+the films. Drawn in reading order in keyed containers, with no ``st.columns``, so
+the monitors are never a squeezed column.
 """
 
 from __future__ import annotations
@@ -17,8 +13,9 @@ from pathlib import Path
 import pytest
 
 from monitor.models import Availability
-from monitor.state import MonitorState, record_history, save_state, upsert_monitor
+from monitor.state import MonitorState, save_state, upsert_monitor
 from tests.test_app import run, seeded, text  # noqa: F401 - seeded is a fixture
+from ui import components as C
 from ui import crafts, home
 
 pytestmark = pytest.mark.usefixtures("signed_in")
@@ -47,9 +44,9 @@ def _order(body: str, *needles: str) -> list[int]:
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# The original Home is all there
+# What is on it
 # ──────────────────────────────────────────────────────────────────────────
-def test_the_original_hero_platform_cards_and_wizard_are_drawn_with_a_monitor_running(make_monitor, at):
+def test_everything_is_in_reading_order_with_tickets_on_sale(make_monitor, at):
     monitor = make_monitor()
     upsert_monitor(monitor, mirror=False)
     save_state({monitor.id: _live_state(at)}, mirror=False)
@@ -57,130 +54,95 @@ def test_the_original_hero_platform_cards_and_wizard_are_drawn_with_a_monitor_ru
     app = run()
     assert not app.exception, [str(e) for e in app.exception]
     body = _markup(app)
-    # the hero, word for word
-    assert '<div class="tr-hero">' in body and "<h1>Movie Ticket Monitor</h1>" in body
-    assert "Know the moment your tickets go live." in body
-    assert "We watch the booking page for you, so you don" in body
-    assert "<span>Some stories</span><span>are worth</span><b>the wait</b>" in body
-    # the Platform shelf with the real logo cards, in their original states
-    assert '<span class="tr-eyebrow">Platform</span>' in body
-    assert 'alt="BookMyShow"' in body and "Not read yet" in body and "Connected" not in body
-    assert 'alt="District by Zomato"' in body and 'alt="PVR Cinemas"' in body
-    assert body.count("Coming soon") >= 2 and 'class="tr-platform live"' in body
-    # the wizard is open, as it always was — even with a monitor running
-    assert "Where are you watching?" in body
-    assert any(b.key == "loc_hyderabad" for b in app.button)
-    assert not any(b.key in ("new_alert", "wizard_hide") for b in app.button)
-    # reading order: hero → platform → live → rail → wizard
-    hero, platform, live, rail, wizard = _order(body, '<div class="tr-hero">', 'class="tr-platforms"',
-                                                "TICKETS ARE LIVE", "Active monitor", "Where are you watching?")
-    assert hero < platform < live < rail < wizard
-    assert body.count('<div class="tr-hero">') == 1 and body.count('class="tr-platforms"') == 1
+    hello, hero, live, rail, films = _order(body, '<div class="tr-hello">', "Never miss your favourite show.", '<div class="tr-live">', "Active monitors", "Choose a movie")
+    assert hello < hero < live < rail < films
+    assert body.count("Never miss your favourite show.") == 1 and body.count('<div class="tr-live">') == 1
+    assert "Get notified when the tickets you want become available." in body and "Still checking AMB Cinemas" in body
+    keys = {b.key for b in app.button}
+    assert {"hero_start", "hero_explore", f"detail_{monitor.id}", f"stop_{monitor.id}"} <= keys
+    # the workings are not Home's, whoever looks
+    for gone in ("heartbeat", "Platform", "uota", "Runtime", "Cinema-dates", "atchdog"):
+        assert gone not in body, gone
 
 
-def test_the_rail_keeps_its_keys_callbacks_styling_and_recent_activity(make_monitor, at):
+def test_the_monitors_on_home_keep_their_actions_and_their_live_reading(make_monitor):
     import app
 
-    monitor = make_monitor()
-    upsert_monitor(monitor, mirror=False)
-    save_state({monitor.id: _live_state(at)}, mirror=False)
-    for i in range(5):
-        record_history(monitor, "CREATED", f"event {i}", mirror=False)
-    other = make_monitor()                                                  # never saved: its history must not show
-    record_history(other, "CREATED", "ghost", mirror=False)
-
+    monitors = [make_monitor() for _ in range(5)]
+    for m in monitors:
+        upsert_monitor(m, mirror=False)
     a = run()
     assert not a.exception
-    assert a.button(key=f"detail_{monitor.id}").label == "View details"
-    assert a.button(key=f"stop_{monitor.id}").label == "Stop monitoring"
-    body = text(a)
-    assert body.count('class="tr-history') == 3 and "ghost" not in body   # limit 3, deleted/unknown filtered
+    shown = [b.key for b in a.button if (b.key or "").startswith("stop_")]
+    assert len(shown) == app_module_limit() and a.button(key="home_all_monitors").label == "All 5 monitors"
+    first = shown[0].removeprefix("stop_")
+    assert a.button(key=f"detail_{first}").label == "Details" and a.button(key=f"stop_{first}").label == "Stop"
+    assert 'class="tr-tl' not in _markup(a)                                  # what happened is on History
 
-    rail = inspect.getsource(app.live_monitor_panel)
-    assert "on_click=detail.open_detail" in rail and "on_click=do_stop_monitor_from_rail" in rail
-    assert "C.target_rows(monitor, fresh)" in rail and "state_store.load_states_for(asked)" in rail
-    assert 'key=f"live_refresh_{monitor.id}"' in rail                       # the panel's manual refresh
-    assert "recent_activity(monitors, history)" in inspect.getsource(app.rail)
-    # the buttons keep the theme's original weights: nothing in Home's CSS touches them or the cards
-    assert "st-key-detail_" not in home.CSS and "st-key-stop_" not in home.CSS
-    assert ".tr-platform " not in home.CSS and ".tr-live" not in home.CSS
-    # the card itself keeps the theme's skin: Home only clips it and lays the green wave over it while it watches
-    rules = re.findall(r'\[class\*="st-key-trrail"\] \.tr-monitor([^{]*)\{([^}]*)\}', home.CSS)
-    assert [sel.strip() for sel, _ in rules] == ["", ":has(.tr-pill.ok)::before", "> *", ":has(.tr-pill.ok)::before"]
-    assert rules[0][1].strip() == "position:relative; overflow:hidden;"
-    assert "tr-home-wave" in rules[1][1] and "pointer-events:none" in rules[1][1]
-    assert "animation:none" in rules[3][1]                                          # …and stops under reduced motion
+    panel = inspect.getsource(app.live_monitor_panel)
+    assert "state_store.load_states_for(asked)" in panel and 'key=f"live_refresh_{monitor.id}"' in panel
+    small = inspect.getsource(app.mini_monitor)
+    assert "on_click=detail.open_detail" in small and "on_click=do_stop_monitor_from_rail" in small and "on_click=do_pause_from_rail" in small
+    a.button(key="home_all_monitors").click().run()
+    assert a.session_state["page"] == "My Monitors"
+
+
+def app_module_limit() -> int:
+    import app
+
+    return app.HOME_MONITORS
 
 
 def test_the_page_is_keyed_containers_in_reading_order_and_no_columns():
     import app
 
     src = inspect.getsource(app.page_home)
-    keys = re.findall(r'st\.container\(key="(tr\w+)"\)', src)
-    assert keys == ["trhome", "trstatus", "trlive", "trrail", "trwizard", "trfoot"]
-    assert "st.columns(" not in src                                                # the squeeze is gone
-    for call in ('C.hero("Movie Ticket Monitor"', 'C.rule("Platform")', "C.platform_selector(PLATFORMS",
-                 "detail.dialog(monitors, states)", "rail(monitors, states, history)",
-                 "wizard(monitors, settings=settings)"):
+    keys = re.findall(r'st\.container\(key="(tr\w+)"', src)
+    assert keys == ["trhome", "trstatus", "trhero", "trrow_hero", "trlive", "trrail", "trwizard", "trfoot"]
+    assert "st.columns(" not in src
+    for call in ("detail.dialog(monitors, states)", "user_notice(monitors, states)", "rail(monitors, states)", "wizard(monitors, settings=settings, making=making)"):
         assert call in src, call
     assert "flow.request_reset()\n    st.rerun()" in inspect.getsource(app.start_monitor)
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# What the cinematic layer adds — and only adds
+# What is drawn around it
 # ──────────────────────────────────────────────────────────────────────────
-def test_all_twenty_four_crafts_are_on_home_each_with_a_line(make_monitor):
-    upsert_monitor(make_monitor(), mirror=False)
-    app = run()
-    body = _markup(app)
+def test_all_twenty_four_crafts_are_at_the_foot_of_home_each_with_a_line():
+    body = _markup(run())
     # the line rides the mark's aria-label — Home draws no data-tip, because
     # it turns the constellation's tooltip pseudo-element off
     tips = re.findall(r'class="tr-craft[^"]*"[^>]*aria-label="([^"]+)"', body)
-    # the three desktop zones hold all 24; the phone strip repeats eight of them
-    assert len(tips) == 24 + len(home.STRIP)
-    labels = {t.split(" — ")[0] for t in tips}
-    assert labels == {c.label for c in crafts.CRAFTS}                      # every craft, by its own name
-    assert set(home.HOME_LAYOUT) == set(crafts.BY_KEY) and set(home.LINES) == set(crafts.BY_KEY)
-    assert all(len(line) <= 48 for line in home.LINES.values())           # short, a line each
+    assert len(tips) == 24 and {t.split(" — ")[0] for t in tips} == {c.label for c in crafts.CRAFTS}
+    assert set(home.LINES) == set(crafts.BY_KEY)
     assert "Thokkukuntu povaale!" in body and "I am Iron Man." in body and "Why so serious?" in body
     assert 'tabindex="0"' in body                                          # reachable by keyboard
-    assert re.findall(r'class="tr-home-zone (\w+)"', body) == ["band", "rail", "foot"]
-    for zone in ("band", "rail", "foot"):
-        assert sum(1 for z in home.HOME_LAYOUT.values() if z[0] == zone) == 8
+    assert body.index("Choose a movie") < body.index('class="tr-home-strip"')
 
 
-def test_the_radar_sits_in_the_hero_and_follows_the_truth(make_monitor, at):
-    monitor = make_monitor()
-    live = home.hero_radar_markup([monitor], {monitor.id: _live_state(at)})
-    assert 'class="tr-hero-radar" data-state="success"' in live and 'class="tr-radar home"' in live
-    assert 'data-state="scanning"' in home.hero_radar_markup([monitor], {})
-    stopped = make_monitor()
+def test_the_radar_sits_in_the_hero_and_follows_the_truth(make_monitor, at, monkeypatch):
+    drawn = []
+    monkeypatch.setattr(C, "html", drawn.append)
+    monitor, stopped = make_monitor(), make_monitor()
     stopped.stop()
-    assert 'data-state="idle"' in home.hero_radar_markup([stopped], {})
-    css = home.CSS
-    assert ".tr-hero { min-height:256px;" in css and ".tr-hero-inner { min-height:184px; }" in css                          # room for the radar above the mark
-    assert ".tr-hero-radar .tr-radar.home { position:absolute; right:44px; top:22px;" in css
-    assert "pointer-events:none" in css.split(".tr-hero-radar {")[1].split("}")[0]
+    for monitors, states, mood in (([monitor], {monitor.id: _live_state(at)}, "success"), ([monitor], {}, "scanning"), ([stopped], {}, "idle")):
+        drawn.clear()
+        home.hero(monitors, states)
+        assert f'<div class="rd" data-state="{mood}" aria-hidden="true">' in drawn[0] and 'class="tr-radar home"' in drawn[0]
+    assert "pointer-events:none" in home.CSS.split(".tr-promise .rd {")[1].split("}")[0]
 
 
-def test_homes_stylesheet_is_an_enhancement_layer_only():
+def test_homes_stylesheet_lays_the_page_out_and_loads_nothing():
     css = home.CSS
-    assert css.startswith("<style>") and len(css) < 36000                 # radar, crafts, reel, icons as data URIs
-    assert ".tr-home-ambience" in css and "conic-gradient" in css and "repeating-linear-gradient" in css
+    assert css.startswith("<style>") and len(css) < 20000                 # it was 30,000 before 3.3
     desktop = css[css.index("@media (min-width: 1150px)"):]
-    assert '[class*="st-key-trhome"] { display:grid !important;' in desktop
-    assert f"minmax({home.RAIL_MIN}px, 1.1fr)" in desktop and home.RAIL_MIN >= 320
-    assert ':has(> [class*="st-key-trrail"]) { grid-column: 2; grid-row: 1 / span 4; margin-bottom:0; }' in desktop   # beside the hero, as before
-    assert ':has(> [class*="st-key-trstatus"]) { grid-column: 1; grid-row: 1; }' in desktop
-    assert "grid-template-rows: auto auto auto 1fr" in desktop
-    tablet = css[css.index("@media (min-width: 769px) and (max-width: 1149px)"):css.index("@media (min-width: 1150px)")]
-    assert ".tr-home-zone.rail { display:none; }" in tablet                 # 16 on a tablet
-    phone = css[css.index("@media (max-width: 768px)"):]
-    assert ".tr-home-zone.band, .tr-home-zone.rail, .tr-home-zone.foot { display:none; }" in phone
-    assert ".tr-home-strip { display:flex;" in phone                        # the eight, as a strip
+    assert ':has([class*="st-key-trrail"]) { display:grid !important;' in desktop
+    assert f"minmax({home.RAIL_MIN}px, 372px)" in desktop and home.RAIL_MIN >= 320
+    assert ':has(> [class*="st-key-trrail"]) { grid-column: 2; grid-row: 2 / span 2; margin-bottom:0; }' in desktop
+    assert ':has(> [class*="st-key-trstatus"]) { grid-column: 1 / -1; grid-row: 1; }' in desktop
     assert "@media (prefers-reduced-motion: reduce)" in css
     assert "http" not in css.replace("http://www.w3.org", "").replace("http%3A%2F%2Fwww.w3.org", "")   # no external assets
-    assert "base64" not in css                                              # no inline images (icons are the app's own SVG paths)
+    assert "base64" not in css and "blur(18px)" not in css
 
 
 def test_the_layer_adds_no_reads_no_fragments_no_widgets():
@@ -195,10 +157,10 @@ def test_the_layer_adds_no_reads_no_fragments_no_widgets():
     assert Path("app.py").read_text(encoding="utf-8").count("@st.fragment") == 1
 
 
-def test_with_nothing_running_the_page_is_the_original_empty_home(seeded):
+def test_with_nothing_running_the_page_says_how_to_begin(seeded):  # noqa: F811
     app = run()
     assert not app.exception
     body = _markup(app)
-    assert "<h1>Movie Ticket Monitor</h1>" in body and "No active monitors" in body
+    assert "Never miss your favourite show." in body and "Nothing is being watched yet" in body
     assert 'data-state="idle"' in body                                       # the radar rests
-    assert any(b.key == "loc_hyderabad" for b in app.button)
+    assert any((b.key or "").startswith("movie_") for b in app.button)

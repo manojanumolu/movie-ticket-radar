@@ -107,7 +107,7 @@ def test_a_refusal_ends_it_for_everybody_whatever_starts_next(city, answer):  # 
     run(city, 3)
     assert len(city.asked) == asked and not city.mails
     phase, text = card(city, "a")
-    assert phase not in ("available", "not_released", "waiting") and "BOOK ON" not in text
+    assert phase not in ("available", "not_released", "waiting") and "tr-book" not in text
 
 
 def test_after_a_429_and_a_store_that_fails_checks_go_on_by_themselves(city, monkeypatch):

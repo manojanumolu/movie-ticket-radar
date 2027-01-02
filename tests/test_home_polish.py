@@ -25,43 +25,17 @@ pytestmark = pytest.mark.usefixtures("signed_in")
 # ──────────────────────────────────────────────────────────────────────────
 # The reel, the strip, the formats — behind everything
 # ──────────────────────────────────────────────────────────────────────────
-def test_the_reel_is_geometry_behind_the_page_and_never_in_the_way():
+def test_the_reel_is_geometry_far_behind_the_page():
     reel = home.reel_svg("big")
     assert reel.startswith('<svg class="tr-reel big"') and 'aria-hidden="true"' in reel
-    assert reel.count("<circle") == 6 + 5                                    # six perforations, rim, sheen, ring, hub, pin
-    assert "<image" not in reel and "href" not in reel                       # drawn, not loaded
-    strip = home.strip_svg()
-    assert 'class="tr-strip"' in strip and strip.count("<path") == 5
+    assert reel.count("<circle") == 6 + 3                                    # six perforations, rim, ring, hub
+    assert "<image" not in reel and "href" not in reel and "<text" not in reel   # drawn, not loaded, and it says nothing
     css = home.CSS
-    assert ".tr-home-ambience .tr-reel { position:absolute; color:#FF8CA0; pointer-events:none;" in css
-    assert "animation: tr-home-reel 84s linear infinite" in css              # slow, one direction
-    assert "animation: tr-home-reel-back 120s linear infinite" in css        # the small one, the other way
+    assert ".tr-home-ambience { position:absolute;" in css and "z-index:0; pointer-events:none; overflow:hidden;" in css
+    rule = re.search(r"\.tr-home-ambience \.tr-reel \{([^}]*)\}", css).group(1)
+    assert float(re.search(r"opacity:([.\d]+)", rule).group(1)) <= 0.08 and "tr-home-reel 120s linear infinite" in rule
     reduced = css[css.index("@media (prefers-reduced-motion: reduce)"):]
-    assert ".tr-home-ambience .tr-reel" in reduced and "animation:none" in reduced
-    assert ".tr-home-ambience { position:absolute;" in css and "z-index:0; pointer-events:none;" in css
-    assert '[class*="st-key-trhome"] > [data-testid="stLayoutWrapper"] { position:relative; z-index:1; }' in css
-
-
-def test_premium_formats_ride_the_reel_each_with_its_own_mark_and_never_as_a_shelf():
-    reel = home.reel_svg("big", formats=True)
-    assert reel.count('<g class="fmt">') == 8 and reel.count('class="ic"') == 8 and reel.count('<text class="t"') == 8
-    for i, name in enumerate(home.PREMIUM_FORMATS):
-        assert f'rotate({i * 45} 200 200) translate(200 28)' in reel                 # one every 45°, on the outer track
-        assert f">{name.upper()}</text>" in reel                                     # name…
-        assert home.FORMAT_MARKS[name] in reel                                       # …and its pictogram
-    assert len(home.PREMIUM_FORMATS) == 8 and set(home.FORMAT_MARKS) == set(home.PREMIUM_FORMATS)
-    assert all(m.startswith("<") and "http" not in m and "<image" not in m for m in home.FORMAT_MARKS.values())   # drawn marks, no logos loaded
-    assert "fmt" not in home.reel_svg("small")                                       # only the big reel carries them
-    assert 'reel_svg("big", formats=True)' in inspect.getsource(home.ambience)
-    # the reel is the one presentation: no standalone shelf anywhere
-    assert not hasattr(home, "formats_markup") and ".tr-formats" not in home.CSS
-    assert "Premium formats" not in home.crafts_zone("foot") and "tr-formats" not in home.crafts_zone("foot")
-    for word in ("available", "Available", "theatre", "Connected", "tracked"):
-        assert word not in reel                                                      # decoration says nothing about availability
-    css = home.CSS
-    assert ".tr-home-ambience .tr-reel .fmt { transform-box:fill-box; transform-origin:center; animation: tr-home-reel-back 84s linear infinite; }" in css   # upright while the reel turns
-    phone = css[css.index("@media (max-width: 768px)"):]
-    assert ".tr-home-ambience .tr-reel .fmts { display:none; }" in phone            # a cropped reel carries no badges
+    assert ".tr-home-ambience .tr-reel { animation:none; }" in css and "animation:none" in reduced
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -84,10 +58,8 @@ def test_every_craft_has_a_short_line_with_an_attribution_and_login_keeps_its_na
     assert all(q.isascii() for q in telugu)                                          # transliterated, not Telugu script
     batman = [(q, by) for q, by, h in home.LINES.values() if h == "DC"]
     assert all("Batman" in by or "Dark Knight" in by for _, by in batman)            # both clearly Batman
-    # the Telugu lines open the page: the band's first six, and the phone's
-    zones = {home.HOME_LAYOUT[k][0] for k, (_, _, h) in home.LINES.items() if h == "Tollywood"}
-    assert zones == {"band"} and home.STRIP[:6] == home.TELUGU_SIX
-    mark = home._mark(crafts.BY_KEY["acting"], 50, 50, zone="band")
+    assert home.STRIP[:6] == home.TELUGU_SIX                                          # the Telugu lines come first
+    mark = home._mark(crafts.BY_KEY["acting"], 50)
     assert ('<span class="tr-sub" aria-hidden="true"><span class="q">“Okka sari commit aithe... naa maata nene vinanu!”</span>'
             '<span class="by">— Mahesh Babu · Pokiri</span></span>') in mark
     assert 'tabindex="0"' in mark
@@ -99,7 +71,7 @@ def test_every_craft_has_a_short_line_with_an_attribution_and_login_keeps_its_na
     assert crafts.BY_KEY["acting"].tip == "Acting — The people you believe in for two hours."
     css = home.CSS
     assert ".tr-craft:hover .tr-sub, .tr-craft:focus-visible .tr-sub, .tr-craft:focus .tr-sub { opacity:1; visibility:visible;" in css
-    assert ".tr-home-zone .tr-craft::after, .tr-home-zone .tr-craft::before, .tr-home-strip .tr-craft::after, .tr-home-strip .tr-craft::before { display:none; }" in css
+    assert ".tr-home-strip .tr-craft::after, .tr-home-strip .tr-craft::before { display:none; }" in css
     assert ".tr-craft .tr-sub .q { font-family:var(--tr-sans);" in css and ".tr-craft .tr-sub .by { font-family:var(--tr-mono);" in css
     assert "transition:none" in css[css.index("@media (prefers-reduced-motion: reduce)"):]
 
@@ -107,48 +79,11 @@ def test_every_craft_has_a_short_line_with_an_attribution_and_login_keeps_its_na
 # ──────────────────────────────────────────────────────────────────────────
 # The green scan over an active monitor
 # ──────────────────────────────────────────────────────────────────────────
-def test_the_green_wave_rides_only_a_monitor_that_is_actually_watching(make_monitor, at):
-    from ui import components as C
-
-    css = home.CSS
-    wave = css[css.index('[class*="st-key-trrail"] .tr-monitor:has(.tr-pill.ok)::before'):].split("}")[0]
-    assert "rgba(62,213,152" in wave and "tr-home-wave 7s" in wave and "pointer-events:none" in wave
-    # the hook is the card's own phase pill: ok for watching/available, never for sold out, waiting, errors or finished
-    monitor = make_monitor()
-    running = MonitorState(last_check_at=at, last_success_at=at, check_count=3, success_count=3)
-    assert C.phase_for(monitor, running, at=at).css == "ok"
-    sold = MonitorState(last_check_at=at, last_success_at=at, check_count=3, success_count=3)
-    for key in ("ALLU::Dolby Cinema", "AMB::Any format"):
-        sold.target(key).availability = Availability.SOLD_OUT
-    assert C.phase_for(monitor, sold, at=at).css == "warn"
-    assert C.phase_for(monitor, MonitorState(), at=at).css == "warn"        # waiting for the first check
-    stopped = make_monitor()
-    stopped.stop(at)
-    assert C.phase_for(stopped, running, at=at).css == "neutral"
 
 
 # ──────────────────────────────────────────────────────────────────────────
 # Icons beside the words — words and callbacks untouched
 # ──────────────────────────────────────────────────────────────────────────
-def test_wizard_and_metric_icons_are_css_only_and_come_from_the_apps_own_paths():
-    import app
-    from ui import components as C
-
-    assert home.STEP_ICONS == {1: "location", 2: "movie", 3: "theatre", 4: "format", 5: "radar"}
-    assert set(home.STEP_ICONS.values()) <= set(C.ICON_PATHS)
-    css = home.CSS
-    for n in range(1, 6):
-        assert f'[class*="st-key-pick_step_{n}"] .tr-step-pip .l::before {{ background-image:url("data:image/svg+xml' in css
-    for n in range(1, 5):
-        assert f".tr-summary-strip .i:nth-child({n}) .k::before {{ background-image:url(" in css
-    # by what a metric is: a monitor of the engine has more of them than another
-    for kind in ("", ".next", ".pace", ".done", ".until", ".dates"):
-        assert f'[class*="st-key-trrail"] .tr-metric{kind} .k::before {{ background-image:url(' in css
-    assert "home.step_icon_css(step)" in inspect.getsource(app.wizard)
-    # nothing about the wizard's words or wiring moved
-    src = Path("ui/flow.py").read_text(encoding="utf-8")
-    assert "Where are you watching?" in src and 'key="loc_continue"' in src
-    assert Path("ui/components.py").read_text(encoding="utf-8") == Path("ui/components.py").read_text(encoding="utf-8")
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -165,7 +100,7 @@ def _live_state(at):
     return state
 
 
-def test_the_dialog_keeps_every_fact_and_gains_its_living_layer(make_monitor, at):
+def test_the_dialog_keeps_every_fact(make_monitor, at):
     monitor = make_monitor(interval=15)
     watching = MonitorState(last_check_at=at, last_success_at=at, check_count=14, success_count=13)
     body = detail.markup(monitor, watching, at=at)
@@ -173,20 +108,19 @@ def test_the_dialog_keeps_every_fact_and_gains_its_living_layer(make_monitor, at
                  "Last successful check", "Next check", "Monitoring until", "Allu Cinemas", "AMB Cinemas", "Every 15 min", "13 of 14"):
         assert fact in body, fact
     assert 'data-phase="not_released" data-running="1"' in body
-    assert '<div class="tr-det-bg" aria-hidden="true"><div class="sweep"></div><div class="line"></div><svg class="tr-reel det"' in body
-    assert "<span>LIVE MONITOR · SCANNING</span>" in body and "<span>CHECK #13</span>" in body and "NEXT SCAN" in body
+    assert "tr-reel" not in body and "SCAN" not in body                       # facts, and nothing that plays at being a radar room
     assert body.count('class="tr-radar watch"') == 2                          # both targets still being watched
-    assert body.count("BOOK ON BOOKMYSHOW") == 0
+    assert body.count("Book on BookMyShow") == 0
 
     live = detail.markup(monitor, _live_state(at), at=at)
-    assert 'data-phase="available"' in live and "LIVE MONITOR · TICKETS FOUND" in live
+    assert 'data-phase="available"' in live and ">Tickets available</span>" in live
     assert live.count('class="tr-radar watch"') == 1                          # the live one is found, not watched
-    assert live.count("BOOK ON BOOKMYSHOW") == 1                              # the link exactly as before
+    assert live.count("Book on BookMyShow") == 1                              # the link exactly as before
 
     stopped = make_monitor()
     stopped.stop(at)
     ended = detail.markup(stopped, watching, at=at)
-    assert 'data-running="0"' in ended and "<span>STOPPED</span>" in ended and "tr-radar watch" not in ended
+    assert 'data-running="0"' in ended and ">Stopped</span>" in ended and "tr-radar watch" not in ended
 
 
 def test_the_close_control_belongs_to_the_room_and_stays_reachable():
@@ -203,17 +137,9 @@ def test_the_close_control_belongs_to_the_room_and_stays_reachable():
     assert 'st.button("Close", key="close_detail", use_container_width=True)' in inspect.getsource(detail.dialog)   # the control itself unchanged
 
 
-def test_the_dialogs_movement_follows_the_state_and_reduced_motion():
-    css = detail.CSS
-    assert '.tr-det[data-running="1"][data-phase="not_released"] .tr-det-head .tr-pill' in css and "tr-det-breathe" in css
-    assert '.tr-det[data-phase="sold_out"] .tr-det-bg .line' in css and "rgba(232,178,92" in css   # amber, not green
-    assert '.tr-det[data-running="0"] .tr-det-bg .line, .tr-det[data-running="0"] .tr-det-bg .sweep { display:none; }' in css
-    assert ".tr-det-bg { position:absolute;" in css and "pointer-events:none" in css.split(".tr-det-bg {")[1].split("}")[0]
-    assert "@keyframes tr-det-scan" in css and "8s" in css.split("animation: tr-det-scan")[1][:6]
-    reduced = css[css.index("@media (prefers-reduced-motion: reduce)"):]
-    assert ".tr-det-bg .sweep, .tr-det-bg .line, .tr-det-bg .tr-reel" in reduced and "animation:none" in reduced
-    for name in ("movie", "radar", "theatre", "calendar", "clock", "check", "monitor"):
-        pass                                                                  # icons come from components.ICON_PATHS
+def test_the_dialog_is_still_for_somebody_who_asked_for_it():
+    reduced = detail.CSS[detail.CSS.index("@media (prefers-reduced-motion: reduce)"):]
+    assert ".tr-det .tr-radar * { animation:none !important; }" in reduced
     assert '<div class="tr-eyebrow">' in detail._eyebrow("movie", "Movie") and "<svg" in detail._eyebrow("movie", "Movie")
 
 
