@@ -5,7 +5,7 @@
 // have come, and every one that should not, is counted.
 const { World, cat, show, answer, iso } = require('./world');
 
-function longrun({ hours, groups, seed = 1, faults = true, latency = 250, sourceLatency = 700, interval = i => [1, 2, 5, 10, 15][i % 5], perGroup = 2 }) {
+function longrun({ hours, groups, seed = 1, faults = true, latency = 250, sourceLatency = 700, interval = i => [1, 2, 5, 10, 15][i % 5], perGroup = 2, trace }) {
   let r = seed; const rnd = () => { r = (Math.imul(r, 1103515245) + 12345) >>> 0; return (r >>> 8) / 16777216; };
   const T0 = '2026-12-31T06:00:00+05:30', w = new World(T0, { latency, sourceLatency, seed: seed + 1 }), start = w.now, end = start + hours * 36e5;
   const venues = ['ALUC', 'AMBH', 'PRHN'], keys = [], truth = {};
@@ -33,7 +33,7 @@ function longrun({ hours, groups, seed = 1, faults = true, latency = 250, source
   let fetches = 0; const bump = w.serve.bind(w); w.serve = (u, o) => { fetches++; return bump(u, o); };
   w.run(hours * 60, i => {
     w.fsDown = isDown('store', w.now); if (faults && rnd() < 0.0008) { w.killAt = w.step + 1 + Math.floor(rnd() * 14); kills++; } if (faults && rnd() < 0.002) w.cache = {};
-    hourly.push([w.now, fetches]);
+    hourly.push([w.now, fetches]); if (trace) trace(i, w);
   });
   // Google's day: any 24 hours in a row.
   let a = 0, sum = 0; const DAY = 864e5; runs.forEach(([t, ms], i) => { sum += ms; while (runs[a][0] <= t - DAY) sum -= runs[a++][1]; maxRun = Math.max(maxRun, sum); });

@@ -28,7 +28,7 @@ without the owner's recorded decision. [Architecture](docs/v3/ARCHITECTURE.md),
 [set-up](docs/v3/SETUP.md), [running it](docs/v3/OPERATIONS.md),
 [cutover and way back](docs/v3/CUTOVER.md),
 [what has been shown](docs/v3/VALIDATION.md),
-[from 3.0 to 3.1](docs/v3/UPGRADE_3_1.md), [retiring the older worker](docs/v3/RETIREMENT.md).
+[from 3.1 to 3.2](docs/v3/UPGRADE_3_2.md), [from 3.0 to 3.1](docs/v3/UPGRADE_3_1.md), [retiring the older worker](docs/v3/RETIREMENT.md).
 
 ## Live App
 

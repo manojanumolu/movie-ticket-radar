@@ -34,7 +34,7 @@ from datetime import datetime, time as dtime, timedelta
 
 import streamlit as st
 
-from config import seat_sections
+from config import screens as auditoriums, seat_sections
 from config.locations import LOCATIONS, enabled_locations, get_location
 from config.theatre_capabilities import format_aliases, premium_formats
 from platforms import DEFAULT_PLATFORM, enabled_platforms, platform_name
@@ -177,6 +177,16 @@ def goto(step: int, *, rerun: bool = True) -> None:
     mark_ui_only()
     if rerun:
         st.rerun()
+
+
+def watch_listed(movie_id: str, theatres: list[str], date_code: str) -> None:
+    """Begin a monitor from a show that was found in the Explorer: the film,
+    its cinemas and the day are chosen, and the formats are next. Nothing is
+    saved. A button's callback, so the page can still be changed."""
+    reset_wizard()
+    st.session_state.update(location="hyderabad", movie_id=movie_id, theatres=list(theatres), date_mode="single",
+                            show_date_single=datetime.strptime(date_code, "%Y%m%d").date(), page="Home")
+    goto(4, rerun=False)
 
 
 def _go(step: int) -> None:
@@ -387,7 +397,7 @@ def _poster_grid(cards: list[cv.MovieCard], selected: str, *, compact: bool = Fa
             is_sel = card.id == selected
             pick(f"{prefix}{card.id}", "Selected" if is_sel else f"Select {card.title}",
                  lambda c=card, is_sel=is_sel: C.poster_tile(
-                     c.title, c.meta, is_sel, c.poster_url, compact=compact, new=c.new),
+                     c.title, c.meta, is_sel, c.poster_url, compact=compact, new=c.new, language=c.language, upcoming=c.shelf == "upcoming"),
                  on_click=_select_movie, args=(card.id,))
 
 
@@ -846,6 +856,13 @@ def format_display_name(venue_code: str, fmt: str, title: str) -> str:
     return fmt
 
 
+def format_option(venue_code: str, fmt: str, title: str) -> str:
+    """As the picker shows it: with the number of the auditorium, where the
+    format is one auditorium's name."""
+    number = auditoriums.number_of(venue_code, fmt)
+    return format_display_name(venue_code, fmt, title) + (f" · Screen {number}" if number else "")
+
+
 def infinity_vision_note(venues: list[Venue]) -> None:
     """For a Marvel film only: which of the chosen theatres BookMyShow lists
     an Infinity Vision screen at, 2D and 3D, from the catalogue's own format
@@ -1011,7 +1028,7 @@ def step_formats(venues: list[Venue], coming: set[str] | None = None,
                         # in it in this city, this theatre has not listed it.
                         hint = (f"{_platform_label()} sells this movie in {fmt} in this city but hasn't listed it at "
                                 f"{venue.name} — watching until it appears here in this format.")
-                    if st.checkbox(format_display_name(venue.code, fmt, movie.title if movie else ""),
+                    if st.checkbox(format_option(venue.code, fmt, movie.title if movie else ""),
                                    key=f"fmt_{venue.code}_{fmt}",
                                    value=fmt in formats.get(venue.code, []), help=hint):
                         chosen.append(fmt)
@@ -1093,6 +1110,7 @@ def step_engine_options(venues: list[Venue], dates: list[str], interval: int) ->
     for column, (venue, names) in grid(choices, 2, "engscreens"):
         with column:
             picked = st.selectbox(f"Screen at {venue.name}", ["Any screen", *names], key=f"eng_screen_{venue.code}",
+                                  format_func=lambda n, code=venue.code: auditoriums.room_of(code, n).line or n,
                                   help="The screens seen in this theatre's own listings")
             if picked != "Any screen":
                 screens[venue.code] = picked
@@ -1100,7 +1118,7 @@ def step_engine_options(venues: list[Venue], dates: list[str], interval: int) ->
     with left:
         high = st.toggle("High priority before the show", value=True, key="eng_high",
                          help="Theatres sometimes release blocked seats a few hours before a show. In those hours it is checked "
-                              "every minute, whatever interval you chose.")
+                              "every minute as far as the day's quota allows. The interval you chose comes first.")
         watch["high_priority"] = bool(high)
         if high:
             hours = st.slider("Hours before the show", 1, 12, engine.HIGH_WINDOW_HOURS, key="eng_high_hours")
@@ -1197,7 +1215,8 @@ def step_monitoring(default_email: str, *, is_admin: bool = False) -> tuple[int,
     tomorrow = (now_ist() + timedelta(days=1)).date()
     show_dates: list[str] = []
     if mode == "single":
-        day = st.date_input("Show date", value=tomorrow, min_value=now_ist().date(),
+        st.session_state.setdefault("show_date_single", tomorrow)      # or the day the Explorer came with
+        day = st.date_input("Show date", min_value=now_ist().date(),
                             format="DD/MM/YYYY", key="show_date_single", label_visibility="collapsed")
         show_dates = date_codes_between(day, day)
     elif mode == "range":

@@ -31,12 +31,17 @@ class Title:
     rows: tuple[Wanted, ...]         # one per language, catalogue order
     theatre_count: int
     rank: int
+    #: While the engine reads some cinemas itself: is the film listed at one of
+    #: them from today on? None without an engine.
+    current: bool | None = None
 
     @property
     def label(self) -> str:
         parts = [self.title]
         if self.languages:
             parts.append(", ".join(self.languages))
+        if self.current is not None:             # how many theatres once had it says nothing about today
+            return " · ".join([*parts, "listed now" if self.current else "older list only"])
         parts.append(f"{self.theatre_count} theatre{'s' if self.theatre_count != 1 else ''}"
                      if self.theatre_count else "no theatres yet")
         return " · ".join(parts)
@@ -48,6 +53,7 @@ class Theatre:
     name: str
     area: str
     facts: TheatreFacts
+    current: bool = False            # one of the cinemas the engine reads
 
     @property
     def title(self) -> str:
@@ -64,37 +70,38 @@ class Theatre:
         """The picker's text: the full name, then the locality unless the
         name already ends with it ("AMB Cinemas: Gachibowli")."""
         title, where = self.title, self.where
-        if where.casefold() in title.casefold():
-            return title
-        return f"{title} · {where}"
+        text = title if where.casefold() in title.casefold() else f"{title} · {where}"
+        return f"{text} · read now" if self.current else text
 
 
-def titles(entries: list[dict[str, Any]]) -> list[Title]:
+def titles(entries: list[dict[str, Any]], *, engine_on: bool = False) -> list[Title]:
     groups: dict[str, dict[str, Any]] = {}
     for rank, entry in enumerate(entries):
         movie = movie_from_entry(entry)
         if movie.platform != "bookmyshow" or not movie.title:
             continue
         key = " ".join(movie.title.casefold().split())
-        g = groups.setdefault(key, {"title": movie.title, "rows": [], "venues": set(), "rank": rank})
+        g = groups.setdefault(key, {"title": movie.title, "rows": [], "venues": set(), "rank": rank, "now": False})
         g["rows"].append(Wanted(movie=movie, movie_id=movie.id, title=g["title"], poster=movie.poster_url,
                                 base_format=str(entry.get("dimension") or "")))
         g["venues"].update(v.code for v in venues_from_entry(entry))
+        g["now"] = g["now"] or bool(entry.get("engine"))
     out = []
     for key, g in groups.items():
         langs = tuple(dict.fromkeys(w.movie.language for w in g["rows"] if w.movie.language))
         out.append(Title(key=key, title=g["title"], languages=langs, rows=tuple(g["rows"]),
-                         theatre_count=len(g["venues"]), rank=g["rank"]))
-    return sorted(out, key=lambda t: t.rank)
+                         theatre_count=len(g["venues"]), rank=g["rank"], current=g["now"] if engine_on else None))
+    return sorted(out, key=lambda t: (t.current is False, t.rank))
 
 
-def theatres(entries: list[dict[str, Any]]) -> list[Theatre]:
+def theatres(entries: list[dict[str, Any]], supported: frozenset[str] = frozenset()) -> list[Theatre]:
+    """Every theatre of the catalogue; those somebody reads now come first."""
     seen: dict[str, Theatre] = {}
     for entry in entries:
         for v in venues_from_entry(entry):
             if v.code and v.code not in seen:
-                seen[v.code] = Theatre(code=v.code, name=v.name, area=v.area, facts=classify(v.name, v.area))
-    return sorted(seen.values(), key=lambda t: (t.name.casefold(), t.area.casefold()))
+                seen[v.code] = Theatre(code=v.code, name=v.name, area=v.area, facts=classify(v.name, v.area), current=v.code in supported)
+    return sorted(seen.values(), key=lambda t: (not t.current, t.name.casefold(), t.area.casefold()))
 
 
 def films_at(entries: list[dict[str, Any]], venue_code: str, date_code: str) -> list[Wanted]:

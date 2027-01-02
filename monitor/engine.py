@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
-from config.timezone import now_ist, parse_iso
+from config.timezone import now_ist, parse_iso, to_iso
 from monitor.models import Monitor
 from monitor.policy import ENGINE_DEFAULT_INTERVAL, ENGINE_INTERVALS
 from monitor.state import HELD_PAUSED, HELD_REFUSED, HELD_STOPPED, MonitorState, check_every
@@ -244,6 +244,13 @@ def overlay(monitors: Iterable[Monitor], states: dict[str, MonitorState], status
             state.engine["effective_minutes"] = min(int(g.get("effective_minutes") or 60) for g in mine)
             state.engine["wanted_minutes"] = min(int(g.get("wanted_minutes") or 60) for g in mine)
             state.engine["high_priority"] = any(g.get("high_priority") for g in mine)
+            state.engine["next_at"] = to_iso(min(dues)) if (dues := [d for g in mine if (d := due_at(g))]) else ""
+            # Each of its theatres by itself: one that answers does not speak
+            # for another.
+            heard: dict[str, list[datetime | None]] = {}
+            for g in mine:
+                heard.setdefault(str(g.get("venue") or ""), []).append(parse_iso(g.get("last_ok")))
+            state.engine["heard"] = {k: to_iso(min(v)) if all(v) else "" for k, v in heard.items() if k}
         source = str(status.source.get("state") or "")
         if source in ("refused", "not_authorised", "unverified", "rate_limited", "unavailable"):
             until = parse_iso(status.source.get("until")) if isinstance(status.source.get("until"), str) else None
@@ -260,11 +267,67 @@ def every(monitor: Monitor, state: MonitorState) -> int:
 
 
 def slower_because(monitor: Monitor, state: MonitorState) -> str:
-    """Why it is checked less often than asked for, or ""."""
-    wanted = state.engine.get("wanted_minutes")
-    if not monitor.on_engine or not isinstance(wanted, int) or every(monitor, state) <= wanted:
+    """Why it is checked less often than was chosen, or ""."""
+    if not monitor.on_engine or every(monitor, state) <= chosen(monitor, state):
         return ""
     return str(state.engine.get("reason") or "daily quota")
+
+
+def chosen(monitor: Monitor, state: MonitorState) -> int:
+    """The interval the person asked for, as the engine took it: an ordinary
+    account has ten minutes at least."""
+    said = state.engine.get("chosen_minutes")
+    return said if type(said) is int and said > monitor.interval_minutes else monitor.interval_minutes
+
+
+@dataclass(frozen=True)
+class Pace:
+    """What was asked for and what is done, said apart."""
+
+    chosen: int
+    now: int
+    why: str = ""          # "" when both are the same and nothing is held back
+    more: str = ""         # what follows from it
+    tone: str = ""         # "amber" while it is slower than chosen, "ok" while faster
+
+    @property
+    def differs(self) -> bool:
+        return self.now != self.chosen
+
+
+def minutes(n: int) -> str:
+    return f"{n} minute{'s' if n != 1 else ''}"
+
+
+def pace(monitor: Monitor, state: MonitorState) -> Pace:
+    asked, now = chosen(monitor, state), every(monitor, state)
+    if not monitor.on_engine:
+        return Pace(asked, now)
+    wanted, high = state.engine.get("wanted_minutes"), bool(state.engine.get("high_priority"))
+    budget = "Daily request budget" if "request" in str(state.engine.get("reason") or "") else "Daily runtime budget"
+    if now > asked:
+        return Pace(asked, now, f"{budget} protection", "Checked again every few minutes; it speeds up by itself", "amber")
+    if high and now < asked:
+        return Pace(asked, now, "Pre-show priority", "A chosen show begins within hours", "ok")
+    if high and isinstance(wanted, int) and now > wanted:
+        return Pace(asked, now, "", f"The extra checks before a show wait for room in the {budget.lower()}")
+    if now < asked:
+        return Pace(asked, now, "Shared checks", "Another monitor of the same cinema and date asks more often", "ok")
+    return Pace(asked, now)
+
+
+#: The engine's minute comes once a minute, and its word is stored a moment
+#: later: this long after a check was due, it is waited for, not "overdue".
+DUE_GRACE = timedelta(seconds=150)
+
+
+def due_at(group: dict[str, Any]) -> datetime | None:
+    """When a theatre and date is asked again: as the engine says (3.2), or
+    from its last request and its interval."""
+    if said := parse_iso(group.get("next_at")) if isinstance(group.get("next_at"), str) else None:
+        return said
+    tried, every_ = parse_iso(group.get("last_try")) if isinstance(group.get("last_try"), str) else None, group.get("effective_minutes")
+    return tried + timedelta(minutes=every_) if tried and type(every_) is int else None
 
 
 # ── "Check now" ───────────────────────────────────────────────────────────
@@ -301,11 +364,11 @@ def wake(monitor_id: str = "", *, call: Callable[[str, dict[str, str], float], d
     The page does not wait for the check itself: the call goes on by itself
     after ``wait`` seconds and the result is read from Firestore like any
     other. A call that fails is no problem of the monitor: it is saved, and
-    the engine finds it within a minute."""
+    the engine finds it within three minutes."""
     at = settings()
     if not at.enabled:
         return False, "The monitoring engine is not switched on."
-    later = "The engine finds it at its next look, within a minute."
+    later = "The engine finds it at its next look, within three minutes."
     if not at.can_wake:
         return True, later
     said: list[dict[str, Any]] = []
@@ -382,14 +445,9 @@ def activity(status: EngineStatus | None, active: int, at: datetime) -> str:
 
 def next_check(status: EngineStatus | None) -> datetime | None:
     """When the first of the engine's theatre-dates is due again."""
-    due = []
-    for group in (status.groups if status is not None else {}).values():
-        tried, every_ = parse_iso(group.get("last_try")) if isinstance(group.get("last_try"), str) else None, group.get("effective_minutes")
-        if tried and isinstance(every_, int) and not isinstance(every_, bool):
-            due.append(tried + timedelta(minutes=every_))
-    return min(due, default=None)
+    return min((due for group in (status.groups if status is not None else {}).values() if (due := due_at(group))), default=None)
 
 
-__all__ = ["ANY_DATE_SPAN", "activity", "can_sync", "next_check", "request_sync", "ENGINE_DEFAULT_INTERVAL", "ENGINE_INTERVALS", "EngineStatus", "HIGH_WINDOW_HOURS", "Settings",
+__all__ = ["ANY_DATE_SPAN", "DUE_GRACE", "Pace", "activity", "chosen", "due_at", "minutes", "pace", "can_sync", "next_check", "request_sync", "ENGINE_DEFAULT_INTERVAL", "ENGINE_INTERVALS", "EngineStatus", "HIGH_WINDOW_HOURS", "Settings",
            "VENUE_STATES", "builtin_venues", "enabled", "every", "headline", "overlay", "read_status", "settings", "signed",
            "slower_because", "venue_state", "venues", "wake"]

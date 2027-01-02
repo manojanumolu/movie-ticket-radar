@@ -141,8 +141,9 @@ def test_wizard_and_metric_icons_are_css_only_and_come_from_the_apps_own_paths()
         assert f'[class*="st-key-pick_step_{n}"] .tr-step-pip .l::before {{ background-image:url("data:image/svg+xml' in css
     for n in range(1, 5):
         assert f".tr-summary-strip .i:nth-child({n}) .k::before {{ background-image:url(" in css
-    for n in range(1, 7):
-        assert f'[class*="st-key-trrail"] .tr-metric:nth-child({n}) .k::before {{ background-image:url(' in css
+    # by what a metric is: a monitor of the engine has more of them than another
+    for kind in ("", ".next", ".pace", ".done", ".until", ".dates"):
+        assert f'[class*="st-key-trrail"] .tr-metric{kind} .k::before {{ background-image:url(' in css
     assert "home.step_icon_css(step)" in inspect.getsource(app.wizard)
     # nothing about the wizard's words or wiring moved
     src = Path("ui/flow.py").read_text(encoding="utf-8")

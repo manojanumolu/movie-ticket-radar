@@ -640,7 +640,7 @@ def start_monitor(interval: int, until, email: str, start_now: bool,
         flash("error", where + " PROBLEM: the first check could not be started — see the "
               "monitor card for the reason.")
     else:
-        flash("success", where + (" The engine finds it within a minute." if on_engine else " The scheduled worker will pick it up."))
+        flash("success", where + (" The engine finds it within three minutes." if on_engine else " The scheduled worker will pick it up."))
 
     # The monitor is saved; nothing about it belongs in the wizard any more.
     # Applied at the top of the next run (widget keys are on screen now), so
@@ -1343,7 +1343,7 @@ def interval_panel(monitor: Monitor, monitors) -> None:
 
 def do_check_now(monitor_id: str) -> None:
     """ "Check now" on one monitor of the engine: written on the record, so the
-    engine sees it within a minute even if the call does not get through."""
+    engine sees it within three minutes even if the call does not get through."""
     ok, said = request_check(monitor_id)
     if ok:
         _told(lambda: "asked" if state_store.record_retry(monitor_id, ok=True, mirror=mirrored()) else "missing", {"asked": ("success", said)})

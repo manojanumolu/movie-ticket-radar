@@ -84,7 +84,7 @@ class World {
   constructor(start = '2026-12-31T06:00:00+05:30', o = {}) {
     this.now = Date.parse(start); this.props = { FIREBASE_KEY: KEY, WAKE_SECRET: SECRET, ALERT_EMAIL: 'owner@example.com', ...(o.props || {}) };
     this.code = o.code; this.seed = o.seed; this.dead = ''; this.cache = {}; this.triggers = []; this.mails = []; this.asked = []; this.logs = []; this.locked = false; this.quota = 100; this.mailDay = 0;
-    this.latency = o.latency ?? 150; this.sourceLatency = o.sourceLatency ?? 400; this.ops = 0; this.killAt = null; this.step = 0; this.owners = { 'uid-owner': { email: 'owner@example.com', emailVerified: true, customAttributes: '{"admin":true}' } };
+    this.propMs = o.propMs ?? 0; this.latency = o.latency ?? 150; this.sourceLatency = o.sourceLatency ?? 400; this.ops = 0; this.killAt = null; this.step = 0; this.owners = { 'uid-owner': { email: 'owner@example.com', emailVerified: true, customAttributes: '{"admin":true}' } };
     this.source = () => ({ c: 200, b: JSON.stringify({ ShowDetails: [] }) });
     this.mailFails = null; this.fsDown = false; this.idDown = false; this.failFetchAll = false;
     this.db = new FakeFirestore(this);
@@ -99,9 +99,9 @@ class World {
     const w = this, RD = Date;
     class D extends RD { constructor(...a) { if (a.length) super(...a); else super(w.now); } static now() { return w.now; } }
     const bytes = b => Array.from(b, x => (x > 127 ? x - 256 : x)), prop = {
-      getProperties: () => { w.ops++; return { ...w.props }; }, getProperty: k => { w.ops++; return w.props[k] ?? null; },
+      getProperties: () => { w.ops++; w.now += w.propMs; return { ...w.props }; }, getProperty: k => { w.ops++; w.now += w.propMs; return w.props[k] ?? null; },
       setProperty: (k, v) => prop.setProperties({ [k]: v }), deleteProperty: k => { w.ops++; delete w.props[k]; },
-      setProperties: o => { for (const [k, v] of Object.entries(o)) { if (Buffer.byteLength(String(v)) > 9216) throw new Error('Argument too large: ' + k); w.ops++; } w.point('props'); for (const [k, v] of Object.entries(o)) w.props[k] = String(v); if (Buffer.byteLength(JSON.stringify(w.props)) > 500000) throw new Error('property storage quota'); },
+      setProperties: o => { w.now += w.propMs; for (const [k, v] of Object.entries(o)) { if (Buffer.byteLength(String(v)) > 9216) throw new Error('Argument too large: ' + k); w.ops++; } w.point('props'); for (const [k, v] of Object.entries(o)) w.props[k] = String(v); if (Buffer.byteLength(JSON.stringify(w.props)) > 500000) throw new Error('property storage quota'); },
     };
     const cache = {
       get: k => { const e = w.cache[k]; return e && e.until > w.now ? e.v : null; }, getAll: ks => Object.fromEntries(ks.map(k => [k, cache.get(k)]).filter(x => x[1] !== null)),
@@ -144,7 +144,7 @@ class World {
     let r = this.seed || 7; vm.runInContext('Math', this.ctx).random = () => { r = (Math.imul(r, 1664525) + 1013904223) >>> 0; return r / 4294967296; };      // the same every time
   }
   serve(url, o) {
-    const fast = r => ({ ms: this.latency, ...r });
+    const fast = r => ({ ms: typeof this.latency === 'function' ? this.latency() : this.latency, ...r });
     if (url.startsWith('https://firestore.googleapis.com/') ) return this.fsDown ? fast(this.fsDown === 'throw' ? { throws: 'Address unavailable' } : { c: 503, b: '{"error":{"status":"UNAVAILABLE"}}' }) : fast(this.db.handle(url, o));
     if (url === 'https://oauth2.googleapis.com/token') return fast(this.keyRefused ? { c: 400, b: '{"error":"invalid_grant"}' } : { c: 200, b: '{"access_token":"t"}' });
     if (url.startsWith('https://identitytoolkit.googleapis.com/')) return this.idDown ? fast({ c: 503, b: '' }) : fast({ c: 200, b: JSON.stringify({ users: JSON.parse(o.payload).localId.filter(u => this.owners[u]).map(u => ({ localId: u, ...this.owners[u] })) }) });
@@ -206,6 +206,8 @@ const show = (time, cats, x = {}) => ({ SessionId: '1' + time, ShowTimeCode: tim
 function answer(date, films) {
   return JSON.stringify({ ShowDetails: [{ Date: date, Event: films.map(f => ({ EventTitle: f.title || 'Test Film', ChildEvents: [{ EventName: (f.title || 'Test Film') + ' (' + (f.language || 'English') + ')', EventDimension: f.dimension || '2D', EventCode: f.code || 'ET00000001', ShowTimes: f.shows.map(s => ({ ShowDateCode: date, ShowDateTime: date + s.ShowTimeCode, ...s })) }] })) }] });
 }
-/** The script as it was installed on 1 January 2027 (commit 71a0327). */
-const INSTALLED = new vm.Script(require('node:zlib').gunzipSync(fs.readFileSync(path.join(__dirname, 'fixtures', 'Code-3.0.0.js.gz'))).toString(), { filename: 'Code-3.0.0.js' });
-module.exports = { INSTALLED, CURRENT: CODE, World, monitor, cat, show, answer, iso, SECRET, Killed };
+/** Scripts that were installed: 3.0.0 on 1 January 2027 (commit 71a0327), and
+ *  3.1.0 the day after (commit d29b498). */
+const older = v => new vm.Script(require('node:zlib').gunzipSync(fs.readFileSync(path.join(__dirname, 'fixtures', 'Code-' + v + '.js.gz'))).toString(), { filename: 'Code-' + v + '.js' });
+const INSTALLED = older('3.0.0'), V31 = older('3.1.0');
+module.exports = { INSTALLED, V31, CURRENT: CODE, World, monitor, cat, show, answer, iso, SECRET, Killed };

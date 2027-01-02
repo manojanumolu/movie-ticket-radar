@@ -8,6 +8,13 @@ function catalogueSlot(now, slots) {
   return begun.length ? istDate(now) + String(begun[begun.length - 1]).padStart(2, '0') : addDays(istDate(now), -1) + String(Math.max.apply(null, slots)).padStart(2, '0');
 }
 
+/** Has a round of the catalogue something left to do? */
+function catalogueWaits(E) {
+  if (E.all.CATALOGUE !== 'ON') return false;
+  const cat = E.meta.cat;
+  return cat.slot !== catalogueSlot(E.now, E.cfg.catalogueSlots) || !cat.end || parseTime(E.all.SYNC_ASKED_AT) > cat.began;
+}
+
 function catalogueStep(E) {
   if (E.all.CATALOGUE !== 'ON') return;
   const slot = catalogueSlot(E.now, E.cfg.catalogueSlots), today = istDate(E.now);
@@ -23,7 +30,7 @@ function catalogueStep(E) {
   if (waited > E.cfg.catalogueGiveUpMin * MIN) { endCatalogue(E, cat); return; }
   // Monitors first: nothing of theirs may be due, held or slowed down.
   const urgent = Object.keys(E.active).some(k => E.active[k].high);
-  if (E.mode !== 'ok' || E.held || E.due.length > E.cfg.maxGroupsPerTick || elapsed(E) > 10 || (E.quota.step > 0 && waited < HOUR) || LADDER[E.quota.step][0] > 10) return;
+  if (E.mode !== 'ok' || E.held || E.due.length > E.cfg.maxGroupsPerTick || elapsed(E) > 10 || (E.quota.slowed === 'chosen' && waited < HOUR) || E.quota.floor[0] > 10) return;
   if (urgent && E.checked > 4) return;
   const view = gateView(E.gate, E.allowedUntil, Date.now(), E.unproven);
   if (!view.open || (view.probe && Object.keys(E.active).length)) return;
@@ -62,14 +69,17 @@ function catalogueFilms(parsed) {
   const films = {};
   parsed.shows.forEach(s => {
     const key = [squash(s.title), s.code, squash(s.language || s.name)].join('~');
-    const f = films[key] || (films[key] = { title: s.title, name: s.name, code: s.code, language: s.language, formats: [], screens: [], times: [], categories: [] });
+    const f = films[key] || (films[key] = { title: s.title, name: s.name, code: s.code, language: s.language, formats: [], screens: [], times: [], categories: [], shows: [] });
+    if (s.image && !f.image) f.image = s.image;
     const add = (list, v) => { if (v && list.indexOf(v) < 0) list.push(v); };
     s.labels.forEach(l => add(f.formats, l));
     add(f.screens, s.screen);
     add(f.times, s.time);
+    // Which time is on which screen, and how the film is shown there.
+    if (f.shows.length < 40 && !f.shows.some(x => x.time === s.time && x.screen === s.screen)) f.shows.push({ time: s.time, screen: s.screen, dimension: s.dimension, labels: s.labels.filter(l => l !== s.dimension) });
     s.cats.forEach(c => { if (!f.categories.some(x => x.area === c.area && x.name === c.name && x.screen === s.screen)) f.categories.push({ area: c.area, name: c.name, price: c.price, screen: s.screen }); });
   });
-  return Object.keys(films).sort().map(k => { films[k].times.sort(); return films[k]; });
+  return Object.keys(films).sort().map(k => { films[k].times.sort(); films[k].shows.sort((a, b) => (a.time + a.screen < b.time + b.screen ? -1 : 1)); return films[k]; });
 }
 
 function storeCatalogue(E, cat, got) {

@@ -48,8 +48,19 @@ def sections() -> str:
     return "/** From config/seat_sections.py, where the evidence is. */\nconst SEAT_SECTIONS = " + json.dumps(out, indent=2, ensure_ascii=False) + ";\n"
 
 
+def rooms() -> str:
+    """Names and equipment of the auditoriums (config.screens), without where
+    that was read: it is for the alert's words only."""
+    from config import screens
+
+    out = {code: {number: {k: v for k, v in room.items() if k in ("name", "aliases", "large_format", "equipment", "supports") and v}
+                  for number, room in sorted(venue["screens"].items(), key=lambda x: int(x[0]))}
+           for code, venue in sorted(screens.venues().items())}
+    return "/** From config/screen_registry.json, where the sources are. */\nconst SCREEN_ROOMS = " + json.dumps(out, indent=2, ensure_ascii=False) + ";\n"
+
+
 def build() -> dict[str, str]:
-    parts = [HEAD, venues(), sections()]
+    parts = [HEAD, venues(), sections(), rooms()]
     for path in sorted(SRC.glob("*.js")):
         parts.append(f"\n// ═══ {path.name} ═══\n" + path.read_text(encoding="utf-8"))
     return {"Code.js": "".join(parts), "appsscript.json": (ROOT / "engine" / "appsscript.json").read_text(encoding="utf-8")}

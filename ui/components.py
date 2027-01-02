@@ -545,12 +545,13 @@ def interval_tile(minutes: int, selected: bool) -> None:
     )
 
 
-def _poster(url: str, glyph: int, lazy: bool = True) -> str:
+def _poster(url: str, glyph: int, lazy: bool = True, title: str = "") -> str:
     """A film's poster, or the drawn placeholder when there is none or it may
-    not be asked for (``platforms.access.image_url``)."""
+    not be asked for (``platforms.access.image_url``). ``title``: what the
+    theme writes over a poster that does not load."""
     if not (url := access.image_url(url)):
         return FILM_GLYPH.format(size=glyph)
-    return f'<img src="{escape(url, quote=True)}" alt=""{" loading=\"lazy\" decoding=\"async\"" if lazy else ""}>'
+    return f'<img src="{escape(url, quote=True)}" alt=""{" loading=\"lazy\" decoding=\"async\"" if lazy else ""}{f" data-t=\"{escape(title, quote=True)}\"" if title else ""}>'
 
 
 def selected_movie_card(title: str, meta: str, poster_url: str = "") -> None:
@@ -571,16 +572,20 @@ def selected_movie_card(title: str, meta: str, poster_url: str = "") -> None:
 
 
 def poster_tile(title: str, meta: str, selected: bool, poster_url: str = "",
-                compact: bool = False, new: bool = False) -> None:
-    art = _poster(poster_url, 22)
-    if art == FILM_GLYPH.format(size=22):                   # drawn: there is no poster
-        art += f'<span class="ini" aria-hidden="true">{e(title.strip()[:1].upper())}</span>'
-    if new:
-        art += '<span class="new">NEW</span>'
+                compact: bool = False, new: bool = False, language: str = "", upcoming: bool = False) -> None:
+    """A film's tile. Without a poster it is a drawn card with the title and the
+    language; a poster that does not load is covered by the same card."""
+    art = _poster(poster_url, 22, title=title)
+    drawn = art == FILM_GLYPH.format(size=22)
+    shade = sum(map(ord, title)) % 5                        # the same film, the same colours
+    art = (f'<div class="card" aria-hidden="true">{icon("movie", 20, "currentColor", "1.6")}<b>{e(title)}</b>'
+           f'{f"<i>{e(language)}</i>" if language else ""}</div>') if drawn else art
+    if new or upcoming:
+        art += f'<span class="new{"" if new else " soon"}">{"NEW" if new else "UPCOMING"}</span>'
     check = f'<div class="tr-check">{icon("check", 12, "#fff", "2.4")}</div>' if selected else ""
     html(
         f"""<div class="tr-poster{' selected' if selected else ''}{' compact' if compact else ''}">
-          <div class="art">{art}{check}</div>
+          <div class="art c{shade}">{art}{check}</div>
           <div class="body"><div class="t" title="{escape(title, quote=True)}">{e(title)}</div>
           <div class="m">{"".join(f"<span>{e(part)}</span>" for part in meta.split(" · "))}</div></div>
         </div>"""
@@ -861,7 +866,7 @@ def problems_for(monitor: Monitor, state: MonitorState, *, at: datetime | None =
     elif (state.last_check_at is None and not state.held_at(at) and monitor.first_check_requested_at
           and monitor.on_engine and at - monitor.first_check_requested_at > FIRST_CHECK_GRACE):
         out.append(("No first check yet", f"It was asked for at {fmt_time(monitor.first_check_requested_at)}. The engine looks "
-                    "for new monitors every minute; see Settings, Monitoring engine."))
+                    "for new monitors every two or three minutes; see Settings, Monitoring engine."))
     elif (state.last_check_at is None and not state.held_at(at) and monitor.first_check_requested_at
           and at - monitor.first_check_requested_at > FIRST_CHECK_GRACE):
         out.append(("The worker hasn't picked this monitor up",
@@ -922,6 +927,8 @@ def next_check_text(monitor: Monitor, state: MonitorState, at: datetime) -> tupl
     if monitor.on_engine and state.engine.get("online") is False:
         return "when the engine is back", "amber"           # no countdown to a check nobody will make
     next_at = state.next_check_at(check_every(monitor, state))
+    if monitor.on_engine and next_at is not None:
+        return _engine_due(monitor, state, at, next_at)
     if next_at is None:
         requested = monitor.first_check_requested_at
         if monitor.problem:
@@ -939,6 +946,33 @@ def next_check_text(monitor: Monitor, state: MonitorState, at: datetime) -> tupl
     if remaining > 0:
         return fmt_countdown(remaining), "mono"
     return "any moment now", "mono"
+
+
+def _engine_due(monitor: Monitor, state: MonitorState, at: datetime, counted: datetime) -> tuple[str, str]:
+    """When the engine asks next: a time it says itself, not a countdown to
+    one this page worked out. A check that is late is said to be late."""
+    from monitor import engine
+
+    due = _parse(state.engine.get("next_at")) or counted
+    if max(due, at) >= monitor.monitor_until:
+        return "none — it ends first", "soft"
+    if due > at:
+        return f"about {fmt_time(due)}", ""
+    return ("due now", "") if at - due <= engine.DUE_GRACE else ("due, waiting for the engine", "amber")
+
+
+def pace_metrics(monitor: Monitor, state: MonitorState, *, wide: bool = True) -> str:
+    """"Requested interval" and "Current interval", always both for a monitor
+    of the engine, and the reason while they differ."""
+    from monitor import engine
+
+    p = engine.pace(monitor, state)
+    why = ". ".join(x for x in (p.why, p.more) if x)
+    line = (f'<div class="tr-metric {"wide" if wide else "span2"}"><div class="k">{"Reason" if p.why else "Note"}</div>'
+            f'<div class="v soft{" amber" if p.tone == "amber" else ""}">{e(why)}</div></div>') if why else ""
+    return (f'<div class="tr-metric pace" title="What you chose"><div class="k">Requested interval</div><div class="v">{e(engine.minutes(p.chosen))}</div></div>'
+            f'<div class="tr-metric next" title="What the engine does now"><div class="k">Current interval</div>'
+            f'<div class="v {p.tone}">{e(engine.minutes(p.now))}</div></div>{line}')
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -1046,8 +1080,12 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
     card_class = {"waiting": " waiting", "stale": " waiting", "held": " waiting", "error": " bad", "blocked": " bad",
                   "problem": " bad", "offline": " bad"}.get(phase.key, "")
     dates = monitor.date_range_label
+    every = (pace_metrics(monitor, state) if monitor.on_engine else
+             f'<div class="tr-metric pace"{chr(32) + "title=" + chr(34) + f"You chose every {monitor.interval_minutes} minutes. BookMyShow limits requests." + chr(34) if pace else ""}>'
+             f'<div class="k">{"About every" if pace else "Every"}</div><div class="v{" amber" if pace else ""}">'
+             f'{(shown := pace or check_every(monitor, state))} minute{"s" if shown != 1 else ""}</div></div>')
     dates_metric = (
-        f'<div class="tr-metric wide"><div class="k">Show dates</div><div class="v">{e(dates)}</div></div>'
+        f'<div class="tr-metric wide dates"><div class="k">Show dates</div><div class="v">{e(dates)}</div></div>'
         if dates else ""
     )
     checked = (
@@ -1069,13 +1107,12 @@ def active_monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime |
           <div class="tr-metrics">
             <div class="tr-metric" title="When a check last had a valid answer"><div class="k">Last successful check</div>
               <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state, at)))}</div></div>
-            <div class="tr-metric"><div class="k">Next check</div>
+            <div class="tr-metric next"><div class="k">Next check</div>
               <div class="v {next_class}">{e(next_value)}</div></div>
-            <div class="tr-metric"{f' title="You chose every {monitor.interval_minutes} minutes. {"The daily quota limits checks." if monitor.on_engine else "BookMyShow limits requests."}"' if pace else ""}><div class="k">{"About every" if pace else "Every"}</div>
-              <div class="v{" amber" if pace else ""}">{(shown := pace or check_every(monitor, state))} minute{"s" if shown != 1 else ""}</div></div>
-            <div class="tr-metric"><div class="k">Checks run</div>
+            {every}
+            <div class="tr-metric done" title="One for each theatre and date that was asked"><div class="k">{"Cinema checks" if monitor.on_engine else "Checks run"}</div>
               <div class="v">{e(checked)}</div></div>
-            <div class="tr-metric wide"><div class="k">Monitoring until</div>
+            <div class="tr-metric wide until"><div class="k">Monitoring until</div>
               <div class="v">{e(fmt_datetime(monitor.monitor_until))}</div></div>
             {dates_metric}
           </div>
@@ -1140,6 +1177,9 @@ def target_row_markup(monitor: Monitor, state: MonitorState, target, finished: s
     if "tr-spin" in right and state.held_at(now_ist()):
         right = '<div class="r">■ Not checked now</div>'      # nothing is being watched while requests are held
 
+    if monitor.on_engine and not finished and len({t.venue_code for t in monitor.targets}) > 1 and "heard" in state.engine:
+        heard = _parse((state.engine["heard"] or {}).get(target.venue_code) or None)      # this theatre's own last answer
+        sub += f" · answered {fmt_time(heard)}" if heard else " · no answer yet"
     return (
         f'<div class="tr-row{row_cls}">'
         f'<div class="body"><div class="n">{e(target.venue_name)}</div><div class="s">{e(sub)}</div></div>'
@@ -1281,7 +1321,8 @@ def monitor_card(monitor: Monitor, state: MonitorState, *, at: datetime | None =
               <div class="v{' amber' if phase.key == 'stale' else ''}">{e(fmt_time(last_successful_check(state, at)))}</div></div>
             <div class="tr-metric" title="When the next check is due"><div class="k">Next check</div>
               <div class="v {next_class}">{e(next_value)}</div></div>
-            <div class="tr-metric" title="Successful checks of all checks so far"><div class="k">Checks run</div><div class="v">{e(checked)}</div></div>
+            {pace_metrics(monitor, state, wide=False) if monitor.on_engine and not finished else ""}
+            <div class="tr-metric" title="Successful checks of all checks so far, one for each theatre and date"><div class="k">{"Cinema checks" if monitor.on_engine else "Checks run"}</div><div class="v">{e(checked)}</div></div>
             <div class="tr-metric" title="{e(PILL_HELP.get(phase.key, ''))}"><div class="k">Status</div>
               <div class="v soft">{e(phase.label.capitalize())}</div></div>
           </div>
@@ -1330,17 +1371,17 @@ def _chip(label: str, url: str) -> str:
 def engine_pace_pill(monitor: Monitor, state: MonitorState, finished: bool) -> str:
     """How often the engine really checks it, and why that is not what was
     chosen: its high-priority window, or a quota."""
-    from monitor.engine import slower_because
+    from monitor.engine import chosen as asked_for, slower_because
 
-    real, chosen = check_every(monitor, state), monitor.interval_minutes
+    real, chosen = check_every(monitor, state), asked_for(monitor, state)
     if finished or real == chosen:
         return f'<span class="tr-pill neutral" title="How often the engine checks this monitor">EVERY {chosen} MIN</span>'
     if why := slower_because(monitor, state):
         return (f'<span class="tr-pill warn" title="You chose every {chosen} minutes. Slowed down to stay within the {e(why)}.">'
-                f'EVERY {real} MIN · {e(why.upper())}</span>')
+                f'{chosen} MIN CHOSEN · {real} MIN NOW</span>')
     if state.engine.get("high_priority"):
         return (f'<span class="tr-pill ok" title="You chose every {chosen} minutes. In the hours before a chosen show it is checked more often.">'
-                f'EVERY {real} MIN · HIGH PRIORITY</span>')
+                f'{chosen} MIN CHOSEN · {real} MIN BEFORE THE SHOW</span>')
     return f'<span class="tr-pill neutral" title="Another monitor of the same theatre and date shares its checks">EVERY {real} MIN</span>'
 
 

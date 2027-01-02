@@ -45,7 +45,7 @@ from monitor import engine
 from ui import catalogue_health
 from ui import catalogue_view as cv
 from ui import components as C
-from ui import engine_panel, flow
+from ui import flow
 from content import explorer_dialogues, format_directory as fmtdir
 from ui import crafts, radar
 from ui import home as home_ui
@@ -591,14 +591,34 @@ def _fmt_badges(show: Q.ExplorerShow, *, language: bool = True) -> str:
     named — only what the listing says; nothing is filled in."""
     out = ""
     screens = list(show.formats)
-    if show.dimension and screens and screens[0] == show.dimension:
+    if show.room is not None and not show.screens:          # the room's own name has its own badge
+        out += f'<span class="tr-badge dim" title="How the film is shown">{C.e(show.room.shown)}</span>' if show.room.shown else ""
+    elif show.dimension and screens and screens[0] == show.dimension:
         out += f'<span class="tr-badge dim" title="Dimension">{C.e(show.dimension)}</span>'
         screens = screens[1:]
     if language and show.language:
         out += f'<span class="tr-badge muted lang" title="Language">{C.e(show.language)}</span>'
-    out += "".join(f'<span class="tr-badge muted" title="Screen">{C.e(f)}</span>' for f in screens[:1])
+    if show.room is not None:
+        out += room_badges(show)
+    else:
+        out += "".join(f'<span class="tr-badge muted" title="Screen">{C.e(f)}</span>' for f in screens[:1])
     if show.sold_out:
         out += '<span class="tr-badge soon" title="Every seat category BookMyShow returned was sold out">Sold out</span>'
+    return out
+
+
+def room_badges(show: Q.ExplorerShow) -> str:
+    """"Screen 6", "PCX", and what is installed there on hover: the room's,
+    not a promise of how this film is shown."""
+    room = show.room
+    if show.screens:
+        return f'<span class="tr-badge muted" title="The film is on these screens; which show is on which is not known">{C.e(" or ".join(s.title() for s in show.screens[:4]))}</span>'
+    gear = f' title="Auditorium equipment: {C.e(" · ".join(room.gear))}"' if room.gear else ""
+    out = f'<span class="tr-badge muted"{gear}>{C.e(room.label)}</span>' if room.label else ""
+    if room.name and room.name.casefold() not in room.label.casefold():
+        out += f'<span class="tr-badge room"{gear}>{C.e(room.name)}{" · large format" if room.large else ""}</span>'
+    elif room.listed:
+        out += f'<span class="tr-badge muted" title="As BookMyShow lists it">{C.e(room.listed)}</span>'
     return out
 
 
@@ -671,6 +691,13 @@ def time_rows_markup(shows: list[Q.ExplorerShow], mode: str, saved: bool = False
     return "".join(parts)
 
 
+def _way(s: Q.ExplorerShow) -> str:
+    """Under a time: how it is shown, and where that is known, the room."""
+    if s.room is not None and not s.screens:
+        return s.room.line
+    return s.dimension or (s.formats[0] if s.formats else "")
+
+
 def group_markup(groups: list[Q.Group], mode: str) -> str:
     parts = ['<div class="tr-sx-groups">']
     for g in groups:
@@ -688,7 +715,7 @@ def group_markup(groups: list[Q.Group], mode: str) -> str:
              f'rel="noopener noreferrer" title="{C.e(s.price.label)}">' if s.booking_url else
              f'<span class="tr-sx-time{" sold" if s.sold_out else ""}" title="{C.e(s.price.label)}">')
             + f'<b>{C.e(" ".join(s.display_time).strip())}</b>'
-            + (f'<span>{C.e(s.dimension or s.formats[0])}</span>' if (s.dimension or s.formats) else "")
+            + (f'<span>{C.e(_way(s))}</span>' if _way(s) else "")
             + ("</a>" if s.booking_url else "</span>")
             for s in g.shows
         )
@@ -714,40 +741,63 @@ def shows_title(result: dict) -> str:
     return result.get("venue_name") or "This theatre"
 
 
-def _results(mode: str, result: dict, window: tuple[int, int], date_code: str,
-             fmt_available: list[str] | None = None) -> None:
-    days: list[S.MovieDay] = result["days"]
-    shows = [s for d in days for s in d.shows]
+def _chosen(mode: str, window: tuple[int, int], date_code: str, fmt_available: list[str] | None, venue: str,
+            film: catalog.FilmAt | None) -> Q.Filters:
+    """What the page's controls ask for. The supported cinemas and the older
+    city list are both filtered by exactly this."""
     lo, hi = window
-    today = date_code == now_ist().strftime("%Y%m%d")
-    filt = Q.Filters(
+    city = mode == "movie"
+    return Q.Filters(
         date_code=date_code, start=dtime(lo // 60, lo % 60), end=dtime(hi // 60, hi % 60),
-        localities=tuple(st.session_state.get("sx_area") or ()) if mode == "movie" else (),
-        operators=tuple(st.session_state.get("sx_ops") or ()) if mode == "movie" else (),
-        theatre_type=(st.session_state.get("sx_type") if mode == "movie"
-                      and st.session_state.get("sx_type") in (MULTIPLEX, SINGLE_SCREEN) else ""),
+        localities=tuple(st.session_state.get("sx_area") or ()) if city else (),
+        operators=tuple(st.session_state.get("sx_ops") or ()) if city else (),
+        theatre_type=(st.session_state.get("sx_type") if city and st.session_state.get("sx_type") in (MULTIPLEX, SINGLE_SCREEN) else ""),
         languages=tuple(st.session_state.get("sx_lang") or ()),
         # every offered format chosen is the same as none (Select all == All formats)
         formats=F.effective(st.session_state.get("sx_fmt") or (), fmt_available or ()),
-        venue_code=result.get("venue", ""),
-        title_key=(result.get("film_at").key if result.get("film_at") is not None else ""),
-        hide_started_before=now_ist() if today else None,
+        venue_code=venue, title_key=film.key if film is not None else "",
+        hide_started_before=now_ist() if date_code == now_ist().strftime("%Y%m%d") else None,
     )
-    out = Q.apply(shows, filt)
+
+
+def _film_tile(film: catalog.Title | None, film_at: catalog.FilmAt | None, where: str) -> None:
+    found = film_at or film
+    if found is None:
+        return
+    poster = next((w.poster for w in found.rows if w.poster), "")
+    over = f"At {where}" if film_at is not None else "Now showing" if getattr(film, "current", None) in (None, True) else "Not listed now"
+    C.html(f'<div class="tr-sx-film">{C.thumb(poster)}<div class="b"><span class="tr-eyebrow">{C.e(over)}</span>'
+           f'<div class="n">{C.e(found.title)}</div>'
+           f'<div class="s">{C.e(" · ".join(found.languages) or Q.NO_LANGUAGE)}</div></div></div>')
+
+
+def _view_toggle(mode: str, film_at: catalog.FilmAt | None) -> None:
+    view = st.session_state.get("sx_view", "time")
+    group_name = "By theatre" if mode == "movie" else "By language" if film_at is not None else "By movie"
+    with st.container(key="trpair_sxview"):
+        a, b = st.columns(2, gap="small")
+        for col, key, label in ((a, "time", "By time"), (b, "group", group_name)):
+            with col:
+                flow.pick(f"sxview_{key}", "Selected" if view == key else f"Show {label.lower()}",
+                          lambda lb=label, x=view == key: C.html(
+                              f'<div class="tr-sx-seg{" selected" if x else ""}">{C.e(lb)}</div>'),
+                          on_click=_set_view, args=(key,))
+
+
+def _results(mode: str, result: dict, window: tuple[int, int], date_code: str,
+             fmt_available: list[str] | None = None, *, older: bool = False) -> None:
+    """``older``: the city-wide list while the engine reads some cinemas
+    itself. It is history then, under the current results, with no film tile
+    and no second set of view buttons.""" 
+    days: list[S.MovieDay] = result["days"]
+    shows = [s for d in days for s in d.shows]
+    out = Q.apply(shows, _chosen(mode, window, date_code, fmt_available, result.get("venue", ""), result.get("film_at")))
     venues = {s.venue_code for s in out.shows}
 
     film = result.get("film")
     film_at: catalog.FilmAt | None = result.get("film_at")
-    if film_at is not None:
-        poster = next((w.poster for w in film_at.rows if w.poster), "")
-        C.html(f'<div class="tr-sx-film">{C.thumb(poster)}<div class="b"><span class="tr-eyebrow">'
-               f'At {C.e(shows_title(result))}</span><div class="n">{C.e(film_at.title)}</div>'
-               f'<div class="s">{C.e(" · ".join(film_at.languages) or Q.NO_LANGUAGE)}</div></div></div>')
-    if film is not None:
-        poster = next((w.poster for w in film.rows if w.poster), "")
-        C.html(f'<div class="tr-sx-film">{C.thumb(poster)}<div class="b"><span class="tr-eyebrow">Now showing</span>'
-               f'<div class="n">{C.e(film.title)}</div>'
-               f'<div class="s">{C.e(" · ".join(film.languages))}</div></div></div>')
+    if not older:
+        _film_tile(film, film_at, shows_title(result))
     with st.container(key="trpair_sxhead"):
         head, toggle = st.columns([3, 2], gap="small", vertical_alignment="center")
         with head:
@@ -762,16 +812,8 @@ def _results(mode: str, result: dict, window: tuple[int, int], date_code: str,
             C.html(f'<div class="tr-sx-count">{counted}</div>'
                    + (price_summary_markup(out.shows, days) if out.shows and not saved_only(days) else ""))
         with toggle:
-            view = st.session_state.get("sx_view", "time")
-            group_name = "By theatre" if mode == "movie" else "By language" if film_at is not None else "By movie"
-            with st.container(key="trpair_sxview"):
-                a, b = st.columns(2, gap="small")
-                for col, key, label in ((a, "time", "By time"), (b, "group", group_name)):
-                    with col:
-                        flow.pick(f"sxview_{key}", "Selected" if view == key else f"Show {label.lower()}",
-                                  lambda lb=label, x=view == key: C.html(
-                                      f'<div class="tr-sx-seg{" selected" if x else ""}">{C.e(lb)}</div>'),
-                                  on_click=_set_view, args=(key,))
+            if not older:
+                _view_toggle(mode, film_at)
     _fresh_strip(days, date_code, window)
 
     failed = [d for d in days if d.origin == S.FAILED]
@@ -1097,37 +1139,104 @@ def _lookups(signature: tuple[str, str], slug: str) -> tuple[list, list]:
     (``signature`` is its content digest) instead of on every rerun. Public
     catalogue data only — nothing about whoever is looking."""
     entries = cv.view(slug, "bookmyshow").entries
-    return catalog.titles(entries), catalog.theatres(entries)
+    on = engine.enabled()
+    return catalog.titles(entries, engine_on=on), catalog.theatres(entries, frozenset(v.code for v in cv.engine_venues(slug)) if on else frozenset())
 
 
-def _current(mode: str, target, wanted: list, date_code: str) -> None:
-    """While the engine is on: what its cinemas list on the date, as it read
-    it, and then, plainly, how old the showtimes below are."""
-    if mode == "theatre":
-        rows = cv.engine_shows(date_code, venue=target.code)
+def _count(n: int, one: str) -> str:
+    return f"{n} {one}{'s' if n != 1 else ''}"
+
+
+def _current(mode: str, target, wanted: list, film: catalog.FilmAt | None, shows: list[Q.ExplorerShow], window: tuple[int, int],
+             date_code: str, fmt_available: list[str]) -> None:
+    """While the engine is on: what its cinemas list on the date, through the
+    page's own filters. The first thing under the search, and the only one that
+    is current."""
+    name, sub = date_label(date_code)
+    day, supported = f"{name} {sub}", {v.code: v.name for v in cv.engine_venues("hyderabad")}
+    at_one = mode == "theatre"
+    _film_tile(None if at_one else target, film, target.title if at_one else "")
+    if at_one and target.code not in supported:
+        _empty(f"{target.title} isn't read now", "Current showtimes come from " + ", ".join(supported.values()) + ". For this theatre there is only "
+               "the older list below. An administrator can add a theatre in Settings.", kind="warn")
+        return
+    codes = [target.code] if at_one else list(supported)
+    out = Q.apply(shows, _chosen(mode, window, date_code, fmt_available, target.code if at_one else "", film))
+    found = {s.venue_code for s in out.shows}
+    read, unread = cv.engine_read_at(date_code, codes), [supported[c] for c in codes if cv.engine_unread([c], [date_code])]
+    with st.container(key="trpair_sxnow"):
+        head, toggle = st.columns([3, 2], gap="small", vertical_alignment="center")
+        with head:
+            extra = "" if at_one else f" · {_count(len(found), 'supported cinema')}"
+            counted = f"<b>{len(out.shows)}</b> showtime{'s' if len(out.shows) != 1 else ''}{C.e(extra)}" if out.shows or not unread else "Not read yet"
+            C.html(f'<div class="tr-sx-count">{counted}</div>')
+        with toggle:
+            _view_toggle(mode, film)
+    lo, hi = window
+    span = f"{Q.fmt_clock(dtime(lo // 60, lo % 60))} – {Q.fmt_clock(dtime(hi // 60, hi % 60))}"
+    what = f"Supported cinemas, read {_read_when(read[0], now_ist())}" if read else "Supported cinemas"
+    C.html(f'<div class="tr-sx-fresh {"ok" if read and not unread else "warn"}"><span class="dot"></span><div><div class="h">{C.e(what)}</div>'
+           f'<div class="w">{C.e(day)} · {C.e(span)}</div>'
+           + (f'<div class="d">{C.e("Not read for this day yet: " + ", ".join(unread) + ". The engine reads today and the four days after it.")}</div>' if unread else "")
+           + "</div></div>")
+    if not out.shows:
+        on_date = [s for s in shows if film is None or " ".join(s.movie_title.casefold().split()) == film.key]
+        if on_date and out.already_started and not (out.outside_window or out.filtered_out):
+            _empty("Today's shows have started", "Every show listed for today in this selection has already begun. Pick tomorrow or a later date.")
+        elif on_date:
+            why = [x for x in (f"{_count(out.outside_window, 'show')} outside {span}" if out.outside_window else "",
+                               f"{_count(out.filtered_out, 'show')} of another language, format or place" if out.filtered_out else "",
+                               f"{_count(out.already_started, 'show')} already begun" if out.already_started else "") if x]
+            _empty("No shows match", f"The supported cinemas list {_count(len(on_date), 'show')} for {day}: {', '.join(why)}. Widen the window or clear a filter.")
+        elif len(unread) == len(codes):
+            _empty(f"Not read for {day} yet", "That is not the same as no shows. The engine reads today and the four days after it, four times a day.", kind="warn")
+        else:
+            _empty("Nothing listed for this date", f"The supported cinemas listed no show of this selection for {day} when they were last read. "
+                   "Bookings may not have opened yet.")
+        return
+    limit = st.session_state.get("sx_limit", PAGE_SIZE)
+    if st.session_state.get("sx_view") == "group":
+        C.html(group_markup(Q.group_by_theatre(out.shows) if not at_one else Q.group_by_language(out.shows) if film is not None else Q.group_by_movie(out.shows), mode))
     else:
-        rows = cv.engine_shows(date_code, codes={c for w in wanted for c in (w.movie.event_code, *w.movie.variant_codes)})
-    C.rule("At the supported cinemas, as last read")
-    if rows:
-        body = "".join(
-            f'<div class="th"><div class="n">{C.e(r["venue"] if mode == "movie" else r["title"])}<i>{C.e(r["language"])}</i></div>'
-            f'<div class="lv">{"".join(f"<span>{C.e(_clock(t))}</span>" for t in r["times"])}</div>'
-            f'<div class="f">{C.e(" · ".join([*r["formats"], *r["screens"]]))}</div></div>' for r in rows)
-        C.html(f'{engine_panel.CSS}<div class="tr-ths">{body}</div>')
-        st.caption("These are the shows listed when the cinema was last read. Whether one can still be booked, only BookMyShow or a monitor says.")
-    else:
-        name, sub = date_label(date_code)
-        read = not cv.engine_unread([target.code] if mode == "theatre" else [v.code for v in cv.engine_venues("hyderabad")], [date_code])
-        st.caption(f"Nothing is listed there for {name} {sub}." if read else f"Not read for {name} {sub}: the engine reads today and the four days after it.")
+        C.html(time_rows_markup(out.shows[:limit], mode))
+        if len(out.shows) > limit:
+            st.button(f"Show {min(PAGE_SIZE, len(out.shows) - limit)} more", key="sx_now_more", on_click=_more, icon=":material/expand_more:")
+    notes = ["Listed when the cinema was last read. Whether seats are left isn't kept here: a monitor or BookMyShow says that."]
+    if any(s.screens for s in out.shows):
+        notes.append("Where several screens are named, which show is on which isn't known yet.")
+    if out.already_started:
+        notes.append(f"{_count(out.already_started, 'earlier show')} today already started and {'are' if out.already_started != 1 else 'is'}n't shown.")
+    C.html('<div class="tr-sx-notes">' + "".join(f"<div>{C.e(n)}</div>" for n in notes) + "</div>")
+    _offer_monitor(out.shows, date_code)
+
+
+def _offer_monitor(shows: list[Q.ExplorerShow], date_code: str) -> None:
+    """From what is listed to a monitor for it: film, cinemas and day chosen."""
+    films = {s.movie_id: s for s in shows}
+    if len(films) > 4:
+        st.caption("Find one movie above to set up a monitor for it from here.")
+        return
+    with st.container(key="sxwatch"):
+        for movie_id, show in films.items():
+            codes = list(dict.fromkeys(s.venue_code for s in shows if s.movie_id == movie_id))
+            label = f"Monitor {show.movie_title}" + (f" ({show.language})" if show.language else "")
+            st.button(label, key=f"sxwatch_{movie_id}", icon=":material/notifications_active:", on_click=flow.watch_listed, args=(movie_id, codes, date_code),
+                      help=f"Opens the steps of a new monitor with this film, {_count(len(codes), 'cinema')} and the day chosen. Nothing starts yet.")
+
+
+def _older(mode: str, result: dict | None, window: tuple[int, int], date_code: str, fmt_available: list[str]) -> None:
+    """The city-wide list nobody updates any more: kept, folded, and dated."""
     found = cv.view("hyderabad", "bookmyshow")
-    st.caption("Below, every Hyderabad theatre. " + catalogue_health.older_catalogue(found, catalogue_health.health(found)))
-
-
-def _clock(hm: str) -> str:
-    try:
-        return datetime.strptime(hm, "%H%M").strftime("%I:%M %p").lstrip("0")
-    except ValueError:
-        return hm
+    said = catalogue_health.older_catalogue(found, catalogue_health.health(found))
+    C.rule("Other Hyderabad theatres")
+    days = (result or {}).get("days", [])
+    shows = Q.apply([s for d in days for s in d.shows], _chosen(mode, window, date_code, fmt_available, (result or {}).get("venue", ""), (result or {}).get("film_at"))).shows
+    if not shows:
+        st.caption(f"No showtimes are known there for this selection. {said}")
+        return
+    st.caption(said)
+    with st.expander(f"{_count(len(shows), 'older showtime')}, not current", icon=":material/history:"):
+        _results(mode, result, window, date_code, fmt_available=fmt_available, older=True)
 
 
 def _page_body() -> None:
@@ -1167,6 +1276,11 @@ def _page_body() -> None:
             elif result is not None:
                 result = {**result, "film": target}
             shows = [s for d in (result or {}).get("days", []) for s in d.shows]
+            if engine.enabled():
+                now_shows = (cv.engine_shows(date_code, venue=target.code) if mode == "theatre" else
+                             cv.engine_shows(date_code, codes={c for w in wanted for c in (w.movie.event_code, *w.movie.variant_codes)}))
+                # What can be filtered is what is current; only without any, what once was.
+                shows = now_shows or shows
             opts = _filters(mode, shows, languages, date_code=date_code,
                             venue_code=target.code if mode == "theatre" else "")
 
@@ -1183,10 +1297,12 @@ def _page_body() -> None:
     if window is None:
         return
     if engine.enabled():
-        _current(mode, target, wanted, date_code)
+        _current(mode, target, wanted, film, now_shows, window, date_code, opts["formats"])
+        _older(mode, result if wanted else None, window, date_code, opts["formats"])
+        return
     # Films whose theatres are not (all) known yet: one of them may play here.
     unknown = sum(bool(row.get("detail_incomplete") or not row.get("resolved_at")) for row in view.entries)
-    incomplete_catalogue = mode == "theatre" and unknown > 0 and not engine.enabled()      # said above, for all of it
+    incomplete_catalogue = mode == "theatre" and unknown > 0
     if incomplete_catalogue:
         st.warning(f"The theatres of {_films(unknown)} aren't fully read yet, so a film playing here could be "
                    "missing.")

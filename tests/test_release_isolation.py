@@ -147,6 +147,9 @@ TRUTHFUL_LOGIN = ["ui/login.py"]
 #: without the [engine] secrets. The other files it touches are listed above.
 V3_ENGINE = ["config/venue_registry.json", "monitor/engine.py", "monitor/engine_catalogue.py", "monitor/engine_watch.py",
              "ui/engine_panel.py", "ui/watchdog_runs.py", "config/version.py"]
+#: 3.2 (2 Jan 2027): what the cinemas' auditoriums are called, and the
+#: supported cinemas' shows as the Explorer's own rows. For the eye only.
+ROOMS = ["config/screen_registry.json", "config/screens.py", "explorer/current.py", "explorer/catalog.py", "explorer/query.py"]
 EVIDENCE = ["config/publiclog.py", "monitor/evidence.py", "monitor/metrics.py"]
 #: GitHub ends Node.js 20 (30 Dec 2026): the actions' versions in these three,
 #: and nothing else (test_the_node_24_workflows_changed_nothing_else).
@@ -166,7 +169,7 @@ def test_production_runtime_files_match_the_baseline():
                              + RATE_LIMIT_GATE + MONITOR_SAVE_ERRORS + LIVE_PANEL_POLLING
                              + CATALOGUE_RECOVERY + WORKER_WITHOUT_PAGE_PACKAGES
                              + ACCESS_SWITCH + DRY_RUN_COUNTS + ANSWERS + ANSWERS_SHARED + BOOKING_PAGE + REVISION
-                             + EVIDENCE + QUIET_TOOLS + TRUTHFUL_LOGIN + NODE_24_ACTIONS + V3_ENGINE), changed
+                             + EVIDENCE + QUIET_TOOLS + TRUTHFUL_LOGIN + NODE_24_ACTIONS + V3_ENGINE + ROOMS), changed
 
 
 def test_the_node_24_workflows_changed_nothing_else():

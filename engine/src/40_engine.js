@@ -16,8 +16,11 @@ function runEngine(opts) {
   let E = null;
   try {
     E = loadEngine(opts, started);
-    props().setProperty('run', String(started));
-    work(E);
+    if (mayRest(E)) E.rest = true;
+    else {
+      props().setProperty('run', String(started));
+      work(E);
+    }
   } catch (e) {
     log('run failed: ' + (e && e.message));
     if (!E) throw e;
@@ -38,7 +41,7 @@ function loadEngine(opts, now) {
   const E = {
     opts: opts, now: now, all: all, cfg: cfg, db: null, mode: 'ok', error: '', checked: 0, valid: 0, sourceFetches: 0,
     gate: Object.assign(freshGate(), unpack(all, 'gate')), usage: unpack(all, 'usage') || [], plan: unpack(all, 'plan'),
-    groups: unpack(all, 'groups') || {}, tally: unpack(all, 'tally') || {}, journal: unpack(all, 'journal') || {},
+    once: 0, groups: unpack(all, 'groups') || {}, tally: unpack(all, 'tally') || {}, journal: unpack(all, 'journal') || {},
     meta: Object.assign({ leaseUntil: 0, statusAt: 0, sweepAt: 0, guardAt: 0, crashed: 0, cost: {}, warn: {}, cat: {}, venues: {}, mailAt: 0, offlineSince: 0, lastOk: 0, lastCheck: 0 }, unpack(all, 'meta')),
     allowedUntil: Math.min(parseTime(all.ACCESS_ALLOWED_AT), now), unproven: !isProven(all), memory: {}, live: {}, quota: null, changed: false,
   };
@@ -51,6 +54,25 @@ function loadEngine(opts, now) {
     E.gate.probe = true;
   }
   return E;
+}
+
+/** Is there nothing at all to do in this minute? The trigger comes every
+ *  minute, and that is most of a day's runtime: a run that would only look
+ *  around ends here, without calling Firestore. The settings are still read
+ *  before every request; between requests, and for the heartbeat, every three
+ *  minutes, or every two while nothing is watched and a new monitor may come. */
+function mayRest(E) {
+  const m = E.meta, p = E.plan, fresh = (p && p.mons.length ? LOOK_EVERY : 2) * MIN - 15000;
+  if (E.opts.wake || E.all.desired !== 'RUNNING' || !p || E.gate.probe || m.offlineSince || m.failing || !(m.restUntil > E.now)) return false;
+  if (E.now - p.verifiedAt >= fresh || E.now - m.statusAt >= fresh) return false;
+  if (Object.keys(E.journal).length || p.mons.some(x => E.now >= x.until) || (m.mailAt && m.mailAt <= E.now)) return false;
+  return !catalogueWaits(E);
+}
+
+/** Until when nothing is due: for the next runs. */
+function restUntil(E) {
+  if (E.mode !== 'ok' || E.held || !E.active) return 0;
+  return Object.keys(E.active).reduce((t, id) => { const r = E.groups[id] || {}; return Math.min(t, r.t ? Math.max(r.u || 0, dueAt(r.t, E.active[id].every)) : 0); }, E.now + HOUR);
 }
 
 function work(E) {
@@ -76,10 +98,20 @@ function work(E) {
   planChecks(E);
   runChecks(E);
   saveResults(E);
-  sendOwed(E);
+  aside(E, () => sendOwed(E), 1);
   if (!E.offline) {
     // The catalogue never stands in the way of a check, a mail or the status.
-    try { catalogueStep(E); } catch (e) { log('the catalogue goes on later (' + (e && e.message) + ')'); }
+    try { aside(E, () => catalogueStep(E), 0); } catch (e) { log('the catalogue goes on later (' + (e && e.message) + ')'); }
+  }
+}
+
+/** Work that is not part of every check: its time and its requests are used,
+ *  but are not taken for what a check costs. `usual`: the requests it makes in
+ *  an ordinary run (the look for owed emails). */
+function aside(E, go, usual) {
+  const at = Date.now(), fetched = METER.fetches, source = E.sourceFetches;
+  try { go(); } finally {
+    if (METER.fetches - fetched > usual) { E.once += (Date.now() - at) / 1000; E.onceFetches = (E.onceFetches || 0) + METER.fetches - fetched - (E.sourceFetches - source); }
   }
 }
 
@@ -96,7 +128,7 @@ function refreshPlan(E) {
     const revs = E.db.query(C.rev, [['at', 'GREATER_THAN', { ts: mark }]], 50);
     const times = Object.keys(revs).map(k => text(revs[k].at)).concat([mark]).sort();
     if (Object.keys(revs).length) changed = true;
-    if (changed) loadPlan(E, times[times.length - 1]);
+    if (changed) aside(E, () => loadPlan(E, times[times.length - 1]), 0);
     E.plan.verifiedAt = E.now;
     E.offline = false;
     E.meta.offlineSince = 0;
@@ -195,9 +227,11 @@ function planChecks(E) {
   const known = (id, gid) => ((E.groups[gid] || {}).k || {})[id];
   const groups = E.active = buildGroups(mons, E.now, known, E.cfg);
   Object.keys(E.groups).forEach(id => { if (!groups[id] && E.now - (E.groups[id].t || 0) > 2 * HOUR) delete E.groups[id]; });
-  const cost = Object.assign({}, COST, E.meta.cost);
-  cost.idleSec += E.cfg.startupSec;
-  E.quota = planQuota(groups, E.usage, E.now, cost, (g, at) => g.mons.some(id => isHigh(byId[id], g.date, known(id, g.id), at, E.cfg)), E.cfg);
+  const pace = E.meta.pace = E.meta.pace || { cost: {}, floor: null }, cost = costNow(pace.cost, E.meta.cost);
+  const rounds = E.all.CATALOGUE === 'ON' ? E.cfg.catalogueSlots.length * Object.keys(E.plan.reg).length * E.cfg.catalogueDays / 24 : 0;      // venue-days an hour
+  Object.assign(cost, { start: E.cfg.startupSec, more: 60 * (pace.extra || 0), moreFetches: rounds * 1.2 });
+  E.quota = planQuota(groups, E.usage, E.now, cost, (g, at) => g.mons.some(id => isHigh(byId[id], g.date, known(id, g.id), at, E.cfg)), E.cfg, pace.floor);
+  pace.floor = Object.keys(groups).length ? E.quota.floor : null;
   const wanted = {};
   if (E.opts.monitorId) wanted[E.opts.monitorId] = true;
   (E.force || []).forEach(id => { wanted[id] = true; });
@@ -205,12 +239,21 @@ function planChecks(E) {
   Object.keys(groups).forEach(id => {
     const g = groups[id], rec = E.groups[id] || (E.groups[id] = { t: 0, ok: 0, f: 0, u: 0 });
     rec.b = rec.b || E.now;
-    g.every = effectiveInterval(g, E.quota.step, E.cfg);
+    g.every = effectiveInterval(g, E.quota.floor, E.cfg);
     g.want = wantedInterval(g, E.cfg);
     g.forced = g.mons.some(m => wanted[m]);
     if (rec.u > E.now && !g.forced) return;
     if (g.forced || isDue(rec.t, g.every, E.now)) due.push(g);
   });
+  // One of the same interval that is at least halfway there goes along, once:
+  // from then on both are due in the same minute, and one run does for two.
+  if (due.length && E.quota.reason !== 'requests') {
+    const paces = due.map(g => g.every);
+    Object.keys(groups).forEach(id => {
+      const g = groups[id], rec = E.groups[id];
+      if (due.indexOf(g) < 0 && g.every > 1 && paces.indexOf(g.every) >= 0 && !(rec.u > E.now) && E.now - rec.t >= g.every * MIN / 2) due.push(g);
+    });
+  }
   const late = g => (E.now - E.groups[g.id].t) / (g.every * MIN);
   due.sort((a, b) => (b.forced - a.forced) || (b.high - a.high) || (late(b) - late(a)));
   E.due = due;
@@ -309,6 +352,7 @@ function askSource(E, batch) {
       rec.f++;
       rec.w = x.r.why;
       rec.s = x.r.kind === 'malformed' ? 'unreadable' : 'unavailable';
+      E.meta.lastFail = { at: at, venue: x.g.venue, date: x.g.date, why: text(x.r.why).slice(0, 160) };
       // The first slip is tried again at the next minute, then less often.
       rec.u = E.now + (rec.f === 1 ? 50000 : backoffMs(rec.f - 1, x.r.retry, Math.random(), E.cfg));
       if (x.r.kind === 'malformed' && rec.f >= E.cfg.schemaWarnAfter) {

@@ -5,6 +5,7 @@ and the rules in ``tests/firestore_rules``. Nothing here reaches a network."""
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from datetime import timedelta
@@ -13,13 +14,13 @@ from pathlib import Path
 import pytest
 
 from config import firestore as fs
-from config.timezone import now_ist, to_iso
+from config.timezone import fmt_time, now_ist, to_iso
 from monitor import dispatch, engine, engine_catalogue, policy
 from monitor import state as state_mod
 from monitor.models import ANY_FORMAT, Availability, Monitor, MonitorStatus, MovieRef, TheatreTarget
 from monitor.state import MonitorState, Scope, TargetState, get_monitor, load_monitors, upsert_monitor
 from ui import components as C
-from ui import engine_panel, flow
+from ui import detail, engine_panel, flow
 from tests.test_app import run, seeded, text  # noqa: F401 - the fixture is used by name
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -283,7 +284,7 @@ def test_a_call_that_fails_or_hangs_is_no_problem_of_the_monitor(engine_on):
     def broken(*_):
         raise OSError("no network")
     ok, said = engine.wake("a" * 12, call=broken)
-    assert ok and "within a minute" in said
+    assert ok and "within three minutes" in said
     import threading
     import time
 
@@ -348,7 +349,7 @@ def test_no_countdown_runs_to_a_check_nobody_will_make():
     assert C.next_check_text(m, state, now_ist())[0] == "when the engine is back"
     assert "none while it is off" in engine_panel.markup(engine.read_status(status(heartbeat_at=old)), [m], now_ist())
     _, state, m = shown(status())
-    assert C.next_check_text(m, state, now_ist())[1] == "mono"
+    assert C.next_check_text(m, state, now_ist())[0] == f"about {fmt_time(now_ist() + timedelta(minutes=5))}"
 
 
 @pytest.mark.parametrize("changes, tone, words", [
@@ -369,10 +370,96 @@ def test_a_slower_pace_is_shown_with_its_reason_and_high_priority_as_such():
     state = record()
     state.engine["reason"] = "daily runtime budget"
     _, state, m = shown(raw, state)
-    assert engine.every(m, state) == 12 and "DAILY RUNTIME BUDGET" in C.engine_pace_pill(m, state, False)
+    assert engine.every(m, state) == 12 and "5 MIN CHOSEN · 12 MIN NOW" in C.engine_pace_pill(m, state, False)
+    assert "daily runtime budget" in C.engine_pace_pill(m, state, False)
     group.update(effective_minutes=1, wanted_minutes=1, high_priority=True)
     _, state, m = shown(raw)
-    assert "EVERY 1 MIN · HIGH PRIORITY" in C.engine_pace_pill(m, state, False)
+    assert "5 MIN CHOSEN · 1 MIN BEFORE THE SHOW" in C.engine_pace_pill(m, state, False)
+
+
+def paced(chosen, now, *, reason="", at=None, **group):
+    """A monitor of one cinema as the page gets it: from 3.1 without, from 3.2
+    with what was chosen and when it is due."""
+    raw, state = status(), record()
+    raw["groups"]["ALUC-ALCC-20260926"].update(effective_minutes=now, **{"wanted_minutes": chosen, **group})
+    state.engine["reason"] = reason
+    _, state, m = shown(raw, state, watch(interval_minutes=chosen))
+    return engine.pace(m, state), state, m, raw
+
+
+def test_what_was_asked_for_and_what_is_done_are_said_apart(capsys, monkeypatch):
+    drawn = []
+    monkeypatch.setattr(C, "html", drawn.append)
+    for newer in ({}, {"chosen_minutes": 2, "next_at": to_iso(now_ist() + timedelta(minutes=11))}):      # 3.1, then 3.2
+        p, state, m, raw = paced(2, 12, reason="daily runtime budget", **newer)
+        assert (p.chosen, p.now, p.why, p.tone) == (2, 12, "Daily runtime budget protection", "amber") and "by itself" in p.more
+        for card in (C.active_monitor_card, C.monitor_card):
+            drawn.clear()
+            card(m, state)
+            words = re.sub(r"<[^>]+>|\s+", " ", drawn[0])
+            words = re.sub(r"\s+", " ", words)
+            assert "Requested interval 2 minutes" in words and "Current interval 12 minutes" in words and "Daily runtime budget protection" in words
+            assert "About every" not in words and "Checks run" not in words
+        facts = detail._engine_facts(m, state)
+        assert "12 minutes" in facts and "Daily runtime budget protection" in facts
+        whole = engine_panel.markup(engine.read_status(raw), [m], now_ist())
+        assert "Requested interval" in whole and "2 min" in whole and "12 min" in whole
+        assert engine_panel.why_pace(engine.read_status(raw))[0] == "wait"
+
+
+def test_a_pace_that_is_kept_or_faster_is_not_called_a_slowdown():
+    p, state, m, raw = paced(5, 5)
+    assert (p.chosen, p.now, p.why, p.more) == (5, 5, "", "") and engine.slower_because(m, state) == "" and engine_panel.why_pace(engine.read_status(raw))[0] == "ok"
+    assert paced(5, 1, wanted_minutes=1, high_priority=True)[0].why == "Pre-show priority"
+    # Two minutes chosen and kept; only the extra checks before a show wait.
+    p, state, m, raw = paced(2, 2, wanted_minutes=1, high_priority=True, chosen_minutes=2, reason="daily runtime budget")
+    assert (p.now, p.why, p.tone) == (2, "", "") and "wait for room" in p.more and engine.slower_because(m, state) == ""
+    raw["quota"]["reason"] = "runtime"
+    assert engine_panel.why_pace(engine.read_status(raw)) == ("info", "Every chosen interval is kept. The extra checks before a show come less often for now: "
+                                                              "the daily runtime budget has no room for more.")
+    assert paced(10, 2)[0].why == "Shared checks"
+
+
+def test_an_ordinary_account_is_told_its_own_shortest_interval():
+    _, state, m, _ = paced(5, 10)
+    state.engine["chosen_minutes"] = 10                # as the engine took it
+    p = engine.pace(m, state)
+    assert (p.chosen, p.now, p.why) == (10, 10, "")
+
+
+@pytest.mark.parametrize("due, words", [(4, "about "), (-1, "due now"), (-4, "due, waiting for the engine")])
+def test_the_next_check_is_the_engines_own_time_and_late_is_called_late(due, words):
+    _, state, m, _ = paced(5, 5, next_at=to_iso(now_ist() + timedelta(minutes=due)))
+    assert C.next_check_text(m, state, now_ist())[0].startswith(words)
+    m = watch(monitor_until=now_ist() + timedelta(minutes=2))
+    assert due < 0 or C.next_check_text(m, state, now_ist())[0] == "none — it ends first"
+
+
+def test_of_two_cinemas_each_says_when_it_answered():
+    raw, two = status(), record(Availability.AVAILABLE)
+    two.targets["AMBH::Any format"] = TargetState(availability=Availability.SHOW_NOT_AVAILABLE)
+    two.engine["groups"] = ["ALUC-ALCC-20260926", "AMBH-ASMB-20260926"]
+    raw["groups"]["AMBH-ASMB-20260926"] = {"venue": "AMBH", "last_ok": None, "last_try": to_iso(now_ist()), "effective_minutes": 5}
+    m = watch(targets=[TheatreTarget("ALUC", "ALLU Cinemas", "", ANY_FORMAT), TheatreTarget("AMBH", "AMB Cinemas", "", ANY_FORMAT)])
+    _, state, _ = shown(raw, two, m)
+    rows = [C.target_row_markup(m, state, t) for t in m.targets]
+    assert "answered " in rows[0] and "no answer yet" in rows[1]
+
+
+def test_the_diagnostics_tell_measured_from_estimated_with_both_engines_and_nothing_private():
+    plain = dict(engine_panel.diagnostic_rows(engine.read_status(status())))
+    assert any("measured" in k for k in plain) and any("estimated" in k for k in plain) and not any("averages" in k for k in plain)
+    raw = status(version="3.2.0", pace={"rest_s": 0.3, "idle_s": 1.4, "ask_s": 2.6, "per_date_s": 0.2, "extra_s": 0.1, "startup_s": 0.4, "runs": {"rest": 9, "idle": 4, "ask": 30}, "recent_s": [2.4, 2.9]},
+                 last_failure={"at": to_iso(now_ist()), "venue": "AMBH", "date": "20260926", "why": "HTTP 502"}, url="https://script.google.com/macros/s/SECRET/exec", key="PRIVATE", owner="someone@example.com")
+    raw["quota"].update(slowed="chosen", reason="runtime", floor=[5, 3], forecast_runtime_s=4100, forecast_fetches=5000)
+    raw["groups"]["ALUC-ALCC-20260926"].update(chosen_minutes=2, monitors=3)
+    found = dict(engine_panel.diagnostic_rows(engine.read_status(raw)))
+    said = repr(found)
+    for words in ("yes, below what was chosen", "daily runtime budget", "5 min, 3 min before a show", "2 of 3 watches share", "2.6 s (from 30 runs)", "HTTP 502", "68 min", "2.4 s, 2.9 s"):
+        assert words in said, words
+    assert not re.search("SECRET|PRIVATE|example.com|script.google", said)
+    for bad in ({"pace": 3, "last_failure": [], "quota": {"floor": "x"}}, {"pace": {"runs": 1, "recent_s": ["a"]}}):
+        engine_panel.diagnostic_rows(engine.read_status(bad))
 
 
 def test_accepted_is_never_called_delivered():

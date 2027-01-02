@@ -1,0 +1,22 @@
+{"comment": "venue, screen, labels, dimension, what both the engine and the website say of the room",
+ "rooms": [
+  ["PRHN", "SCREEN 6", ["2D", "PCX SCREEN"], "2D", {"number": "6", "name": "PCX", "large": true, "shown": "2D"}],
+  ["PRHN", "SCREEN 6", ["PCX SCREEN 3D"], "PCX SCREEN 3D", {"number": "6", "name": "PCX", "large": true, "shown": "3D"}],
+  ["PRHN", "SCREEN 6", ["2D"], "2D", {"number": "6", "name": "PCX", "large": true, "shown": "2D"}],
+  ["PRHN", "SCREEN 4", ["2D", "HDR By Barco"], "2D", {"number": "4", "name": "HDR by Barco", "large": false, "shown": "2D"}],
+  ["ALUC", "SCREEN 1", ["DOLBY CINEMA 2D", "DOLBY CINEMA"], "DOLBY CINEMA 2D", {"number": "1", "name": "Dolby Cinema", "shown": "2D", "listed": ""}],
+  ["ALUC", "SCREEN 1", ["DOLBY CINEMA 3D"], "DOLBY CINEMA 3D", {"number": "1", "name": "Dolby Cinema", "shown": "3D"}],
+  ["AMBH", "SCREEN 1", ["3D"], "3D", {"number": "1", "name": "HDR by Barco", "shown": "3D"}],
+  ["AMBH", "SCREEN 5", ["2D", "VIP"], "2D", {"number": "5", "name": "VIP", "shown": "2D", "listed": ""}],
+  ["AMBH", "Screen 05", ["2D"], "2D", {"number": "5", "name": "VIP", "shown": "2D"}],
+  ["XXXX", "SCREEN 6", ["2D", "PCX SCREEN"], "2D", {"number": "6", "name": "", "shown": "2D", "listed": "PCX SCREEN"}],
+  ["ALUC", "SCREEN 6", ["2D"], "2D", {"number": "6", "name": "", "shown": "2D", "listed": ""}],
+  ["PRHN", "SCREEN 19", ["2D"], "2D", {"number": "19", "name": "", "shown": "2D", "listed": ""}],
+  ["PRHN", "", ["2D", "PCX SCREEN"], "2D", {"number": "", "name": "PCX", "shown": "2D"}],
+  ["PRHN", "", [], "", {"number": "", "name": "", "shown": "", "listed": ""}],
+  ["PRHN", "SCREEN 6", [], "", {"number": "6", "name": "PCX", "shown": ""}],
+  ["PRHN", "SCREEN 6", ["2D", "HDR BY BARCO"], "2D", {"number": "6", "name": "", "large": false, "shown": "2D", "listed": "HDR BY BARCO"}],
+  ["PRHN", "SCREEN 6 PCX", ["2D", "2D", "PCX Screen", "PCX SCREEN"], "2D", {"number": "6", "name": "PCX", "shown": "2D", "listed": ""}],
+  ["ALUC", "THE BIG ONE", ["4DX 3D"], "4DX 3D", {"number": "", "name": "", "shown": "4DX 3D"}],
+  ["ALUC", "SCREEN 2", ["MS-INFINITY VSN 3D"], "MS-INFINITY VSN 3D", {"number": "2", "shown": "Infinity Vision 3D"}]
+ ]}

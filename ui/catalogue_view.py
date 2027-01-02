@@ -371,22 +371,31 @@ def view(slug: str, platform: str | None = None) -> CatalogueView:
     return shown if found is None else _with_added(shown)
 
 
-def engine_shows(date: str, *, codes: set[str] | None = None, venue: str = "") -> list[dict[str, Any]]:
-    """What the engine read for one date: of some films (by event code), or at
-    one theatre. ``[{venue, title, language, formats, screens, times, read_at}]``"""
+def engine_shows(date: str, *, codes: set[str] | None = None, venue: str = "") -> list[Any]:
+    """What the engine read for one date, of some films (by event code) or at
+    one theatre, as the Explorer's shows (``explorer.query.ExplorerShow``)."""
+    from explorer import current
+
     found = engine_readings()
-    out = []
-    for day in found.days if found else []:
-        if day["date"] != date or (venue and day["venue"] != venue):
-            continue
-        for film in day["films"]:
-            if not isinstance(film, dict) or (codes is not None and film.get("code") not in codes):
-                continue
-            out.append({"venue": str((found.venues.get(day["venue"]) or {}).get("name") or day["venue"]), "title": str(film.get("title") or ""),
-                        "language": engine_catalogue.language(film), "formats": [str(f) for f in film.get("formats") or []],
-                        "screens": [str(s) for s in film.get("screens") or []], "times": sorted(str(t) for t in film.get("times") or []),
-                        "read_at": str(day.get("read_at") or "")})
-    return out
+    if found is None:
+        return []
+    ids: dict[str, tuple[str, str]] = {}
+    areas: dict[str, tuple[str, str]] = {}
+    for row in view("hyderabad", DEFAULT_PLATFORM).entries:
+        movie_ = row["movie"]
+        for code in (movie_.get("event_code"), *(v[0] for v in movie_.get("variants") or [] if v)):
+            ids.setdefault(str(code), (f"{movie_.get('platform')}:{movie_.get('event_code')}", str(movie_.get("poster_url") or "")))
+        for v in row.get("venues") or []:
+            if isinstance(v, dict) and v.get("code") in found.venues and v.get("name"):
+                areas.setdefault(v["code"], (str(v["name"]), str(v.get("area") or "")))
+    return current.shows(found.days, found.venues, date, ids, areas=areas, codes=codes, venue=venue)
+
+
+def engine_read_at(date: str, codes: list[str]) -> list[datetime]:
+    """When each of these theatres was last read for this date."""
+    found = engine_readings()
+    times = [parse_iso(d.get("read_at")) for d in (found.days if found else []) if d["date"] == date and d["venue"] in codes]
+    return sorted(t for t in times if t)
 
 
 # ──────────────────────────────────────────────────────────────────────────

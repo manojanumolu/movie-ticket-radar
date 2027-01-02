@@ -95,7 +95,8 @@ function saveResults(E) {
     const every = Math.max(E.cfg.stateEveryMin, Math.ceil(E.plan.mons.length / 6)) * MIN;
     if (items[id] || ms.sig !== sig || now - ms.saved >= every) { ms.sig = sig; writes[id] = true; }
   });
-  commitResults(E, writes, events);
+  // As often as something changes, or every ten minutes: not once a check.
+  aside(E, () => commitResults(E, writes, events), 0);
   E.answers.forEach(x => {
     if (x.catalogue || x.shared || !x.hash || !E.active[x.g.id] || !x.parsed || x.parsed.kind === 'malformed') return;
     if (E.active[x.g.id].mons.every(id => E.memory[id] && !E.memory[id].drop)) E.groups[x.g.id].h = x.hash;
@@ -153,7 +154,7 @@ function stateDoc(E, mon, ms, tally) {
     last_error: wrong ? wrong.venue + ', ' + dateLabel(wrong.date) + ': ' + E.groups[wrong.id].w + '. This is not a "no tickets" answer.' : '', last_error_kind: wrong ? 'ERROR' : '',
     last_email_error: ms.mailError || '', targets: targets,
     engine: {
-      version: ENGINE_VERSION, state: mine.length ? 'watching' : 'waiting', wanted_minutes: want, effective_minutes: every,
+      version: ENGINE_VERSION, state: mine.length ? 'watching' : 'waiting', wanted_minutes: want, effective_minutes: every, chosen_minutes: mon.base,
       high_priority: mine.some(g => g.high), reason: every > want ? (E.quota.reason === 'requests' ? 'daily request budget' : 'daily runtime budget') : '',
       groups: mine.map(g => g.id), unsupported: mon.missing, mail: ms.mail || null,
     },
@@ -270,7 +271,15 @@ function sendOwed(E) {
       const open = E.db.query(C.outbox, [['open', 'EQUAL', true]], 50);
       E.meta.sweepAt = E.now;
       E.meta.mailAt = 0;
-      Object.keys(open).sort((a, b) => (open[a].created_at < open[b].created_at ? -1 : 1)).forEach(e => { if (queue.indexOf(e) < 0) queue.push(e); });
+      const spent = Object.keys(open).some(e => open[e].error === MAIL_QUOTA_OUT) && mailLeft() <= E.cfg.reserveMails;
+      Object.keys(open).sort((a, b) => (open[a].created_at < open[b].created_at ? -1 : 1)).forEach(e => {
+        if (queue.indexOf(e) >= 0) return;
+        // Put off until a time that has not come, or for a quota that is still
+        // used up: looked at again then, without three requests for each now.
+        const o = open[e], later = parseTime(o.next_at), old = E.now - parseTime(o.created_at) > E.cfg.mailMaxAgeMin * MIN;
+        const again = o.status === 'sending' || old ? 0 : later > E.now + 1000 ? later : spent && o.error === MAIL_QUOTA_OUT ? E.now + 30 * MIN : 0;
+        if (again) E.meta.mailAt = Math.min(E.meta.mailAt || Infinity, again); else queue.push(e);
+      });
     } catch (e) { log('owed emails could not be looked up (' + e.message + ')'); }
   }
   queue.forEach(e => {
@@ -280,6 +289,8 @@ function sendOwed(E) {
     try { sendOne(E, e); } catch (err) { log('an email is still owed (' + err.message + ')'); E.meta.mailAt = E.now + MIN; }
   });
 }
+
+const MAIL_QUOTA_OUT = 'today\'s email quota is used up';
 
 /** What to do with one outbox record now, as stored. Pure. */
 function mailStep(o, monitor, now, cfg) {
@@ -320,7 +331,7 @@ function sendOne(E, e) {
     if (left <= floor) {
       step = { act: 'later', at: E.now + 30 * MIN };
       if (o.still) { step = { act: 'close', status: 'cancelled' }; return [outboxPatch(e, { status: 'cancelled', open: false, error: 'a reminder left out to keep emails for new tickets' })]; }
-      return [outboxPatch(e, { status: 'retry', next_at: istIso(step.at), error: 'today\'s email quota is used up' })];
+      return [outboxPatch(e, { status: 'retry', next_at: istIso(step.at), error: MAIL_QUOTA_OUT })];
     }
     const now = { status: 'sending', attempts: (o.attempts || 0) + 1, claimed_at: istIso(E.now), repeat: step.repeat };
     if (step.repeat && !o.repeat) now.uncertain_at = istIso(E.now);

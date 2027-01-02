@@ -64,7 +64,7 @@ test('film, version, language, format, screen, time and category are all respect
     { title: 'Another Film', code: 'ET00000009', shows: [S('1000')] }, { language: 'Telugu', code: 'ET00000002', shows: [S('1100')] },
     { dimension: 'DOLBY CINEMA 3D', code: 'ET00000003', shows: [S('1200'), S('1300', { ScreenName: 'SCREEN 2' }), S('2200')] }, { shows: [S('1400')] }]) });
   w.save(A, { targets: [{ venue_code: 'ALUC', venue_name: 'ALLU Cinemas', area: '', fmt: 'Dolby Cinema', screen: 'Screen 1' }], categories: ['0000000003|3D GOLD'], watch: { time_from: '1100', time_to: '1800' } }).start().run(2);
-  assert.equal(w.mails.length, 1); const b = w.mails[0].body; assert.match(b, /12:00 PM · SCREEN 1 · GOLD/); for (const no of ['10:00', '11:00', '01:00', '10:00 PM', '02:00', 'PLATINUM']) assert.ok(!b.includes(no), no);
+  assert.equal(w.mails.length, 1); const b = w.mails[0].body; assert.match(b, /SCREEN 1 · Dolby Cinema · 3D\n.*\n  12:00 PM · GOLD/); for (const no of ['10:00', '11:00', '01:00', '10:00 PM', '02:00', 'PLATINUM']) assert.ok(!b.includes(no), no);
 });
 test('20 monitors at one theatre and date cost one request a turn', () => {
   const w = made(); w.source = from([show('1920', [cat(3, 'GOLD', 0)])]); for (let i = 0; i < 20; i++) w.save('0000000000' + String(10 + i)); w.start().run(30);
@@ -236,6 +236,10 @@ test('mail that fails is tried again after 1, 5 and 15 minutes, then given up op
   const w = made(); let down = true; const tries = []; w.mailFails = m => { if (m.subject.startsWith('TicketRadar: ')) return false; tries.push(w.now); return down; }; w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A).start().run(4); assert.equal(w.db.list('engine_outbox')[0].status, 'retry'); assert.match(w.state(A).last_email_error, /Mail/); down = false; w.run(10); assert.equal(alerts(w).length, 1); assert.equal(w.state(A).last_email_error, '');
   const v = made(); v.mailFails = m => !m.subject.startsWith('TicketRadar: '); v.source = w.source; v.save(A).start().run(90); assert.equal(v.db.list('engine_outbox')[0].status, 'failed'); assert.equal(v.db.list('engine_outbox')[0].attempts, 4); assert.equal(v.mails.filter(m => /alert email failed/.test(m.subject)).length, 1);
 });
+test('mails that wait for the next day\'s quota are not looked up one by one, and still go out then', () => {
+  const w = made(); w.mailDay = Math.floor(w.now / 864e5); w.quota = 10; w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); for (let i = 0; i < 8; i++) w.save('aaaaaaaaaaa' + i, { interval_minutes: 15 }); w.start().run(5); assert.equal(w.mails.length, 0); w.run(30);
+  const n = w.db.reads; w.run(30); assert.ok(w.db.reads - n < 8 * 12, 'reads ' + (w.db.reads - n)); assert.equal(w.db.list('engine_outbox').length, 8); w.quota = 60; w.run(40); assert.equal(w.mails.length, 8); w.run(60); assert.equal(w.mails.length, 8);
+});
 test('the last ten mails of the day are kept for warnings; the alert waits for the next day\'s quota', () => {
   const w = made(); w.mailDay = Math.floor(w.now / 864e5); w.quota = 10; w.source = from([show('1920', [cat(3, 'GOLD', 3)])]); w.save(A).start().run(10); assert.equal(w.mails.length, 0); assert.match(w.db.list('engine_outbox')[0].error, /quota/); w.quota = 50; w.run(40); assert.equal(w.mails.length, 1);
 });
@@ -305,7 +309,7 @@ test('a stop during a run ends it before the next request and the next mail, and
   const w = made(); w.save(A, { interval_minutes: 1, date_codes: Array.from({ length: 9 }, (_, i) => '2027010' + (i + 1)), monitor_until: '2027-01-10T00:00:00+05:30' }).start().run(3); const n = w.asked.length;
   // The hourly look after the triggers is due in the very run that is stopped.
   const meta = w.prop('meta'); meta.guardAt = 0; w.props.meta = JSON.stringify(meta); Object.keys(w.props).filter(k => k.startsWith('meta#')).forEach(k => delete w.props[k]);
-  let stopped = false; w.source = q => { if (!stopped) { stopped = true; w.call('stopEngine'); } return from([show('1920', [cat(3, 'GOLD', 3)])])(q); }; w.run(1);
+  let stopped = false; w.source = q => { if (!stopped) { stopped = true; w.call('stopEngine'); } return from([show('1920', [cat(3, 'GOLD', 3)])])(q); }; w.run(2);
   assert.ok(w.logs.some(l => /its last run is still ending/.test(l))); assert.ok(w.asked.length - n <= 4, 'the batch already sent, no other'); assert.equal(w.triggers.length, 0); assert.equal(w.mails.length, 0); w.run(30); assert.equal(w.mails.length, 0);
   w.call('startEngine'); w.run(15); assert.ok(alerts(w).length >= 1, 'what was found is told after a start');
 });

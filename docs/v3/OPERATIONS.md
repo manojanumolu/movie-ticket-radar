@@ -41,7 +41,7 @@ of December 2026: 5.9 hours in the middle, 12.3 at worst). So a run that finds a
 monitor stays for five and a half hours and then starts its successor, and the
 website starts one when a monitor begins. Without an active monitor a run ends at
 once, and a dead engine is noticed at GitHub's next start, hours later; nothing is
-missed by then, because nothing was being watched. The engine writes it about every two minutes: its
+missed by then, because nothing was being watched. The engine writes it every two or three minutes: its
 heartbeat, its last valid check, each theatre-date, its quota, and since when and
 why it is not well. A run that fails writes it too.
 

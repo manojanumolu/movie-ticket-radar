@@ -556,12 +556,12 @@ CSS = "<style>" + radar.CSS + crafts.CSS + f"""
 .tr-summary-strip .i:nth-child(4) .k::before {{ background-image:{_ICM["format"]}; }}
 .tr-summary-strip .k::before {{ width:11px; height:11px; margin-right:5px; }}
 [class*="st-key-trrail"] .tr-metric .k::before {{ width:11px; height:11px; margin-right:5px; }}
-[class*="st-key-trrail"] .tr-metric:nth-child(1) .k::before {{ background-image:{_ICM["clock"]}; }}
-[class*="st-key-trrail"] .tr-metric:nth-child(2) .k::before {{ background-image:{_ICM["radar"]}; }}
-[class*="st-key-trrail"] .tr-metric:nth-child(3) .k::before {{ background-image:{_ICM["clock"]}; }}
-[class*="st-key-trrail"] .tr-metric:nth-child(4) .k::before {{ background-image:{_ICM["check"]}; }}
-[class*="st-key-trrail"] .tr-metric:nth-child(5) .k::before {{ background-image:{_ICM["calendar"]}; }}
-[class*="st-key-trrail"] .tr-metric:nth-child(6) .k::before {{ background-image:{_ICM["calendar"]}; }}
+[class*="st-key-trrail"] .tr-metric .k::before {{ background-image:{_ICM["clock"]}; }}
+[class*="st-key-trrail"] .tr-metric.next .k::before {{ background-image:{_ICM["radar"]}; }}
+[class*="st-key-trrail"] .tr-metric.pace .k::before {{ background-image:{_ICM["clock"]}; }}
+[class*="st-key-trrail"] .tr-metric.done .k::before {{ background-image:{_ICM["check"]}; }}
+[class*="st-key-trrail"] .tr-metric.until .k::before {{ background-image:{_ICM["calendar"]}; }}
+[class*="st-key-trrail"] .tr-metric.dates .k::before {{ background-image:{_ICM["calendar"]}; }}
 [class*="st-key-trcard_step"] .tr-step-head {{ position:relative; }}
 [class*="st-key-trcard_step"] .tr-step-head .tr-step-num:not(.ic) {{ position:relative; }}
 [class*="st-key-trcard_step"] .tr-step-head .tr-step-num:not(.ic)::after {{ position:absolute; right:-9px; bottom:-8px; width:20px; height:20px; margin:0; padding:3px; box-sizing:border-box; border-radius:50%;

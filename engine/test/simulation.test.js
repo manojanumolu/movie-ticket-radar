@@ -21,7 +21,7 @@ test('far more than the quota allows: slowed down openly, never over the day\'s 
 test('slow answers from the source are paid for with longer intervals, high priority last', () => {
   const o = longrun({ hours: 24, groups: 6, seed: 2, faults: false, sourceLatency: 3000, interval: () => 1 }); assert.ok(o.worst_24h_runtime_min < 75, 'runtime ' + o.worst_24h_runtime_min); assert.ok(o.slowdown_step > 0); assert.equal(o.missed, 0);
   const w = o.world, plan = w.fn('planQuota'), cfg = w.fn('DEFAULTS'), G = (id, high, base) => ({ id, date: '20270110', base, high });
-  const groups = {}; for (let i = 0; i < 12; i++) groups[i] = G(i, i < 2, i < 2 ? 5 : i < 7 ? 1 : 10); const p = plan(groups, [], w.now, { idleSec: 1.3, checkSec: 0.8, perCheckSec: 0.2, idleFetches: 110, fetchesPerCheck: 1 }, g => g.high, cfg), e = i => w.fn('effectiveInterval')(groups[i], p.step, cfg);
+  const groups = {}; for (let i = 0; i < 12; i++) groups[i] = G(i, i < 2, i < 2 ? 5 : i < 7 ? 1 : 10); const p = plan(groups, [], w.now, { rest: 0.9, idle: 0.9, ask: 1.5, per: 0.2, start: 0.4 }, g => g.high, cfg), e = i => w.fn('effectiveInterval')(groups[i], p.floor, cfg);
   assert.ok(p.step > 0); assert.equal(e(0), 1); assert.ok(e(3) > 1); assert.equal(e(9), 10);
 });
 test('a day\'s quota nearly gone: nothing more is asked, the record says so, and it goes on by itself', () => {
