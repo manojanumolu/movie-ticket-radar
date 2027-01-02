@@ -614,7 +614,7 @@ def room_badges(show: Q.ExplorerShow) -> str:
     if show.screens:
         return f'<span class="tr-badge muted" title="The film is on these screens; which show is on which is not known">{C.e(" or ".join(s.title() for s in show.screens[:4]))}</span>'
     gear = f' title="Auditorium equipment: {C.e(" · ".join(room.gear))}"' if room.gear else ""
-    out = f'<span class="tr-badge muted">{C.e(room.label)}</span>' if room.label else ""
+    out = f'<span class="tr-badge muted"{gear}>{C.e(room.label)}</span>' if room.label else ""
     if room.name and room.name.casefold() not in room.label.casefold():
         out += f'<span class="tr-badge room"{gear}>{C.e(room.name)}{" · large format" if room.large else ""}</span>'
     elif room.listed:

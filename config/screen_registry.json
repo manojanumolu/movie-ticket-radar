@@ -1,35 +1,51 @@
 {
-  "comment": "What a cinema's auditoriums are called and what is installed in them. For display only: nothing here decides whether a show matches a monitor, whether tickets are available or whether an alert is owed. Keyed by BookMyShow's venue code (the same as config/venue_registry.json) and the screen's number. Every entry names its source and the day it was checked; a screen nobody checked is left out and still shown by its number. The engine's copy is written by tools/build_engine.py.",
+  "comment": "What a cinema's auditoriums are called and what is installed in them. For display only: nothing here decides whether a show matches a monitor, whether tickets are available or whether an alert is owed. Keyed by BookMyShow's venue code (the same as config/venue_registry.json) and the screen's number. Every entry names its source and the day it was checked; a screen nobody checked is left out and still shown by its number; a cinema's other branch is another code. The engine's copy is written by tools/build_engine.py.",
   "fields": {
     "name": "the auditorium's own brand, only when it has one",
     "aliases": "other ways BookMyShow or the cinema writes that brand",
     "large_format": "true when the source calls it a premium large format",
     "equipment": "installed projection and sound: what the room has, not how a film is shown",
-    "supports": "presentations the room is equipped for; said only for a show that is listed that way"
+    "supports": "presentations the room is equipped for; said only for a show that is listed that way",
+    "also": "other sources that name the same auditoriums"
   },
   "venues": {
     "PRHN": {
       "source": "https://www.hyderabadtheatres.com/theaters/prasads-multiplex/",
-      "checked": "2026-09-22",
+      "also": ["https://www.hyderabadtheatres.com/specs/", "https://telanganatoday.com/prasads-multiplex-launches-pcx-hdr-by-barco-premium-screen-in-hyderabad", "https://www.wikiwand.com/en/articles/Prasads_Multiplex"],
+      "checked": "2027-01-02",
       "screens": {
-        "4": {"name": "HDR by Barco", "aliases": ["PCX HDR by Barco", "PCX HDR"]},
-        "6": {"name": "PCX", "aliases": ["PCX Screen"], "large_format": true}
+        "1": {"equipment": ["4K Xenon", "Dolby Atmos"]},
+        "2": {"equipment": ["4K Xenon", "Dolby Atmos"]},
+        "3": {"equipment": ["Barco 4K Laser", "Dolby Atmos"], "supports": ["Triple Beam 3D"]},
+        "4": {"name": "HDR by Barco", "aliases": ["PCX HDR by Barco", "PCX HDR"], "equipment": ["Barco 4K HDR Laser", "Dolby Atmos"]},
+        "5": {"equipment": ["4K Xenon", "Dolby 7.1"]},
+        "6": {"name": "PCX", "aliases": ["PCX Screen"], "large_format": true, "equipment": ["Dual 4K Laser", "Dolby Atmos"], "supports": ["Dolby 3D"]}
       }
     },
     "ALUC": {
       "source": "https://www.hyderabadtheatres.com/theaters/allu-cinemas/",
-      "checked": "2026-09-22",
+      "also": ["https://www.hyderabadtheatres.com/specs/", "https://telanganatoday.com/hyderabad-gets-indias-largest-dolby-cinema-screen-with-launch-of-allu-cinemas"],
+      "checked": "2027-01-02",
       "screens": {
-        "1": {"name": "Dolby Cinema", "aliases": [], "equipment": ["Dolby Vision", "Dolby Atmos"]}
+        "1": {"name": "Dolby Cinema", "aliases": [], "equipment": ["Dolby Vision", "Dolby Atmos"], "supports": ["Dolby 3D"]},
+        "2": {"equipment": ["Barco 4K Laser", "Dolby Atmos"]},
+        "3": {"equipment": ["Barco 4K Laser", "Dolby Atmos"]},
+        "4": {"equipment": ["Barco 4K Laser", "Dolby Atmos"]}
       }
     },
     "AMBH": {
       "source": "https://www.hyderabadtheatres.com/theaters/amb-cinemas/",
-      "checked": "2026-09-22",
+      "also": ["https://www.hyderabadtheatres.com/specs/", "https://www.siasat.com/hyderabads-movie-experience-just-got-insane-say-hello-to-hdryderabad-3437181/"],
+      "checked": "2027-01-02",
       "screens": {
-        "1": {"name": "HDR by Barco", "aliases": []},
-        "5": {"name": "VIP", "aliases": ["VIP Screen"]},
-        "8": {"name": "MB LUXE", "aliases": ["M B LUXE"]}
+        "1": {"name": "HDR by Barco", "aliases": [], "equipment": ["Barco 4K HDR Laser", "Dolby Atmos"]},
+        "2": {"equipment": ["Barco 4K RGB Laser", "Dolby Atmos"]},
+        "3": {"equipment": ["Barco 4K RGB Laser", "Dolby Atmos"]},
+        "4": {"equipment": ["Barco 4K RGB Laser", "Dolby Atmos"]},
+        "5": {"name": "VIP", "aliases": ["VIP Screen"], "equipment": ["Barco 4K RGB Laser", "Dolby Atmos"]},
+        "6": {"equipment": ["Barco 4K RGB Laser", "Dolby Atmos"]},
+        "7": {"equipment": ["Barco 4K RGB Laser", "Dolby Atmos"]},
+        "8": {"name": "MB LUXE", "aliases": ["M B LUXE"], "equipment": ["Barco 4K Laser", "Dolby 5.1"]}
       }
     }
   }

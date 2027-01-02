@@ -35,7 +35,7 @@ test('a capable room does not make a film 3D, HDR or Atmos', () => {
 });
 test('several times, rooms and dates: one block a room, every time with its own link and seats', () => {
   const films = [{ dimension: '2D', shows: [show('1000', [cat(1, 'GOLD', 3, 295)], { ScreenName: 'SCREEN 6', Attributes: 'PCX SCREEN' }), show('1400', [cat(1, 'GOLD', 3, 295), cat(2, 'RECLINER', 3, 500)], { ScreenName: 'SCREEN 6', Attributes: 'PCX SCREEN' }), show('1100', [cat(1, 'GOLD', 3, 200)], { ScreenName: 'SCREEN 2', Attributes: '' })] }];
-  const m = mail(films, { targets: at('PRHN', 'Prasads Multiplex'), date_codes: ['20270102'] }); assert.equal(m.body.split('SCREEN 6 · PCX').length, 2); assert.match(m.body, /SCREEN 6.*\n(?:  Aud.*\n)?  10:00 AM · GOLD ₹295\n  02:00 PM · GOLD ₹295, RECLINER ₹500\nSCREEN 2 · 2D\n  11:00 AM · GOLD ₹200/);
+  const m = mail(films, { targets: at('PRHN', 'Prasads Multiplex'), date_codes: ['20270102'] }); assert.equal(m.body.split('SCREEN 6 · PCX').length, 2); assert.match(m.body, /SCREEN 6.*\n(?:  Aud.*\n)?  10:00 AM · GOLD ₹295\n  02:00 PM · GOLD ₹295, RECLINER ₹500\nSCREEN 2 · 2D\n  Aud.*\n  11:00 AM · GOLD ₹200/);
   assert.equal((m.htmlBody.match(/buytickets\/PRHN\/20270102/g) || []).length, 4, 'three times and the button');
 });
 test('the message is small, loads nothing, and holds no markup from outside', () => {

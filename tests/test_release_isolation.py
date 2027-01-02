@@ -149,7 +149,7 @@ V3_ENGINE = ["config/venue_registry.json", "monitor/engine.py", "monitor/engine_
              "ui/engine_panel.py", "ui/watchdog_runs.py", "config/version.py"]
 #: 3.2 (2 Jan 2027): what the cinemas' auditoriums are called, and the
 #: supported cinemas' shows as the Explorer's own rows. For the eye only.
-ROOMS = ["config/screen_registry.json", "config/screens.py", "explorer/current.py"]
+ROOMS = ["config/screen_registry.json", "config/screens.py", "explorer/current.py", "explorer/catalog.py", "explorer/query.py"]
 EVIDENCE = ["config/publiclog.py", "monitor/evidence.py", "monitor/metrics.py"]
 #: GitHub ends Node.js 20 (30 Dec 2026): the actions' versions in these three,
 #: and nothing else (test_the_node_24_workflows_changed_nothing_else).

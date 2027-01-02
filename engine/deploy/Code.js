@@ -54,32 +54,126 @@ const SCREEN_ROOMS = {
       "equipment": [
         "Dolby Vision",
         "Dolby Atmos"
+      ],
+      "supports": [
+        "Dolby 3D"
+      ]
+    },
+    "2": {
+      "equipment": [
+        "Barco 4K Laser",
+        "Dolby Atmos"
+      ]
+    },
+    "3": {
+      "equipment": [
+        "Barco 4K Laser",
+        "Dolby Atmos"
+      ]
+    },
+    "4": {
+      "equipment": [
+        "Barco 4K Laser",
+        "Dolby Atmos"
       ]
     }
   },
   "AMBH": {
     "1": {
-      "name": "HDR by Barco"
+      "name": "HDR by Barco",
+      "equipment": [
+        "Barco 4K HDR Laser",
+        "Dolby Atmos"
+      ]
+    },
+    "2": {
+      "equipment": [
+        "Barco 4K RGB Laser",
+        "Dolby Atmos"
+      ]
+    },
+    "3": {
+      "equipment": [
+        "Barco 4K RGB Laser",
+        "Dolby Atmos"
+      ]
+    },
+    "4": {
+      "equipment": [
+        "Barco 4K RGB Laser",
+        "Dolby Atmos"
+      ]
     },
     "5": {
       "name": "VIP",
       "aliases": [
         "VIP Screen"
+      ],
+      "equipment": [
+        "Barco 4K RGB Laser",
+        "Dolby Atmos"
+      ]
+    },
+    "6": {
+      "equipment": [
+        "Barco 4K RGB Laser",
+        "Dolby Atmos"
+      ]
+    },
+    "7": {
+      "equipment": [
+        "Barco 4K RGB Laser",
+        "Dolby Atmos"
       ]
     },
     "8": {
       "name": "MB LUXE",
       "aliases": [
         "M B LUXE"
+      ],
+      "equipment": [
+        "Barco 4K Laser",
+        "Dolby 5.1"
       ]
     }
   },
   "PRHN": {
+    "1": {
+      "equipment": [
+        "4K Xenon",
+        "Dolby Atmos"
+      ]
+    },
+    "2": {
+      "equipment": [
+        "4K Xenon",
+        "Dolby Atmos"
+      ]
+    },
+    "3": {
+      "equipment": [
+        "Barco 4K Laser",
+        "Dolby Atmos"
+      ],
+      "supports": [
+        "Triple Beam 3D"
+      ]
+    },
     "4": {
       "name": "HDR by Barco",
       "aliases": [
         "PCX HDR by Barco",
         "PCX HDR"
+      ],
+      "equipment": [
+        "Barco 4K HDR Laser",
+        "Dolby Atmos"
+      ]
+    },
+    "5": {
+      "equipment": [
+        "4K Xenon",
+        "Dolby 7.1"
       ]
     },
     "6": {
@@ -87,7 +181,14 @@ const SCREEN_ROOMS = {
       "aliases": [
         "PCX Screen"
       ],
-      "large_format": true
+      "large_format": true,
+      "equipment": [
+        "Dual 4K Laser",
+        "Dolby Atmos"
+      ],
+      "supports": [
+        "Dolby 3D"
+      ]
     }
   }
 };
