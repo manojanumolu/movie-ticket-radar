@@ -216,10 +216,10 @@ html, body, [data-testid="stAppViewContainer"], .stApp {
 button[data-testid="stExpandSidebarButton"] { pointer-events: auto !important; }
 button[data-testid="stExpandSidebarButton"] {
   width: 40px; height: 40px; min-height: 0; padding: 0; border-radius: 11px; display:flex; align-items:center; justify-content:center;
-  background: linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,.05));
+  background:#22222B;      /* solid: a phone's page scrolls under it */
   border: 1px solid rgba(255,255,255,.18); box-shadow: var(--tr-hi), 0 10px 24px -14px rgba(0,0,0,.9);
 }
-button[data-testid="stExpandSidebarButton"]:hover { border-color: rgba(255,51,85,.5); background: rgba(255,51,85,.10); }
+button[data-testid="stExpandSidebarButton"]:hover { border-color: rgba(255,51,85,.5); background:#33202A; }
 button[data-testid="stExpandSidebarButton"] span, button[data-testid="stExpandSidebarButton"] [data-testid="stIconMaterial"] { color: var(--tr-text) !important; font-size: 24px; }
 [data-testid="stSidebarHeader"] { padding:.55rem .6rem 0 !important; height:auto !important; min-height:0 !important; }
 .block-container { padding: 0 2.2rem 3.5rem !important; max-width: 1360px !important; }
